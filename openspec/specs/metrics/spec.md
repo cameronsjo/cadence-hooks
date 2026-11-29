@@ -530,7 +530,7 @@ The transcript token scan SHALL count each usage field of an assistant message o
 - **THEN** the next `commits.jsonl` row holds none of that message's tokens, and is written with zero tokens when only those lines follow
 
 ### Requirement: Token rows state how tokens were counted
-`commits`, `sessions` and `SubagentStop` rows SHALL carry `schemaVersion` `3`. A row with a lower version, or a `SubagentStop` row with none, counted a message once per transcript line, and its tokens and cost MUST NOT be added to those of a version 3 row.
+`commits`, `sessions` and `SubagentStop` rows SHALL carry `schemaVersion` `3`. A Claude Code row with a lower version, or with none, counted a message once per transcript line, and its tokens and cost MUST NOT be added to those of a version 3 row.
 
 #### Scenario: Subagent stop
 - **WHEN** a dispatched subagent stops
