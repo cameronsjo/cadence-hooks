@@ -31,6 +31,9 @@ What it refuses to do, each from the #866 review panel:
   is given; then the committed row is KEPT (old transcripts still price against
   it) and a ``NOTE:`` names it. Without the flag the weekly job would wedge
   forever, because retired rows do leave the page.
+* Take a model listed twice, unless the two rows are the "up to" and "over" tiers
+  of one prompt-size bound. The lower tier is used, and a ``NOTE:`` carries the
+  bound (at most nine digits) and the other tier's rates.
 * Follow a redirect to anything but ``https`` on an allowlisted host, read more
   than 2 MiB, or wait more than 30 seconds.
 * Print page content. Stdout, stderr, and ``--body-file`` carry only validated
@@ -101,7 +104,7 @@ NAME_RE = re.compile(r"^Claude ([A-Z][a-z]+) ([0-9]+(?:\.[0-9]+)?)$")
 RATE_RE = re.compile(r"^\$([0-9]+(?:\.[0-9]+)?) / MTok$")
 # A model priced by prompt size is listed once per tier. The unqualified match
 # is the whole cell, so any other wording falls through to "listed twice".
-TIER_RE = re.compile(r" \(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3})*) tokens\)$")
+TIER_RE = re.compile(r" \(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3}){0,2}) tokens\)$")
 SUP_RE = re.compile(r"<sup>.*?</sup>")
 SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 MAX_RATE = 1000.0
@@ -118,8 +121,8 @@ NOTES = (
     "than derived: claude-fable-5-1 and claude-mythos-5-1 bill cache reads at "
     "0.025x input (claude-fable-5-2 and claude-mythos-5-2 too), and "
     "claude-opus-5-5 and claude-sonnet-5-5 at 0.05x, not the usual 0.1x. "
-    "claude-haiku-5-5 is priced by prompt size and this row is its lower tier "
-    "(prompts up to 100,000 tokens), so a longer prompt is underpriced 5x. "
+    "claude-haiku-5-5 is priced by prompt size and this row is its published lower "
+    "tier, so a prompt over the bound is underpriced. "
     "claude-opus-4 and claude-sonnet-4 are slugged from the table's display "
     "names; the published API aliases are claude-opus-4-0 and "
     "claude-sonnet-4-0, and dated ids such as claude-opus-4-20250514 still "
@@ -177,13 +180,8 @@ def tier_of(display_name: str) -> tuple[str, int] | None:
     return (match.group(1), int(match.group(2).replace(",", ""))) if match else None
 
 
-def parse_table(markdown: str) -> dict[str, dict[str, float]]:
-    """Parse the ``## Model pricing`` table into ``{slug: {key: rate}}``."""
-    return parse_pricing(markdown)[0]
-
-
 def parse_pricing(markdown: str) -> tuple[dict[str, dict[str, float]], list[str]]:
-    """Parse the table into ``(models, notes)``.
+    """Parse the ``## Model pricing`` table into ``({slug: {key: rate}}, notes)``.
 
     A model priced by prompt size keeps its "up to" tier; the "over" tier is
     checked and named in a note. Any other repeated model is still refused.
@@ -227,10 +225,9 @@ def parse_pricing(markdown: str) -> tuple[dict[str, dict[str, float]], list[str]
     if not models:
         raise PricingError("the model-pricing table has no rows")
 
-    if set(base_bounds) != set(over_tiers) or any(
-        base_bounds[slug] != bound for slug, (bound, _) in over_tiers.items()
-    ):
-        raise PricingError("a model priced by prompt size does not list one matching pair of tiers")
+    for slug in sorted(set(base_bounds) | set(over_tiers)):
+        if slug not in over_tiers or base_bounds.get(slug) != over_tiers[slug][0]:
+            raise PricingError(f"{slug}: priced by prompt size without one matching pair of tiers")
     notes: list[str] = []
     for slug, (bound, rates) in sorted(over_tiers.items()):
         notes.append(

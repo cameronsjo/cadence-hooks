@@ -67,7 +67,8 @@ OPUS_RATES = {
 
 class ParseTable(unittest.TestCase):
     def test_fixture_parses_only_the_model_pricing_table(self):
-        models = gp.parse_table(FIXTURE.read_text(encoding="utf-8"))
+        models, notes = gp.parse_pricing(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(notes, [])
         # 19 rows in the saved page; the fast-mode and batch tables below it
         # also start with `| Model` and must not be picked up.
         self.assertEqual(len(models), 19)
@@ -83,29 +84,29 @@ class ParseTable(unittest.TestCase):
     def test_all_zero_page_is_rejected(self):
         zero = row("Claude Opus 5", *["$0.00 / MTok"] * 5)
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(zero))
+            gp.parse_pricing(page(zero))
 
     def test_rate_above_ceiling_is_rejected(self):
         high = row("Claude Opus 5", "$1001 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok")
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(high))
+            gp.parse_pricing(page(high))
 
     def test_second_anchor_line_is_rejected(self):
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(OPUS) + "\nBase input tokens again\n")
+            gp.parse_pricing(page(OPUS) + "\nBase input tokens again\n")
 
     def test_missing_table_is_rejected(self):
         with self.assertRaises(gp.PricingError):
-            gp.parse_table("no table here")
+            gp.parse_pricing("no table here")
 
     def test_unrecognized_model_name_is_rejected(self):
         bad = row("Claude <b>Opus</b> 5", "$5 / MTok", "$6.25 / MTok", "$10 / MTok", "$0.50 / MTok", "$25 / MTok")
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(bad))
+            gp.parse_pricing(page(bad))
 
     def test_duplicate_row_is_rejected(self):
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(OPUS, OPUS))
+            gp.parse_pricing(page(OPUS, OPUS))
 
     def test_prompt_size_tiers_keep_the_lower_tier_in_either_order(self):
         for rows in ((HAIKU_UP_TO, HAIKU_OVER), (HAIKU_OVER, HAIKU_UP_TO)):
@@ -126,6 +127,7 @@ class ParseTable(unittest.TestCase):
             (HAIKU_UP_TO, HAIKU_UP_TO),
             (HAIKU_UP_TO, HAIKU_OVER, HAIKU_OVER),
             (HAIKU_UP_TO, bad_wording),
+            tuple(r.replace("100,000", "1,000,000,000") for r in (HAIKU_UP_TO, HAIKU_OVER)),
             (HAIKU_UP_TO, HAIKU_OVER.replace(" (for prompts over 100,000 tokens)", "")),
         ):
             with self.subTest(rows=rows), self.assertRaises(gp.PricingError):
@@ -149,7 +151,7 @@ class ParseTable(unittest.TestCase):
         marker = "INJECTED-MARKER"
         bad = row(f"Claude Opus 5 {marker}", "$5 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok")
         with self.assertRaises(gp.PricingError) as ctx:
-            gp.parse_table(page(bad))
+            gp.parse_pricing(page(bad))
         self.assertNotIn(marker, str(ctx.exception))
 
 

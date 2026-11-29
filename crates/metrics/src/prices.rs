@@ -277,18 +277,21 @@ mod tests {
         // tiers, so these ids recorded $0.
         let prices = Prices::embedded();
         let cases = [
-            ("claude-fable-5-2", 8.0, 40.0, 16.0, 0.2),
-            ("claude-mythos-5-2", 8.0, 40.0, 16.0, 0.2),
+            ("claude-fable-5-2", 8.0, 40.0, 10.0, 16.0, 0.2),
+            ("claude-mythos-5-2", 8.0, 40.0, 10.0, 16.0, 0.2),
             // The tier for prompts up to 100,000 tokens.
-            ("claude-haiku-5-5", 0.1, 0.5, 0.2, 0.01),
+            ("claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01),
+            // Cache reads moved from 0.2 in the same refresh.
+            ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 4.0, 0.1),
         ];
-        for (model, input, output, write_1h, read) in cases {
+        for (model, input, output, write_5m, write_1h, read) in cases {
             let p = prices
                 .get(model)
                 .unwrap_or_else(|| panic!("{model} must be priced"));
             assert_eq!(p.input_per_mtok, input, "{model} input");
             assert_eq!(p.output_per_mtok, output, "{model} output");
-            assert_eq!(p.cache_write_1h(), write_1h, "{model} 1h cache-write");
+            assert_eq!(p.cache_write_per_mtok, write_5m, "{model} 5m cache-write");
+            assert_eq!(p.cache_write_1h_per_mtok, Some(write_1h), "{model} 1h");
             assert_eq!(p.cache_read_per_mtok, read, "{model} cache-read");
         }
     }
