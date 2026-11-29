@@ -99,6 +99,9 @@ MULTIPLIERS = {
 SLUG_RE = re.compile(r"claude-[a-z]+-[0-9]+(?:-[0-9]+)?")
 NAME_RE = re.compile(r"^Claude ([A-Z][a-z]+) ([0-9]+(?:\.[0-9]+)?)$")
 RATE_RE = re.compile(r"^\$([0-9]+(?:\.[0-9]+)?) / MTok$")
+# A model priced by prompt size is listed once per tier. The unqualified match
+# is the whole cell, so any other wording falls through to "listed twice".
+TIER_RE = re.compile(r" \(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3})*) tokens\)$")
 SUP_RE = re.compile(r"<sup>.*?</sup>")
 SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 MAX_RATE = 1000.0
@@ -113,7 +116,10 @@ NOTES = (
     "(cadence-hooks#866); run --format after any hand edit, or CI's --check "
     "fails. All prices in USD per million tokens, read from the table rather "
     "than derived: claude-fable-5-1 and claude-mythos-5-1 bill cache reads at "
-    "0.025x input and claude-opus-5-5 at 0.05x, not the usual 0.1x. "
+    "0.025x input (claude-fable-5-2 and claude-mythos-5-2 too), and "
+    "claude-opus-5-5 and claude-sonnet-5-5 at 0.05x, not the usual 0.1x. "
+    "claude-haiku-5-5 is priced by prompt size and this row is its lower tier "
+    "(prompts up to 100,000 tokens), so a longer prompt is underpriced 5x. "
     "claude-opus-4 and claude-sonnet-4 are slugged from the table's display "
     "names; the published API aliases are claude-opus-4-0 and "
     "claude-sonnet-4-0, and dated ids such as claude-opus-4-20250514 still "
@@ -165,8 +171,23 @@ def check_rate(rate: object, slug: str) -> float:
     return rate
 
 
+def tier_of(display_name: str) -> tuple[str, int] | None:
+    """``("up to" | "over", token bound)`` for a row priced by prompt size."""
+    match = TIER_RE.search(SUP_RE.sub("", display_name).strip())
+    return (match.group(1), int(match.group(2).replace(",", ""))) if match else None
+
+
 def parse_table(markdown: str) -> dict[str, dict[str, float]]:
     """Parse the ``## Model pricing`` table into ``{slug: {key: rate}}``."""
+    return parse_pricing(markdown)[0]
+
+
+def parse_pricing(markdown: str) -> tuple[dict[str, dict[str, float]], list[str]]:
+    """Parse the table into ``(models, notes)``.
+
+    A model priced by prompt size keeps its "up to" tier; the "over" tier is
+    checked and named in a note. Any other repeated model is still refused.
+    """
     lines = markdown.splitlines()
     anchors = [i for i, line in enumerate(lines) if "Base input tokens" in line]
     if len(anchors) != 1:
@@ -182,6 +203,8 @@ def parse_table(markdown: str) -> dict[str, dict[str, float]]:
         raise PricingError("the model-pricing header is not followed by a separator row")
 
     models: dict[str, dict[str, float]] = {}
+    base_bounds: dict[str, int] = {}
+    over_tiers: dict[str, tuple[int, dict[str, float]]] = {}
     for line in lines[start + 2 :]:
         if not line.lstrip().startswith("|"):
             break
@@ -189,12 +212,33 @@ def parse_table(markdown: str) -> dict[str, dict[str, float]]:
         if len(cells) != len(HEADER):
             raise PricingError("a model-pricing row has the wrong number of cells")
         slug = slugify(cells[0])
+        rates = {key: parse_rate(cell, slug) for key, cell in zip(COLUMN_KEYS, cells[1:])}
+        tier = tier_of(cells[0])
+        if tier and tier[0] == "over":
+            if slug in over_tiers:
+                raise PricingError(f"{slug}: listed twice")
+            over_tiers[slug] = (tier[1], rates)
+            continue
         if slug in models:
             raise PricingError(f"{slug}: listed twice")
-        models[slug] = {key: parse_rate(cell, slug) for key, cell in zip(COLUMN_KEYS, cells[1:])}
+        models[slug] = rates
+        if tier:
+            base_bounds[slug] = tier[1]
     if not models:
         raise PricingError("the model-pricing table has no rows")
-    return models
+
+    if set(base_bounds) != set(over_tiers) or any(
+        base_bounds[slug] != bound for slug, (bound, _) in over_tiers.items()
+    ):
+        raise PricingError("a model priced by prompt size does not list one matching pair of tiers")
+    notes: list[str] = []
+    for slug, (bound, rates) in sorted(over_tiers.items()):
+        notes.append(
+            f"{slug} is priced by prompt size; the tier up to {bound} tokens is used. Over that: "
+            + ", ".join(f"{key} {format_rate(rates[key])}" for key in WRITE_ORDER)
+            + "."
+        )
+    return models, notes
 
 
 def validate_models(models: object) -> dict[str, dict[str, float]]:
@@ -426,9 +470,11 @@ def main(argv: list[str] | None = None) -> int:
 
         page = args.page.read_text(encoding="utf-8") if args.page else fetch()
         today = args.today or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+        page_models, tier_notes = parse_pricing(page)
         meta, models, changes, notes = refresh(
-            data, parse_table(page), allow_removals=args.allow_removals, today=today
+            data, page_models, allow_removals=args.allow_removals, today=today
         )
+        notes = tier_notes + notes
         try:
             reordered = canonical_text(data) != text
         except PricingError:

@@ -272,6 +272,28 @@ mod tests {
     }
 
     #[test]
+    fn refreshed_table_prices_the_models_the_failed_refresh_missed() {
+        // #1631: the refresh aborted on a model listed in two prompt-size
+        // tiers, so these ids recorded $0.
+        let prices = Prices::embedded();
+        let cases = [
+            ("claude-fable-5-2", 8.0, 40.0, 16.0, 0.2),
+            ("claude-mythos-5-2", 8.0, 40.0, 16.0, 0.2),
+            // The tier for prompts up to 100,000 tokens.
+            ("claude-haiku-5-5", 0.1, 0.5, 0.2, 0.01),
+        ];
+        for (model, input, output, write_1h, read) in cases {
+            let p = prices
+                .get(model)
+                .unwrap_or_else(|| panic!("{model} must be priced"));
+            assert_eq!(p.input_per_mtok, input, "{model} input");
+            assert_eq!(p.output_per_mtok, output, "{model} output");
+            assert_eq!(p.cache_write_1h(), write_1h, "{model} 1h cache-write");
+            assert_eq!(p.cache_read_per_mtok, read, "{model} cache-read");
+        }
+    }
+
+    #[test]
     fn fable_5_1_cache_read_is_not_a_tenth_of_input() {
         // The 0.025x exception: deriving fable-5-1's cache read from the usual
         // 0.1x multiplier yields $1.00 — wrong by 4x while looking plausible.
