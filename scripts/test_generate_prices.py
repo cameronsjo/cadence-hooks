@@ -39,6 +39,15 @@ def row(name: str, *rates: str) -> str:
 
 OPUS = row("Claude Opus 5", "$5 / MTok", "$6.25 / MTok", "$10 / MTok", "$0.50 / MTok", "$25 / MTok")
 
+HAIKU_UP_TO = row(
+    "Claude Haiku 5.5 (for prompts up to 100,000 tokens)",
+    "$0.10 / MTok", "$0.125 / MTok", "$0.20 / MTok", "$0.01 / MTok", "$0.50 / MTok",
+)
+HAIKU_OVER = row(
+    "Claude Haiku 5.5 (for prompts over 100,000 tokens)",
+    "$0.50 / MTok", "$0.625 / MTok", "$1 / MTok", "$0.05 / MTok", "$2.50 / MTok",
+)
+
 
 def committed(models: dict, last_verified: str = "2026-01-01") -> dict:
     return {
@@ -58,7 +67,8 @@ OPUS_RATES = {
 
 class ParseTable(unittest.TestCase):
     def test_fixture_parses_only_the_model_pricing_table(self):
-        models = gp.parse_table(FIXTURE.read_text(encoding="utf-8"))
+        models, notes = gp.parse_pricing(FIXTURE.read_text(encoding="utf-8"))
+        self.assertEqual(notes, [])
         # 19 rows in the saved page; the fast-mode and batch tables below it
         # also start with `| Model` and must not be picked up.
         self.assertEqual(len(models), 19)
@@ -74,35 +84,76 @@ class ParseTable(unittest.TestCase):
     def test_all_zero_page_is_rejected(self):
         zero = row("Claude Opus 5", *["$0.00 / MTok"] * 5)
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(zero))
+            gp.parse_pricing(page(zero))
 
     def test_rate_above_ceiling_is_rejected(self):
         high = row("Claude Opus 5", "$1001 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok")
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(high))
+            gp.parse_pricing(page(high))
 
     def test_second_anchor_line_is_rejected(self):
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(OPUS) + "\nBase input tokens again\n")
+            gp.parse_pricing(page(OPUS) + "\nBase input tokens again\n")
 
     def test_missing_table_is_rejected(self):
         with self.assertRaises(gp.PricingError):
-            gp.parse_table("no table here")
+            gp.parse_pricing("no table here")
 
     def test_unrecognized_model_name_is_rejected(self):
         bad = row("Claude <b>Opus</b> 5", "$5 / MTok", "$6.25 / MTok", "$10 / MTok", "$0.50 / MTok", "$25 / MTok")
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(bad))
+            gp.parse_pricing(page(bad))
 
     def test_duplicate_row_is_rejected(self):
         with self.assertRaises(gp.PricingError):
-            gp.parse_table(page(OPUS, OPUS))
+            gp.parse_pricing(page(OPUS, OPUS))
+
+    def test_prompt_size_tiers_keep_the_lower_tier_in_either_order(self):
+        for rows in ((HAIKU_UP_TO, HAIKU_OVER), (HAIKU_OVER, HAIKU_UP_TO)):
+            models, notes = gp.parse_pricing(page(OPUS, *rows))
+            self.assertEqual(models["claude-haiku-5-5"]["inputPerMTok"], 0.1)
+            self.assertEqual(models["claude-haiku-5-5"]["outputPerMTok"], 0.5)
+            self.assertEqual(len(notes), 1)
+            self.assertIn("up to 100000 tokens", notes[0])
+            self.assertIn("inputPerMTok 0.50", notes[0])
+
+    def test_unpaired_or_mismatched_tiers_are_rejected(self):
+        other_bound = HAIKU_OVER.replace("100,000", "200,000")
+        bad_wording = HAIKU_OVER.replace("for prompts over", "for batches over")
+        for rows in (
+            (HAIKU_UP_TO,),
+            (OPUS, HAIKU_OVER),
+            (HAIKU_UP_TO, other_bound),
+            (HAIKU_UP_TO, HAIKU_UP_TO),
+            (HAIKU_UP_TO, HAIKU_OVER, HAIKU_OVER),
+            (HAIKU_UP_TO, bad_wording),
+            (bad_wording,),
+            (HAIKU_OVER.replace("100,000", "1,000,000,000"),),
+            tuple(r.replace("100,000", "1,000,000,000") for r in (HAIKU_UP_TO, HAIKU_OVER)),
+            (HAIKU_UP_TO, HAIKU_OVER.replace(" (for prompts over 100,000 tokens)", "")),
+        ):
+            with self.subTest(rows=rows), self.assertRaises(gp.PricingError):
+                gp.parse_pricing(page(*rows))
+
+    def test_zero_rate_in_the_dropped_tier_is_rejected(self):
+        with self.assertRaises(gp.PricingError):
+            gp.parse_pricing(page(HAIKU_UP_TO, HAIKU_OVER.replace("$2.50", "$0.00")))
+
+    def test_refresh_reports_the_tier_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prices, saved, body = (Path(tmp) / n for n in ("prices.json", "page.md", "body.md"))
+            prices.write_text(json.dumps(committed({"claude-opus-5": OPUS_RATES})), encoding="utf-8")
+            saved.write_text(page(OPUS, HAIKU_UP_TO, HAIKU_OVER), encoding="utf-8")
+            argv = ["--refresh", "--prices", str(prices), "--page", str(saved), "--body-file", str(body)]
+            self.assertEqual(gp.main(argv), 0)
+            self.assertIn("claude-haiku-5-5 is priced by prompt size", body.read_text(encoding="utf-8"))
+            self.assertIn("claude-haiku-5-5", json.loads(prices.read_text(encoding="utf-8"))["models"])
 
     def test_error_messages_carry_no_page_text(self):
         marker = "INJECTED-MARKER"
         bad = row(f"Claude Opus 5 {marker}", "$5 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok", "$1 / MTok")
         with self.assertRaises(gp.PricingError) as ctx:
-            gp.parse_table(page(bad))
+            gp.parse_pricing(page(bad))
         self.assertNotIn(marker, str(ctx.exception))
 
 
