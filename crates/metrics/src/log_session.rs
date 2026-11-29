@@ -310,7 +310,7 @@ fn build_session_record(
         "agentId": input.agent_id,
         "parentSessionId": input.parent_session_id,
         // Additive: no existing key changes meaning, so
-        // TOKEN_RECORD_SCHEMA_VERSION stays at 2 per the policy in `common`.
+        // TOKEN_RECORD_SCHEMA_VERSION needs no bump per the policy in `common`.
         // Always an object, never null — grading is total over any transcript
         // that reaches here, so a consumer never has to branch on absence.
         "grading": grading,
@@ -479,7 +479,7 @@ mod tests {
         assert_eq!(record["tokens"]["cacheRead"], 200);
         assert_eq!(record["tokens"]["output"], 30);
         assert_eq!(record["costUsd"], 0.001234);
-        assert_eq!(record["schemaVersion"], 2);
+        assert_eq!(record["schemaVersion"], 3);
         assert_eq!(record["harness"], "claude");
         assert_eq!(record["tokens"]["total"], 380);
         assert_eq!(record["messagesScanned"], 3);
