@@ -584,7 +584,7 @@ fn session_end_row_carries_a_grading() {
         serde_json::from_str(contents.lines().next().expect("one row")).expect("row parses");
 
     // Additive — the version does not move for a new key.
-    assert_eq!(row["schemaVersion"], 2, "additive fields do not bump");
+    assert_eq!(row["schemaVersion"], 3, "additive fields do not bump");
 
     let g = &row["grading"];
     assert!(

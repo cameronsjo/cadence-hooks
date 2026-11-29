@@ -222,6 +222,10 @@ fn add_cost_fields(record: &mut Value, usage: Option<&UsageScan>, prices: &Price
     let Some(obj) = record.as_object_mut() else {
         return;
     };
+    obj.insert(
+        "schemaVersion".into(),
+        json!(common::TOKEN_RECORD_SCHEMA_VERSION),
+    );
     let Some(usage) = usage else {
         for key in ["model", "tokens", "byModel", "unpricedModels", "costUsd"] {
             obj.insert(key.into(), Value::Null);
@@ -493,6 +497,7 @@ mod tests {
         let expected = compute_cost_by_model(&usage.as_ref().unwrap().scan.by_model, &prices);
         assert!(expected > 0.0, "opus-4-7 must be priced");
         assert_eq!(record["costUsd"], json!(expected));
+        assert_eq!(record["schemaVersion"], 3);
         assert_eq!(record["byModel"].as_array().unwrap().len(), 1);
         assert!(!record.to_string().contains("review this"));
     }
@@ -511,6 +516,7 @@ mod tests {
         for key in ["model", "tokens", "byModel", "unpricedModels", "costUsd"] {
             assert!(record.get(key).is_some_and(Value::is_null), "{key}");
         }
+        assert_eq!(record["schemaVersion"], 3);
         // Lifecycle fields survive the cost miss.
         assert_eq!(record["agentType"], "Explore");
     }

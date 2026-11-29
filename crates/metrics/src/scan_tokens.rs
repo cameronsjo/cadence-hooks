@@ -161,6 +161,17 @@ impl<'a> TokenScanner<'a> {
         }
     }
 
+    /// Continue strictly after the line of `marker` that a caller has already
+    /// verified and consumed, so later lines of that message are still known.
+    #[must_use]
+    fn resumed(marker: &'a str) -> Self {
+        Self {
+            started: true,
+            marker_seen: true,
+            ..Self::new(Some(marker))
+        }
+    }
+
     /// Feed one JSONL line (without trailing newline) at byte offset `0`.
     pub fn feed_line(&mut self, line: &str) {
         self.feed_line_at(line, 0);
@@ -249,6 +260,9 @@ impl<'a> TokenScanner<'a> {
         if !self.marker.is_empty() && id == self.marker {
             self.messages_scanned += 1;
             self.last_id = Some(id);
+            if self.last_model.is_none() {
+                self.last_model = model;
+            }
             self.last_message_offset = Some(line_offset);
             return;
         }
@@ -354,11 +368,18 @@ pub fn scan_tokens(transcript: &str, from: Option<&str>) -> Option<ScanResult> {
 /// returning both the [`ScanResult`] and the byte offset of the last scanned
 /// assistant message's line.
 pub fn scan_tokens_reader<R: BufRead>(
-    mut reader: R,
+    reader: R,
     from: Option<&str>,
     initial_offset: u64,
 ) -> std::io::Result<Option<(ScanResult, u64)>> {
-    let mut scanner = TokenScanner::new(from);
+    scan_with(TokenScanner::new(from), reader, initial_offset)
+}
+
+fn scan_with<R: BufRead>(
+    mut scanner: TokenScanner<'_>,
+    mut reader: R,
+    initial_offset: u64,
+) -> std::io::Result<Option<(ScanResult, u64)>> {
     let mut buf = String::new();
     let mut pos = initial_offset;
     loop {
@@ -398,7 +419,7 @@ pub fn scan_tokens_file(
             let trimmed = marker_line.trim_end_matches(['\r', '\n']);
             if n > 0 && line_matches_marker(trimmed, marker) {
                 // Verified the marker line at `offset`; stream only the tail.
-                return scan_tokens_reader(reader, None, offset + n as u64);
+                return scan_with(TokenScanner::resumed(marker), reader, offset + n as u64);
             }
             // Hint was stale (file truncated/rewritten): rewind and scan from 0.
             drop(reader);
@@ -490,6 +511,32 @@ mod tests {
         assert_eq!(result.tokens, Tokens::default());
         assert!(result.by_model.is_empty());
         assert_eq!(result.last_message_id, "m1");
+        assert_eq!(result.model, "claude-opus-4-7");
+    }
+
+    #[test]
+    fn resuming_at_the_marker_line_does_not_bill_its_later_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let first = repeated("m1", &[1]);
+        let write = |rest: &[String]| {
+            let text = std::iter::once(&first).chain(rest).cloned();
+            std::fs::write(&path, text.collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        };
+        let scan = |hint| scan_tokens_file(&path, Some("m1"), hint).unwrap().unwrap();
+
+        write(&[repeated("m1", &[7]), repeated("m2", &[5])]);
+        let (hinted, offset) = scan(Some(0));
+        assert_eq!(hinted.tokens.output, 5);
+        assert_eq!(hinted.tokens.cache_read, 100);
+        assert_eq!(scan(None), (hinted, offset));
+
+        // A commit made mid-message keeps its row, at zero tokens.
+        write(&[repeated("m1", &[7])]);
+        let (only_marker, offset) = scan(Some(0));
+        assert_eq!(only_marker.tokens, Tokens::default());
+        assert_eq!(only_marker.last_message_id, "m1");
+        assert_eq!(scan(None), (only_marker, offset));
     }
 
     #[test]

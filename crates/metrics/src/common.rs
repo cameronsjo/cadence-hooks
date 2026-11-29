@@ -624,7 +624,7 @@ fn append_transcript_diagnostic_to(
         return;
     }
     let record = json!({
-        "schemaVersion": TOKEN_RECORD_SCHEMA_VERSION,
+        "schemaVersion": DIAGNOSTIC_SCHEMA_VERSION,
         "ts": utc_timestamp(),
         "harness": harness,
         "sourceFormat": source_format,
@@ -940,8 +940,14 @@ pub const SKILL_SCHEMA_VERSION: u32 = 1;
 /// `asked` and `answered` phases).
 pub const ASKUSERQUESTION_SCHEMA_VERSION: u32 = 1;
 
-/// Schema version for cross-harness commit and session token records.
-pub const TOKEN_RECORD_SCHEMA_VERSION: u32 = 2;
+/// Schema version for commit, session and subagent token records.
+///
+/// 3: tokens and costs count each message once. Version 2 and unversioned rows
+/// counted a message once per transcript line, so their values are too high.
+pub const TOKEN_RECORD_SCHEMA_VERSION: u32 = 3;
+
+/// Schema version stamped on every `diagnostics.jsonl` row.
+const DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
 
 /// Crate-wide serialization lock for env-mutating tests.
 ///
