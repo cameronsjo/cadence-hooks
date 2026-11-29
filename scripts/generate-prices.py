@@ -102,8 +102,8 @@ MULTIPLIERS = {
 SLUG_RE = re.compile(r"claude-[a-z]+-[0-9]+(?:-[0-9]+)?")
 NAME_RE = re.compile(r"^Claude ([A-Z][a-z]+) ([0-9]+(?:\.[0-9]+)?)$")
 RATE_RE = re.compile(r"^\$([0-9]+(?:\.[0-9]+)?) / MTok$")
-# A model priced by prompt size is listed once per tier. The unqualified match
-# is the whole cell, so any other wording falls through to "listed twice".
+# A model priced by prompt size is listed once per tier. A qualifier that names
+# prompts or tokens in any other wording is refused, not read as a base price.
 TIER_RE = re.compile(r" \(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3}){0,2}) tokens\)$")
 SUP_RE = re.compile(r"<sup>.*?</sup>")
 SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
@@ -176,8 +176,13 @@ def check_rate(rate: object, slug: str) -> float:
 
 def tier_of(display_name: str) -> tuple[str, int] | None:
     """``("up to" | "over", token bound)`` for a row priced by prompt size."""
-    match = TIER_RE.search(SUP_RE.sub("", display_name).strip())
-    return (match.group(1), int(match.group(2).replace(",", ""))) if match else None
+    name = SUP_RE.sub("", display_name).strip()
+    match = TIER_RE.search(name)
+    if match:
+        return match.group(1), int(match.group(2).replace(",", ""))
+    if "prompts" in name or "tokens" in name:
+        raise PricingError(f"{slugify(display_name)}: has a prompt-size tier in an unrecognized form")
+    return None
 
 
 def parse_pricing(markdown: str) -> tuple[dict[str, dict[str, float]], list[str]]:

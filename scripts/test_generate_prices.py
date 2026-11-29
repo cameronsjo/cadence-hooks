@@ -127,6 +127,8 @@ class ParseTable(unittest.TestCase):
             (HAIKU_UP_TO, HAIKU_UP_TO),
             (HAIKU_UP_TO, HAIKU_OVER, HAIKU_OVER),
             (HAIKU_UP_TO, bad_wording),
+            (bad_wording,),
+            (HAIKU_OVER.replace("100,000", "1,000,000,000"),),
             tuple(r.replace("100,000", "1,000,000,000") for r in (HAIKU_UP_TO, HAIKU_OVER)),
             (HAIKU_UP_TO, HAIKU_OVER.replace(" (for prompts over 100,000 tokens)", "")),
         ):
