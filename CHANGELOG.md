@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **The unused loop analyzer in `crates/core/src/loop_analysis.rs`.** No hook has called its analyzers since `guard-gh-write` and `guard-push-remote` stopped reading loops (cameronsjo/cadence-hooks#1633). The one live piece, `group_nesting_depth` and its 64-level cap, moves to `crates/core/src/nesting.rs`. `brush-parser` stays a dependency for the `shell.rs` move onto it (cameronsjo/cadence-hooks#1698). No verdict changes (cameronsjo/cadence-hooks#1644).
+
 ### Fixed
 
 - **`obsidian trash-guard` says why it blocks a variable target.** From a directory inside a vault, `rm -rf "$B"` is blocked whatever `$B` holds, but the message said only that the command deletes vault files, so a `mktemp -d` dir under `/tmp` read as a vault-path false positive. The block now names the variable it could not resolve and says to use the literal path when it is outside the vault. The verdict is unchanged (cameronsjo/cadence-hooks#1654).

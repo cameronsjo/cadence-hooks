@@ -7,10 +7,10 @@ license: Apache-2.0 WITH Commons-Clause
 ## Contents
 
 - [shell module (`crates/core/src/shell.rs`)](#shell-module-cratescoresrcshellrs)
-- [loop_analysis module (`crates/core/src/loop_analysis.rs`)](#loop_analysis-module-cratescoresrcloop_analysisrs)
+- [nesting module (`crates/core/src/nesting.rs`)](#nesting-module-cratescoresrcnestingrs)
 - [config module (`crates/core/src/config.rs`)](#config-module-cratescoresrcconfigrs)
 
-API reference for shared modules in `crates/core/src/`. These are the building blocks guards use for shell parsing, loop analysis, and config matching.
+API reference for shared modules in `crates/core/src/`. These are the building blocks guards use for shell parsing, nesting limits, and config matching.
 
 ## shell module (`crates/core/src/shell.rs`)
 
@@ -94,76 +94,14 @@ LOOP_PATTERN.is_match("git push origin main")                 // false
 LOOP_PATTERN.is_match("echo information about this")          // false (word boundary)
 ```
 
-Used as a regex fallback when the AST parser (`loop_analysis`) fails.
 
-## loop_analysis module (`crates/core/src/loop_analysis.rs`)
+## nesting module (`crates/core/src/nesting.rs`)
 
-AST-based analysis using `brush-parser`. Three entry points, each returning a purpose-built enum.
+### group_nesting_depth(command: &str) -> usize
 
-### analyze_gh_loops(command: &str) -> LoopAnalysis
+The deepest `(`/`{` nesting outside single quotes and escapes. Over-counts on purpose and never recurses. Check it against `MAX_PARSE_NESTING` (64) before handing a command to a recursive reader; past the cap, allow (ADR-0046 rule 3).
 
-Parses shell command, walks AST, finds `gh` commands inside loop bodies.
-
-```rust
-pub enum LoopAnalysis {
-    NoLoops,                          // No loops found
-    AllTargetsExplicit(Vec<LoopedCommand>),  // All gh commands have -R/--repo
-    MissingTargets(Vec<LoopedCommand>),     // Some gh commands lack -R/--repo
-    ParseFailed,                      // brush-parser couldn't parse
-}
-
-pub struct LoopedCommand {
-    pub name: String,                 // "gh"
-    pub explicit_repo: Option<String>, // Value of -R/--repo flag
-    pub args: Vec<String>,            // All suffix arguments
-}
-```
-
-Recurses into nested loops, brace groups, subshells, and if clauses. Python list comprehensions inside `gh api | python3 -c "..."` are NOT detected as shell loops (correct behavior).
-
-### analyze_push_loops(command: &str) -> LoopAnalysis
-
-Same as above but for `git push` commands. `explicit_repo` is the remote name (first positional arg after `push`, skipping flags).
-
-### analyze_push_chain(command: &str) -> ChainAnalysis
-
-Analyzes **top-level** (non-loop) `git push` commands in `&&`/`;`/`||` chains:
-
-```rust
-pub enum ChainAnalysis {
-    SingleOrNone,                     // 0 or 1 push — nothing to analyze
-    SameRemote(String),               // All pushes target same remote
-    DifferentRemotes(Vec<LoopedCommand>), // Pushes target different remotes
-    MissingRemotes(Vec<LoopedCommand>),   // Some pushes lack explicit remote
-    ParseFailed,                      // brush-parser couldn't parse
-}
-```
-
-**Key design:** Loop body pushes are excluded from chain analysis. They're handled by `analyze_push_loops()` separately. This prevents double-counting.
-
-Recurses into brace groups, subshells, and if clauses but NOT into loops.
-
-### Handling ParseFailed
-
-When the AST parser fails, fall back to regex:
-
-```rust
-match loop_analysis::analyze_push_loops(command) {
-    LoopAnalysis::MissingTargets(_) => {
-        return CheckResult::block("...");
-    }
-    LoopAnalysis::ParseFailed => {
-        // Regex fallback — less precise but safe
-        let stripped = strip_quotes(command);
-        if LOOP_PATTERN.is_match(&stripped) {
-            return CheckResult::block("...");
-        }
-    }
-    LoopAnalysis::AllTargetsExplicit(_) | LoopAnalysis::NoLoops => {}
-}
-```
-
-**Never block on `ParseFailed` alone.** Always provide a fallback path — regex detection, substring counting, or `allow()`.
+**Never block because a command is hard to read.** Judge what you did read, and allow the rest.
 
 ## config module (`crates/core/src/config.rs`)
 
