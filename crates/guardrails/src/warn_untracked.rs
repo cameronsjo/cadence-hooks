@@ -864,8 +864,20 @@ mod tests {
                         &format!("sh -c \"{touch}; cat\""),
                     ],
                 );
-                // Stat-dirty, so a refresh would re-clean it.
-                std::fs::write(dir.join("f"), "changed").unwrap();
+                // Same size, fixed old mtime: git sees the stat change, cannot
+                // tell from the size alone, and re-cleans the file on a
+                // refresh. A size change let git skip the filter whenever the
+                // seed index was not racily clean, which flaked the control
+                // on slow runners (#1647).
+                std::fs::write(dir.join("f"), "y").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(dir.join("f"))
+                    .unwrap()
+                    .set_modified(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200),
+                    )
+                    .unwrap();
             }
         }
         std::fs::write(dir.join("untracked.rs"), "x").unwrap();
