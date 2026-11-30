@@ -26,7 +26,7 @@ stdin JSON ──► Early exit ──► Structural analysis ──► Config c
 
 **Phase 1 — Early exit.** Return `CheckResult::allow()` immediately if the tool or content doesn't match this guard's scope. Check `input.tool_name()`, `input.command()`, or `input.file_path()` and bail early. This is the most common exit path — keep it fast.
 
-**Phase 2 — Structural analysis.** Parse the command or content to understand what's happening. Use `shell::strip_quotes()` to expose command structure, `loop_analysis::analyze_gh_loops()` or `analyze_push_loops()` for loop safety, and regex patterns for content matching. When the AST parser fails (`ParseFailed`), **fall back to regex** — never block on parse failure alone.
+**Phase 2 — Structural analysis.** Parse the command or content to understand what's happening. Use `shell::strip_quotes()` to expose command structure and regex patterns for content matching. When a reader cannot resolve a shape, judge what it did read and allow the rest — never block on parse failure alone.
 
 **Phase 3 — Config checks.** For guards that use allowlists (push-remote, gh-write), read env vars via `config::env_allow_entries()` and check with `config::is_allowed()`. Guards without config (terminology, secrets) skip this phase.
 
@@ -120,7 +120,7 @@ Key modules in `crates/core/src/`. See [references/core-utilities.md](${CLAUDE_S
 | Module | Key exports | Use when |
 |---|---|---|
 | `shell` | `strip_quotes()`, `parse_work_dir()`, `git_command()`, `host_and_repo_from_url()`, `LOOP_PATTERN` | Parsing Bash commands, resolving git context |
-| `loop_analysis` | `analyze_gh_loops()`, `analyze_push_loops()`, `analyze_push_chain()` | Detecting dangerous patterns in loops and chains |
+| `nesting` | `group_nesting_depth()`, `MAX_PARSE_NESTING` | Refusing to recurse into deeply nested commands |
 | `config` | `AllowEntry`, `env_allow_entries()`, `is_allowed()`, `parse_env_list()` | Reading and matching owner/repo allowlists |
 
 ### Common patterns
@@ -208,4 +208,4 @@ If either fails, fix the registration and rerun until both pass.
 - [Guard anatomy](${CLAUDE_SKILL_DIR}/references/guard-anatomy.md) — `Check` trait, `CheckResult`, `HookInput`, `Outcome`, `run_check` flow
 - [Testing patterns](${CLAUDE_SKILL_DIR}/references/testing-patterns.md) — Test scaffolding, edge case categories, evasion scenario design
 - [Negative testing](${CLAUDE_SKILL_DIR}/references/negative-testing.md) — mutate the input, demand red per detector: baseline first, mutate a copy, prove the mutation applied, traps
-- [Core utilities](${CLAUDE_SKILL_DIR}/references/core-utilities.md) — `loop_analysis`, `shell`, `config` module API reference
+- [Core utilities](${CLAUDE_SKILL_DIR}/references/core-utilities.md) — `nesting`, `shell`, `config` module API reference
