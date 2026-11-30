@@ -6,9 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`shell::ast::read`, a `brush-parser` command reader for moving guards off the hand-rolled parser (cameronsjo/cadence-hooks#1698).** It lists each simple command with its words, quote-removed literals, redirections, the operator after it and every substitution body, flattening groups, `if`, loops and `case`. A command it rejects, that runs past 1 s, or is over 12 KB or 64 levels deep reads as `None`, so a guard falls back to the hand parser. It reads all 570 rows of the everyday and secret-value corpora. No guard calls it yet, so no verdict changes.
+
 ### Removed
 
 - **The unused loop analyzer in `crates/core/src/loop_analysis.rs`.** No hook has called its analyzers since `guard-gh-write` and `guard-push-remote` stopped reading loops (cameronsjo/cadence-hooks#1633). The one live piece, `group_nesting_depth` and its 64-level cap, moves to `crates/core/src/nesting.rs`. `brush-parser` stays a dependency for the `shell.rs` move onto it (cameronsjo/cadence-hooks#1698). No verdict changes (cameronsjo/cadence-hooks#1644).
+- **The retired `guardrails warn-curl-alias` and `guardrails warn-alias-parsing` subcommands, and the empty `crates/lab` crate.** The cadence-guardrails plugin stopped calling the two stubs on 2026-11-22. An older plugin pin that still calls them now prints the version notice and exits 1, which never blocks; updating the plugin clears it (cameronsjo/cadence-hooks#1634, cameronsjo/cadence-hooks#1699).
 
 ### Fixed
 

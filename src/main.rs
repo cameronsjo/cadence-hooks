@@ -462,8 +462,6 @@ enum GuardrailsCommands {
     GuardSopsDecrypt,
     /// Block an unscrubbed Write/Edit (or any Bash write) into $CADENCE_RUNBOOKS_DIR
     GuardRunbookScrub,
-    /// Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring
-    WarnCurlAlias,
     /// Pre-flight checklist nudge before gh pr merge (draft, worktree, verify)
     WarnGhMergePreflight,
     /// Warn on gh pr ready/merge when the PR head has no reviewed signal, and on
@@ -477,8 +475,6 @@ enum GuardrailsCommands {
     WarnStackedBaseDelete,
     /// Warn on gh pr ready/merge when the PR body was never edited since the branch gained commits
     WarnStalePrBody,
-    /// Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring
-    WarnAliasParsing,
     /// Block the first Claude-in-Chrome action per session until the device is confirmed
     GuardBrowserDevice,
     /// Re-inject the gh-write allowlist + `-R` rule before an untargeted gh write
@@ -756,14 +752,12 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
-            "warn-curl-alias" => GuardrailsCommands::WarnCurlAlias,
             "warn-gh-merge-preflight" => GuardrailsCommands::WarnGhMergePreflight,
             "warn-unreviewed-ready-flip" => GuardrailsCommands::WarnUnreviewedReadyFlip,
             "warn-chezmoi-apply" => GuardrailsCommands::WarnChezmoiApply,
             "warn-entry-posture" => GuardrailsCommands::WarnEntryPosture,
             "warn-stacked-base-delete" => GuardrailsCommands::WarnStackedBaseDelete,
             "warn-stale-pr-body" => GuardrailsCommands::WarnStalePrBody,
-            "warn-alias-parsing" => GuardrailsCommands::WarnAliasParsing,
             "guard-browser-device" => GuardrailsCommands::GuardBrowserDevice,
             "inject-gh-write-context" => GuardrailsCommands::InjectGhWriteContext,
             "enforce-worktree" => GuardrailsCommands::EnforceWorktree,
@@ -917,14 +911,12 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
-            GuardrailsCommands::WarnCurlAlias => "warn-curl-alias",
             GuardrailsCommands::WarnGhMergePreflight => "warn-gh-merge-preflight",
             GuardrailsCommands::WarnUnreviewedReadyFlip => "warn-unreviewed-ready-flip",
             GuardrailsCommands::WarnChezmoiApply => "warn-chezmoi-apply",
             GuardrailsCommands::WarnEntryPosture => "warn-entry-posture",
             GuardrailsCommands::WarnStackedBaseDelete => "warn-stacked-base-delete",
             GuardrailsCommands::WarnStalePrBody => "warn-stale-pr-body",
-            GuardrailsCommands::WarnAliasParsing => "warn-alias-parsing",
             GuardrailsCommands::GuardBrowserDevice => "guard-browser-device",
             GuardrailsCommands::InjectGhWriteContext => "inject-gh-write-context",
             GuardrailsCommands::EnforceWorktree => "enforce-worktree",
@@ -1228,12 +1220,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_guardrails::guard_runbook_scrub::RunbookScrubGuard),
                 pre,
             ),
-            GuardrailsCommands::WarnCurlAlias => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::retired::Retired(
-                    "warn-curl-alias",
-                )),
-                pre,
-            ),
             GuardrailsCommands::WarnGhMergePreflight => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_gh_merge_preflight::WarnGhMergePreflight),
                 pre,
@@ -1258,12 +1244,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnStalePrBody => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_stale_pr_body::WarnStalePrBody),
-                pre,
-            ),
-            GuardrailsCommands::WarnAliasParsing => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::retired::Retired(
-                    "warn-alias-parsing",
-                )),
                 pre,
             ),
             GuardrailsCommands::GuardBrowserDevice => CheckPlan::new(
@@ -1485,8 +1465,9 @@ fn print_hook_manifest(format: ManifestFormat) {
 /// A `String` payload is withheld, because a formatted panic can carry
 /// runtime data — Rust's own messages are designed to (`slice_error_fail`
 /// quotes the offending string, `Result::unwrap` prints `{:?}` of the error),
-/// and a panic anywhere in the process lands here, including inside `regex`
-/// and `serde_json`, which is fed raw tool input (cadence-hooks#959). Only
+/// and a panic anywhere in the process lands here, including inside `regex`,
+/// `serde_json`, and `brush-parser`, which is fed raw `tool_input.command`
+/// (cadence-hooks#959). Only
 /// its length is kept. Running the text through `scan_secret_values` was
 /// rejected: it finds secrets, and misses the
 /// ordinary non-secret payload text (paths, commands, prose) that is just as
@@ -1625,6 +1606,20 @@ fn main() {
     // exiting, so the waiting `catch_unwind` can finish the dispatch tail and
     // fail open at exit 0 (see the flag's doc, cameronsjo/cadence-hooks#349).
     std::panic::set_hook(Box::new(|info| {
+        // The command parser's thread is contained: its panic drops the
+        // channel `shell::ast::read` waits on, which reads that as a parse
+        // failure, and the guard judges the command with the hand parser.
+        // Nothing failed open, so no fail-open row, and no exit: exiting
+        // would end every `group` member, and drop their blocks, over one
+        // parse.
+        if std::thread::current().name() == Some(cadence_hooks_core::shell::ast::PARSE_THREAD_NAME)
+        {
+            eprintln!(
+                "cadence-hooks: the command parser panicked; judging the command without it.\n{}",
+                panic_stderr_text(info.payload(), info.location())
+            );
+            return;
+        }
         eprintln!(
             "cadence-hooks: internal error (panic). This hook will not block your operation.\n\
              {}",

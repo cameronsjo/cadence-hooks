@@ -1456,9 +1456,6 @@ pub const DEDUPE_ELIGIBLE_HOOKS: &[&str] = &[
     // to dedupe (cameronsjo/cadence-hooks#673 hygiene).
     "redact-external-content",
     "warn-overshare",
-    // warn-alias-parsing left this list when it was retired to a silent stub
-    // (cameronsjo/cadence-hooks#1443): it prints nothing, so its fan-out has
-    // nothing to dedupe.
 ];
 
 /// Is `hook` one of the known fan-out registrations the dedupe gate covers?

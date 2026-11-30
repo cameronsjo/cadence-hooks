@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::process::Command;
 use std::sync::LazyLock;
 
+pub mod ast;
 mod static_subst;
 pub use static_subst::{evaluated_static_substitutions, names_command_by_unknown_substitution};
 

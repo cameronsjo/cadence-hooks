@@ -1,7 +1,7 @@
 # tool-nudges Specification
 
 ## Purpose
-Tool nudges are the advisory and narrow gating hooks around single tools and session events: cron (`cadence-hooks guardrails warn-cron-datetime`), chezmoi and dotfiles (`cadence-hooks guardrails warn-chezmoi-apply`, `cadence-hooks guardrails guard-dotfiles`), model and device gates (`cadence-hooks guardrails guard-read-model`, `cadence-hooks guardrails guard-browser-device`), subagent dispatch (`cadence-hooks guardrails warn-agent-dispatch`), AskUserQuestion (`cadence-hooks rules warn-recommended-option`, `cadence-hooks rules warn-empty-answers`), and session posture (`cadence-hooks cadence model-posture`, `cadence-hooks cadence platform-drift`). The retired alias hooks (`cadence-hooks guardrails warn-curl-alias`, `cadence-hooks guardrails warn-alias-parsing`) keep their subcommands and exit silently.
+Tool nudges are the advisory and narrow gating hooks around single tools and session events: cron (`cadence-hooks guardrails warn-cron-datetime`), chezmoi and dotfiles (`cadence-hooks guardrails warn-chezmoi-apply`, `cadence-hooks guardrails guard-dotfiles`), model and device gates (`cadence-hooks guardrails guard-read-model`, `cadence-hooks guardrails guard-browser-device`), subagent dispatch (`cadence-hooks guardrails warn-agent-dispatch`), AskUserQuestion (`cadence-hooks rules warn-recommended-option`, `cadence-hooks rules warn-empty-answers`), and session posture (`cadence-hooks cadence model-posture`, `cadence-hooks cadence platform-drift`).
 
 ## Requirements
 
@@ -219,13 +219,6 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 #### Scenario: One half resolved the same day
 - **WHEN** both halves fired this morning and the binary is then upgraded
 - **THEN** the remaining Claude Code nudge fires again the same day
-
-### Requirement: Retired alias hooks exit silently
-`warn-curl-alias` and `warn-alias-parsing` SHALL exit 0 with no output on every input, so plugin wiring that still names them prints nothing and blocks nothing.
-
-#### Scenario: Old wiring calls a retired hook
-- **WHEN** `cadence-hooks guardrails warn-alias-parsing` runs on `ls | grep config`, or `cadence-hooks guardrails warn-curl-alias` runs on `curl -H 'Accept: application/json' https://api.example.com`
-- **THEN** the hook exits 0 with no output
 
 ### Requirement: Advisory tool nudges can be silenced per repo
 Nudges from `warn-cron-datetime`, `warn-chezmoi-apply`, `warn-agent-dispatch`, `warn-recommended-option`, and `warn-empty-answers` SHALL be silenceable by the repository's `.claude/cadence.json` `nudges` map. The other five hooks in this capability MUST NOT be, and suppression MUST never turn a block into an allow. Every hook here SHALL run unchanged in a cloud session.

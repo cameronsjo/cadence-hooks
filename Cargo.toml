@@ -40,7 +40,6 @@ cadence-hooks-guardrails = { path = "crates/guardrails" }
 cadence-hooks-rules = { path = "crates/rules" }
 cadence-hooks-obsidian = { path = "crates/obsidian" }
 cadence-hooks-metrics = { path = "crates/metrics" }
-cadence-hooks-lab = { path = "crates/lab" }
 cadence-hooks-session = { path = "crates/session" }
 
 [package]
