@@ -4530,6 +4530,24 @@ mod tests {
         ROOT.get_or_init(|| TempDir::new().unwrap()).path()
     }
 
+    /// Rename `staging` onto `path`, retrying a short while on
+    /// `PermissionDenied`. Windows refuses to replace a file that another
+    /// test has open, or that a scanner is reading, with "Access is denied"
+    /// (cadence-hooks#1712); the rename succeeds once that handle closes.
+    fn persist_retrying(mut staging: tempfile::NamedTempFile, path: &Path) {
+        for _ in 0..50 {
+            match staging.persist(path) {
+                Ok(_) => return,
+                Err(e) if e.error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    staging = e.file;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("persist {}: {e}", path.display()),
+            }
+        }
+        staging.persist(path).unwrap();
+    }
+
     /// Write `<root>/-test-project/<parent_id>.jsonl` as Claude Code lays out
     /// an approving session: a user turn, the assistant's `ExitPlanMode`
     /// `tool_use` carrying `plan`, and the denial approve-and-clear records.
@@ -4578,7 +4596,7 @@ mod tests {
         let path = dir.join(format!("{parent_id}.jsonl"));
         let staging = tempfile::NamedTempFile::new_in(&dir).unwrap();
         fs::write(staging.path(), content).unwrap();
-        staging.persist(&path).unwrap();
+        persist_retrying(staging, &path);
         path
     }
 
@@ -7394,7 +7412,7 @@ mod tests {
         let path = dir.join(format!("{parent_id}.jsonl"));
         let staging = tempfile::NamedTempFile::new_in(&dir).unwrap();
         fs::write(staging.path(), content).unwrap();
-        staging.persist(&path).unwrap();
+        persist_retrying(staging, &path);
         path
     }
 
