@@ -63,7 +63,7 @@ pub fn strip_quotes(s: &str) -> String {
 /// first ([`strip_heredoc_bodies`], [`strip_comments`]). Linear.
 ///
 /// Quote scanners that deliberately stay separate, because each answers a
-/// different question than "does this end inside a quote?": `loop_analysis`'s
+/// different question than "does this end inside a quote?": `nesting`'s
 /// `group_nesting_depth` (over-counts nesting; only `'` matters), the
 /// substitution finders in `prevent_secret_leaks` (`substitutions_live`,
 /// `unquoted_substitution_bodies`; they need where each run ends and carry the
@@ -3478,7 +3478,6 @@ struct GhPrInvocation<'a> {
 /// |---|---|
 /// | `is_repo_flag` (here) | prefix test, detect-only: any retarget spelling at all |
 /// | `gh_group_invocation` / `scan_operands` (here) | every value, via [`read_gh_repo_flag`] |
-/// | `loop_analysis::extract_repo_flag` (this crate) | [`gh_repo_flags`], certain target only |
 /// | `warn_issue_tracker` (guardrails crate) | [`gh_repo_flags`] + [`parse_gh_repo_value`], nudges when unreadable |
 /// | `guard_gh_write::repo_flag` (guardrails crate) | [`gh_repo_flags`] + [`parse_gh_repo_value`], blocks when unreadable |
 ///
@@ -14187,7 +14186,7 @@ pub struct PushDestinations {
 /// subcommand.
 ///
 /// This is the single model of `git push`'s option grammar. It exists because
-/// two callers previously kept their own: `loop_analysis::extract_push_remote`
+/// two callers previously kept their own: the retired loop parser's `extract_push_remote`
 /// modelled the short-option cluster walk and nothing else, while
 /// `guard_push_remote::extract_push_target` modelled no grammar at all and took
 /// the first token not starting with `-`. Any option's *value* therefore posed

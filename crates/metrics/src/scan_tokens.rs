@@ -2,13 +2,14 @@
 //!
 //! Pure port of `scan-tokens.sh`. Given the transcript contents and an optional
 //! `from` message id, sum the token usage of every assistant message *after*
-//! that id (exclusive). Locally-synthesized `<synthetic>` records count as
+//! that id (exclusive). A message's usage counts once, however many lines repeat
+//! it. Locally-synthesized `<synthetic>` records count as
 //! scanned and can be the marker, but add no tokens and no model bucket.
 //! Returns `None` when there is nothing to report — no
 //! matching messages, the marker isn't found, or the range is empty — mirroring
 //! the bash "emit nothing, skip the commit" behavior.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -41,7 +42,8 @@ pub struct ScanResult {
     pub tokens: Tokens,
     pub last_message_id: String,
     /// Assistant records in the range, `<synthetic>` ones included, so this
-    /// counts records rather than model calls.
+    /// counts records rather than model calls: a message written as several
+    /// lines counts several times here and once in the tokens.
     pub messages_scanned: usize,
     /// The model of the last non-synthetic assistant message in the range
     /// (backward-compat), or `unknown` when the range holds only synthetic
@@ -127,6 +129,9 @@ pub struct TokenScanner<'a> {
     marker_seen: bool,
     tokens: Tokens,
     by_model: BTreeMap<String, Tokens>,
+    /// Usage already counted per message id: Claude Code writes one line per
+    /// content block and repeats the message's usage on each.
+    counted: HashMap<String, Tokens>,
     messages_scanned: usize,
     last_id: Option<String>,
     last_model: Option<String>,
@@ -148,10 +153,22 @@ impl<'a> TokenScanner<'a> {
             marker_seen: started,
             tokens: Tokens::default(),
             by_model: BTreeMap::new(),
+            counted: HashMap::new(),
             messages_scanned: 0,
             last_id: None,
             last_model: None,
             last_message_offset: None,
+        }
+    }
+
+    /// Continue strictly after the line of `marker` that a caller has already
+    /// verified and consumed, so later lines of that message are still known.
+    #[must_use]
+    fn resumed(marker: &'a str) -> Self {
+        Self {
+            started: true,
+            marker_seen: true,
+            ..Self::new(Some(marker))
         }
     }
 
@@ -237,23 +254,78 @@ impl<'a> TokenScanner<'a> {
             return;
         }
 
+        // A later line of the marker message repeats usage the previous range
+        // already billed. Like a synthetic record, it still counts as scanned
+        // and moves the marker, so a commit made there keeps its row.
+        //
+        // The previous range ended at the marker's LAST line (that is the
+        // offset it recorded), so everything between an earlier marker line
+        // and this one was billed there too. A scan from byte 0 starts at the
+        // first marker line, so it starts over here, as the resume path does
+        // (#1711: lines `m1, m2, m1` with marker `m1` billed `m2` twice).
+        if !self.marker.is_empty() && id == self.marker {
+            if self.messages_scanned > 0 && self.last_id.as_deref() != Some(self.marker) {
+                self.tokens = Tokens::default();
+                self.by_model.clear();
+                self.counted.clear();
+                self.messages_scanned = 0;
+                self.last_model = None;
+            }
+            self.messages_scanned += 1;
+            self.last_id = Some(id);
+            if self.last_model.is_none() {
+                self.last_model = model;
+            }
+            self.last_message_offset = Some(line_offset);
+            return;
+        }
+
+        // A model priced by prompt size bills the whole request at the tier its
+        // own prompt falls in, so the bucket is chosen from this message's
+        // full prompt, read before the count-once deltas below (#1710).
+        let prompt_tokens = input_tokens
+            .saturating_add(cache_creation_input_tokens)
+            .saturating_add(cache_read_input_tokens);
+
+        // Count a message once. Its last line can carry more output tokens
+        // than its first, so each field counts at its largest value. An empty
+        // id names no message, so such lines add in full rather than merging
+        // unrelated messages into one (#1711).
+        let mut unnamed = Tokens::default();
+        let seen = if id.is_empty() {
+            &mut unnamed
+        } else {
+            self.counted.entry(id.clone()).or_default()
+        };
+        let grow = |seen: &mut u64, now: u64| {
+            let more = now.saturating_sub(*seen);
+            *seen = seen.saturating_add(more);
+            more
+        };
+        let input_tokens = grow(&mut seen.input, input_tokens);
+        let cache_creation_input_tokens = grow(&mut seen.cache_create, cache_creation_input_tokens);
+        let create_1h = grow(&mut seen.cache_create_1h, create_1h);
+        let cache_read_input_tokens = grow(&mut seen.cache_read, cache_read_input_tokens);
+        let output_tokens = grow(&mut seen.output, output_tokens);
+
         // The scalar is the API's authoritative total; the sub-bucket is read
         // alongside it, never instead of it. Summing the named sub-buckets
         // would silently drop any future TTL the struct does not name out of
         // the ledger and out of the cost.
-        self.tokens.input += input_tokens;
-        self.tokens.cache_create += cache_creation_input_tokens;
-        self.tokens.cache_create_1h += create_1h;
-        self.tokens.cache_read += cache_read_input_tokens;
-        self.tokens.output += output_tokens;
-
+        // Saturating: a corrupt line near `u64::MAX` must not wrap the sum
+        // in a release build (#1711).
+        let add = |t: &mut Tokens| {
+            t.input = t.input.saturating_add(input_tokens);
+            t.cache_create = t.cache_create.saturating_add(cache_creation_input_tokens);
+            t.cache_create_1h = t.cache_create_1h.saturating_add(create_1h);
+            t.cache_read = t.cache_read.saturating_add(cache_read_input_tokens);
+            t.output = t.output.saturating_add(output_tokens);
+        };
+        add(&mut self.tokens);
         let model_key = model.unwrap_or_else(|| "unknown".to_string());
-        let bucket = self.by_model.entry(model_key.clone()).or_default();
-        bucket.input += input_tokens;
-        bucket.cache_create += cache_creation_input_tokens;
-        bucket.cache_create_1h += create_1h;
-        bucket.cache_read += cache_read_input_tokens;
-        bucket.output += output_tokens;
+        let bucket_key =
+            crate::prices::tier_key(&model_key, prompt_tokens).unwrap_or_else(|| model_key.clone());
+        add(self.by_model.entry(bucket_key).or_default());
 
         self.messages_scanned += 1;
         self.last_id = Some(id);
@@ -324,11 +396,18 @@ pub fn scan_tokens(transcript: &str, from: Option<&str>) -> Option<ScanResult> {
 /// returning both the [`ScanResult`] and the byte offset of the last scanned
 /// assistant message's line.
 pub fn scan_tokens_reader<R: BufRead>(
-    mut reader: R,
+    reader: R,
     from: Option<&str>,
     initial_offset: u64,
 ) -> std::io::Result<Option<(ScanResult, u64)>> {
-    let mut scanner = TokenScanner::new(from);
+    scan_with(TokenScanner::new(from), reader, initial_offset)
+}
+
+fn scan_with<R: BufRead>(
+    mut scanner: TokenScanner<'_>,
+    mut reader: R,
+    initial_offset: u64,
+) -> std::io::Result<Option<(ScanResult, u64)>> {
     let mut buf = String::new();
     let mut pos = initial_offset;
     loop {
@@ -368,7 +447,7 @@ pub fn scan_tokens_file(
             let trimmed = marker_line.trim_end_matches(['\r', '\n']);
             if n > 0 && line_matches_marker(trimmed, marker) {
                 // Verified the marker line at `offset`; stream only the tail.
-                return scan_tokens_reader(reader, None, offset + n as u64);
+                return scan_with(TokenScanner::resumed(marker), reader, offset + n as u64);
             }
             // Hint was stale (file truncated/rewritten): rewind and scan from 0.
             drop(reader);
@@ -402,6 +481,153 @@ mod tests {
         assert_eq!(result.messages_scanned, 2);
         assert_eq!(result.last_message_id, "m2");
         assert_eq!(result.model, "claude-opus-4-7");
+    }
+
+    /// One message written as several lines, the way Claude Code writes one line
+    /// per content block; the last line carries the final output count.
+    fn repeated(id: &str, outputs: &[u64]) -> String {
+        outputs
+            .iter()
+            .map(|out| {
+                format!(
+                    r#"{{"message":{{"id":"{id}","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":10,"cache_creation_input_tokens":6,"cache_creation":{{"ephemeral_1h_input_tokens":4}},"cache_read_input_tokens":100,"output_tokens":{out}}}}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_message_written_as_several_lines_counts_once() {
+        let result = scan_tokens(&repeated("m1", &[1, 1, 7]), None).unwrap();
+        let once = Tokens {
+            input: 10,
+            cache_create: 6,
+            cache_create_1h: 4,
+            cache_read: 100,
+            output: 7,
+        };
+        assert_eq!(result.tokens, once);
+        assert_eq!(result.by_model, vec![("claude-opus-4-7".to_string(), once)]);
+    }
+
+    #[test]
+    fn a_haiku_5_5_prompt_over_the_bound_gets_its_own_bucket() {
+        let line = |id: &str, input: u64, read: u64| {
+            format!(
+                r#"{{"message":{{"id":"{id}","role":"assistant","model":"claude-haiku-5-5","usage":{{"input_tokens":{input},"cache_read_input_tokens":{read},"output_tokens":10}}}}}}"#
+            )
+        };
+        let transcript = [
+            line("m1", 5_000, 95_000), // exactly at the bound: base tier
+            line("m2", 5_000, 95_001), // one over: upper tier
+            line("m2", 5_000, 95_001), // a repeat line stays in its tier
+        ]
+        .join("\n");
+        let r = scan_tokens(&transcript, None).unwrap();
+        let keys: Vec<&str> = r.by_model.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["claude-haiku-5-5", "claude-haiku-5-5@over-100000"]);
+        assert_eq!(r.by_model[1].1.cache_read, 95_001);
+        assert_eq!(
+            r.model, "claude-haiku-5-5",
+            "the row's model has no tier suffix"
+        );
+        let prices = crate::prices::Prices::embedded();
+        let tiered = crate::compute_cost::compute_cost_by_model(&r.by_model, &prices);
+        let flat = crate::compute_cost::compute_cost(&r.tokens, "claude-haiku-5-5", &prices);
+        assert!(tiered > flat, "upper tier bills more: {tiered} vs {flat}");
+    }
+
+    #[test]
+    fn a_smaller_or_interleaved_repeat_adds_nothing() {
+        let transcript = [
+            repeated("m1", &[7]),
+            repeated("m2", &[5]),
+            repeated("m1", &[3]),
+        ]
+        .join("\n");
+        let result = scan_tokens(&transcript, None).unwrap();
+        assert_eq!(result.tokens.output, 12);
+        assert_eq!(result.tokens.cache_read, 200);
+    }
+
+    #[test]
+    fn a_late_marker_line_starts_the_range_over() {
+        // The previous range billed m1 and m2 and ended at the late m1 line,
+        // so a scan from byte 0 must bill nothing, as the resume path does.
+        let transcript = [
+            repeated("m1", &[7]),
+            repeated("m2", &[5]),
+            repeated("m1", &[7]),
+        ]
+        .join("\n");
+        let result = scan_tokens(&transcript, Some("m1")).expect("row kept at zero");
+        assert_eq!(result.tokens, Tokens::default());
+        assert!(result.by_model.is_empty(), "{:?}", result.by_model);
+        assert_eq!(result.last_message_id, "m1");
+    }
+
+    #[test]
+    fn messages_with_an_empty_id_each_add_in_full() {
+        let transcript = [repeated("", &[5]), repeated("", &[5])].join("\n");
+        let result = scan_tokens(&transcript, None).unwrap();
+        assert_eq!(result.tokens.output, 10);
+        assert_eq!(result.tokens.input, 20);
+    }
+
+    #[test]
+    fn sums_saturate_instead_of_wrapping() {
+        let big = format!(
+            r#"{{"message":{{"id":"m1","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":{max},"output_tokens":1}}}}}}
+{{"message":{{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":{max},"output_tokens":1}}}}}}"#,
+            max = u64::MAX
+        );
+        let result = scan_tokens(&big, None).unwrap();
+        assert_eq!(result.tokens.input, u64::MAX);
+        assert_eq!(result.by_model[0].1.input, u64::MAX);
+    }
+
+    #[test]
+    fn later_lines_of_the_marker_message_are_not_billed_again() {
+        let transcript = [repeated("m1", &[1, 1, 7]), repeated("m2", &[5])].join("\n");
+        let result = scan_tokens(&transcript, Some("m1")).unwrap();
+        assert_eq!(result.tokens.output, 5);
+        assert_eq!(result.tokens.cache_read, 100);
+        assert_eq!(result.last_message_id, "m2");
+    }
+
+    #[test]
+    fn a_range_of_only_marker_lines_keeps_its_row_at_zero() {
+        let result = scan_tokens(&repeated("m1", &[1, 7]), Some("m1")).unwrap();
+        assert_eq!(result.tokens, Tokens::default());
+        assert!(result.by_model.is_empty());
+        assert_eq!(result.last_message_id, "m1");
+        assert_eq!(result.model, "claude-opus-4-7");
+    }
+
+    #[test]
+    fn resuming_at_the_marker_line_does_not_bill_its_later_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let first = repeated("m1", &[1]);
+        let write = |rest: &[String]| {
+            let text = std::iter::once(&first).chain(rest).cloned();
+            std::fs::write(&path, text.collect::<Vec<_>>().join("\n") + "\n").unwrap();
+        };
+        let scan = |hint| scan_tokens_file(&path, Some("m1"), hint).unwrap().unwrap();
+
+        write(&[repeated("m1", &[7]), repeated("m2", &[5])]);
+        let (hinted, offset) = scan(Some(0));
+        assert_eq!(hinted.tokens.output, 5);
+        assert_eq!(hinted.tokens.cache_read, 100);
+        assert_eq!(scan(None), (hinted, offset));
+
+        // A commit made mid-message keeps its row, at zero tokens.
+        write(&[repeated("m1", &[7])]);
+        let (only_marker, offset) = scan(Some(0));
+        assert_eq!(only_marker.tokens, Tokens::default());
+        assert_eq!(only_marker.last_message_id, "m1");
+        assert_eq!(scan(None), (only_marker, offset));
     }
 
     #[test]

@@ -311,6 +311,13 @@ its own rates and summed. Records carry the breakdown in a `byModel` array
 (`[{model, tokens, costUsd}]`); rows written before this field existed are
 single-model by definition.
 
+A model priced by **prompt size** (`claude-haiku-5-5`, whose `prices.json` row
+carries an `overPrompt` tier) bills each request at the tier its own prompt
+falls in, counting input plus cache reads and writes. A request over the bound
+lands in a `<model>@over-<bound>` bucket, such as
+`claude-haiku-5-5@over-100000`, priced at the upper rates. The row's `model`
+field keeps the plain id.
+
 Cache writes are priced **per TTL**: a 1-hour write costs 2x base input against
 1.25x for the 5-minute default, so records carry `cacheCreate1h` alongside
 `cacheCreate` and each slice is billed at its own rate. `cacheCreate` stays the

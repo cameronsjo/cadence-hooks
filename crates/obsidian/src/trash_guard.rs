@@ -1080,6 +1080,31 @@ fn option_moves(tool: &str, word: &str) -> bool {
 /// strict-POSIX `rm` would treat as a file is judged as one. A redirection is
 /// skipped only when its operator is unquoted — a quoted `'>note.md'` is a
 /// file `rm` deletes.
+/// A paragraph for the block message when a word carries a shell variable the
+/// guard did not resolve (#1654). From a cwd inside the vault such a target is
+/// judged as a vault file whatever it holds, so a `mktemp -d` dir set in an
+/// earlier call is blocked under a message that names no vault path. The
+/// block stays: the guard cannot see the value. Only the reason is added.
+/// Variables the guard expands itself (`$HOME`, `$OBSIDIAN_VAULT`) are not
+/// named. Empty when no such word is found.
+fn unresolved_variable_hint(command: &str) -> String {
+    const RESOLVED: [&str; 4] = ["$HOME", "${HOME}", "$OBSIDIAN_VAULT", "${OBSIDIAN_VAULT}"];
+    let word = tokenize(command).into_iter().find(|w| {
+        w.contains('$')
+            && !is_assignment_word(w)
+            && !carries_substitution(w)
+            && !RESOLVED.iter().any(|r| w.starts_with(r))
+    });
+    match word {
+        Some(w) => format!(
+            "The guard cannot see what `{w}` holds, so from a directory inside the vault it \
+             counts it as a vault file. If it is a path outside the vault, use the literal \
+             path instead.\n\n"
+        ),
+        None => String::new(),
+    }
+}
+
 fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) -> bool {
     if command.len() > MAX_JUDGED_COMMAND_LEN {
         return false;
@@ -1836,9 +1861,14 @@ fn check_destructive_in_vault_at(
         }
 
         if in_vault {
+            let unresolved = if cwd_in_vault {
+                unresolved_variable_hint(command)
+            } else {
+                String::new()
+            };
             return CheckResult::block(format!(
                 "🚫 Obsidian vault detected. This deletes or truncates vault files, \
-                 bypassing recoverability.\n\n\
+                 bypassing recoverability.\n\n{unresolved}\
                  .trash/ is Obsidian's built-in recycle bin. Move files there instead:\n  \
                  mkdir -p {vault}/.trash && mv <file> {vault}/.trash/\n\n\
                  This preserves recoverability within Obsidian."
@@ -3414,6 +3444,28 @@ mod tests {
     // every one was BLOCK before this guard moved to a segment-head scan. They
     // are driven through `Check::run` because the regression lived in the
     // path from payload to verdict, not in any single helper.
+
+    #[test]
+    fn an_unresolved_variable_block_says_why() {
+        let mut msg = None;
+        with_vault_env(|| {
+            let r = ObsidianTrashGuard.run(&make_bash_with_cwd("rm -rf \"$B\"", "/vault/notes"));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
+            msg = r.message;
+        });
+        let msg = msg.expect("a block carries a message");
+        assert!(msg.contains("Obsidian vault detected"), "{msg}");
+        assert!(msg.contains("cannot see what `$B` holds"), "{msg}");
+
+        // A literal vault path gets no variable paragraph.
+        let mut plain = None;
+        with_vault_env(|| {
+            plain = ObsidianTrashGuard
+                .run(&make_bash_with_cwd("rm -rf note.md", "/vault/notes"))
+                .message;
+        });
+        assert!(!plain.unwrap().contains("cannot see what"));
+    }
 
     #[test]
     fn git_rm_inside_vault_blocked() {

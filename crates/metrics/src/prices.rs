@@ -27,6 +27,41 @@ pub struct ModelPrice {
     pub cache_write_1h_per_mtok: Option<f64>,
     #[serde(rename = "cacheReadPerMTok")]
     pub cache_read_per_mtok: f64,
+    /// Rates for a request whose prompt is over a token bound, for a model
+    /// priced by prompt size (`claude-haiku-5-5`, cameronsjo/cadence-hooks#1710).
+    /// The token scan puts such a message in a `<model>@over-<bound>` bucket,
+    /// and [`Prices::get`] resolves that key to these rates.
+    #[serde(rename = "overPrompt", default)]
+    pub over_prompt: Option<Box<OverPrompt>>,
+}
+
+/// The upper tier of a model priced by prompt size: the bound, and the rates
+/// for a prompt over it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct OverPrompt {
+    /// The prompt size, in tokens, above which these rates apply.
+    pub tokens: u64,
+    #[serde(flatten)]
+    pub price: ModelPrice,
+}
+
+/// Separates a model id from its prompt-size tier in a token-scan bucket key:
+/// `claude-haiku-5-5@over-100000`.
+pub const OVER_PROMPT_SEP: &str = "@over-";
+
+/// The bucket key for a message on `model` with a prompt of `prompt_tokens`:
+/// `model` itself, or `<model>@over-<bound>` when the embedded table prices
+/// that model by prompt size and the prompt is over the bound. The embedded
+/// table decides, so a key does not depend on which override a later price
+/// lookup reads.
+pub fn tier_key(model: &str, prompt_tokens: u64) -> Option<String> {
+    static EMBEDDED_PRICES: std::sync::OnceLock<Prices> = std::sync::OnceLock::new();
+    let over = EMBEDDED_PRICES
+        .get_or_init(Prices::embedded)
+        .get(model)?
+        .over_prompt
+        .as_ref()?;
+    (prompt_tokens > over.tokens).then(|| format!("{model}{OVER_PROMPT_SEP}{}", over.tokens))
 }
 
 impl ModelPrice {
@@ -103,6 +138,22 @@ impl Prices {
                     "model {model:?} has a negative or non-finite {name} rate"
                 ));
             }
+            if let Some(over) = &p.over_prompt {
+                let o = &over.price;
+                let rates = [
+                    o.input_per_mtok,
+                    o.output_per_mtok,
+                    o.cache_write_per_mtok,
+                    o.cache_write_1h_per_mtok.unwrap_or(0.0),
+                    o.cache_read_per_mtok,
+                ];
+                if over.tokens == 0
+                    || o.over_prompt.is_some()
+                    || rates.iter().any(|r| !r.is_finite() || *r < 0.0)
+                {
+                    return Err(format!("model {model:?} has an invalid overPrompt tier"));
+                }
+            }
         }
         Ok(())
     }
@@ -156,7 +207,16 @@ impl Prices {
     /// `claude-haiku-4-5-20251001`), retries with that suffix stripped. Never
     /// strips more than one suffix, and never touches an id that doesn't
     /// match the shape (cadence-hooks#907).
+    ///
+    /// A `<model>@over-<bound>` key (see [`tier_key`]) resolves to that
+    /// model's `overPrompt` rates when the table's bound is the same, and to
+    /// nothing otherwise, so a tier this table does not know is unpriced
+    /// rather than billed at the base rate.
     pub fn get(&self, model: &str) -> Option<&ModelPrice> {
+        if let Some((base, bound)) = model.rsplit_once(OVER_PROMPT_SEP) {
+            let over = self.get(base)?.over_prompt.as_ref()?;
+            return (bound.parse::<u64>().ok()? == over.tokens).then_some(&over.price);
+        }
         self.models
             .get(model)
             .or_else(|| self.models.get(strip_dated_suffix(model)?))
@@ -177,6 +237,54 @@ fn strip_dated_suffix(model: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_haiku_5_5_prompt_over_the_bound_resolves_to_the_upper_tier() {
+        let prices = Prices::embedded();
+        let base = prices.get("claude-haiku-5-5").expect("base row");
+        let over = base.over_prompt.as_ref().expect("haiku 5.5 is tiered");
+        assert_eq!(over.tokens, 100_000);
+        assert_eq!(
+            tier_key("claude-haiku-5-5", 100_000),
+            None,
+            "at the bound is the base tier"
+        );
+        let key = tier_key("claude-haiku-5-5", 100_001).expect("over the bound");
+        assert_eq!(key, "claude-haiku-5-5@over-100000");
+        let upper = prices.get(&key).expect("tier key resolves");
+        assert!(upper.input_per_mtok > base.input_per_mtok);
+        // A dated id takes the same tier.
+        assert_eq!(
+            tier_key("claude-haiku-5-5-20261101", 200_000).as_deref(),
+            Some("claude-haiku-5-5-20261101@over-100000")
+        );
+        assert!(
+            prices
+                .get("claude-haiku-5-5-20261101@over-100000")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_untiered_model_or_an_unknown_bound_takes_no_tier() {
+        let prices = Prices::embedded();
+        assert_eq!(tier_key("claude-opus-5", 900_000), None);
+        assert_eq!(tier_key("gpt-9", 900_000), None);
+        assert!(prices.get("claude-haiku-5-5@over-50000").is_none());
+        assert!(prices.get("claude-opus-5@over-100000").is_none());
+        assert!(prices.get("claude-haiku-5-5@over-x").is_none());
+    }
+
+    #[test]
+    fn an_invalid_over_prompt_tier_is_refused() {
+        for bad in [
+            r#"{"models":{"m":{"inputPerMTok":1,"outputPerMTok":1,"cacheWritePerMTok":1,"cacheReadPerMTok":1,"overPrompt":{"tokens":0,"inputPerMTok":1,"outputPerMTok":1,"cacheWritePerMTok":1,"cacheReadPerMTok":1}}}}"#,
+            r#"{"models":{"m":{"inputPerMTok":1,"outputPerMTok":1,"cacheWritePerMTok":1,"cacheReadPerMTok":1,"overPrompt":{"tokens":5,"inputPerMTok":-1,"outputPerMTok":1,"cacheWritePerMTok":1,"cacheReadPerMTok":1}}}}"#,
+        ] {
+            let prices: Prices = serde_json::from_str(bad).unwrap();
+            assert!(prices.validate().is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn embedded_table_parses() {
@@ -269,6 +377,31 @@ mod tests {
         // A dated id of the table's `Claude Opus 4` row resolves through the
         // dated-suffix lookup.
         assert!(prices.get("claude-opus-4-20250514").is_some());
+    }
+
+    #[test]
+    fn refreshed_table_prices_the_models_the_failed_refresh_missed() {
+        // #1631: the refresh aborted on a model listed in two prompt-size
+        // tiers, so these ids recorded $0.
+        let prices = Prices::embedded();
+        let cases = [
+            ("claude-fable-5-2", 8.0, 40.0, 10.0, 16.0, 0.2),
+            ("claude-mythos-5-2", 8.0, 40.0, 10.0, 16.0, 0.2),
+            // The tier for prompts up to 100,000 tokens.
+            ("claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01),
+            // Cache reads moved from 0.2 in the same refresh.
+            ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 4.0, 0.1),
+        ];
+        for (model, input, output, write_5m, write_1h, read) in cases {
+            let p = prices
+                .get(model)
+                .unwrap_or_else(|| panic!("{model} must be priced"));
+            assert_eq!(p.input_per_mtok, input, "{model} input");
+            assert_eq!(p.output_per_mtok, output, "{model} output");
+            assert_eq!(p.cache_write_per_mtok, write_5m, "{model} 5m cache-write");
+            assert_eq!(p.cache_write_1h_per_mtok, Some(write_1h), "{model} 1h");
+            assert_eq!(p.cache_read_per_mtok, read, "{model} cache-read");
+        }
     }
 
     #[test]

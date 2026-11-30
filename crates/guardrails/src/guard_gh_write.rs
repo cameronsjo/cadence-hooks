@@ -9,7 +9,7 @@ use cadence_hooks_core::config::{
     self, AllowEntry, default_host, env_allow_entries, env_extra_hosts,
 };
 use cadence_hooks_core::display::{MAX_PATH_DISPLAY, sanitize_field};
-use cadence_hooks_core::loop_analysis;
+use cadence_hooks_core::nesting;
 use cadence_hooks_core::shell::{
     COMMAND_RUNNERS, CommandWordVariables, ExpansionWork, GhRepoFlag, TRANSPARENT, UnreadEval,
     carries_substitution, command_segments, command_segments_with_dirs_reading, command_word,
@@ -279,8 +279,8 @@ pub(crate) enum RepoFlag {
 /// The grammar is the shared one ([`gh_repo_flags`], cadence-hooks#937): every
 /// spelling pflag accepts (`-R x`, `-Rx`, `-R=x`, `--repo x`, `--repo=x`), in
 /// any position before `--` — before the command group as readily as after the
-/// verb — so this guard, `loop_analysis`, and `warn-issue-tracker` cannot
-/// disagree about which repo a command names.
+/// verb — so this guard and `warn-issue-tracker` cannot disagree about which
+/// repo a command names.
 ///
 /// Reads [`gh_argv`], not the raw string, on both counts that matter. Quoted
 /// text is one token, so a `-R owner/repo` spelled inside another flag's value
@@ -3116,7 +3116,7 @@ impl Check for GhWriteGuard {
         // Nesting past what the shell parser is fed overflows the stack. A
         // command this guard cannot read is allowed (cadence-ecosystem
         // ADR-0046 rule 3).
-        if loop_analysis::group_nesting_depth(command) > loop_analysis::MAX_PARSE_NESTING {
+        if nesting::group_nesting_depth(command) > nesting::MAX_PARSE_NESTING {
             return CheckResult::allow();
         }
 

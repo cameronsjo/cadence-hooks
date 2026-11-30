@@ -337,7 +337,7 @@ mod tests {
         assert_eq!(record["tokens"]["cacheRead"], 200);
         assert_eq!(record["tokens"]["output"], 30);
         assert_eq!(record["costUsd"], 0.001234);
-        assert_eq!(record["schemaVersion"], 2);
+        assert_eq!(record["schemaVersion"], 3);
         assert_eq!(record["harness"], "claude");
         assert_eq!(record["sourceFormat"], "claude-transcript-v1");
         assert_eq!(record["tokens"]["total"], 380);

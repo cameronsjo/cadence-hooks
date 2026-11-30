@@ -624,7 +624,7 @@ fn append_transcript_diagnostic_to(
         return;
     }
     let record = json!({
-        "schemaVersion": TOKEN_RECORD_SCHEMA_VERSION,
+        "schemaVersion": DIAGNOSTIC_SCHEMA_VERSION,
         "ts": utc_timestamp(),
         "harness": harness,
         "sourceFormat": source_format,
@@ -931,7 +931,8 @@ pub fn filename_safe(s: &str, max_chars: usize) -> String {
 // Streams predating this convention (`commits` / `subagents` / `denials` /
 // `sessions`) are implicitly version 0. They adopt a constant here on their
 // *next* shape change (opportunistic adoption, cadence#238) — historical
-// un-stamped lines are never backfilled.
+// un-stamped lines are never backfilled. Token rows carry
+// `TOKEN_RECORD_SCHEMA_VERSION`; a `SubagentStart` row has no tokens and none.
 
 /// Schema version stamped on every `skills.jsonl` row.
 pub const SKILL_SCHEMA_VERSION: u32 = 1;
@@ -940,8 +941,14 @@ pub const SKILL_SCHEMA_VERSION: u32 = 1;
 /// `asked` and `answered` phases).
 pub const ASKUSERQUESTION_SCHEMA_VERSION: u32 = 1;
 
-/// Schema version for cross-harness commit and session token records.
-pub const TOKEN_RECORD_SCHEMA_VERSION: u32 = 2;
+/// Schema version for commit, session and subagent token records.
+///
+/// 3: tokens and costs count each message once. Claude Code rows with a lower
+/// version, or none, counted a message once per transcript line and are too high.
+pub const TOKEN_RECORD_SCHEMA_VERSION: u32 = 3;
+
+/// Schema version stamped on every `diagnostics.jsonl` row.
+const DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;
 
 /// Crate-wide serialization lock for env-mutating tests.
 ///
@@ -1675,6 +1682,15 @@ mod tests {
         }
 
         assert_eq!(dir, tmp.path().join("cadence").join("metrics"));
+    }
+
+    #[test]
+    fn transcript_diagnostics_keep_their_own_schema_version() {
+        let temp = tempfile::tempdir().unwrap();
+        append_transcript_diagnostic_to(temp.path(), "claude", "jsonl", "code", "main");
+        let text = std::fs::read_to_string(temp.path().join("diagnostics.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(row["schemaVersion"], 2);
     }
 
     #[test]

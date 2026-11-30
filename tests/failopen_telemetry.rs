@@ -14,7 +14,6 @@
 
 mod support;
 
-use cadence_hooks_core::loop_analysis::MAX_PARSE_BYTES;
 use std::io::Write;
 use std::process::{Command, Output};
 
@@ -408,55 +407,22 @@ fn non_object_tool_response_writes_no_failopen_row() {
     }
 }
 
-/// A panic on the loop parser's thread is contained (cameronsjo/cadence-hooks
-/// #1401 review); the containment itself is pinned by `loop_analysis`'s unit
-/// tests. `guard-gh-write` no longer runs the loop parser (each write in a
-/// loop body is judged as a single command, cameronsjo/cadence-hooks#1633),
-/// and no other hook does either, so the forced panic never fires here. What
-/// this pins end to end: with the panic forced, the looped write to an
-/// unowned repo still blocks (exit 2) on what the guard read, and nothing
-/// fails open.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "CADENCE_TEST_PANIC exists only in debug builds"
-)]
-fn a_forced_parser_panic_does_not_reach_guard_gh_write() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (out, _) = run_guardrail("guard-gh-write", tmp.path(), UNOWNED_LOOP, Some("parse"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("CADENCE_TEST_PANIC"),
-        "guard-gh-write ran the loop parser: {stderr}"
-    );
-    // The pin: exit 2 on the literal unowned target, not the 1 an
-    // uncontained panic gives.
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "the guard exited 2 on what it read: {stderr}"
-    );
-    assert!(
-        stderr.contains(UNOWNED_CAUSE),
-        "still blocked as a write to an unowned repo: {stderr}"
-    );
-    assert!(failopen_rows(tmp.path()).is_empty(), "nothing failed open");
-}
-
 /// A looped gh write to a repo the operator does not own.
 const UNOWNED_LOOP: &str = "for i in 1 2; do gh issue close $i -R other/r; done";
 
 /// The block reason for [`UNOWNED_LOOP`].
 const UNOWNED_CAUSE: &str = "repo you don't own";
 
-/// `guardrails <guard>` on `command`, owners set to `cameronsjo`, with
-/// `CADENCE_TEST_PANIC` set to `test_panic` when given. Returns the output and
-/// the wall-clock run time.
+/// The size the retired loop parser refused to read past (12 KB). The tests
+/// below still pin that commands this long get a verdict.
+const MAX_PARSE_BYTES: usize = 12 * 1024;
+
+/// `guardrails <guard>` on `command`, owners set to `cameronsjo`. Returns the
+/// output and the wall-clock run time.
 fn run_guardrail(
     guard: &str,
     metrics: &std::path::Path,
     command: &str,
-    test_panic: Option<&str>,
 ) -> (std::process::Output, std::time::Duration) {
     let payload = serde_json::json!({
         "tool_name": "Bash",
@@ -471,9 +437,6 @@ fn run_guardrail(
     cmd.env("CADENCE_METRICS_DIR", metrics);
     cmd.env("CADENCE_ALLOWED_OWNERS", "cameronsjo");
     cmd.env_remove("CADENCE_TEST_PANIC");
-    if let Some(mode) = test_panic {
-        cmd.env("CADENCE_TEST_PANIC", mode);
-    }
     cmd.env_remove("CADENCE_DISABLE");
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
@@ -489,44 +452,6 @@ fn run_guardrail(
     }
     let out = child.wait_with_output().expect("failed to wait on binary");
     (out, started.elapsed())
-}
-
-/// cameronsjo/cadence-hooks#1401: `parse_command` gives the parser a budget,
-/// pinned by `loop_analysis`'s unit tests. The debug-only `hang` mode makes
-/// the parse sleep 30 s. `guard-gh-write` no longer runs the loop parser
-/// (cameronsjo/cadence-hooks#1633), so a forced hang cannot hold it past the
-/// 5 s hook timeout: the looped write to an unowned repo blocks at once, on
-/// what the guard read.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "CADENCE_TEST_PANIC exists only in debug builds"
-)]
-fn a_forced_parser_hang_does_not_delay_guard_gh_write() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (out, elapsed) = run_guardrail("guard-gh-write", tmp.path(), UNOWNED_LOOP, Some("hang"));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("CADENCE_TEST_PANIC"),
-        "guard-gh-write ran the loop parser: {stderr}"
-    );
-    // The pin: exit 2 on the literal unowned target, not the 1 a timed-out
-    // hook gives.
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "the guard exited 2 on what it read: {stderr}"
-    );
-    assert!(
-        stderr.contains(UNOWNED_CAUSE),
-        "still blocked as a write to an unowned repo: {stderr}"
-    );
-    cadence_hooks_core::test_builders::assert_elapsed_under(
-        &format!("judged at once, under the 5 s hook timeout: {elapsed:?}"),
-        elapsed,
-        std::time::Duration::from_secs(4),
-    );
-    assert!(failopen_rows(tmp.path()).is_empty(), "nothing failed open");
 }
 
 /// cameronsjo/cadence-hooks#1405 security reviews (I2, r2 I1): nesting deep
@@ -587,7 +512,7 @@ fn nesting_past_the_byte_cap_still_gets_a_verdict() {
     ];
     for (command, by_fallback) in &shapes {
         assert!(command.len() > MAX_PARSE_BYTES);
-        let (out, _) = run_guardrail("guard-gh-write", tmp.path(), command, None);
+        let (out, _) = run_guardrail("guard-gh-write", tmp.path(), command);
         let stderr = String::from_utf8_lossy(&out.stderr);
         let head = &command[..40];
         // The pin: an exit code, not a signal, so the process did not abort.
@@ -622,7 +547,7 @@ fn padding_past_the_byte_cap_keeps_loop_and_chain_blocks() {
         ),
     ] {
         let padded = format!("{command}{pad}");
-        let (out, _) = run_guardrail(guard, tmp.path(), &padded, None);
+        let (out, _) = run_guardrail(guard, tmp.path(), &padded);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{guard} {command:?}: {stderr}");
         assert!(stderr.contains(cause), "{guard} {command:?}: {stderr}");
