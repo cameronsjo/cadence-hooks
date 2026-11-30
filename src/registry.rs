@@ -815,15 +815,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
-        name: "heartbeat",
-        description: "Touch this session's registry file (mtime is the liveness signal)",
-        namespace: "session",
-        events: &[],
-        // Remote: the session registry, lanes and plan store are machine-local; persist-plan-approval would write into the session's repo.
-        remote: RemotePolicy::SelfDisable,
-        suppressible: false,
-    },
-    HookEntry {
         name: "guard",
         description: "Warn when an action intersects a live peer session's lane",
         namespace: "session",
@@ -1288,8 +1279,6 @@ mod tests {
                 "{name} needs a sample override"
             );
         }
-        // heartbeat reacts to any tool event — generic fallback is correct.
-        assert!(sample_for("session", "heartbeat").is_none());
         assert!(sample_for("cadence", "terminology").is_none());
     }
 
@@ -1329,7 +1318,6 @@ mod tests {
             "log-polish-nudge",
             "log-ask-user-question",
             "log-skill",
-            "heartbeat",
             "end",
             "backstop-record",
         ];
@@ -1440,7 +1428,6 @@ mod tests {
         "log-skill",
         "warn-stale",
         "start",
-        "heartbeat",
         "guard",
         "end",
         "backstop-record",

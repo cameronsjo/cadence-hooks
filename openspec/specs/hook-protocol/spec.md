@@ -99,7 +99,7 @@ Every registered hook SHALL declare a remote policy of `run`, `self-disable` or 
 - **THEN** it runs its normal checks
 
 #### Scenario: Machine-local hooks self-disable
-- **WHEN** `CLAUDE_CODE_REMOTE=true` and a metrics logger, `guardrails warn-subagent-worktree`, `session heartbeat` or `session persist-plan-approval` runs
+- **WHEN** `CLAUDE_CODE_REMOTE=true` and a metrics logger, `guardrails warn-subagent-worktree` or `session persist-plan-approval` runs
 - **THEN** it exits 0 with no output
 
 ### Requirement: Blanket bypass

@@ -297,14 +297,6 @@ const PENDING_PLUGIN_GROUPS: &[(&str, &str)] = &[];
 /// until that PR lands.
 /// (`<plugin> <subcommand>`, tracking_reference)
 const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
-    // Deliberately unwired, not awaiting a wiring PR: the per-tool-call
-    // `PostToolUse: *` registration was removed as a trial while the hook's
-    // cost is evaluated (cadence plugin CHANGELOG, cameronsjo/cadence-hooks#902).
-    // The subcommand stays in the binary so the trial is reversible. Its
-    // liveness job now rides `session persist-plan-approval`
-    // (`heartbeat::beat_if_due`); #902 retires this entry when the subcommand
-    // is removed or rewired.
-    ("session heartbeat", "cameronsjo/cadence-hooks#902"),
     // The `cadence-guardrails` hooks.json entry lands in the monorepo wiring PR
     // that follows this one; the fixture refresh + this entry's removal ride the
     // follow-up PR named in cameronsjo/cadence-hooks#610.
@@ -430,11 +422,6 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
     (
         "cadence",
         "session warn-branch-intent",
-        "multi-session registry hook; moved from the retired cadence-canon plugin (cadence-ecosystem ADR-0030 Phase 2), `session` is its clap namespace",
-    ),
-    (
-        "cadence",
-        "session heartbeat",
         "multi-session registry hook; moved from the retired cadence-canon plugin (cadence-ecosystem ADR-0030 Phase 2), `session` is its clap namespace",
     ),
     (
