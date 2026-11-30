@@ -53,7 +53,7 @@ Claude Code starts one process per hooks.json entry, and on a Write that used to
 
 ```json
 { "type": "command", "timeout": 10,
-  "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/terminology cadence/orphaned-todos cadence/prevent-secret-writes" }
+  "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/terminology cadence/memory-guard cadence/prevent-secret-writes" }
 ```
 
 Each member keeps what its own process gave it:
@@ -73,7 +73,7 @@ Rules for wiring:
 
 - **Members are `<namespace>/<hook>`** and must be PreToolUse or PostToolUse checks. Loggers, CLI actions, and SessionStart hooks are refused, and `doctor` reports them.
 - **Only group hooks with the same matcher and no `if:`.** A group entry has one matcher and one `if:`, so a hook whose prefilter differs from the others keeps its own entry.
-- **Keep a hook that starts a slow external tool in its own entry** (`markdown-lint` runs the Node `markdownlint` CLI). Grouping saves it nothing, and its own entry keeps its own timeout.
+- **Keep a hook that starts a slow external tool in its own entry.** Grouping saves it nothing, and its own entry keeps its own timeout.
 - **A binary older than 0.103.0** does not know the `group` subcommand. The wrapper no longer replays the payload to each member, so upgrade the binary.
 
 ## cadence
@@ -81,29 +81,20 @@ Rules for wiring:
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
 | `terminology` | PreToolUse (Write, Edit) | Nudge on inclusive terminology violations | run |
-| `orphaned-todos` | PreToolUse (Write, Edit) | Require `MARKER(#issue):` format for TODO/FIXME/HACK | run |
 | `prevent-secret-leaks` | PreToolUse (Read, Grep, Bash) | Block reading the dotenv family (`.env`, `.env.*`, minus templates; `<name>.env` too wherever the token is known to be a path), credentials, private keys (exempt: a **bare** `forgectl env keys\|set\|get\|check` naming its `--file` target — not a path-qualified or wrapped spelling, not another operand, not a redirection whose target is itself a secret file) | run |
 | `prevent-secret-writes` | PreToolUse (Write, Edit, Bash) | Block writing/deleting the dotenv family (`.env`, `.env.*`, minus templates; `<name>.env` too wherever the token is known to be a path) and credential files | run |
 | `prevent-secret-push` | PreToolUse (Bash) | Block a `git push` that would publish a secret: a commit adding a secret-named file or a credential token, a raw commit or annotated-tag object carrying one, or a pushed ref name carrying one (scans `git log -p` over the range not reachable from any remote-tracking ref, with replace refs off). A push it cannot fully read goes ahead with a warning naming why, never a block (cameronsjo/cadence-hooks#1373): an unresolvable, over-cap or timed-out range, a non-commit source or tag, a submodule push in a repository with submodules, `git send-pack`/`git http-push`, a remote helper (`git remote-<transport>`), a dashed `git-push` or `exec -a git…`, a 40/64-hex source a ref is also named like, or a commit `encoding` other than UTF-8/US-ASCII/ISO-8859-*. Config aliases are not followed. Trusts as published: a commit on ANY remote (a private upstream's history pushed to a public fork), a remote-tracking ref written by an earlier command, and `pushurl`/`pushInsteadOf` redirects. Over-blocks: `--tags`, `--mirror` and `--follow-tags` re-read tags the remote may already have. Git LFS content is not scanned (pointer only). A push nested in another git command's exec string is read: one in `git rebase -x` or `bisect run` is scanned, and one in `submodule foreach` or a `filter-branch` filter warns. Content in a repository whose top-level path has a `cadence-hooks` component is exempt, whole-repo. Escape for a found secret: `CADENCE_ALLOW_SECRET_PUSH=1` | run |
 | `memory-guard` | PreToolUse (Write, Edit) | Enforce MEMORY.md line limits | run |
 | `git-safety` | PreToolUse (Bash) | Block force-push to main, reset --hard, etc. | run |
-| `line-endings` | PreToolUse (Write) | Validate shell script line endings (LF, not CRLF) | run |
-| `env-vars` | PreToolUse (Write, Edit) | Warn on generic env var names (DEBUG, PORT) | run |
 | `warn-docs-update` | PreToolUse (Bash) | Nudge to review docs when creating a PR (`gh pr create`) | run |
 | `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes | run |
 | `warn-overshare` | PreToolUse (Bash, Write, Edit) | Nudge to audit about-to-ship content for personal-context overshare | run |
-| `warn-instruction-narrative` | PreToolUse (Write, Edit, MultiEdit) | Nudge when an edit to `CLAUDE.md`/`CLAUDE.local.md`/`AGENTS.md` adds narrative: 3+ past-event markers (ISO date, `measured`, `incident`, …), or a paragraph past 8 sentences or 1200 characters (fences and table rows stripped) that carries a marker. A pointer phrase (`commit history`, `see`, …) clears both; length alone never fires. Judges only added lines | run |
-| `warn-live-memory-write` | PreToolUse (Write, Edit, MultiEdit) | Nudge on a direct write to live auto-memory (`<config dir>/projects/<slug>/memory/`) while no fresh dream run lock (`<config dir>/cadence/dreams/<slug>/.dream-lock`, under 6 hours old) is held | run |
-| `warn-plugin-root-cruft` | PreToolUse (Write, Edit, MultiEdit) | Nudge on a write under `plugins/<name>/docs/` or `plugins/<name>/scripts/` when the repo's `.claude-plugin/marketplace.json` declares `./plugins/<name>` (skill-nested `scripts/` never match) | run |
 | `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/polish` (cadence-forge:polish) before `gh pr create` | run |
-| `markdown-lint` | PreToolUse (Write) | Run markdownlint on markdown files (allows when the CLI is missing; `doctor` notes it) | run |
-| `audit-runner-pool` | PostToolUse (Write, Edit, MultiEdit) | After an edit to `.github/workflows/*.yml`/`*.yaml`, run `cadence-forge:auditing-runner-pool-workflows`' `audit-workflows.py` (newest copy under `<config dir>/plugins/cache/*/cadence-forge/`; 3.5s cap) and return FAIL findings as a nudge. Never blocks: a missing script, no `python3`, a timeout or an unknown exit is silent; the audit's exit 2 ("could not run") becomes a one-line note | run |
 | `guard-held-close` | PreToolUse (Bash) | Block `gh issue close` when a candidate target is on the HELD ledger (`--ledger <file>` of `owner/repo#N` entries; `CADENCE_DRAIN_HELD` overrides). Errs toward blocking: every issue-shaped operand counts, an unreadable repo matches the number anywhere on the ledger. Confirm tier: the same command again in the same session passes once ([confirm tier](configuration.md#confirming-a-blocked-action-the-confirm-tier)) | run |
 | `redact-external-content` | PreToolUse (Write, Edit, every `mcp__*` tool, Bash) | Nudge when an external post mentions internal harness vocabulary; block a work-identifiable term in a post, an authored file, or any string of an MCP call, and a credential token in a post or any MCP call. Named local tools (`c3`, `easel`, `herdr-bridge` `panes`/`read`, `rea` tools that neither launch a process, reach the network, nor write files) skip the identity tier only; no path exempts an MCP call | run |
 | `redact-secret-output` | PostToolUse (Bash) | Mask secret values in Bash output via `updatedToolOutput`: credential tokens, private keys, URL passwords, and values whose name is secret-shaped (env, YAML, JSON, k8s/ECS name/value, flags, headers, tables, `.netrc`), after stripping ANSI codes and decoding JSON escapes. Emits nothing when nothing was masked; `CADENCE_ALLOW_SECRET_OUTPUT` passes output through | run |
 | `guard-secret-dump` | PreToolUse (Bash) | Judge a bare-value producer (`security … -w`, `kubectl get secret` jsonpath/template/custom-columns or json/yaml into `jq`/`yq`, `op read`, `op item get --reveal`, `vault … -field`, `aws secretsmanager get-secret-value`, `gcloud secrets versions access`, `pass show`, `op inject` with no output file) by where the value goes: **block** when it would be the command's output (the producer ends its pipeline or pipes only into pass-through commands such as `cat`, `tee`, `base64 -d`, or `jq`/`yq` with any filter, which is never read; `>&2`; `echo "$(…)"`; a printing `sh -c`/`eval`; never confirm-tier); **ask** when it goes to a consumer (a pipe such as `docker login --password-stdin`, a substitution used as an argument or assignment, a here-string or heredoc into a consumer, a clipboard flag) or to default JSON the output redactor masks; silent when the pipeline's last stage is a hash (`sha256sum`-family) or stdout goes to a real file. See `docs/configuration.md` § Secret values in command output | run |
 | `platform-drift` | SessionStart | Nudge when cadence-hooks or Claude Code has drifted behind the plugin-shipped platform baseline (`--baseline <file>`) | run |
-| `model-posture` | SessionStart, PostModelSwitch (onto Fable) | Inject the Fable seat posture at session start and on a switch onto Fable | run |
 
 `warn-overshare` does path triage only — it fires on push/PR/issue/post Bash
 commands and on Write/Edit to `docs/field-reports/`, then leaves the content
@@ -158,7 +149,6 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-branch-base` | PreToolUse (Bash) | Warn when creating a branch from a non-main base | run |
 | `warn-cron-datetime` | PreToolUse (CronCreate) | Inject current datetime before scheduling cron jobs | run |
 | `warn-untracked` | PreToolUse (Bash) | Warn about untracked files during git commit | run |
-| `nudge-upgrade-after-push` | PostToolUse (Bash) | Nudge to schedule a brew upgrade after pushing cadence-hooks to main | self-disable |
 | `guard-dotfiles` | PreToolUse (Edit, Write) | Block direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
 | `warn-pr-issue-link` | PreToolUse (Bash) | Nudge when `gh pr create` has no closing issue keyword (`Closes #N`) in the body | run |
 | `warn-issue-tracker` | PreToolUse (Bash) | Nudge when `gh issue create` targets an owned repo that is not a known ecosystem tracker | run |
@@ -170,7 +160,6 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-gh-merge-preflight` | PreToolUse (Bash) | Pre-flight checklist before `gh pr merge` (isDraft, worktree, mergedAt verification) | run |
 | `warn-unreviewed-ready-flip` | PreToolUse (Bash) | Warn on `gh pr ready`/`gh pr merge` when the PR head has no reviewed signal (non-author human APPROVED, or a clean `cadence-review` marker), or a reviewer's latest decisive review is still `CHANGES_REQUESTED` (the warning names the dismissal command for the operator) | run |
 | `warn-stale-pr-body` | PreToolUse (Bash) | Warn on `gh pr ready`/`gh pr merge` when the PR body was never edited since the PR was opened while the branch has gained commits since — the placeholder body is about to become the squash-merge record | run |
-| `warn-stacked-base-delete` | PreToolUse (Bash) | Warn before `git push <remote> --delete <branch>` / `:<branch>` or `gh pr merge --delete-branch` when open PRs base on the branch (deleting it closes them, never retargets); names the PRs | run |
 | `warn-entry-posture` | PreToolUse (Write, Edit) | Once per session per linked worktree, at the first write: warn when the branch has no upstream (`git push -u`) or no open PR (`gh pr create --draft`) | run |
 | `warn-chezmoi-apply` | PreToolUse (Bash) | Warn when `chezmoi apply` would overwrite files `chezmoi status` shows drifted locally (`MM`/`MD`), narrowed to the apply's targets and `--include`/`--exclude`; an unscoped apply gets a scoping clause. Silent on a clean tree, a dry run, a relocated source/config, or no `chezmoi` | run |
 | `guard-browser-device` | PreToolUse (Claude-in-Chrome MCP) | Block the first claude-in-chrome action per session until the target device is confirmed | run |
@@ -179,8 +168,6 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-subagent-worktree` | PreToolUse (Agent, Task) | Warn when dispatching a subagent from main while a sibling worktree exists | self-disable |
 | `enforcement-status` | SessionStart | Report when `CADENCE_BYPASS=1` or `CADENCE_DISABLE` names a protected guard | run |
 | `guard-read-model` | PreToolUse (Read, Grep, read-shaped `mcp__*` tools) | Block a read when the resolved session model is denied by policy (opt-in via `CADENCE_READ_MODEL_GUARD_MODELS`) | run |
-| `warn-going-public` | PreToolUse (Bash) | Nudge on repo create/publicize when the name or description telegraphs sensitive content | run |
-| `warn-inline-body` | PreToolUse (Bash) | Nudge when `gh pr create`/`gh issue create` posts an inline `--body` longer than 200 characters instead of `--body-file` | run |
 
 `guard-browser-device` is a deliberate block (not a nudge): a nudge is exit 0,
 so the browser action would already have hit a device before the context

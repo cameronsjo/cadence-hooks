@@ -5,8 +5,8 @@
 
 /// Shared test lock serializing every test in this crate that mutates a
 /// process-global env var (`guard_push_remote`, `guard_gh_write`,
-/// `warn_issue_tracker`, `warn_subagent_worktree`, `warn_going_public`,
-/// `guard_read_model`, `warn_branch_base` — seven modules, seven different var
+/// `warn_issue_tracker`, `warn_subagent_worktree`, `guard_read_model`,
+/// `warn_branch_base` — six modules, six different var
 /// sets, `CADENCE_ALLOW_MAIN` among them). Each used
 /// to mint its own module-local `ENV_LOCK`, on the theory that disjoint var
 /// sets need no shared exclusion — but that theory lives only in a doc
@@ -222,8 +222,6 @@ pub mod inject_gh_write_context;
 pub mod issue_refs;
 /// Shared message text duplicated across guardrails call sites (cadence-hooks#327).
 pub mod messages;
-/// Nudge to schedule a brew upgrade after pushing cadence-hooks to main.
-pub mod nudge_upgrade_after_push;
 /// Shared provenance sidecar for the `dismiss-*` snooze markers.
 pub mod snooze_meta;
 /// Warn about broken issue refs on PR create; close straggler issues on PR merge.
@@ -240,18 +238,12 @@ pub mod warn_cron_datetime;
 pub mod warn_entry_posture;
 /// Pre-flight checklist nudge before `gh pr merge` (draft, worktree, verify).
 pub mod warn_gh_merge_preflight;
-/// Warn when creating/publicizing a repo whose name or description telegraphs sensitive content.
-pub mod warn_going_public;
-/// Nudge when `gh pr create`/`gh issue create` posts a long body inline instead of via `--body-file`.
-pub mod warn_inline_body;
 /// Nudge when `gh issue create` targets an owned repo other than the canonical issue tracker.
 pub mod warn_issue_tracker;
 /// Warn when editing files directly on main/master branch.
 pub mod warn_main_branch;
 /// Remind on `gh pr create` when the PR body has no closing keyword linking to an issue.
 pub mod warn_pr_issue_link;
-/// Warn before deleting a branch that open PRs use as their base.
-pub mod warn_stacked_base_delete;
 /// Warn on `gh pr ready`/`gh pr merge` when the PR body was never edited after the branch gained commits.
 pub mod warn_stale_pr_body;
 pub mod warn_subagent_worktree;

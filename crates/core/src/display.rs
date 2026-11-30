@@ -84,8 +84,7 @@ pub fn mask_url_userinfo(s: &str) -> String {
 /// separator.
 ///
 /// Use this for **every** value interpolated into a command a human is invited
-/// to run: an env-derived directory in `doctor`, a tool call's `file_path` in
-/// the markdown-lint nudge. Plain diagnostic prose that merely names a path
+/// to run, such as an env-derived directory in `doctor`. Plain diagnostic prose that merely names a path
 /// does not need it — nobody executes a sentence. It does not strip control
 /// characters; run [`sanitize_field`] first when the text reaches rendered
 /// hook output.

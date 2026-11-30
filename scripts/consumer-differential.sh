@@ -339,7 +339,6 @@ AFFECTED=(
     "guardrails guard-op-vault-scan"
     "guardrails inject-gh-write-context"
     "guardrails warn-gh-merge-preflight"
-    "guardrails warn-going-public"
     "guardrails warn-pr-issue-link"
     "guardrails warn-unreviewed-ready-flip"
     "guardrails warn-untracked"

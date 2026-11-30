@@ -1,7 +1,7 @@
 # repo-ownership Specification
 
 ## Purpose
-Repo ownership is the set of Bash hooks that keep `gh` and forge writes on repositories the operator owns, nudge on a push to a remote the operator does not own, refuse repository deletion, and advise when a repo is created or published: `cadence-hooks guardrails guard-push-remote`, `cadence-hooks guardrails guard-gh-write`, `cadence-hooks guardrails guard-forge-write`, `cadence-hooks guardrails guard-gh-dangerous`, `cadence-hooks guardrails inject-gh-write-context`, `cadence-hooks guardrails guard-git-init` and `cadence-hooks guardrails warn-going-public`.
+Repo ownership is the set of Bash hooks that keep `gh` and forge writes on repositories the operator owns, nudge on a push to a remote the operator does not own, refuse repository deletion, and advise when a repo is created or published: `cadence-hooks guardrails guard-push-remote`, `cadence-hooks guardrails guard-gh-write`, `cadence-hooks guardrails guard-forge-write`, `cadence-hooks guardrails guard-gh-dangerous`, `cadence-hooks guardrails inject-gh-write-context` and `cadence-hooks guardrails guard-git-init`.
 
 ## Requirements
 
@@ -250,7 +250,7 @@ A `tea` write judged on a login host MUST block when tea's config has a login th
 - **THEN** `guard-gh-dangerous` allows
 
 ### Requirement: Protected ownership guards
-`CADENCE_DISABLE` MUST NOT switch off `guard-gh-write` or `guard-gh-dangerous`: the name is reported as refused and the guard still runs. `CADENCE_BYPASS=1` SHALL switch them off. `guard-push-remote`, `guard-forge-write`, `inject-gh-write-context`, `guard-git-init` and `warn-going-public` SHALL honour `CADENCE_DISABLE`. Every hook here SHALL run unchanged under `CLAUDE_CODE_REMOTE=true`.
+`CADENCE_DISABLE` MUST NOT switch off `guard-gh-write` or `guard-gh-dangerous`: the name is reported as refused and the guard still runs. `CADENCE_BYPASS=1` SHALL switch them off. `guard-push-remote`, `guard-forge-write`, `inject-gh-write-context` and `guard-git-init` SHALL honour `CADENCE_DISABLE`. Every hook here SHALL run unchanged under `CLAUDE_CODE_REMOTE=true`.
 
 #### Scenario: Disable refused
 - **WHEN** `CADENCE_DISABLE=guard-gh-write` and the command writes to an unowned repo
@@ -270,24 +270,6 @@ A `tea` write judged on a login host MUST block when tea's config has a login th
 #### Scenario: Test fixture
 - **WHEN** `d=$(mktemp -d) && git init "$d"` completes
 - **THEN** the hook exits 0 with no output
-
-### Requirement: Going-public term scan
-`warn-going-public` (PreToolUse, Bash) SHALL nudge, never block, when `gh repo create` (any visibility), `gh repo rename`, or `gh repo edit` with a public visibility carries a name or `--description` matching a compiled home-media term (the `*arr` family and similar), a `CADENCE_GOING_PUBLIC_TERMS` term, or a work term from `~/.config/cadence/redaction.toml`. Any parse problem SHALL allow.
-
-#### Scenario: Sensitive name
-- **WHEN** the command is `gh repo create sonarr-stack --public`
-- **THEN** the hook exits 0 with a nudge naming `sonarr` and `CADENCE_GOING_PUBLIC_IGNORE`
-
-#### Scenario: Neutral repository
-- **WHEN** the command is `gh repo create cli-tools --public --description "small shell helpers"`
-- **THEN** the hook exits 0 with no output
-
-### Requirement: Going-public relief
-`CADENCE_GOING_PUBLIC_IGNORE` SHALL relieve compiled and `CADENCE_GOING_PUBLIC_TERMS` terms and MUST NOT relieve a `redaction.toml` term, which only that file's own `allow` entries relieve. Both variables MUST be read from the session environment, not from an inline prefix on the command.
-
-#### Scenario: Inline ignore prefix
-- **WHEN** the command is `CADENCE_GOING_PUBLIC_IGNORE=sonarr gh repo create sonarr-stack` and the session environment does not set it
-- **THEN** the hook still nudges
 
 ### Requirement: gh write named by a PR or issue URL argument
 On a `gh pr` or `gh issue` write verb that takes a `<number> | <url> | <branch>` argument, `guard-gh-write` SHALL judge the repo and host a PR or issue URL there names before `-R`, `GH_REPO` and the checkout; under `gh issue transfer` the URL is judged in addition to them. A URL it cannot read for certain SHALL be judged as before. An unowned URL SHALL block with a fix that names no target. A flag's value SHALL NOT count.

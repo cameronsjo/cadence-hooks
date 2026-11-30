@@ -296,10 +296,7 @@ const PENDING_PLUGIN_GROUPS: &[(&str, &str)] = &[];
 /// binary so the wiring PR has something to point at, and reaching no event
 /// until that PR lands.
 /// (`<plugin> <subcommand>`, tracking_reference)
-const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[(
-    "cadence warn-live-memory-write",
-    "cameronsjo/cadence-hooks#618",
-)];
+const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
 /// These run broad pattern matching internally and can't be narrowed to a single glob.
@@ -463,11 +460,7 @@ const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
     "guardrails guard-op-vault-scan",
     "guardrails verify-pr-autoclose",
     "guardrails warn-branch-base",
-    "guardrails warn-going-public",
     "guardrails warn-issue-tracker",
-    // Wired as two single-rule `if:` entries (`Bash(*git push*)` and
-    // `Bash(*gh pr merge*)`) because `if:` alternation is unsupported.
-    "guardrails warn-stacked-base-delete",
     // Wired as two single-rule `if:` entries (`Bash(glab *)`, `Bash(tea *)`).
     "guardrails guard-forge-write",
     "metrics log-polish-nudge",
@@ -2453,13 +2446,11 @@ fn main_rs_event_types() -> BTreeMap<String, String> {
     // variable, then look backwards for the enum variant.
 
     let lines: Vec<&str> = content.lines().collect();
-    // A dispatch site is a `check_plan` row (`CheckPlan::new(` /
-    // `CheckPlan::payload_event(`, the table both the standalone and the
-    // `group` dispatch read), or a legacy direct `run_logged_check` /
-    // `run_check_from_stdin` call.
+    // A dispatch site is a `check_plan` row (`CheckPlan::new(`, the table
+    // both the standalone and the `group` dispatch read), or a legacy direct
+    // `run_logged_check` / `run_check_from_stdin` call.
     let is_dispatch_site = |line: &str| {
         line.contains("CheckPlan::new(")
-            || line.contains("CheckPlan::payload_event(")
             || line.contains("run_logged_check")
             || line.contains("run_check_from_stdin")
     };
@@ -2746,16 +2737,15 @@ fn multi_event_hooks() -> BTreeMap<String, Vec<String>> {
     map
 }
 
-/// The derivation is live: `model-posture` is the multi-event hook today and a
-/// single-event hook must not appear (cameronsjo/cadence-hooks#957).
+/// The derivation is live: a single-event hook must not appear, and every
+/// derived hook carries more than one event (cameronsjo/cadence-hooks#957).
 #[test]
 fn multi_event_hooks_derive_from_the_registry() {
     let derived = multi_event_hooks();
-    assert_eq!(
-        derived.get("cadence model-posture").map(Vec::as_slice),
-        Some(&["SessionStart".to_string(), "PostModelSwitch".to_string()][..])
-    );
     assert!(!derived.contains_key("cadence terminology"));
+    for (command, events) in &derived {
+        assert!(events.len() > 1, "{command}: {events:?}");
+    }
 }
 
 fn check_hook_event_types_match_hooks_json(
@@ -3272,18 +3262,6 @@ const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
     (
         "metrics log-subagent",
         &[("SubagentStart", None), ("SubagentStop", None)],
-    ),
-    (
-        "cadence model-posture",
-        &[("SessionStart", Some("startup")), ("PostModelSwitch", None)],
-    ),
-    (
-        "cadence audit-runner-pool",
-        &[
-            ("PostToolUse", Some("Write")),
-            ("PostToolUse", Some("Edit")),
-            ("PostToolUse", Some("MultiEdit")),
-        ],
     ),
 ];
 

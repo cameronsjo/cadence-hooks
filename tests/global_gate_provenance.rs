@@ -58,8 +58,8 @@ fn bypass_exempt_command_records_nothing() {
 fn global_disable_records_a_row_naming_the_hook() {
     let dir = tempfile::tempdir().unwrap();
     let out = cmd(dir.path())
-        .args(["cadence", "line-endings"])
-        .env("CADENCE_DISABLE", "line-endings")
+        .args(["cadence", "terminology"])
+        .env("CADENCE_DISABLE", "terminology")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
@@ -67,7 +67,7 @@ fn global_disable_records_a_row_naming_the_hook() {
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(r[0]["kind"], "global_disable");
     assert_eq!(r[0]["mechanism"], "CADENCE_DISABLE");
-    assert_eq!(r[0]["hook"], "line-endings");
+    assert_eq!(r[0]["hook"], "terminology");
 }
 
 #[test]

@@ -1,7 +1,7 @@
 # pr-workflow Specification
 
 ## Purpose
-PR workflow is the set of advisory hooks and the one CLI action that sit on a pull request's path from create to merge: the polish gate `cadence-hooks cadence nudge-polish-before-pr` and its marker writer `cadence-hooks cadence record-polish`, `cadence-hooks cadence warn-docs-update`, `cadence-hooks cadence warn-changelog-entry`, `cadence-hooks guardrails warn-pr-issue-link`, `cadence-hooks guardrails verify-pr-autoclose`, `cadence-hooks guardrails warn-gh-merge-preflight`, `cadence-hooks guardrails warn-unreviewed-ready-flip`, `cadence-hooks guardrails warn-stale-pr-body`, `cadence-hooks guardrails warn-stacked-base-delete` and `cadence-hooks guardrails nudge-upgrade-after-push`.
+PR workflow is the set of advisory hooks and the one CLI action that sit on a pull request's path from create to merge: the polish gate `cadence-hooks cadence nudge-polish-before-pr` and its marker writer `cadence-hooks cadence record-polish`, `cadence-hooks cadence warn-docs-update`, `cadence-hooks cadence warn-changelog-entry`, `cadence-hooks guardrails warn-pr-issue-link`, `cadence-hooks guardrails verify-pr-autoclose`, `cadence-hooks guardrails warn-gh-merge-preflight`, `cadence-hooks guardrails warn-unreviewed-ready-flip` and `cadence-hooks guardrails warn-stale-pr-body`.
 
 ## Requirements
 
@@ -159,26 +159,4 @@ The flip checks (`warn-unreviewed-ready-flip`, `warn-stale-pr-body`) SHALL resol
 
 #### Scenario: Refreshed body
 - **WHEN** PR 9's body was edited after it was opened
-- **THEN** the hook exits 0 with no output
-
-### Requirement: Deleting a stacked base
-`warn-stacked-base-delete` (PreToolUse, Bash) SHALL nudge before `git push <remote> --delete <branch>` (or `-d`, or `:<branch>`) and `gh pr merge --delete-branch`/`-d` when open PRs use the deleted branch as their base, naming them and `gh pr edit <n> --base <new-base>`. A fork PR's merge, and a remote not on `github.com` or `origin`'s host, SHALL be silent. More than 8 deleted branches SHALL nudge unchecked.
-
-#### Scenario: Base of an open PR
-- **WHEN** `git push origin --delete feat/base` runs and open PR #12 bases on `feat/base`
-- **THEN** the hook nudges `1 open PR (#12) bases on` `feat/base`
-
-#### Scenario: Ordinary branch delete
-- **WHEN** `git push origin --delete feat/done` runs and no open PR bases on it
-- **THEN** the hook exits 0 with no output
-
-### Requirement: Upgrade after a cadence-hooks release push
-`nudge-upgrade-after-push` (PostToolUse, Bash) SHALL nudge, after a `git push` to `main` or `master` from a checkout whose `origin` is `cameronsjo/cadence-hooks`, to schedule a one-shot deferred Homebrew upgrade about four minutes out. A push mentioned in an `echo`, heredoc or commit message MUST NOT fire. Under `CLAUDE_CODE_REMOTE=true` it MUST exit 0 silently before reading input; every other hook here SHALL run unchanged there.
-
-#### Scenario: Push to main
-- **WHEN** `git push origin main` completes in a cadence-hooks checkout
-- **THEN** the hook nudges `cadence-hooks was just pushed to main` with the CronCreate instruction
-
-#### Scenario: Other repository
-- **WHEN** `git push origin main` completes in a checkout whose origin is another repository
 - **THEN** the hook exits 0 with no output
