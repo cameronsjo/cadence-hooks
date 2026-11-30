@@ -151,7 +151,7 @@ After a Write or Edit, `rules security-patterns` SHALL scan the resulting docume
 - **THEN** the hook exits 0 with no output
 
 ### Requirement: Live-memory nudge can be silenced per repo
-`warn-live-memory-write` SHALL honor the `nudges` map of `.claude/cadence.json`: `{"<hook>": {"suppress": true}}` silences every call, and a glob list silences calls whose file path matches. The other hooks in this capability MUST NOT be silenced by that map, and a malformed entry MUST yield no suppression.
+`warn-live-memory-write` SHALL honor the `nudges` map of `.claude/cadence.json`: `{"<hook>": {"suppress": true}}` silences every call, and a glob list silences calls whose file path matches inside the repository. A file path outside the repository never matches a glob list. The other hooks in this capability MUST NOT be silenced by that map, and a malformed entry MUST yield no suppression.
 
 #### Scenario: Suppressed live-memory nudge
 - **WHEN** `.claude/cadence.json` sets `"nudges": {"warn-live-memory-write": {"suppress": true}}` and a direct write to live auto-memory would nudge

@@ -1,6 +1,6 @@
 ## Why
 
-Twelve hooks almost never fired. The 90-day work-machine census (2026-07-23 to 2026-10-21) recorded zero fires for most of them and at most six for any. Each one still costs a module, tests, a registry row, docs and spec text. Their wiring is removed in cameronsjo/cadence#2388, which must merge first.
+Twelve hooks almost never fired. The 90-day work-machine census (2026-07-23 to 2026-10-21) recorded zero fires for most of them and at most six for any. Each one still costs a module, tests, a registry row, docs and spec text. Their wiring is removed in cameronsjo/cadence#2388, which must merge first. Part of cameronsjo/cadence-hooks#1699.
 
 ## What Changes
 
