@@ -1522,6 +1522,29 @@ mod tests {
         assert!(!format!("{edge_scan:?}").contains("secret-prompt-text"));
     }
 
+    /// The session path feeds the scanner through `feed_token_scanner`, not
+    /// `feed_line`; a message written as several lines still counts once there.
+    #[test]
+    fn the_session_path_counts_a_repeated_message_once() {
+        let line = |out: u64| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-01-01T00:01:00Z","message":{{"id":"m1","role":"assistant","model":"claude-opus-5","usage":{{"input_tokens":100,"output_tokens":{out}}}}}}}"#
+            )
+        };
+        let transcript = [line(1), line(1), line(9)].join("\n");
+        let (scan, _) = scan_and_grade_reader(
+            std::io::Cursor::new(transcript.as_bytes()),
+            &contract_prices(),
+        )
+        .unwrap();
+        let crate::transcript::TranscriptScan::Usage(usage) = scan else {
+            panic!("expected usage, got {scan:?}");
+        };
+        assert_eq!(usage.scan.tokens.input, 100);
+        assert_eq!(usage.scan.tokens.output, 9);
+        assert_eq!(usage.total_tokens, 109);
+    }
+
     /// The comparison above must be able to fail — a helper that returns true
     /// for everything would make the acceptance test unfalsifiable, and it is
     /// the only thing standing between a wrong grading and a green suite.

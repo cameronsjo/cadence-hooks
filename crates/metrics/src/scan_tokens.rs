@@ -257,7 +257,20 @@ impl<'a> TokenScanner<'a> {
         // A later line of the marker message repeats usage the previous range
         // already billed. Like a synthetic record, it still counts as scanned
         // and moves the marker, so a commit made there keeps its row.
+        //
+        // The previous range ended at the marker's LAST line (that is the
+        // offset it recorded), so everything between an earlier marker line
+        // and this one was billed there too. A scan from byte 0 starts at the
+        // first marker line, so it starts over here, as the resume path does
+        // (#1711: lines `m1, m2, m1` with marker `m1` billed `m2` twice).
         if !self.marker.is_empty() && id == self.marker {
+            if self.messages_scanned > 0 && self.last_id.as_deref() != Some(self.marker) {
+                self.tokens = Tokens::default();
+                self.by_model.clear();
+                self.counted.clear();
+                self.messages_scanned = 0;
+                self.last_model = None;
+            }
             self.messages_scanned += 1;
             self.last_id = Some(id);
             if self.last_model.is_none() {
@@ -275,11 +288,18 @@ impl<'a> TokenScanner<'a> {
             .saturating_add(cache_read_input_tokens);
 
         // Count a message once. Its last line can carry more output tokens
-        // than its first, so each field counts at its largest value.
-        let seen = self.counted.entry(id.clone()).or_default();
+        // than its first, so each field counts at its largest value. An empty
+        // id names no message, so such lines add in full rather than merging
+        // unrelated messages into one (#1711).
+        let mut unnamed = Tokens::default();
+        let seen = if id.is_empty() {
+            &mut unnamed
+        } else {
+            self.counted.entry(id.clone()).or_default()
+        };
         let grow = |seen: &mut u64, now: u64| {
             let more = now.saturating_sub(*seen);
-            *seen += more;
+            *seen = seen.saturating_add(more);
             more
         };
         let input_tokens = grow(&mut seen.input, input_tokens);
@@ -292,21 +312,20 @@ impl<'a> TokenScanner<'a> {
         // alongside it, never instead of it. Summing the named sub-buckets
         // would silently drop any future TTL the struct does not name out of
         // the ledger and out of the cost.
-        self.tokens.input += input_tokens;
-        self.tokens.cache_create += cache_creation_input_tokens;
-        self.tokens.cache_create_1h += create_1h;
-        self.tokens.cache_read += cache_read_input_tokens;
-        self.tokens.output += output_tokens;
-
+        // Saturating: a corrupt line near `u64::MAX` must not wrap the sum
+        // in a release build (#1711).
+        let add = |t: &mut Tokens| {
+            t.input = t.input.saturating_add(input_tokens);
+            t.cache_create = t.cache_create.saturating_add(cache_creation_input_tokens);
+            t.cache_create_1h = t.cache_create_1h.saturating_add(create_1h);
+            t.cache_read = t.cache_read.saturating_add(cache_read_input_tokens);
+            t.output = t.output.saturating_add(output_tokens);
+        };
+        add(&mut self.tokens);
         let model_key = model.unwrap_or_else(|| "unknown".to_string());
         let bucket_key =
             crate::prices::tier_key(&model_key, prompt_tokens).unwrap_or_else(|| model_key.clone());
-        let bucket = self.by_model.entry(bucket_key).or_default();
-        bucket.input += input_tokens;
-        bucket.cache_create += cache_creation_input_tokens;
-        bucket.cache_create_1h += create_1h;
-        bucket.cache_read += cache_read_input_tokens;
-        bucket.output += output_tokens;
+        add(self.by_model.entry(bucket_key).or_default());
 
         self.messages_scanned += 1;
         self.last_id = Some(id);
@@ -530,6 +549,42 @@ mod tests {
         let result = scan_tokens(&transcript, None).unwrap();
         assert_eq!(result.tokens.output, 12);
         assert_eq!(result.tokens.cache_read, 200);
+    }
+
+    #[test]
+    fn a_late_marker_line_starts_the_range_over() {
+        // The previous range billed m1 and m2 and ended at the late m1 line,
+        // so a scan from byte 0 must bill nothing, as the resume path does.
+        let transcript = [
+            repeated("m1", &[7]),
+            repeated("m2", &[5]),
+            repeated("m1", &[7]),
+        ]
+        .join("\n");
+        let result = scan_tokens(&transcript, Some("m1")).expect("row kept at zero");
+        assert_eq!(result.tokens, Tokens::default());
+        assert!(result.by_model.is_empty(), "{:?}", result.by_model);
+        assert_eq!(result.last_message_id, "m1");
+    }
+
+    #[test]
+    fn messages_with_an_empty_id_each_add_in_full() {
+        let transcript = [repeated("", &[5]), repeated("", &[5])].join("\n");
+        let result = scan_tokens(&transcript, None).unwrap();
+        assert_eq!(result.tokens.output, 10);
+        assert_eq!(result.tokens.input, 20);
+    }
+
+    #[test]
+    fn sums_saturate_instead_of_wrapping() {
+        let big = format!(
+            r#"{{"message":{{"id":"m1","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":{max},"output_tokens":1}}}}}}
+{{"message":{{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":{max},"output_tokens":1}}}}}}"#,
+            max = u64::MAX
+        );
+        let result = scan_tokens(&big, None).unwrap();
+        assert_eq!(result.tokens.input, u64::MAX);
+        assert_eq!(result.by_model[0].1.input, u64::MAX);
     }
 
     #[test]
