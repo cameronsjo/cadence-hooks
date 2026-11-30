@@ -267,6 +267,13 @@ impl<'a> TokenScanner<'a> {
             return;
         }
 
+        // A model priced by prompt size bills the whole request at the tier its
+        // own prompt falls in, so the bucket is chosen from this message's
+        // full prompt, read before the count-once deltas below (#1710).
+        let prompt_tokens = input_tokens
+            .saturating_add(cache_creation_input_tokens)
+            .saturating_add(cache_read_input_tokens);
+
         // Count a message once. Its last line can carry more output tokens
         // than its first, so each field counts at its largest value.
         let seen = self.counted.entry(id.clone()).or_default();
@@ -292,7 +299,9 @@ impl<'a> TokenScanner<'a> {
         self.tokens.output += output_tokens;
 
         let model_key = model.unwrap_or_else(|| "unknown".to_string());
-        let bucket = self.by_model.entry(model_key.clone()).or_default();
+        let bucket_key =
+            crate::prices::tier_key(&model_key, prompt_tokens).unwrap_or_else(|| model_key.clone());
+        let bucket = self.by_model.entry(bucket_key).or_default();
         bucket.input += input_tokens;
         bucket.cache_create += cache_creation_input_tokens;
         bucket.cache_create_1h += create_1h;
@@ -481,6 +490,33 @@ mod tests {
         };
         assert_eq!(result.tokens, once);
         assert_eq!(result.by_model, vec![("claude-opus-4-7".to_string(), once)]);
+    }
+
+    #[test]
+    fn a_haiku_5_5_prompt_over_the_bound_gets_its_own_bucket() {
+        let line = |id: &str, input: u64, read: u64| {
+            format!(
+                r#"{{"message":{{"id":"{id}","role":"assistant","model":"claude-haiku-5-5","usage":{{"input_tokens":{input},"cache_read_input_tokens":{read},"output_tokens":10}}}}}}"#
+            )
+        };
+        let transcript = [
+            line("m1", 5_000, 95_000), // exactly at the bound: base tier
+            line("m2", 5_000, 95_001), // one over: upper tier
+            line("m2", 5_000, 95_001), // a repeat line stays in its tier
+        ]
+        .join("\n");
+        let r = scan_tokens(&transcript, None).unwrap();
+        let keys: Vec<&str> = r.by_model.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["claude-haiku-5-5", "claude-haiku-5-5@over-100000"]);
+        assert_eq!(r.by_model[1].1.cache_read, 95_001);
+        assert_eq!(
+            r.model, "claude-haiku-5-5",
+            "the row's model has no tier suffix"
+        );
+        let prices = crate::prices::Prices::embedded();
+        let tiered = crate::compute_cost::compute_cost_by_model(&r.by_model, &prices);
+        let flat = crate::compute_cost::compute_cost(&r.tokens, "claude-haiku-5-5", &prices);
+        assert!(tiered > flat, "upper tier bills more: {tiered} vs {flat}");
     }
 
     #[test]

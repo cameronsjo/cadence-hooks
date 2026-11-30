@@ -32,8 +32,10 @@ What it refuses to do, each from the #866 review panel:
   it) and a ``NOTE:`` names it. Without the flag the weekly job would wedge
   forever, because retired rows do leave the page.
 * Take a model listed twice, unless the two rows are the "up to" and "over" tiers
-  of one prompt-size bound. The lower tier is used, and a ``NOTE:`` carries the
-  bound (at most nine digits) and the other tier's rates.
+  of one prompt-size bound (at most nine digits). The lower tier is the row's
+  rates, and the upper tier is its ``overPrompt`` object: the bound as
+  ``tokens`` plus the five rates. The token scan bills a request over the
+  bound at those rates (cameronsjo/cadence-hooks#1710).
 * Follow a redirect to anything but ``https`` on an allowlisted host, read more
   than 2 MiB, or wait more than 30 seconds.
 * Print page content. Stdout, stderr, and ``--body-file`` carry only validated
@@ -125,8 +127,9 @@ NOTES = (
     "than derived: claude-fable-5-1 and claude-mythos-5-1 bill cache reads at "
     "0.025x input (claude-fable-5-2 and claude-mythos-5-2 too), and "
     "claude-opus-5-5 and claude-sonnet-5-5 at 0.05x, not the usual 0.1x. "
-    "claude-haiku-5-5 is priced by prompt size and this row is its published lower "
-    "tier, so a prompt over the bound is underpriced. "
+    "claude-haiku-5-5 is priced by prompt size: its row is the lower tier and "
+    "overPrompt the tier for a prompt over overPrompt.tokens, counted as input "
+    "plus cache reads and writes. "
     "claude-opus-4 and claude-sonnet-4 are slugged from the table's display "
     "names; the published API aliases are claude-opus-4-0 and "
     "claude-sonnet-4-0, and dated ids such as claude-opus-4-20250514 still "
@@ -190,11 +193,12 @@ def tier_of(display_name: str) -> tuple[str, int] | None:
     return None
 
 
-def parse_pricing(markdown: str) -> tuple[dict[str, dict[str, float]], list[str]]:
-    """Parse the ``## Model pricing`` table into ``({slug: {key: rate}}, notes)``.
+def parse_pricing(markdown: str) -> tuple[dict[str, dict], list[str]]:
+    """Parse the ``## Model pricing`` table into ``({slug: row}, notes)``.
 
-    A model priced by prompt size keeps its "up to" tier; the "over" tier is
-    checked and named in a note. Any other repeated model is still refused.
+    A row is ``{key: rate}``. A model priced by prompt size has its "up to"
+    tier as the row's rates and its "over" tier under ``overPrompt``, with the
+    bound as ``tokens``. Any other repeated model is still refused.
     """
     lines = markdown.splitlines()
     anchors = [i for i, line in enumerate(lines) if "Base input tokens" in line]
@@ -238,27 +242,35 @@ def parse_pricing(markdown: str) -> tuple[dict[str, dict[str, float]], list[str]
     for slug in sorted(set(base_bounds) | set(over_tiers)):
         if slug not in over_tiers or base_bounds.get(slug) != over_tiers[slug][0]:
             raise PricingError(f"{slug}: priced by prompt size without one matching pair of tiers")
-    notes: list[str] = []
-    for slug, (bound, rates) in sorted(over_tiers.items()):
-        notes.append(
-            f"{slug} is priced by prompt size; the tier up to {bound} tokens is used. Over that: "
-            + ", ".join(f"{key} {format_rate(rates[key])}" for key in WRITE_ORDER)
-            + "."
-        )
-    return models, notes
+    for slug, (bound, rates) in over_tiers.items():
+        models[slug]["overPrompt"] = {"tokens": bound, **rates}
+    return models, []
 
 
-def validate_models(models: object) -> dict[str, dict[str, float]]:
+MAX_TIER_TOKENS = 999_999_999
+
+
+def validate_models(models: object) -> dict[str, dict]:
     """Validate a committed ``models`` object the way a parsed page is validated."""
     if not isinstance(models, dict) or not models:
         raise PricingError("`models` must be a non-empty object")
-    out: dict[str, dict[str, float]] = {}
+    out: dict[str, dict] = {}
     for slug, row in models.items():
         if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
             raise PricingError("a committed model id does not match the slug pattern")
-        if not isinstance(row, dict) or set(row) != set(COLUMN_KEYS):
-            raise PricingError(f"{slug}: must carry exactly the five rate keys")
+        if not isinstance(row, dict) or set(row) - {"overPrompt"} != set(COLUMN_KEYS):
+            raise PricingError(f"{slug}: must carry exactly the five rate keys, and optionally overPrompt")
         out[slug] = {key: check_rate(row[key], slug) for key in COLUMN_KEYS}
+        if "overPrompt" in row:
+            over = row["overPrompt"]
+            if not isinstance(over, dict) or set(over) != {"tokens", *COLUMN_KEYS}:
+                raise PricingError(f"{slug}: overPrompt must carry tokens and the five rate keys")
+            tokens = over["tokens"]
+            if isinstance(tokens, bool) or not isinstance(tokens, int) or not 0 < tokens <= MAX_TIER_TOKENS:
+                raise PricingError(f"{slug}: overPrompt.tokens must be a whole number in 1..{MAX_TIER_TOKENS}")
+            out[slug]["overPrompt"] = {"tokens": tokens} | {
+                key: check_rate(over[key], slug) for key in COLUMN_KEYS
+            }
     return out
 
 
@@ -271,7 +283,7 @@ def format_rate(rate: float) -> str:
     return fixed if float(fixed) == rate else repr(rate)
 
 
-def render(meta: dict[str, str], models: dict[str, dict[str, float]]) -> str:
+def render(meta: dict[str, str], models: dict[str, dict]) -> str:
     """Canonical text: `_meta` keys in a fixed order, models sorted by id."""
     out = ["{", '  "_meta": {']
     meta_keys = ["lastVerified", "source", "notes"]
@@ -281,10 +293,19 @@ def render(meta: dict[str, str], models: dict[str, dict[str, float]]) -> str:
     out += ["  },", '  "models": {']
     slugs = sorted(models)
     for i, slug in enumerate(slugs):
+        row = models[slug]
+        over = row.get("overPrompt")
         out.append(f"    {json.dumps(slug)}: {{")
         for j, key in enumerate(WRITE_ORDER):
-            comma = "," if j < len(WRITE_ORDER) - 1 else ""
-            out.append(f"      {json.dumps(key)}: {format_rate(models[slug][key])}{comma}")
+            comma = "," if j < len(WRITE_ORDER) - 1 or over else ""
+            out.append(f"      {json.dumps(key)}: {format_rate(row[key])}{comma}")
+        if over:
+            out.append('      "overPrompt": {')
+            out.append(f'        "tokens": {over["tokens"]},')
+            for j, key in enumerate(WRITE_ORDER):
+                comma = "," if j < len(WRITE_ORDER) - 1 else ""
+                out.append(f"        {json.dumps(key)}: {format_rate(over[key])}{comma}")
+            out.append("      }")
         out.append("    }" + ("," if i < len(slugs) - 1 else ""))
     out += ["  }", "}"]
     return "\n".join(out) + "\n"
@@ -293,13 +314,21 @@ def render(meta: dict[str, str], models: dict[str, dict[str, float]]) -> str:
 # --- refresh -----------------------------------------------------------------
 
 
+def _tiers(slug: str, row: dict) -> dict[str, dict]:
+    """``{label: rates}`` for each tier of a row: the base, and ``overPrompt``."""
+    tiers = {slug: row}
+    if "overPrompt" in row:
+        tiers[f"{slug} overPrompt"] = row["overPrompt"]
+    return tiers
+
+
 def refresh(
     committed: dict,
-    page_models: dict[str, dict[str, float]],
+    page_models: dict[str, dict],
     *,
     allow_removals: bool,
     today: str,
-) -> tuple[dict[str, str], dict[str, dict[str, float]], list[str], list[str]]:
+) -> tuple[dict[str, str], dict[str, dict], list[str], list[str]]:
     """Merge the parsed page over the committed table.
 
     Returns ``(meta, models, changes, notes)``. Raises on a >10x move, or on a
@@ -316,25 +345,36 @@ def refresh(
             )
         notes.append(f"{slug} is no longer listed; its committed row is kept.")
 
+    old_tiers = {k: v for slug in old for k, v in _tiers(slug, old[slug]).items()}
+    new_tiers = {k: v for slug in page_models for k, v in _tiers(slug, page_models[slug]).items()}
     for slug in sorted(set(old) & set(page_models)):
+        before_bound = old[slug].get("overPrompt", {}).get("tokens")
+        after_bound = page_models[slug].get("overPrompt", {}).get("tokens")
+        if before_bound and after_bound and before_bound != after_bound:
+            changes.append(f"{slug} overPrompt.tokens: {before_bound} -> {after_bound}")
+    for label in sorted(set(old_tiers) - set(new_tiers)):
+        if label.split(" ", 1)[0] in page_models:
+            changes.append(f"{label} removed")
+
+    for label in sorted(set(old_tiers) & set(new_tiers)):
         for key in COLUMN_KEYS:
-            before, after = old[slug][key], page_models[slug][key]
+            before, after = old_tiers[label][key], new_tiers[label][key]
             if max(before, after) / min(before, after) > MAX_MOVE:
                 raise PricingError(
-                    f"{slug}: {key} moved {format_rate(before)} -> {format_rate(after)}, more than {MAX_MOVE:g}x"
+                    f"{label}: {key} moved {format_rate(before)} -> {format_rate(after)}, more than {MAX_MOVE:g}x"
                 )
             if before != after:
-                changes.append(f"{slug} {key}: {format_rate(before)} -> {format_rate(after)}")
+                changes.append(f"{label} {key}: {format_rate(before)} -> {format_rate(after)}")
 
-    for slug in sorted(set(page_models) - set(old)):
-        rates = page_models[slug]
+    for label in sorted(set(new_tiers) - set(old_tiers)):
+        rates = new_tiers[label]
         for key in COLUMN_KEYS:
             if rates[key] < MIN_NEW_RATE:
                 raise PricingError(
-                    f"{slug}: new row's {key} {format_rate(rates[key])} is below {MIN_NEW_RATE:g}"
+                    f"{label}: new row's {key} {format_rate(rates[key])} is below {MIN_NEW_RATE:g}"
                 )
         changes.append(
-            f"{slug} added: " + ", ".join(f"{key} {format_rate(rates[key])}" for key in WRITE_ORDER)
+            f"{label} added: " + ", ".join(f"{key} {format_rate(rates[key])}" for key in WRITE_ORDER)
         )
 
     for slug in sorted(page_models):
