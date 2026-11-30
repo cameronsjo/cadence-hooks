@@ -9,17 +9,21 @@
 //! - checks at the head are not `SUCCESS` (a PR with no checks has none to fail);
 //! - no cadence-review marker counts at the head, or one says `crit` > 0;
 //! - the PR carries `CITL` (its last step needs the operator's hands);
-//! - `--match-head-commit` names a SHA other than the PR's head.
+//! - `--match-head-commit` names a SHA (7 to 40 hex digits) the PR's head
+//!   does not start with.
 //!
 //! Confirm tier: the first attempt blocks and names each fact, and an
 //! identical retry passes once (recorded as `confirmed`).
 //!
 //! **Allows, per ADR-0046 rule 3**, whenever a fact cannot be read: a merge
 //! the shared matcher cannot pin to one PR in origin's github.com repo
-//! ([`merge_target`]), `--auto` (GitHub waits for required checks itself),
-//! no forgectl on PATH, a snapshot older than [`STALE_SECS`], or a PR that is
-//! not open. When forgectl answers but has no fresh snapshot, the allow
-//! carries a nudge that names the command that would let the guard check.
+//! ([`merge_target`]), which includes a bare `gh pr merge` that names no PR
+//! (the current branch's PR is not resolved), a `--repo` or URL naming another
+//! repository, `--auto` (GitHub waits for required checks itself), no
+//! forgectl on PATH or no snapshot of the PR (silent), or a PR that is not
+//! open. When forgectl answers with a snapshot the guard cannot use (older
+//! than [`STALE_SECS`], or unreadable), the allow carries a nudge that names
+//! the command that would let the guard check.
 
 use cadence_hooks_core::shell::{gh_pr_subcommand, git_command, pr_flip_segments};
 use cadence_hooks_core::time::{now_unix_seconds, rfc3339_unix_seconds};
@@ -77,6 +81,12 @@ fn is_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A `--match-head-commit` value the guard can compare: 7 to 40 hex digits.
+/// Anything else was not read exactly, so it is skipped (ADR-0046 rule 3).
+fn is_sha_prefix(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Judge one snapshot. Pure: `now` is unix seconds.
 pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
     let Some(at) = rfc3339_unix_seconds(&snap.polled_at) else {
@@ -92,10 +102,14 @@ pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
     if snap.state != "OPEN" {
         return Verdict::Clear;
     }
-    let head = snap.head.as_deref().filter(|h| is_sha(h));
+    let Some(head) = snap.head.as_deref().filter(|h| is_sha(h)) else {
+        // Every fact below is about the head; without one none was read.
+        return Verdict::Unknown("forgectl's snapshot names no head".into());
+    };
     let mut problems = Vec::new();
-    if let (Some(want), Some(head)) = (match_head, head)
-        && !want.eq_ignore_ascii_case(head)
+    if let Some(want) = match_head
+        && is_sha_prefix(want)
+        && !head.starts_with(&want.to_ascii_lowercase())
     {
         problems.push(format!(
             "the head moved: --match-head-commit names {}, the PR is at {}",
@@ -324,6 +338,28 @@ mod tests {
 
         let moved = "b".repeat(40);
         assert!(problems(judge(&snap(), Some(&moved), NOW))[0].starts_with("the head moved"));
+    }
+
+    #[test]
+    fn a_snapshot_with_no_head_is_unknown() {
+        let mut s = snap();
+        s.head = None;
+        assert!(matches!(judge(&s, None, NOW), Verdict::Unknown(_)));
+    }
+
+    #[test]
+    fn an_abbreviated_head_is_compared_as_a_prefix() {
+        assert_eq!(judge(&snap(), Some("aaaaaaa"), NOW), Verdict::Clear);
+        assert_eq!(judge(&snap(), Some("AAAAAAAAAA"), NOW), Verdict::Clear);
+        assert!(problems(judge(&snap(), Some("bbbbbbb"), NOW))[0].starts_with("the head moved"));
+    }
+
+    #[test]
+    fn a_head_value_it_cannot_read_is_skipped() {
+        // Too short, or not hex: not read exactly, so not a fact (rule 3).
+        for want in ["aaaa", "HEAD", "main", "$SHA"] {
+            assert_eq!(judge(&snap(), Some(want), NOW), Verdict::Clear, "{want}");
+        }
     }
 
     #[test]

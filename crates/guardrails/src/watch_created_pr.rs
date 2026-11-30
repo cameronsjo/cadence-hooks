@@ -19,11 +19,11 @@ use crate::verify_pr_autoclose::pr_from_create_stdout;
 pub struct WatchCreatedPr;
 
 /// A session id forgectl will name a feed after: 1 to 128 of `[A-Za-z0-9._-]`,
-/// not starting with `.`.
+/// starting with a letter or digit (forgectl's own rule).
 pub fn valid_session(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
-        && !id.starts_with('.')
+        && id.as_bytes()[0].is_ascii_alphanumeric()
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -110,6 +110,8 @@ mod tests {
         assert!(valid_session("0b5c3f1e-2f2a-4f6e-9d3c-1a2b3c4d5e6f"));
         assert!(!valid_session("../x"));
         assert!(!valid_session(".hidden"));
+        assert!(!valid_session("-x"));
+        assert!(!valid_session("_x"));
         assert!(!valid_session(""));
         assert!(!valid_session(&"a".repeat(129)));
     }

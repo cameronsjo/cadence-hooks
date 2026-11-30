@@ -222,3 +222,98 @@ fn no_session_id_never_passes_and_says_so() {
         );
     }
 }
+
+/// A checkout whose origin is `github.com/o/r`, and a `forgectl` stub on
+/// `PATH` that answers `events state` with `snapshot` (`{polled}` is replaced
+/// by the stub's own clock, so the snapshot is fresh).
+#[cfg(unix)]
+fn merge_fixture(root: &Path, snapshot: &str) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["remote", "add", "origin", "https://github.com/o/r.git"],
+    ] {
+        let ok = Command::new("git")
+            .args(&args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .expect("git");
+        assert!(ok.success());
+    }
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("forgectl");
+    let body = snapshot.replace("{polled}", "$(date -u +%Y-%m-%dT%H:%M:%SZ)");
+    std::fs::write(&stub, format!("#!/bin/sh\ncat <<JSON\n{body}\nJSON\n")).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    (repo, path)
+}
+
+#[cfg(unix)]
+fn run_merge(root: &Path, repo: &Path, path: &str, command: &str, call: &str) -> Output {
+    let mut p = payload(command, Some("sess-m"), call);
+    p["cwd"] = serde_json::json!(repo);
+    let mut child = cadence_hooks(root)
+        .args(["guardrails", "guard-gh-merge"])
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cadence-hooks");
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(p.to_string().as_bytes());
+    }
+    child.wait_with_output().expect("wait for cadence-hooks")
+}
+
+#[cfg(unix)]
+const RED_SNAPSHOT: &str = r#"{"repo":"o/r","number":7,"state":"OPEN","draft":false,"head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checks":"FAILURE","review":{"at_head":1,"stale":0,"crit":0,"imp":0},"citl":false,"merge_methods":["merge"],"polled_at":"{polled}"}"#;
+
+#[cfg(unix)]
+#[test]
+fn a_merge_on_red_checks_confirms_once_through_the_binary() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, path) = merge_fixture(root.path(), RED_SNAPSHOT);
+    let cmd = "gh pr merge 7 --merge";
+
+    let first = run_merge(root.path(), &repo, &path, cmd, "m1");
+    assert_eq!(first.status.code(), Some(2), "{}", stderr(&first));
+    let msg = stderr(&first);
+    assert!(msg.contains("o/r#7"), "{msg}");
+    assert!(msg.contains("checks at the head are FAILURE"), "{msg}");
+
+    let second = run_merge(root.path(), &repo, &path, cmd, "m2");
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    let rows = bypass_rows(root.path());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["kind"], "confirmed");
+    assert_eq!(rows[0]["hook"], "guard-gh-merge");
+
+    // `--auto` leaves the wait to GitHub: no block.
+    let auto = run_merge(
+        root.path(),
+        &repo,
+        &path,
+        "gh pr merge 7 --auto --merge",
+        "m3",
+    );
+    assert_eq!(auto.status.code(), Some(0), "{}", stderr(&auto));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stale_snapshot_nudges_and_allows() {
+    let root = tempfile::tempdir().unwrap();
+    let stale = RED_SNAPSHOT.replace("{polled}", "2020-01-01T00:00:00Z");
+    let (repo, path) = merge_fixture(root.path(), &stale);
+    let out = run_merge(root.path(), &repo, &path, "gh pr merge 7 --merge", "s1");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+    assert!(all.contains("forgectl events poll"), "{all}");
+}
