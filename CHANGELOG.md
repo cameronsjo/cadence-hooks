@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **Twelve near-silent hooks are deleted: `cadence orphaned-todos`, `env-vars`, `line-endings`, `markdown-lint`, `warn-instruction-narrative`, `warn-plugin-root-cruft`, `audit-runner-pool`, `model-posture`, and `guardrails warn-going-public`, `warn-stacked-base-delete`, `warn-inline-body`, `nudge-upgrade-after-push`.** The 90-day work census (2026-07-23 to 2026-10-21) recorded zero fires for most and at most six for any. Their wiring leaves first in cameronsjo/cadence#2388; until a plugin has that change, each call to a deleted name shows a hook-error notice and never blocks. Code only they used goes too: multi-event dispatch (`CheckPlan::payload_event`), `doctor`'s missing-CLI note, `capability::resolve_on_path`, `identity_matches` and `shell::git_spawn_count`. `metrics warn-stale` stays, because `doctor` shares its logic.
+
 ### Fixed
 
 - **Session, commit and subagent costs count each message once.** Claude Code writes one transcript line per content block and repeats the message's usage on each, and the token scan added every line. Over 30 days on one machine that made session cost 2.26x and subagent cost 1.93x too high. Each field now counts at the largest value any line of the message carries, and later lines of a commit's marker message are no longer billed to the next commit. Rows already written keep their inflated tokens and costs, so do not add them to new rows: `commits` and `sessions` rows now carry `schemaVersion` 3, and `SubagentStop` rows gain it. `metrics price` uses the same scan, so its figures drop too.

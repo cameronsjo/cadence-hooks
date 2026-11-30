@@ -39,28 +39,6 @@
             "timeout": 5
           }
         ]
-      },
-      {
-        "matcher": "startup|resume|clear|compact|fork",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence model-posture",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostModelSwitch": [
-      {
-        "matcher": ".*fable.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence model-posture",
-            "timeout": 10
-          }
-        ]
       }
     ],
     "PreCompact": [
@@ -81,12 +59,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/memory-guard cadence/terminology cadence/orphaned-todos cadence/prevent-secret-writes cadence/env-vars cadence/line-endings cadence/warn-overshare cadence/warn-instruction-narrative cadence/warn-plugin-root-cruft",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence markdown-lint",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/memory-guard cadence/terminology cadence/prevent-secret-writes cadence/warn-overshare",
             "timeout": 10
           }
         ]
@@ -339,39 +312,6 @@
       }
     ],
     "PostToolUse": [
-      {
-        "matcher": "Write",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence audit-runner-pool",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "Edit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence audit-runner-pool",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence audit-runner-pool",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          }
-        ]
-      },
       {
         "matcher": "*",
         "hooks": [

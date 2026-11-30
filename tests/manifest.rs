@@ -84,29 +84,16 @@ fn manifest_lists_every_event_of_a_multi_event_hook() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("valid json");
     let hooks = value["hooks"].as_array().expect("hooks array");
     let find = |name: &str| hooks.iter().find(|r| r["name"] == name).expect(name);
-    let posture = find("model-posture");
-    assert_eq!(posture["event"], "SessionStart");
-    assert_eq!(
-        posture["events"],
-        serde_json::json!(["SessionStart", "PostModelSwitch"])
-    );
+    // No hook is wired on two events today; every row's `event` is the
+    // first of its `events`.
+    for row in hooks {
+        if let Some(first) = row["events"].as_array().and_then(|e| e.first()) {
+            assert_eq!(&row["event"], first, "{row}");
+        }
+    }
     assert_eq!(
         find("terminology")["events"],
         serde_json::json!(["PreToolUse"])
     );
     assert_eq!(find("log-commit")["events"], serde_json::json!([]));
-}
-
-#[test]
-fn list_shows_every_event_of_a_multi_event_hook() {
-    let output = support::cadence_hooks()
-        .arg("list")
-        .output()
-        .expect("run cadence-hooks list");
-    let text = String::from_utf8_lossy(&output.stdout);
-    let row = text
-        .lines()
-        .find(|l| l.trim_start().starts_with("model-posture"))
-        .expect("model-posture row");
-    assert!(row.contains("SessionStart,PostModelSwitch"), "{row}");
 }

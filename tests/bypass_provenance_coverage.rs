@@ -58,10 +58,6 @@ const RECORDING: &[(&str, &[&str])] = &[
         &["crates/cadence/src/warn_overshare.rs"],
     ),
     (
-        "CADENCE_GOING_PUBLIC_IGNORE",
-        &["crates/guardrails/src/warn_going_public.rs"],
-    ),
-    (
         "CADENCE_ALLOW_CRITICAL_GRADE",
         &["crates/guardrails/src/guard_critical_grade.rs"],
     ),

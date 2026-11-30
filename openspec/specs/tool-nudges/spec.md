@@ -1,7 +1,7 @@
 # tool-nudges Specification
 
 ## Purpose
-Tool nudges are the advisory and narrow gating hooks around single tools and session events: cron (`cadence-hooks guardrails warn-cron-datetime`), chezmoi and dotfiles (`cadence-hooks guardrails warn-chezmoi-apply`, `cadence-hooks guardrails guard-dotfiles`), model and device gates (`cadence-hooks guardrails guard-read-model`, `cadence-hooks guardrails guard-browser-device`), subagent dispatch (`cadence-hooks guardrails warn-agent-dispatch`), AskUserQuestion (`cadence-hooks rules warn-recommended-option`, `cadence-hooks rules warn-empty-answers`), and session posture (`cadence-hooks cadence model-posture`, `cadence-hooks cadence platform-drift`). The retired alias hooks (`cadence-hooks guardrails warn-curl-alias`, `cadence-hooks guardrails warn-alias-parsing`) keep their subcommands and exit silently.
+Tool nudges are the advisory and narrow gating hooks around single tools and session events: cron (`cadence-hooks guardrails warn-cron-datetime`), chezmoi and dotfiles (`cadence-hooks guardrails warn-chezmoi-apply`, `cadence-hooks guardrails guard-dotfiles`), model and device gates (`cadence-hooks guardrails guard-read-model`, `cadence-hooks guardrails guard-browser-device`), subagent dispatch (`cadence-hooks guardrails warn-agent-dispatch`), AskUserQuestion (`cadence-hooks rules warn-recommended-option`, `cadence-hooks rules warn-empty-answers`), and session posture (`cadence-hooks cadence platform-drift`). The retired alias hooks (`cadence-hooks guardrails warn-curl-alias`, `cadence-hooks guardrails warn-alias-parsing`) keep their subcommands and exit silently.
 
 ## Requirements
 
@@ -162,25 +162,6 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 #### Scenario: Real answer
 - **WHEN** one answer is `Option A (Recommended)`
 - **THEN** the hook allows silently
-
-### Requirement: Fable posture line on entering Fable
-`model-posture` SHALL emit only the fixed line `Session is on Fable. Load cadence:using-fable before substantive work.`: on SessionStart when `model` contains `claude-fable` (case-insensitive), and on PostModelSwitch when `to_model` does and `from_model` does not. No payload value MUST appear in the output. Every other case MUST exit 0 with no output. The switch `source`, `resume` included, MUST NOT suppress the line.
-
-#### Scenario: Switch onto Fable
-- **WHEN** a PostModelSwitch payload has `from_model` `claude-opus-5` and `to_model` `claude-fable-5-1[1m]`
-- **THEN** the hook emits the posture line
-
-#### Scenario: Already on Fable
-- **WHEN** a PostModelSwitch payload has `from_model` `claude-fable-5-1` and `to_model` `claude-fable-5-1[1m]`
-- **THEN** the hook exits 0 with no output
-
-#### Scenario: Session starts on another model
-- **WHEN** a SessionStart payload has `model` `claude-opus-5`
-- **THEN** the hook exits 0 with no output
-
-#### Scenario: Switch not yet made
-- **WHEN** a PreModelSwitch payload targets a Fable model, or `hook_event_name` is missing
-- **THEN** the hook exits 0 with no output
 
 ### Requirement: Platform drift nudge against the plugin baseline
 `platform-drift` SHALL read `--baseline <path>` at SessionStart and nudge when the running cadence-hooks version differs from `cadence_hooks.current_version`, or the transcript's last assistant Claude Code version differs from `claude_code.last_swept_version`, by major, minor, or a patch gap of 5 or more. An older binary SHALL be told to upgrade; a newer one, that the plugin pin is behind. It MUST NOT use the network or spawn a process.

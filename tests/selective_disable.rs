@@ -74,8 +74,8 @@ fn disabled_advisory_hook_exits_zero_with_notice() {
     // `disabled_hook_produces_no_output`, which asserted silent disable of the
     // protected git-safety guard — the bug #89 fixes.)
     let mut cmd = cadence_hooks();
-    cmd.args(["cadence", "line-endings"]);
-    cmd.env("CADENCE_DISABLE", "line-endings");
+    cmd.args(["cadence", "warn-overshare"]);
+    cmd.env("CADENCE_DISABLE", "warn-overshare");
 
     let output = cmd.output().expect("failed to execute binary");
 
@@ -93,10 +93,10 @@ fn disabled_advisory_hook_exits_zero_with_notice() {
 
 #[test]
 fn comma_separated_list_disables_multiple() {
-    // line-endings is advisory (not protected), so it actually disables.
+    // warn-overshare is advisory (not protected), so it actually disables.
     let mut cmd = cadence_hooks();
-    cmd.args(["cadence", "line-endings"]);
-    cmd.env("CADENCE_DISABLE", "terminology,line-endings,orphaned-todos");
+    cmd.args(["cadence", "warn-overshare"]);
+    cmd.env("CADENCE_DISABLE", "terminology,warn-overshare,memory-guard");
 
     let output = cmd.output().expect("failed to execute binary");
 
@@ -110,10 +110,10 @@ fn comma_separated_list_disables_multiple() {
 #[test]
 fn spaces_around_commas_tolerated() {
     let mut cmd = cadence_hooks();
-    cmd.args(["cadence", "line-endings"]);
+    cmd.args(["cadence", "warn-overshare"]);
     cmd.env(
         "CADENCE_DISABLE",
-        "terminology , line-endings , orphaned-todos",
+        "terminology , warn-overshare , memory-guard",
     );
 
     let output = cmd.output().expect("failed to execute binary");
@@ -131,7 +131,7 @@ fn non_disabled_hook_still_runs() {
 
     let mut cmd = cadence_hooks();
     cmd.args(["cadence", "terminology"]);
-    cmd.env("CADENCE_DISABLE", "git-safety,line-endings");
+    cmd.env("CADENCE_DISABLE", "git-safety,warn-overshare");
 
     let output = run_with_stdin(cmd, input);
 

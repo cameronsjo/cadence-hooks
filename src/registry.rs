@@ -25,9 +25,7 @@ pub struct HookEntry {
     pub namespace: &'static str,
     /// Every hook event this command is wired on. The first entry is the
     /// primary event — the one `try` builds its sample payload from and the one
-    /// main.rs's dispatch passes as the fallback. More than one entry marks a
-    /// multi-event hook (`model-posture`), whose dispatch resolves the reported
-    /// event from the payload's `hook_event_name`. Empty for fire-and-forget
+    /// main.rs's dispatch passes as the fallback. Empty for fire-and-forget
     /// loggers, which react to `hook_event_name` in the payload rather than a
     /// fixed event. Keep the primary in sync with the dispatch in main.rs.
     pub events: &'static [HookEvent],
@@ -138,15 +136,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
-        name: "orphaned-todos",
-        description: "Block orphaned code markers without issue references",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only content guard; no machine-local state.
-        remote: RemotePolicy::Run,
-        suppressible: false,
-    },
-    HookEntry {
         name: "prevent-secret-leaks",
         description: "Guard against reading/ingesting secrets",
         namespace: "cadence",
@@ -192,24 +181,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
-        name: "line-endings",
-        description: "Validate shell script line endings",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only content guard; no machine-local state.
-        remote: RemotePolicy::Run,
-        suppressible: false,
-    },
-    HookEntry {
-        name: "env-vars",
-        description: "Warn about generic environment variable names",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only content guard; no machine-local state.
-        remote: RemotePolicy::Run,
-        suppressible: false,
-    },
-    HookEntry {
         name: "warn-docs-update",
         description: "Nudge to review docs when creating a PR",
         namespace: "cadence",
@@ -237,29 +208,11 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
-        name: "warn-instruction-narrative",
-        description: "Nudge when an always-loaded instruction file (CLAUDE.md, AGENTS.md) gains narrative",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only nudge about the repo's own content.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
         name: "warn-live-memory-write",
         description: "Nudge on a direct write to live auto-memory outside a dream adoption window",
         namespace: "cadence",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only nudge; harmless when the local memory dir is absent.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
-        name: "warn-plugin-root-cruft",
-        description: "Nudge on a write creating plugin-root docs/ or scripts/ in a plugin marketplace",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only nudge about the repo's own content.
         remote: RemotePolicy::Run,
         suppressible: true,
     },
@@ -271,24 +224,6 @@ pub const HOOKS: &[HookEntry] = &[
         // Remote: read-only nudge; cloud sessions ship PRs too.
         remote: RemotePolicy::Run,
         suppressible: true,
-    },
-    HookEntry {
-        name: "markdown-lint",
-        description: "Run markdownlint on markdown files",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only lint; fails open when no markdownlint CLI is on PATH.
-        remote: RemotePolicy::Run,
-        suppressible: false,
-    },
-    HookEntry {
-        name: "audit-runner-pool",
-        description: "Run the runner-pool workflow audit after a workflow file is edited; findings return as a nudge",
-        namespace: "cadence",
-        events: &[HookEvent::PostToolUse],
-        // Remote: read-only audit of the edited workflow file.
-        remote: RemotePolicy::Run,
-        suppressible: false,
     },
     HookEntry {
         name: "redact-external-content",
@@ -331,17 +266,6 @@ pub const HOOKS: &[HookEntry] = &[
         description: "Nudge when cadence-hooks or Claude Code has drifted behind the plugin-shipped platform baseline",
         namespace: "cadence",
         events: &[HookEvent::SessionStart],
-        // Remote: read-only; ruled Run for cloud sessions (#1197).
-        remote: RemotePolicy::Run,
-        suppressible: false,
-    },
-    HookEntry {
-        // Wired on SessionStart *and* PostModelSwitch; the subcommand picks its
-        // half from the payload's `hook_event_name`. The first event is primary.
-        name: "model-posture",
-        description: "Inject the Fable seat posture at session start and on a switch onto Fable",
-        namespace: "cadence",
-        events: &[HookEvent::SessionStart, HookEvent::PostModelSwitch],
         // Remote: read-only; ruled Run for cloud sessions (#1197).
         remote: RemotePolicy::Run,
         suppressible: false,
@@ -457,15 +381,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
-        name: "nudge-upgrade-after-push",
-        description: "Nudge to schedule a brew upgrade after pushing cadence-hooks to main",
-        namespace: "guardrails",
-        events: &[HookEvent::PostToolUse],
-        // Remote: suggests a local cron and a script that does not exist in the plugin.
-        remote: RemotePolicy::SelfDisable,
-        suppressible: true,
-    },
-    HookEntry {
         name: "warn-untracked",
         description: "Warn about untracked files during git commit operations",
         namespace: "guardrails",
@@ -522,24 +437,6 @@ pub const HOOKS: &[HookEntry] = &[
     HookEntry {
         name: "warn-issue-tracker",
         description: "Nudge when gh issue create targets a repo other than the canonical tracker",
-        namespace: "guardrails",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only guard or nudge over the command or repo.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
-        name: "warn-going-public",
-        description: "Nudge on repo create/publicize when name or description telegraphs sensitive content",
-        namespace: "guardrails",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only guard or nudge over the command or repo.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
-        name: "warn-inline-body",
-        description: "Nudge when gh pr/issue create posts a long body inline instead of via --body-file",
         namespace: "guardrails",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only guard or nudge over the command or repo.
@@ -630,15 +527,6 @@ pub const HOOKS: &[HookEntry] = &[
     HookEntry {
         name: "warn-entry-posture",
         description: "Warn on a session's first write in a linked worktree whose branch has no upstream or no open PR",
-        namespace: "guardrails",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only guard or nudge over the command or repo.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
-        name: "warn-stacked-base-delete",
-        description: "Warn before deleting a branch (`git push --delete`, `gh pr merge --delete-branch`) that open PRs use as their base",
         namespace: "guardrails",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only guard or nudge over the command or repo.
@@ -1016,17 +904,6 @@ pub fn is_security_critical(name: &str) -> bool {
 /// `HookInput` (checks) — enforced by unit test.
 pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
     match (namespace, subcommand) {
-        // model-posture picks its half from `hook_event_name` and only emits on
-        // a Fable target; the generic SessionStart sample carries neither, so it
-        // would report silence and prove nothing about the hook.
-        ("cadence", "model-posture") => Some(
-            r#"{"session_id":"test","hook_event_name":"PostModelSwitch","from_model":"claude-opus-5","to_model":"claude-fable-5-1","source":"command"}"#,
-        ),
-        // audit-runner-pool gates on a write to `.github/workflows/*.y{a,}ml`;
-        // the generic PostToolUse sample names no file and would no-op.
-        ("cadence", "audit-runner-pool") => Some(
-            r#"{"session_id":"test","hook_event_name":"PostToolUse","tool_name":"Write","cwd":"/tmp","tool_input":{"file_path":"/tmp/repo/.github/workflows/ci.yml","content":"name: ci\n"}}"#,
-        ),
         // snapshot gates on a `git commit` command (PreToolUse partner of log-commit)
         ("metrics", "snapshot") => Some(
             r#"{"session_id":"test","hook_event_name":"PreToolUse","tool_input":{"command":"git commit -m test"}}"#,
@@ -1086,9 +963,6 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         ("guardrails", "warn-entry-posture") => Some(
             r#"{"session_id":"test","tool_name":"Edit","cwd":"/tmp","tool_input":{"file_path":"/tmp/x.rs"}}"#,
         ),
-        ("guardrails", "warn-stacked-base-delete") => Some(
-            r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"git push origin --delete feat/sample"}}"#,
-        ),
         ("guardrails", "warn-stale-pr-body") => Some(
             r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"gh pr ready 5"}}"#,
         ),
@@ -1096,16 +970,6 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         // the generic sample would allow without judging anything.
         ("guardrails", "guard-critical-grade") => Some(
             r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"gh issue edit 12 --add-label impact:critical"}}"#,
-        ),
-        // warn-inline-body only engages on `gh pr|issue create` with an inline
-        // body past the threshold; the generic sample (`git status`) would allow.
-        ("guardrails", "warn-inline-body") => Some(
-            r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"gh issue create --title test --body \"This sample body is deliberately long enough to cross the inline-body threshold, so that try exercises the nudge path rather than the silent short-body allow. It says nothing else, and it is posted nowhere at all.\""}}"#,
-        ),
-        // warn-instruction-narrative only engages on a CLAUDE.md/AGENTS.md
-        // write; the generic sample is a Bash call and would allow unjudged.
-        ("cadence", "warn-instruction-narrative") => Some(
-            r#"{"session_id":"test","tool_name":"Edit","tool_input":{"file_path":"/tmp/cadence-try/CLAUDE.md","old_string":"","new_string":"Pin the toolchain. It used to drift; verified on 2026-02-02."}}"#,
         ),
         // warn-amend-pushed only engages on an amending `git commit`; the
         // generic PreToolUse sample (`git status`) would never reach the probe.
@@ -1446,7 +1310,6 @@ mod tests {
     const NOT_RUN_IN_CLOUD: &[&str] = &[
         "enforce-worktree",
         "warn-subagent-worktree",
-        "nudge-upgrade-after-push",
         "trash-guard-liveness",
         "snapshot",
         "log-commit",

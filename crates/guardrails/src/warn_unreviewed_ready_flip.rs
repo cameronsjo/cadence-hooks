@@ -292,8 +292,8 @@ impl FlipTarget {
     /// has no readable host: gh's target is then unknown, and staying silent
     /// is a deliberate fail-open allow (ADR-0001).
     ///
-    /// `pub` so the other flip-anchored nudges (`warn-stale-pr-body`,
-    /// `warn-stacked-base-delete`) resolve the PR the same hardened way.
+    /// `pub` so the other flip-anchored nudge (`warn-stale-pr-body`)
+    /// resolves the PR the same hardened way.
     pub fn from_tokens(tokens: &[String]) -> Option<Self> {
         let ship = ship_target(tokens);
         let selector = pr_selector(tokens);
