@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **`guardrails guard-gh-merge`** blocks a `gh pr merge` when forgectl's last snapshot of the PR (`forgectl events state`, under 10 minutes old) says checks at the head are not green, no cadence-review marker from your login counts at the head or one has `crit` > 0, the PR carries `CITL`, or `--match-head-commit` names another SHA. Confirm tier: an identical retry passes once. It allows `--auto` and anything it cannot read. Not wired yet.
+- **`guardrails guard-gh-merge`** blocks a `gh pr merge` that names a PR in origin's repo when forgectl's last snapshot of the PR (`forgectl events state`, under 10 minutes old) says checks at the head are not green, no cadence-review marker from your login counts at the head or one has `crit` > 0, the PR carries `CITL`, or `--match-head-commit` names a SHA the head does not start with. Confirm tier: an identical retry passes once. It allows `--auto`, a bare `gh pr merge` (it does not resolve the current branch's PR), and anything it cannot read. Not wired yet.
 - **`guardrails watch-created-pr`** runs `forgectl events watch --session <id>` on the PR a `gh pr create` just opened, so the c3 mod hands the session its checks, reviews and merge. Silent. Not wired yet.
 
 ### Removed
