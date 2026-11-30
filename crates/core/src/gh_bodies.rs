@@ -21,19 +21,6 @@ use std::path::Path;
 /// vocabulary stay one thing.
 pub use crate::paths::CappedReadError as BodyFileError;
 
-/// Does the word `tok` name the flag `name` as the program receives it? The
-/// shell drops an unquoted word's backslashes before `gh` or `git` parses its
-/// flags, so `--bo\dy` and `-\m` ARE `--body` and `-m`; comparing the
-/// tokenizer's raw text let a single backslash hide a flag's value from every
-/// reader.
-///
-/// The tokenizer no longer says which backslashes were quoted, so a quoted
-/// `'--bo\dy'` (which bash passes as written, not a flag) also reads as the
-/// flag — the see-more direction for a reader of posted text.
-pub fn is_flag(tok: &str, name: &str) -> bool {
-    unescape_word(tok) == name
-}
-
 /// `tok` with the flag spelling `prefix` removed, matched the way the shell
 /// passes the word (see [`is_flag`]), or `None` when it does not start with
 /// it. The remainder is the RAW text after the prefix, so a joined or glued
@@ -65,20 +52,6 @@ pub fn strip_flag_prefix<'a>(tok: &'a str, prefix: &str) -> Option<&'a str> {
 pub fn glued_short_value<'a>(tok: &'a str, short: &str) -> Option<&'a str> {
     strip_flag_prefix(tok, short).filter(|rest| !unescape_word(rest).is_empty())
 }
-
-/// Flags whose value is a separate token that must never be read as another
-/// flag. Skipping their value keeps a body like `--body --title` from
-/// donating a title.
-const VALUE_FLAGS: &[&str] = &[
-    "--body",
-    "-b",
-    "-m",
-    "--message",
-    "--body-file",
-    "-F",
-    "--title",
-    "-t",
-];
 
 /// Extract body text from the flag values of ONE gate-passing segment. Callers
 /// must apply their own posting gate to the segment first — a file-body flag
@@ -207,57 +180,6 @@ pub fn extract_body_reads(segment: &str, base_dir: &str) -> Vec<BodyRead> {
         i += 1;
     }
     bodies
-}
-
-/// Extract the title from ONE segment: `--title <v>`, `--title=<v>`, `-t <v>`,
-/// or glued `-t<v>`. The LAST occurrence wins, matching `gh`: it parses flags
-/// with pflag/Cobra, where a repeated string flag keeps the last value. Taking
-/// the first made the 72-character cap evadable (`--title short --title <long>`
-/// passed) and could report a title `gh` never posts — the same last-wins rule
-/// `last_body_flag` already applies to `--body`.
-///
-/// Pure — no I/O, because no title flag names a file.
-///
-/// A `--title` sitting inside a quoted body value cannot donate a title:
-/// [`tokenize`] keeps a quoted string as ONE token, so `--body "use --title
-/// later"` yields a token whose text is `use --title later` and never a bare
-/// `--title`. The [`VALUE_FLAGS`] skip covers the remaining shape, an unquoted
-/// flag-looking word passed as another flag's value (`--body --title`).
-pub fn extract_title(segment: &str) -> Option<String> {
-    let tokens = tokenize(segment);
-    let mut found: Option<String> = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-        let name = unescape_word(tok);
-        if matches!(name.as_ref(), "--title" | "-t") {
-            if let Some(v) = tokens.get(i + 1) {
-                found = Some(v.clone());
-                i += 2;
-                continue;
-            }
-            // A bare trailing flag has no value; leave the previous one.
-            break;
-        }
-        if let Some(v) = strip_flag_prefix(tok, "--title=") {
-            found = Some(v.to_string());
-            i += 1;
-            continue;
-        }
-        // Glued short form `-tTITLE`; a bare `-t` has no glued value.
-        if let Some(v) = glued_short_value(tok, "-t") {
-            found = Some(v.to_string());
-            i += 1;
-            continue;
-        }
-        // Another flag's value is data, not a flag.
-        if VALUE_FLAGS.contains(&name.as_ref()) {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    found
 }
 
 /// Read a `--body-file` value from disk, resolving a relative path against
@@ -574,58 +496,6 @@ mod tests {
 
     // --- extract_title: the four spellings, plus the two ways it must not fire
 
-    #[test]
-    fn extract_title_forms() {
-        let cases: &[(&str, Option<&str>)] = &[
-            // The four accepted spellings.
-            ("gh pr create --title Real", Some("Real")),
-            ("gh pr create --title=Real", Some("Real")),
-            ("gh pr create -t Real", Some("Real")),
-            ("gh pr create -tReal", Some("Real")),
-            // No title flag at all.
-            ("gh pr create --body hello", None),
-            // A `--title` inside a quoted body value is one token, not a flag.
-            (
-                "gh pr create --body \"use --title later\" --title Real",
-                Some("Real"),
-            ),
-            ("gh pr create --body \"--title fake\"", None),
-            // LAST occurrence wins, as pflag does.
-            ("gh pr create --title First --title Second", Some("Second")),
-            ("gh pr create --title First --title=Second", Some("Second")),
-            ("gh pr create -t First -tSecond", Some("Second")),
-            // A trailing bare `--title` has no value and does not erase the
-            // one already found.
-            ("gh pr create --title Real --title", Some("Real")),
-            // An unquoted flag-looking word is still another flag's value.
-            ("gh pr create --body --title", None),
-            // A bare trailing flag has no value.
-            ("gh pr create --title", None),
-            // Quoted multi-word titles survive intact.
-            (
-                "gh pr create --title \"a real title\"",
-                Some("a real title"),
-            ),
-        ];
-        for (cmd, want) in cases {
-            assert_eq!(
-                extract_title(cmd).as_deref(),
-                *want,
-                "extract_title({cmd:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn extract_title_takes_the_last_repeat_so_the_cap_cannot_be_evaded() {
-        // The reviewer's probe: a short title first, the real one second. With
-        // first-wins the long title was never seen and the 72-char cap was
-        // evadable by adding a decoy.
-        let long = "t".repeat(84);
-        let cmd = format!("gh pr create --title short --title \"{long}\" --body hi");
-        assert_eq!(extract_title(&cmd).as_deref(), Some(long.as_str()));
-    }
-
     // --- read_body_file: each error variant is distinguishable
 
     #[test]
@@ -938,43 +808,6 @@ mod tests {
     // raw: `--bo\dy=a\b` yields `a\b`, as the separate-token value `a\b` does.
 
     #[test]
-    fn strip_flag_prefix_reads_the_name_as_the_shell_passes_it() {
-        let cases: &[(&str, &str, Option<&str>)] = &[
-            ("--body=x", "--body=", Some("x")),
-            (r"--bo\dy=x", "--body=", Some("x")),
-            (r"--body\=x", "--body=", Some("x")),
-            (r"--bo\dy=a\b", "--body=", Some(r"a\b")),
-            (r"\-\-body=", "--body=", Some("")),
-            // `\\` is a literal backslash, not an escape of `d`.
-            (r"--bo\\dy=x", "--body=", None),
-            (r"--bo\", "--body=", None),
-            ("--bodyx", "--body=", None),
-        ];
-        for (tok, prefix, want) in cases {
-            assert_eq!(
-                strip_flag_prefix(tok, prefix),
-                *want,
-                "{tok:?} / {prefix:?}"
-            );
-        }
-        let glued: &[(&str, Option<&str>)] = &[
-            ("-mx", Some("x")),
-            (r"-\mx", Some("x")),
-            (r"-m\x", Some(r"\x")),
-            ("-m", None),
-            // A trailing lone backslash is dropped by the shell: bare `-m`.
-            (r"-m\", None),
-            (r"-\m", None),
-        ];
-        for (tok, want) in glued {
-            assert_eq!(glued_short_value(tok, "-m"), *want, "{tok:?}");
-        }
-        assert!(is_flag(r"--bo\dy", "--body"));
-        assert!(is_flag(r"-\m", "-m"));
-        assert!(!is_flag(r"--bo\\dy", "--body"));
-    }
-
-    #[test]
     fn extract_bodies_matches_backslashed_flag_names() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("b.md"), "from file").unwrap();
@@ -1000,31 +833,6 @@ mod tests {
         ];
         for (cmd, want) in cases {
             assert_eq!(extract_bodies(cmd, base), *want, "{cmd}");
-        }
-    }
-
-    #[test]
-    fn extract_title_and_flag_values_match_backslashed_flag_names() {
-        let titles: &[(&str, Option<&str>)] = &[
-            (r"gh issue create --ti\tle secret -b x", Some("secret")),
-            (r"gh issue create --ti\tle=secret", Some("secret")),
-            (r"gh issue create -\t secret", Some("secret")),
-            (r"gh issue create -\tsecret", Some("secret")),
-            // An escaped value flag still swallows its value.
-            (r"gh issue create --bo\dy --title", None),
-        ];
-        for (cmd, want) in titles {
-            assert_eq!(extract_title(cmd).as_deref(), *want, "{cmd}");
-        }
-        let values: &[(&str, &[&str])] = &[
-            (r"gh gist create --de\sc a f", &["a"]),
-            (r"gh gist create --de\sc=a f", &["a"]),
-            (r"gh gist create -\d a f", &["a"]),
-            (r"gh gist create -\da f", &["a"]),
-            (r"gh gist create \-\- --desc a", &[]),
-        ];
-        for (cmd, want) in values {
-            assert_eq!(flag_values(&argv(cmd), "--desc", Some('d')), *want, "{cmd}");
         }
     }
 

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **Dead code in `cadence-hooks-core` is gone: about 2,250 lines with no caller.** No hook used the `path → class` map in `pathclass` (only `normalize` stays), the unread-shape and anchor helpers in `shell`, `extract_title` and `is_flag` in `gh_bodies`, `is_allowed` and `load_cadence_section` in `config`, or `run_check`, `run_check_from_stdin`, `run_logger_from_stdin` and `updated_tool_output_envelope` in the crate root. Their tests went with them. No hook verdict changes (cameronsjo/cadence-hooks#1634, cameronsjo/cadence-hooks#1644).
+
 ### Fixed
 
 - **Session, commit and subagent costs count each message once.** Claude Code writes one transcript line per content block and repeats the message's usage on each, and the token scan added every line. Over 30 days on one machine that made session cost 2.26x and subagent cost 1.93x too high. Each field now counts at the largest value any line of the message carries, and later lines of a commit's marker message are no longer billed to the next commit. Rows already written keep their inflated tokens and costs, so do not add them to new rows: `commits` and `sessions` rows now carry `schemaVersion` 3, and `SubagentStop` rows gain it. `metrics price` uses the same scan, so its figures drop too.
