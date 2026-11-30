@@ -1,7 +1,7 @@
 # session-coordination Specification
 
 ## Purpose
-Session coordination gives concurrent Claude Code sessions in one checkout an identity, a liveness signal, and advisory warnings when they step on each other or leave work behind. It covers `cadence-hooks session start`, `session heartbeat`, `session guard`, `session end`, `session warn-branch-drift`, `session warn-branch-intent`, `session warn-commit-provenance`, `session backstop-record`, `session backstop-warn`, `session nudge-afk-gap`, and the CLI actions `session declare`, `session status`, and `session timer start|lap|stop`.
+Session coordination gives concurrent Claude Code sessions in one checkout an identity, a liveness signal, and advisory warnings when they step on each other or leave work behind. It covers `cadence-hooks session start`, `session guard`, `session end`, `session warn-branch-drift`, `session warn-branch-intent`, `session warn-commit-provenance`, `session backstop-record`, `session backstop-warn`, `session nudge-afk-gap`, and the CLI actions `session declare`, `session status`, and `session timer start|lap|stop`.
 
 ## Requirements
 
@@ -48,17 +48,6 @@ A session SHALL count as live while its registry file is younger than `CADENCE_S
 #### Scenario: Throttled refresh
 - **WHEN** a session makes many tool calls within one minute under the default window
 - **THEN** its registry file is rewritten at most once in that minute
-
-### Requirement: Heartbeat subcommand
-`session heartbeat` SHALL refresh this session's record and sweep stale peers, and MUST never block or error. It SHALL update the observed branch on every run but move the drift baseline only when the triggering command is this session's own `git checkout` or `git switch` in its own working tree.
-
-#### Scenario: Peer moves shared HEAD
-- **WHEN** `session heartbeat` runs after a tool call that was not this session's branch switch, and HEAD now names another branch
-- **THEN** the record's observed branch updates and its drift baseline stays unchanged
-
-#### Scenario: Own switch re-baselines
-- **WHEN** `session heartbeat` runs after this session's `git switch feat/y`
-- **THEN** the drift baseline becomes `feat/y`
 
 ### Requirement: Deregistration at session end
 `session end` SHALL remove this session's record from the mirror and from the repo registry, and MUST act only when `hook_event_name` is `SessionEnd`. The mirror record MUST be removed even when the cwd is outside any git repository. It never blocks.
@@ -202,7 +191,7 @@ Every session-coordination hook MUST exit 0: an unreadable registry, a failed gi
 - **THEN** `session backstop-warn` emits no additionalContext
 
 ### Requirement: Cloud session behavior
-Under `CLAUDE_CODE_REMOTE=true`, `start`, `heartbeat`, `guard`, `end`, `backstop-record`, `backstop-warn`, and `nudge-afk-gap` SHALL exit 0 with no output before doing any work, because the registry and activity stamps are machine-local. `warn-branch-drift`, `warn-branch-intent`, and `warn-commit-provenance` MUST run as they do locally.
+Under `CLAUDE_CODE_REMOTE=true`, `start`, `guard`, `end`, `backstop-record`, `backstop-warn`, and `nudge-afk-gap` SHALL exit 0 with no output before doing any work, because the registry and activity stamps are machine-local. `warn-branch-drift`, `warn-branch-intent`, and `warn-commit-provenance` MUST run as they do locally.
 
 #### Scenario: Cloud session start
 - **WHEN** `session start` runs with `CLAUDE_CODE_REMOTE=true`

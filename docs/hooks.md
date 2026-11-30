@@ -328,7 +328,6 @@ id.
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
 | `start` | SessionStart | Register this session, sweep stale entries, and disclose the live-peer count in one line (`cadence-hooks session status` for the detail) | self-disable |
-| `heartbeat` | — (unwired) | Touch this session's registry file; refresh the recorded branch so peers see branch drift. The beat now rides `persist-plan-approval`'s PostToolUse process, throttled (#902) | self-disable |
 | `guard` | PreToolUse (Bash, Edit, Write) | Warn — never block — on branch switches, blanket staging (`git add -A`, `git commit -a`), and writes inside a peer's declared paths | self-disable |
 | `warn-branch-drift` | PreToolUse (Bash, `git commit`) | Warn when HEAD drifted from the session's recorded branch at commit time | run |
 | `warn-branch-intent` | PreToolUse (Edit, Write) | Nudge once per session when new work starts on a stale feature branch whose name shares nothing with the declared intent | run |

@@ -617,8 +617,6 @@ enum MetricsCommands {
 enum SessionCommands {
     /// Register this session in the repo registry and disclose live peers (SessionStart)
     Start,
-    /// Touch this session's registry file — mtime is the liveness signal (PostToolUse)
-    Heartbeat,
     /// Warn when an action intersects a live peer's lane (PreToolUse)
     Guard,
     /// Warn when HEAD drifted from the session's recorded branch at git commit (PreToolUse)
@@ -795,7 +793,6 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
         }),
         "session" => Commands::Session(match hook {
             "start" => SessionCommands::Start,
-            "heartbeat" => SessionCommands::Heartbeat,
             "guard" => SessionCommands::Guard,
             "warn-branch-drift" => SessionCommands::WarnBranchDrift,
             "warn-branch-intent" => SessionCommands::WarnBranchIntent,
@@ -965,7 +962,6 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         }),
         Commands::Session(s) => Some(match s {
             SessionCommands::Start => "start",
-            SessionCommands::Heartbeat => "heartbeat",
             SessionCommands::Guard => "guard",
             SessionCommands::WarnBranchDrift => "warn-branch-drift",
             SessionCommands::WarnBranchIntent => "warn-branch-intent",
@@ -2138,15 +2134,10 @@ fn main() {
             _ => unreachable!("check subcommands dispatch through check_plan"),
         },
         Commands::Session(cmd) => match cmd {
-            // Heartbeat/End/BackstopRecord run through the logged dispatcher so
+            // End/BackstopRecord run through the logged dispatcher so
             // the #271 subprocess deadline is armed (they spawn git) and its
             // degradation rows have an emission path — core cannot reach the
             // metrics crate to report a deadline hit itself.
-            SessionCommands::Heartbeat => dispatch::run_logged_logger(
-                &cadence_hooks_session::heartbeat::Heartbeat,
-                registry::sample_for("session", "heartbeat"),
-                canonical_hook,
-            ),
             SessionCommands::End => dispatch::run_logged_logger(
                 &cadence_hooks_session::end::End,
                 registry::sample_for("session", "end"),
