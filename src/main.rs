@@ -277,8 +277,6 @@ enum CadenceCommands {
     WarnOvershare,
     /// Nudge when an always-loaded instruction file (CLAUDE.md, AGENTS.md) gains narrative
     WarnInstructionNarrative,
-    /// Nudge on a direct write to live auto-memory outside a dream adoption window
-    WarnLiveMemoryWrite,
     /// Nudge on a write creating plugin-root docs/ or scripts/ in a plugin marketplace
     WarnPluginRootCruft,
     /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR
@@ -716,7 +714,6 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-changelog-entry" => CadenceCommands::WarnChangelogEntry,
             "warn-overshare" => CadenceCommands::WarnOvershare,
             "warn-instruction-narrative" => CadenceCommands::WarnInstructionNarrative,
-            "warn-live-memory-write" => CadenceCommands::WarnLiveMemoryWrite,
             "warn-plugin-root-cruft" => CadenceCommands::WarnPluginRootCruft,
             "nudge-polish-before-pr" => CadenceCommands::NudgePolishBeforePr,
             "markdown-lint" => CadenceCommands::MarkdownLint,
@@ -872,7 +869,6 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             CadenceCommands::WarnChangelogEntry => "warn-changelog-entry",
             CadenceCommands::WarnOvershare => "warn-overshare",
             CadenceCommands::WarnInstructionNarrative => "warn-instruction-narrative",
-            CadenceCommands::WarnLiveMemoryWrite => "warn-live-memory-write",
             CadenceCommands::WarnPluginRootCruft => "warn-plugin-root-cruft",
             CadenceCommands::NudgePolishBeforePr => "nudge-polish-before-pr",
             CadenceCommands::MarkdownLint => "markdown-lint",
@@ -1068,10 +1064,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(
                     cadence_hooks_cadence::warn_instruction_narrative::WarnInstructionNarrative,
                 ),
-                pre,
-            ),
-            CadenceCommands::WarnLiveMemoryWrite => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::warn_live_memory_write::WarnLiveMemoryWrite),
                 pre,
             ),
             CadenceCommands::WarnPluginRootCruft => CheckPlan::new(

@@ -312,10 +312,6 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails warn-amend-pushed",
         "cameronsjo/cadence-hooks#610",
     ),
-    (
-        "cadence warn-live-memory-write",
-        "cameronsjo/cadence-hooks#618",
-    ),
     // Retired to a silent stub and unwired on purpose: the subcommands stay so
     // an installed plugin pin that still calls them exits 0 with no output.
     // Both entries leave when the stubs are deleted.
