@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn sample_payload_for_logger_uses_metrics_shape() {
-        let payload = sample_payload_with_cwd("session", "heartbeat", None);
+        let payload = sample_payload_with_cwd("session", "backstop-record", None);
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert!(v.get("hook_event_name").is_some());
         assert!(v.get("cwd").is_some());

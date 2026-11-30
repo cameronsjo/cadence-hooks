@@ -475,15 +475,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
-        name: "warn-amend-pushed",
-        description: "Warn when git commit --amend rewrites a commit a remote already has",
-        namespace: "guardrails",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only guard or nudge over the command or repo.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
         name: "guard-dotfiles",
         description: "Block direct edits to production dotfiles (opt-in)",
         namespace: "guardrails",
@@ -815,15 +806,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
-        name: "heartbeat",
-        description: "Touch this session's registry file (mtime is the liveness signal)",
-        namespace: "session",
-        events: &[],
-        // Remote: the session registry, lanes and plan store are machine-local; persist-plan-approval would write into the session's repo.
-        remote: RemotePolicy::SelfDisable,
-        suppressible: false,
-    },
-    HookEntry {
         name: "guard",
         description: "Warn when an action intersects a live peer session's lane",
         namespace: "session",
@@ -1089,12 +1071,6 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         ("cadence", "warn-instruction-narrative") => Some(
             r#"{"session_id":"test","tool_name":"Edit","tool_input":{"file_path":"/tmp/cadence-try/CLAUDE.md","old_string":"","new_string":"Pin the toolchain. It used to drift; verified on 2026-02-02."}}"#,
         ),
-        // warn-amend-pushed only engages on an amending `git commit`; the
-        // generic PreToolUse sample (`git status`) would never reach the probe.
-        // `try` substitutes the process cwd, so this smoke-tests live state.
-        ("guardrails", "warn-amend-pushed") => Some(
-            r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"git commit --amend --no-edit"}}"#,
-        ),
         // warn-branch-drift early-exits unless the command is a git commit —
         // the generic PreToolUse sample (`git status`) would never reach the
         // drift comparison.
@@ -1288,8 +1264,6 @@ mod tests {
                 "{name} needs a sample override"
             );
         }
-        // heartbeat reacts to any tool event — generic fallback is correct.
-        assert!(sample_for("session", "heartbeat").is_none());
         assert!(sample_for("cadence", "terminology").is_none());
     }
 
@@ -1329,7 +1303,6 @@ mod tests {
             "log-polish-nudge",
             "log-ask-user-question",
             "log-skill",
-            "heartbeat",
             "end",
             "backstop-record",
         ];
@@ -1440,7 +1413,6 @@ mod tests {
         "log-skill",
         "warn-stale",
         "start",
-        "heartbeat",
         "guard",
         "end",
         "backstop-record",

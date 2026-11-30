@@ -158,7 +158,6 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-branch-base` | PreToolUse (Bash) | Warn when creating a branch from a non-main base | run |
 | `warn-cron-datetime` | PreToolUse (CronCreate) | Inject current datetime before scheduling cron jobs | run |
 | `warn-untracked` | PreToolUse (Bash) | Warn about untracked files during git commit | run |
-| `warn-amend-pushed` | PreToolUse (Bash) | Warn when `git commit --amend` rewrites a commit the remote-tracking refs already carry | run |
 | `nudge-upgrade-after-push` | PostToolUse (Bash) | Nudge to schedule a brew upgrade after pushing cadence-hooks to main | self-disable |
 | `guard-dotfiles` | PreToolUse (Edit, Write) | Block direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
 | `warn-pr-issue-link` | PreToolUse (Bash) | Nudge when `gh pr create` has no closing issue keyword (`Closes #N`) in the body | run |
@@ -333,7 +332,6 @@ id.
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
 | `start` | SessionStart | Register this session, sweep stale entries, and disclose the live-peer count in one line (`cadence-hooks session status` for the detail) | self-disable |
-| `heartbeat` | — (unwired) | Touch this session's registry file; refresh the recorded branch so peers see branch drift. The beat now rides `persist-plan-approval`'s PostToolUse process, throttled (#902) | self-disable |
 | `guard` | PreToolUse (Bash, Edit, Write) | Warn — never block — on branch switches, blanket staging (`git add -A`, `git commit -a`), and writes inside a peer's declared paths | self-disable |
 | `warn-branch-drift` | PreToolUse (Bash, `git commit`) | Warn when HEAD drifted from the session's recorded branch at commit time | run |
 | `warn-branch-intent` | PreToolUse (Edit, Write) | Nudge once per session when new work starts on a stale feature branch whose name shares nothing with the declared intent | run |
