@@ -89,6 +89,10 @@ fn is_sha_prefix(s: &str) -> bool {
 
 /// Judge one snapshot. Pure: `now` is unix seconds.
 pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
+    // A PR that is not open has nothing left to gate, however old the read.
+    if snap.state != "OPEN" {
+        return Verdict::Clear;
+    }
     let Some(at) = rfc3339_unix_seconds(&snap.polled_at) else {
         return Verdict::Unknown("forgectl's snapshot has no readable time".into());
     };
@@ -98,9 +102,6 @@ pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
             "forgectl's snapshot is {} minutes old",
             age.max(0) / 60
         ));
-    }
-    if snap.state != "OPEN" {
-        return Verdict::Clear;
     }
     let Some(head) = snap.head.as_deref().filter(|h| is_sha(h)) else {
         // Every fact below is about the head; without one none was read.
@@ -338,6 +339,14 @@ mod tests {
 
         let moved = "b".repeat(40);
         assert!(problems(judge(&snap(), Some(&moved), NOW))[0].starts_with("the head moved"));
+    }
+
+    #[test]
+    fn a_closed_pr_is_clear_even_when_its_read_is_old() {
+        let mut s = snap();
+        s.state = "MERGED".into();
+        s.polled_at = "2020-01-01T00:00:00Z".into();
+        assert_eq!(judge(&s, None, NOW), Verdict::Clear);
     }
 
     #[test]
