@@ -103,14 +103,18 @@ SLUG_RE = re.compile(r"claude-[a-z]+-[0-9]+(?:-[0-9]+)?")
 NAME_RE = re.compile(r"^Claude ([A-Z][a-z]+) ([0-9]+(?:\.[0-9]+)?)$")
 RATE_RE = re.compile(r"^\$([0-9]+(?:\.[0-9]+)?) / MTok$")
 # A model priced by prompt size is listed once per tier. A qualifier that names
-# prompts or tokens in any other wording is refused, not read as a base price.
+# a prompt-size tier in any other wording (any case, or "context" or "input")
+# is refused, not read as a base price.
 TIER_RE = re.compile(r" \(for prompts (up to|over) ([0-9]{1,3}(?:,[0-9]{3}){0,2}) tokens\)$")
+TIER_WORD_RE = re.compile(r"prompt|token|context|input", re.IGNORECASE)
+# A markdown link target: its URL is not part of the model's name.
+LINK_TARGET_RE = re.compile(r"\]\([^)]*\)")
 SUP_RE = re.compile(r"<sup>.*?</sup>")
 SEPARATOR_CELL_RE = re.compile(r"^:?-+:?$")
 MAX_RATE = 1000.0
 MAX_MOVE = 10.0
 # A row with no committed predecessor has no 10x-move guard, so it gets a floor
-# instead: the cheapest published rate is $0.08 (a cache read), and a new row
+# instead: the cheapest published rate is $0.01 (a cache read), and a new row
 # at a hundredth of a cent per MTok is a parse slip, not a price.
 MIN_NEW_RATE = 0.001
 
@@ -128,7 +132,8 @@ NOTES = (
     "claude-sonnet-4-0, and dated ids such as claude-opus-4-20250514 still "
     "resolve to these rows through the dated-suffix lookup. Fast mode "
     "(speed: fast) bills at a premium this table does not model: claude-opus-5 "
-    "and claude-opus-4-8 at $10/$50 input/output, claude-opus-5-5 at $8/$40. "
+    "and claude-opus-4-8 at $10/$50 input/output, claude-opus-5-5 at $8/$40, "
+    "claude-fable-5-2 and claude-mythos-5-2 at $16/$80. "
     "lastVerified moves only when a rate changes."
 )
 
@@ -176,11 +181,11 @@ def check_rate(rate: object, slug: str) -> float:
 
 def tier_of(display_name: str) -> tuple[str, int] | None:
     """``("up to" | "over", token bound)`` for a row priced by prompt size."""
-    name = SUP_RE.sub("", display_name).strip()
+    name = LINK_TARGET_RE.sub("]", SUP_RE.sub("", display_name)).strip()
     match = TIER_RE.search(name)
     if match:
         return match.group(1), int(match.group(2).replace(",", ""))
-    if "prompts" in name or "tokens" in name:
+    if TIER_WORD_RE.search(name):
         raise PricingError(f"{slugify(display_name)}: has a prompt-size tier in an unrecognized form")
     return None
 
