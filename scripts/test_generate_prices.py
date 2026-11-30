@@ -108,14 +108,17 @@ class ParseTable(unittest.TestCase):
         with self.assertRaises(gp.PricingError):
             gp.parse_pricing(page(OPUS, OPUS))
 
-    def test_prompt_size_tiers_keep_the_lower_tier_in_either_order(self):
+    def test_prompt_size_tiers_keep_both_tiers_in_either_order(self):
         for rows in ((HAIKU_UP_TO, HAIKU_OVER), (HAIKU_OVER, HAIKU_UP_TO)):
             models, notes = gp.parse_pricing(page(OPUS, *rows))
-            self.assertEqual(models["claude-haiku-5-5"]["inputPerMTok"], 0.1)
-            self.assertEqual(models["claude-haiku-5-5"]["outputPerMTok"], 0.5)
-            self.assertEqual(len(notes), 1)
-            self.assertIn("up to 100000 tokens", notes[0])
-            self.assertIn("inputPerMTok 0.50", notes[0])
+            haiku = models["claude-haiku-5-5"]
+            self.assertEqual(haiku["inputPerMTok"], 0.1)
+            self.assertEqual(haiku["outputPerMTok"], 0.5)
+            self.assertEqual(haiku["overPrompt"]["tokens"], 100000)
+            self.assertEqual(haiku["overPrompt"]["inputPerMTok"], 0.5)
+            self.assertEqual(haiku["overPrompt"]["outputPerMTok"], 2.5)
+            self.assertEqual(notes, [])
+            self.assertNotIn("overPrompt", models["claude-opus-5"])
 
     def test_unpaired_or_mismatched_tiers_are_rejected(self):
         other_bound = HAIKU_OVER.replace("100,000", "200,000")
@@ -135,19 +138,61 @@ class ParseTable(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(gp.PricingError):
                 gp.parse_pricing(page(*rows))
 
+    def test_a_lone_tier_in_other_wording_is_refused(self):
+        # cadence-hooks#1710: with the lower row gone, the remaining row must
+        # not be read as the base price, whatever case or word it uses.
+        for wording in ("(Prompts > 100K)", "(long context)", "(INPUT over 100K)", "(TOKENS over 100K)"):
+            lone = HAIKU_OVER.replace("(for prompts over 100,000 tokens)", wording)
+            with self.subTest(wording=wording), self.assertRaises(gp.PricingError):
+                gp.parse_pricing(page(OPUS, lone))
+
+    def test_a_link_target_is_not_read_as_tier_wording(self):
+        # cadence-hooks#1710: a URL containing `tokens` in the name cell used
+        # to fail the whole refresh.
+        linked = row(
+            "Claude Haiku 3.5 ([retired](https://example.com/docs/tokens-and-context))",
+            "$0.80 / MTok", "$1 / MTok", "$1.60 / MTok", "$0.08 / MTok", "$4 / MTok",
+        )
+        models, _ = gp.parse_pricing(page(OPUS, linked))
+        self.assertIn("claude-haiku-3-5", models)
+
     def test_zero_rate_in_the_dropped_tier_is_rejected(self):
         with self.assertRaises(gp.PricingError):
             gp.parse_pricing(page(HAIKU_UP_TO, HAIKU_OVER.replace("$2.50", "$0.00")))
 
-    def test_refresh_reports_the_tier_note(self):
+    def test_refresh_writes_the_upper_tier_and_round_trips(self):
         with tempfile.TemporaryDirectory() as tmp:
             prices, saved, body = (Path(tmp) / n for n in ("prices.json", "page.md", "body.md"))
             prices.write_text(json.dumps(committed({"claude-opus-5": OPUS_RATES})), encoding="utf-8")
             saved.write_text(page(OPUS, HAIKU_UP_TO, HAIKU_OVER), encoding="utf-8")
             argv = ["--refresh", "--prices", str(prices), "--page", str(saved), "--body-file", str(body)]
             self.assertEqual(gp.main(argv), 0)
-            self.assertIn("claude-haiku-5-5 is priced by prompt size", body.read_text(encoding="utf-8"))
-            self.assertIn("claude-haiku-5-5", json.loads(prices.read_text(encoding="utf-8"))["models"])
+            self.assertIn("claude-haiku-5-5 overPrompt added", body.read_text(encoding="utf-8"))
+            haiku = json.loads(prices.read_text(encoding="utf-8"))["models"]["claude-haiku-5-5"]
+            self.assertEqual(haiku["overPrompt"]["tokens"], 100000)
+            # The written file is canonical, so --check passes on it.
+            self.assertEqual(gp.main(["--check", "--prices", str(prices)]), 0)
+            # A second run with the same page changes nothing.
+            self.assertEqual(gp.main(argv), 0)
+            self.assertIn("- none", body.read_text(encoding="utf-8"))
+
+    def test_an_upper_tier_move_over_ten_x_is_refused(self):
+        models, _ = gp.parse_pricing(page(OPUS, HAIKU_UP_TO, HAIKU_OVER))
+        moved = json.loads(json.dumps(models))
+        moved["claude-haiku-5-5"]["overPrompt"]["outputPerMTok"] = 30.0
+        with self.assertRaises(gp.PricingError):
+            gp.refresh({"models": models}, moved, allow_removals=False, today="2026-11-30")
+
+    def test_a_malformed_committed_upper_tier_is_refused(self):
+        models, _ = gp.parse_pricing(page(OPUS, HAIKU_UP_TO, HAIKU_OVER))
+        for bad in ({"tokens": 0}, {"tokens": True}, {"tokens": 100000}, "x"):
+            broken = json.loads(json.dumps(models))
+            over = broken["claude-haiku-5-5"]["overPrompt"]
+            broken["claude-haiku-5-5"]["overPrompt"] = bad if isinstance(bad, str) else {**over, **bad}
+            if isinstance(bad, dict) and set(bad) == {"tokens"} and bad["tokens"] == 100000:
+                del broken["claude-haiku-5-5"]["overPrompt"]["inputPerMTok"]
+            with self.subTest(bad=bad), self.assertRaises(gp.PricingError):
+                gp.validate_models(broken)
 
     def test_error_messages_carry_no_page_text(self):
         marker = "INJECTED-MARKER"
