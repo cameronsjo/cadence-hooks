@@ -15,8 +15,8 @@
 
 use brush_parser::ast::{
     AndOr, AndOrList, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
-    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline, SeparatorOperator,
-    SimpleCommand,
+    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline, ProcessSubstitutionKind,
+    SeparatorOperator, SimpleCommand,
 };
 use brush_parser::word::WordPiece;
 use brush_parser::{Parser, ParserOptions, SourceInfo};
@@ -301,10 +301,14 @@ fn walk_simple(simple: &SimpleCommand, options: &ParserOptions, out: &mut Readin
                     segment.redirects.push(r);
                 }
             }
-            CommandPrefixOrSuffixItem::ProcessSubstitution(_, subshell) => {
+            CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell) => {
                 out.substitutions.push(subshell.list.to_string());
+                let open = match kind {
+                    ProcessSubstitutionKind::Read => '<',
+                    ProcessSubstitutionKind::Write => '>',
+                };
                 segment.words.push(Word {
-                    raw: format!("<({})", subshell.list),
+                    raw: format!("{open}({})", subshell.list),
                     literal: None,
                 });
             }
@@ -512,6 +516,15 @@ mod tests {
         let r =
             read("echo \"$(op read a)\" `b` <(c) >(d) <<<\"$(e)\"\ncat <<EOF\n$(f)\nEOF").unwrap();
         assert_eq!(r.substitutions, ["op read a", "b", "c", "d", "e", "f"]);
+    }
+
+    #[test]
+    fn a_process_substitution_word_keeps_its_direction() {
+        let r = read("tee >(gzip) <(cat a)").unwrap();
+        let raw: Vec<_> = r.segments[0].words.iter().map(|w| w.raw.as_str()).collect();
+        assert!(raw[1].starts_with(">("), "{raw:?}");
+        assert!(raw[2].starts_with("<("), "{raw:?}");
+        assert_eq!(r.segments[0].words[1].literal, None);
     }
 
     #[test]
