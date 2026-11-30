@@ -15,8 +15,8 @@
 
 use brush_parser::ast::{
     AndOr, AndOrList, Command, CommandPrefixOrSuffixItem, CompoundCommand, CompoundList,
-    IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline, ProcessSubstitutionKind,
-    SeparatorOperator, SimpleCommand,
+    ExtendedTestExpr, IoFileRedirectKind, IoFileRedirectTarget, IoRedirect, Pipeline,
+    ProcessSubstitutionKind, SeparatorOperator, SimpleCommand,
 };
 use brush_parser::word::WordPiece;
 use brush_parser::{Parser, ParserOptions, SourceInfo};
@@ -108,14 +108,31 @@ pub fn read(command: &str) -> Option<Reading> {
             &SourceInfo::default(),
         );
         let program = parser.parse_program().ok()?;
-        let mut reading = Reading::default();
+        let mut walk = Walk::default();
         let last = program.complete_commands.len().saturating_sub(1);
         for (i, list) in program.complete_commands.iter().enumerate() {
-            walk_list(list, &options, &mut reading);
-            // A newline between complete commands sequences them like `;`.
-            if i < last {
-                set_last_op(&mut reading, ";");
+            walk_list(list, &options, &mut walk);
+            // Heredoc bodies follow the line that opens them.
+            let bodies = std::mem::take(&mut walk.heredocs);
+            walk.reading.substitutions.extend(bodies);
+            // A newline between complete commands sequences them like `;`,
+            // but `a &` before it stays in the background.
+            if i < last && walk.reading.segments.last().and_then(|s| s.op_after) != Some("&") {
+                set_last_op(&mut walk, ";");
             }
+        }
+        let mut reading = walk.reading;
+        // brush-parser splits a `$(…)` that follows a heredoc operator on the
+        // same line into a bare word and an empty `$()` (`cat <<EOF | grep
+        // $(a)` reads as `grep a $()`). An empty body marks that misread, and
+        // nobody writes `$()` on purpose, so such a command is left to the
+        // hand parser.
+        if reading
+            .substitutions
+            .iter()
+            .any(|body| body.trim().is_empty())
+        {
+            return None;
         }
         if let Some(segment) = reading.segments.last_mut()
             && segment.op_after == Some(";")
@@ -162,13 +179,21 @@ fn within_budget<T: Send + 'static>(command: &str, work: fn(String) -> Option<T>
     }
 }
 
-fn set_last_op(reading: &mut Reading, op: &'static str) {
-    if let Some(segment) = reading.segments.last_mut() {
+/// A [`Reading`] being built, plus the substitutions of heredoc bodies that
+/// wait for the end of their line.
+#[derive(Default)]
+struct Walk {
+    reading: Reading,
+    heredocs: Vec<String>,
+}
+
+fn set_last_op(walk: &mut Walk, op: &'static str) {
+    if let Some(segment) = walk.reading.segments.last_mut() {
         segment.op_after = Some(op);
     }
 }
 
-fn walk_list(list: &CompoundList, options: &ParserOptions, out: &mut Reading) {
+fn walk_list(list: &CompoundList, options: &ParserOptions, out: &mut Walk) {
     for item in &list.0 {
         walk_and_or(&item.0, options, out);
         set_last_op(
@@ -181,7 +206,7 @@ fn walk_list(list: &CompoundList, options: &ParserOptions, out: &mut Reading) {
     }
 }
 
-fn walk_and_or(list: &AndOrList, options: &ParserOptions, out: &mut Reading) {
+fn walk_and_or(list: &AndOrList, options: &ParserOptions, out: &mut Walk) {
     walk_pipeline(&list.first, options, out);
     for next in &list.additional {
         let (op, pipeline) = match next {
@@ -193,7 +218,7 @@ fn walk_and_or(list: &AndOrList, options: &ParserOptions, out: &mut Reading) {
     }
 }
 
-fn walk_pipeline(pipeline: &Pipeline, options: &ParserOptions, out: &mut Reading) {
+fn walk_pipeline(pipeline: &Pipeline, options: &ParserOptions, out: &mut Walk) {
     for (i, command) in pipeline.seq.iter().enumerate() {
         if i > 0 {
             set_last_op(out, "|");
@@ -202,7 +227,7 @@ fn walk_pipeline(pipeline: &Pipeline, options: &ParserOptions, out: &mut Reading
     }
 }
 
-fn walk_command(command: &Command, options: &ParserOptions, out: &mut Reading) {
+fn walk_command(command: &Command, options: &ParserOptions, out: &mut Walk) {
     match command {
         Command::Simple(simple) => walk_simple(simple, options, out),
         Command::Compound(compound, redirects) => {
@@ -215,28 +240,38 @@ fn walk_command(command: &Command, options: &ParserOptions, out: &mut Reading) {
         }
         Command::Function(function) => {
             walk_compound(&function.body.0, options, out);
+            for redirect in function.body.1.iter().flat_map(|r| &r.0) {
+                redirect_of(redirect, options, out);
+            }
         }
-        // `[[ … ]]` runs no command of its own.
-        Command::ExtendedTest(_) => {}
+        // `[[ … ]]` runs no command of its own; its words can substitute.
+        Command::ExtendedTest(test) => test_words(&test.expr, options, out),
     }
 }
 
-fn walk_compound(compound: &CompoundCommand, options: &ParserOptions, out: &mut Reading) {
+fn walk_compound(compound: &CompoundCommand, options: &ParserOptions, out: &mut Walk) {
     match compound {
         CompoundCommand::BraceGroup(group) => walk_list(&group.list, options, out),
         CompoundCommand::Subshell(subshell) => walk_list(&subshell.list, options, out),
         CompoundCommand::ForClause(clause) => {
             for value in clause.values.iter().flatten() {
-                word_of(&value.value, options, out);
+                word_of(&value.value, options, &mut out.reading.substitutions);
             }
             walk_list(&clause.body.list, options, out);
         }
         CompoundCommand::ArithmeticForClause(clause) => {
+            let header = [&clause.initializer, &clause.condition, &clause.updater];
+            for expr in header.into_iter().flatten() {
+                word_of(&expr.value, options, &mut out.reading.substitutions);
+            }
             walk_list(&clause.body.list, options, out);
         }
         CompoundCommand::CaseClause(clause) => {
-            word_of(&clause.value.value, options, out);
+            word_of(&clause.value.value, options, &mut out.reading.substitutions);
             for case in &clause.cases {
+                for pattern in &case.patterns {
+                    word_of(&pattern.value, options, &mut out.reading.substitutions);
+                }
                 if let Some(list) = &case.cmd {
                     walk_list(list, options, out);
                 }
@@ -256,11 +291,17 @@ fn walk_compound(compound: &CompoundCommand, options: &ParserOptions, out: &mut 
             walk_list(&clause.0, options, out);
             walk_list(&clause.1.list, options, out);
         }
-        CompoundCommand::Arithmetic(_) => {}
+        CompoundCommand::Arithmetic(arithmetic) => {
+            word_of(
+                &arithmetic.expr.value,
+                options,
+                &mut out.reading.substitutions,
+            );
+        }
     }
 }
 
-fn walk_simple(simple: &SimpleCommand, options: &ParserOptions, out: &mut Reading) {
+fn walk_simple(simple: &SimpleCommand, options: &ParserOptions, out: &mut Walk) {
     let mut segment = Segment {
         assignments: Vec::new(),
         words: Vec::new(),
@@ -277,19 +318,19 @@ fn walk_simple(simple: &SimpleCommand, options: &ParserOptions, out: &mut Readin
     for item in &items {
         match item {
             CommandPrefixOrSuffixItem::Word(word) => {
-                let literal = word_of(&word.value, options, out);
+                let literal = word_of(&word.value, options, &mut out.reading.substitutions);
                 segment.words.push(Word {
                     raw: word.value.clone(),
                     literal,
                 });
             }
             CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
-                word_of(&word.value, options, out);
+                word_of(&word.value, options, &mut out.reading.substitutions);
                 if segment.words.is_empty() {
                     segment.assignments.push(word.value.clone());
                 } else {
                     // `export A=b`, `local A=b`: an argument like any other.
-                    let literal = word_of(&word.value, options, &mut Reading::default());
+                    let literal = word_of(&word.value, options, &mut Vec::new());
                     segment.words.push(Word {
                         raw: word.value.clone(),
                         literal,
@@ -302,37 +343,29 @@ fn walk_simple(simple: &SimpleCommand, options: &ParserOptions, out: &mut Readin
                 }
             }
             CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell) => {
-                out.substitutions.push(subshell.list.to_string());
-                let open = match kind {
-                    ProcessSubstitutionKind::Read => '<',
-                    ProcessSubstitutionKind::Write => '>',
-                };
+                out.reading.substitutions.push(subshell.list.to_string());
                 segment.words.push(Word {
-                    raw: format!("{open}({})", subshell.list),
+                    raw: format!("{}({})", process_open(kind), subshell.list),
                     literal: None,
                 });
             }
         }
     }
-    out.segments.push(segment);
+    out.reading.segments.push(segment);
 }
 
-fn redirect_of(
-    redirect: &IoRedirect,
-    options: &ParserOptions,
-    out: &mut Reading,
-) -> Option<Redirect> {
+fn redirect_of(redirect: &IoRedirect, options: &ParserOptions, out: &mut Walk) -> Option<Redirect> {
     match redirect {
         IoRedirect::File(_, kind, target) => {
             let target = match target {
                 IoFileRedirectTarget::Filename(word) | IoFileRedirectTarget::Duplicate(word) => {
-                    word_of(&word.value, options, out);
+                    word_of(&word.value, options, &mut out.reading.substitutions);
                     word.value.clone()
                 }
                 IoFileRedirectTarget::Fd(fd) => fd.to_string(),
-                IoFileRedirectTarget::ProcessSubstitution(_, subshell) => {
-                    out.substitutions.push(subshell.list.to_string());
-                    format!("({})", subshell.list)
+                IoFileRedirectTarget::ProcessSubstitution(kind, subshell) => {
+                    out.reading.substitutions.push(subshell.list.to_string());
+                    format!("{}({})", process_open(kind), subshell.list)
                 }
             };
             let op = match kind {
@@ -349,8 +382,10 @@ fn redirect_of(
         IoRedirect::HereDocument(_, doc) => {
             // An unquoted delimiter expands the body like a double-quoted
             // string, so `$(…)` inside it runs.
+            // Quotes are plain text in a heredoc body, so it is not read as
+            // a word; its substitutions wait for the end of the line.
             if doc.requires_expansion {
-                word_of(&doc.doc.value, options, out);
+                heredoc_substitutions(&doc.doc.value, options, &mut out.heredocs);
             }
             Some(Redirect {
                 op: if doc.remove_tabs { "<<-" } else { "<<" },
@@ -358,14 +393,14 @@ fn redirect_of(
             })
         }
         IoRedirect::HereString(_, word) => {
-            word_of(&word.value, options, out);
+            word_of(&word.value, options, &mut out.reading.substitutions);
             Some(Redirect {
                 op: "<<<",
                 target: word.value.clone(),
             })
         }
         IoRedirect::OutputAndError(word, append) => {
-            word_of(&word.value, options, out);
+            word_of(&word.value, options, &mut out.reading.substitutions);
             Some(Redirect {
                 op: if *append { "&>>" } else { "&>" },
                 target: word.value.clone(),
@@ -377,17 +412,124 @@ fn redirect_of(
 /// The literal value of `word`, collecting its substitution bodies into
 /// `out`. `None` when part of the word is only known at run time, or when
 /// the word parser rejects it.
-fn word_of(word: &str, options: &ParserOptions, out: &mut Reading) -> Option<String> {
+fn word_of(word: &str, options: &ParserOptions, subs: &mut Vec<String>) -> Option<String> {
     let pieces = brush_parser::word::parse(word, options).ok()?;
     let mut literal = Some(String::new());
-    pieces_of(&pieces, &mut literal, out);
+    pieces_of(word, &pieces, options, &mut literal, subs);
     literal
 }
 
+fn process_open(kind: &ProcessSubstitutionKind) -> char {
+    match kind {
+        ProcessSubstitutionKind::Read => '<',
+        ProcessSubstitutionKind::Write => '>',
+    }
+}
+
+/// Substitutions in the words of a `[[ … ]]` test.
+fn test_words(expr: &ExtendedTestExpr, options: &ParserOptions, out: &mut Walk) {
+    match expr {
+        ExtendedTestExpr::And(a, b) | ExtendedTestExpr::Or(a, b) => {
+            test_words(a, options, out);
+            test_words(b, options, out);
+        }
+        ExtendedTestExpr::Not(e) | ExtendedTestExpr::Parenthesized(e) => {
+            test_words(e, options, out);
+        }
+        ExtendedTestExpr::UnaryTest(_, word) => {
+            word_of(&word.value, options, &mut out.reading.substitutions);
+        }
+        ExtendedTestExpr::BinaryTest(_, left, right) => {
+            word_of(&left.value, options, &mut out.reading.substitutions);
+            word_of(&right.value, options, &mut out.reading.substitutions);
+        }
+    }
+}
+
+/// Substitutions in an unquoted heredoc body. Only `\`, `$` and backticks are
+/// special there, so quotes outside a substitution are escaped before the body
+/// is read as a word; a substitution's own text is kept as written.
+fn heredoc_substitutions(body: &str, options: &ParserOptions, subs: &mut Vec<String>) {
+    let chars: Vec<char> = body.chars().collect();
+    let mut text = String::with_capacity(body.len() + 8);
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                text.extend(chars.get(i..i + 2).unwrap_or(&chars[i..]));
+                i += 2;
+            }
+            '\'' | '"' => {
+                text.push('\\');
+                text.push(chars[i]);
+                i += 1;
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let end = substitution_end(&chars, i + 1);
+                text.extend(&chars[i..end]);
+                i = end;
+            }
+            '`' => {
+                let mut end = i + 1;
+                while end < chars.len() && chars[end] != '`' {
+                    end += if chars[end] == '\\' { 2 } else { 1 };
+                }
+                let end = (end + 1).min(chars.len());
+                text.extend(&chars[i..end]);
+                i = end;
+            }
+            c => {
+                text.push(c);
+                i += 1;
+            }
+        }
+    }
+    word_of(&text, options, subs);
+}
+
+/// Index just past the `)` that closes the `(` at `open`, skipping quoted text
+/// and nested parentheses; the end of input when it never closes.
+fn substitution_end(chars: &[char], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '\'' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
 fn pieces_of(
+    source: &str,
     pieces: &[brush_parser::word::WordPieceWithSource],
+    options: &ParserOptions,
     literal: &mut Option<String>,
-    out: &mut Reading,
+    subs: &mut Vec<String>,
 ) {
     for piece in pieces {
         match &piece.piece {
@@ -410,16 +552,30 @@ fn pieces_of(
             }
             WordPiece::DoubleQuotedSequence(inner)
             | WordPiece::GettextDoubleQuotedSequence(inner) => {
-                pieces_of(inner, literal, out);
+                pieces_of(source, inner, options, literal, subs);
             }
             WordPiece::CommandSubstitution(body)
             | WordPiece::BackquotedCommandSubstitution(body) => {
-                out.substitutions.push(body.clone());
+                subs.push(body.clone());
                 *literal = None;
             }
-            WordPiece::TildePrefix(_)
-            | WordPiece::ParameterExpansion(_)
-            | WordPiece::ArithmeticExpression(_) => *literal = None,
+            WordPiece::ParameterExpansion(_) => {
+                // `${x:-$(cmd)}`: the operand is a word of its own.
+                if let Some(inner) = source
+                    .get(piece.start_index..piece.end_index)
+                    .and_then(|s| s.strip_prefix("${"))
+                    .and_then(|s| s.strip_suffix('}'))
+                {
+                    word_of(inner, options, subs);
+                }
+                *literal = None;
+            }
+            // `$(( $(cmd) ))`: a substitution inside the arithmetic runs too.
+            WordPiece::ArithmeticExpression(expr) => {
+                word_of(&expr.value, options, subs);
+                *literal = None;
+            }
+            WordPiece::TildePrefix(_) => *literal = None,
         }
     }
 }
@@ -525,6 +681,64 @@ mod tests {
         assert!(raw[1].starts_with(">("), "{raw:?}");
         assert!(raw[2].starts_with("<("), "{raw:?}");
         assert_eq!(r.segments[0].words[1].literal, None);
+    }
+
+    #[test]
+    fn substitutions_are_found_in_tests_arithmetic_case_and_operands() {
+        let cases: [(&str, &[&str]); 8] = [
+            ("[[ $(a) ]]", &["a"]),
+            ("[[ -n x && $(a2) == y ]]", &["a2"]),
+            ("f() { :; } > $(b)", &["b"]),
+            ("(( $(c) ))", &["c"]),
+            ("case x in $(e)) :;; esac", &["e"]),
+            ("echo ${x:-$(f)}", &["f"]),
+            ("echo \"${x:+$(f2)}\"", &["f2"]),
+            ("echo $(( $(g) + 1 ))", &["g"]),
+        ];
+        for (command, want) in cases {
+            let r = read(command).unwrap_or_else(|| panic!("{command}: unread"));
+            assert_eq!(r.substitutions, want, "{command}");
+        }
+        // The parser rejects a substitution in a `for ((…))` header outright,
+        // so the caller falls back to the hand parser.
+        assert_eq!(read("for ((i=$(d);;)); do :; done"), None);
+    }
+
+    #[test]
+    fn a_background_command_stays_backgrounded_across_a_newline() {
+        let r = read("a &\nb").unwrap();
+        let ops: Vec<_> = r.segments.iter().map(|s| s.op_after).collect();
+        assert_eq!(ops, [Some("&"), None]);
+    }
+
+    #[test]
+    fn a_process_substitution_redirect_keeps_its_direction() {
+        let r = read("cat < <(i) > >(j)").unwrap();
+        let targets: Vec<_> = r.segments[0]
+            .redirects
+            .iter()
+            .map(|r| r.target.as_str())
+            .collect();
+        assert_eq!(targets, ["<(i)", ">(j)"]);
+        assert_eq!(r.substitutions, ["i", "j"]);
+    }
+
+    #[test]
+    fn an_unquoted_heredoc_body_treats_quotes_as_text() {
+        let r = read("cat <<EOF\n'$(h)' \"$(k 'a)b')\" `m`\nEOF").unwrap();
+        assert_eq!(r.substitutions, ["h", "k 'a)b'", "m"]);
+    }
+
+    #[test]
+    fn heredoc_substitutions_follow_their_line() {
+        let r = read("cat <<EOF; echo `a`\n$(b)\nEOF\necho $(c)").unwrap();
+        assert_eq!(r.substitutions, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_substitution_misread_after_a_heredoc_reads_as_none() {
+        assert_eq!(read("cat <<EOF | grep $(a)\nb\nEOF"), None);
+        assert_eq!(read("echo $()"), None);
     }
 
     #[test]
