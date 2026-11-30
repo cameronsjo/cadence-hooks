@@ -120,8 +120,20 @@ fn rules_absence_line_from(config_dir: &Path) -> Option<String> {
     if path.is_file() {
         return None;
     }
+    // The flat file still loads, so the doctrine is present: name the old
+    // layout instead of reporting a false absence (#1582).
+    let flat = config_dir.join("rules").join("cadence-rules.md").is_file();
     if !cadence_hooks_core::markers::claim_today("rules-absence", "cadence-rules.md") {
         return None;
+    }
+    if flat {
+        return Some(
+            "cadence-rules.md is installed at the old flat path (rules/cadence-rules.md under \
+             the Claude config dir), not rules/cadence/. It still loads. Claude: tell the user \
+             it can move to the current layout by re-running the cadence-groundwork \
+             initializing-cadence skill, which also clears legacy rules files."
+                .to_string(),
+        );
     }
     Some(
         "cadence-rules.md is NOT installed (rules/cadence/ under the Claude config dir) — \
@@ -469,6 +481,23 @@ mod machine_lines_tests {
             join_machine_lines(Some("r".into()), Some("f".into())),
             Some("r\n\nf".into())
         );
+    }
+
+    #[test]
+    fn rules_absence_names_the_flat_layout_instead_of_a_false_absence() {
+        let config = TempDir::new().unwrap();
+        let rules = config.path().join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("cadence-rules.md"), "# rules\n").unwrap();
+        let markers = TempDir::new().unwrap();
+        with_marker_dir(markers.path(), || {
+            let line = rules_absence_line_from(config.path())
+                .expect("flat layout must draw the migrate line");
+            assert!(!line.contains("NOT installed"), "{line}");
+            assert!(line.contains("old flat path"), "{line}");
+            assert!(line.contains("initializing-cadence"), "{line}");
+            assert_eq!(rules_absence_line_from(config.path()), None);
+        });
     }
 
     #[test]
