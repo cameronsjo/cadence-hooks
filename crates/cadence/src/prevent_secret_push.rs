@@ -1917,8 +1917,11 @@ fn render_found(hits: &[Hit]) -> String {
         environment (`.claude/settings.local.json` env block or `~/.claude/settings.json`, \
         never the shared settings; it applies from the next session, an inline `VAR=1 git push` \
         is not read). The allow is recorded as a bypass.";
-    let mut out =
-        String::from("BLOCKED: this push would publish a secret. Commits carrying one:\n");
+    let mut out = String::from(
+        "BLOCKED: this push would publish a secret. Nothing in this Bash call ran, \
+         including any command before the push, so a commit in the same call did not \
+         land either. Commits carrying one:\n",
+    );
     for h in hits.iter().take(MAX_HITS) {
         out.push_str(&format!(
             "  {}  {}  ({})\n",
@@ -2024,6 +2027,19 @@ mod tests {
     use cadence_hooks_core::git_fixtures::Scratch;
     use cadence_hooks_core::test_builders::make_bash_with_cwd;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn found_block_says_nothing_in_the_call_ran() {
+        // cameronsjo/cadence-hooks#1440: a commit chained before the push in
+        // the same call never ran either; the block must not read as "only
+        // the push was refused".
+        let msg = render_found(&[]);
+        assert!(msg.contains("Nothing in this Bash call ran"), "{msg}");
+        assert!(
+            msg.contains("a commit in the same call did not land"),
+            "{msg}"
+        );
+    }
 
     #[test]
     fn found_block_tells_a_phone_operator_what_to_do() {
