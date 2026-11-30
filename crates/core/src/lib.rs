@@ -231,12 +231,11 @@ pub fn normalize_path(path: &str) -> String {
 /// The one matching rule shared by every model-aware check: `opus` matches
 /// `claude-opus-4-8`, the full id `claude-opus-4-8` matches only itself, and a
 /// `[1m]` context-window suffix on the resolved id is tolerated because a
-/// substring test never reaches it. Lifted out of `guard-read-model` so the
-/// model-posture emitter cannot drift to a second, subtly different rule.
+/// substring test never reaches it. Lifted out of `guard-read-model`.
 ///
 /// **An empty token matches every model**, since every string contains `""`.
-/// Neither caller can supply one — `config::env_list` drops empty entries, and
-/// the posture emitter's tokens are a `const` — so this is left as the
+/// The one caller cannot supply one: `config::env_list` drops empty entries,
+/// so this is left as the
 /// substring rule's plain consequence rather than a special case. A future
 /// caller building tokens from another source owes that filter.
 pub fn model_matches<S: AsRef<str>>(resolved: &str, models: &[S]) -> bool {
@@ -4587,7 +4586,7 @@ mod tests {
         assert_eq!(Outcome::Ask.code(), 0);
     }
 
-    // --- model_matches (shared by guard-read-model and model-posture) ---
+    // --- model_matches (used by guard-read-model) ---
 
     #[test]
     fn model_matches_is_a_case_insensitive_substring() {

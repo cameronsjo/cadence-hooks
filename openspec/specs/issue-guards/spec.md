@@ -1,7 +1,7 @@
 # issue-guards Specification
 
 ## Purpose
-Issue guards are the Bash hooks that police how issues are graded, closed, routed and written: `cadence-hooks guardrails guard-critical-grade`, `cadence-hooks cadence guard-held-close`, `cadence-hooks guardrails warn-issue-tracker` and `cadence-hooks guardrails warn-inline-body`. Two block; two only nudge.
+Issue guards are the Bash hooks that police how issues are graded, closed, routed and written: `cadence-hooks guardrails guard-critical-grade`, `cadence-hooks cadence guard-held-close` and `cadence-hooks guardrails warn-issue-tracker`. Two block; one only nudges.
 
 ## Requirements
 
@@ -114,17 +114,6 @@ Issue guards are the Bash hooks that police how issues are graded, closed, route
 #### Scenario: Disagreeing repo flags
 - **WHEN** the issue-create command carries two `-R` readings the parser cannot attribute
 - **THEN** the hook exits 0 with the unreadable-target nudge asking for `-R owner/repo`
-
-### Requirement: Long inline bodies
-`warn-inline-body` (PreToolUse, Bash) SHALL nudge, never block, when the last body flag of a `gh pr create` or `gh issue create` segment is an inline `--body`/`-b` longer than 200 characters, heredoc substitutions included, giving the length and telling the operator to post with `--body-file`, the redaction review moment. A body of 200 characters or fewer, a `--body-file`/`-F` body, and other commands SHALL be silent. It MUST do no file or network I/O.
-
-#### Scenario: Long inline body
-- **WHEN** the command is `gh issue create -R o/r --title t --body '<300 characters>'`
-- **THEN** the hook exits 0 with a nudge naming the 300-character body and `--body-file`
-
-#### Scenario: Short or file body
-- **WHEN** the command is `gh pr create --title t --body "Fixes the typo."` or `gh pr create --title t --body-file /tmp/w/body.md`
-- **THEN** the hook exits 0 with no output
 
 ### Requirement: Switches and remote sessions
 None of the issue guards SHALL be protected: each MUST honour `CADENCE_DISABLE` by name and `CADENCE_BYPASS=1`. Each SHALL run unchanged under `CLAUDE_CODE_REMOTE=true`.

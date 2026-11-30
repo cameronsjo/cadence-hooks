@@ -29,8 +29,7 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 /// Captures the NAME of a shell variable expansion (`$VAR`, `${VAR`) — the
-/// leading `$`, an optional `{`, then a valid identifier. Same identifier
-/// family as `validate_env_vars`'s access pattern. Used to judge whether an
+/// leading `$`, an optional `{`, then a valid identifier. Used to judge whether an
 /// echo/printf argument expands a secret-shaped variable.
 static VAR_EXPANSION_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)").expect("var pattern compiles"));

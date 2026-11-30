@@ -120,45 +120,17 @@ impl Drop for PanicGuard {
 pub struct CheckPlan {
     check: Box<dyn Check + Send>,
     event: HookEvent,
-    /// True for a subcommand wired on **more than one event**: the event it
-    /// reports (the output envelope's `hookEventName`, the denial row, the
-    /// timing row) follows the payload's own `hook_event_name` when that names
-    /// an event this binary models, and `event` is only the fallback. Emitting
-    /// the dispatch-time event instead would ship a `hookEventName` that
-    /// contradicts the event that actually fired — Claude Code reads that
-    /// field, so a mismatch is an output-schema failure, not a cosmetic one.
-    event_from_payload: bool,
 }
 
 impl CheckPlan {
     /// A check that always reports under `event`.
     pub fn new(check: Box<dyn Check + Send>, event: HookEvent) -> Self {
-        Self {
-            check,
-            event,
-            event_from_payload: false,
-        }
+        Self { check, event }
     }
 
-    /// A check wired on more than one event (see the field doc).
-    /// `fallback_event` covers a payload whose `hook_event_name` is absent or
-    /// unmodeled, and is what the pre-parse interactive-terminal guidance uses.
-    pub fn payload_event(check: Box<dyn Check + Send>, fallback_event: HookEvent) -> Self {
-        Self {
-            check,
-            event: fallback_event,
-            event_from_payload: true,
-        }
-    }
-
-    /// The event this check is wired on (the fallback for a payload-event check).
+    /// The event this check is wired on.
     pub fn event(&self) -> HookEvent {
         self.event
-    }
-
-    /// Whether the reported event follows the payload (see the field doc).
-    pub fn is_payload_event(&self) -> bool {
-        self.event_from_payload
     }
 }
 
@@ -390,18 +362,7 @@ fn decide_member(
     normalized_inputs: &[HookInput],
     started: Instant,
 ) -> MemberVerdict {
-    // Resolve the reported event from the payload for a multi-event
-    // subcommand. Every later use — the output envelope, the denial row, the
-    // timing row — reads this rebinding, so the three cannot disagree.
-    let event = if plan.event_from_payload {
-        input
-            .hook_event_name
-            .as_deref()
-            .and_then(HookEvent::from_name)
-            .unwrap_or(plan.event)
-    } else {
-        plan.event
-    };
+    let event = plan.event;
     // A panicking check must not skip the telemetry writes or reach the user as
     // a hard exit. `PANIC_GUARDED` tells the global panic hook (src/main.rs) to
     // *return* instead of calling `process::exit` — a panic hook runs before

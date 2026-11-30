@@ -1838,8 +1838,7 @@ pub fn basename(token: &str) -> &str {
 /// common already-lowercase verb costs no allocation.
 ///
 /// **The one place the verb fold is spelled**, shared by [`command_word`] and
-/// by the one guard that still keeps a deliberately divergent local command
-/// word (`warn_going_public`, which is basename-only). The delete guard
+/// by guards that need it without the rest of [`command_word`]. The delete guard
 /// removed in cadence-ecosystem#582 used to be the second, repeating the
 /// backslash strip; its shadow was a measured miss (`r\m` passed the guard)
 /// before it was fixed to use [`command_word`] instead
@@ -1868,7 +1867,7 @@ pub fn fold_verb(word: &str) -> Cow<'_, str> {
 /// their only purpose; this walks byte windows instead.
 ///
 /// It earns its place by being the fix for a measured defect rather than a
-/// tidiness: `guard_gh_write`, `guard_gh_dangerous`, and `warn_going_public`
+/// tidiness: `guard_gh_write` and `guard_gh_dangerous`
 /// each opened with a lowercase-only `contains("gh")`, which returned Allow on
 /// `GH pr create` **before** their case-folded verb patterns could run — so the
 /// folds read as correct in unit tests while the built binary still allowed the
@@ -5371,27 +5370,12 @@ fn kill_process_group(child: &std::process::Child) {
 #[cfg(not(unix))]
 fn kill_process_group(_child: &std::process::Child) {}
 
-thread_local! {
-    static GIT_SPAWNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many git spawns this thread has attempted through [`run_git_bounded`]
-/// (including ones the shared deadline skipped). Test support, public only
-/// because guard crates' tests call it. Lets a test pin "judged with N probes" without
-/// timing it: a wall-clock bound on a flood fails on a loaded runner with the
-/// guard behaving correctly (cadence-hooks#1228).
-pub fn git_spawn_count() -> usize {
-    GIT_SPAWNS.with(std::cell::Cell::get)
-}
-
 /// Run a prepared git command bounded by the process deadline
 /// ([`crate::deadline`]): armed hook paths share one budget across spawns
 /// (a pre-exhausted budget skips the spawn entirely), unarmed CLI paths cap
 /// each spawn individually, and a disabled deadline runs unbounded.
 pub fn run_git_bounded(cmd: &mut Command) -> GitSpawn {
     use crate::deadline::{self, BudgetState};
-
-    GIT_SPAWNS.with(|n| n.set(n.get() + 1));
 
     let timeout = match deadline::state() {
         BudgetState::Disabled => {
