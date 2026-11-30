@@ -183,3 +183,49 @@ jobs:
             bash .github/scripts/commit-via-api.sh crates/metrics/prices.json
           gh pr create --repo "$REPO" --base main --head "$branch" \
             --title "$title" --body-file "$RUNNER_TEMP/prices/body.md"
+
+  # Seven weekly refreshes failed in a row with nobody noticing
+  # (cadence-hooks#1708): a scheduled run has no PR to turn red. This keeps
+  # one open issue while the refresh is failing and closes it on the next
+  # good run. It is the only job holding `issues: write`, runs no repo code,
+  # and checks nothing out.
+  report:
+    name: Report refresh status
+    needs: [refresh, open-pr]
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the refresh issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REFRESH: ${{ needs.refresh.result }}
+          OPEN_PR: ${{ needs.open-pr.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="ci(prices): the weekly prices refresh is failing on main"
+          # Exact title match; listing rather than --search, since the
+          # search index lags a fresh write.
+          existing=$(gh issue list --state open --limit 500 \
+            --json number,title --jq '.[] | [(.number | tostring), .title] | @tsv' |
+            awk -F'\t' -v want="$title" '$2 == want { print $1; exit }')
+          if [ "$REFRESH" = "failure" ] || [ "$OPEN_PR" = "failure" ]; then
+            body="The prices refresh failed (refresh: \`$REFRESH\`, open-pr: \`$OPEN_PR\`). Until it passes, \`crates/metrics/prices.json\` takes no new rates, and a new model is priced at \$0. Run: $RUN_URL. The next good run closes this issue."
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "Still failing (refresh: \`$REFRESH\`, open-pr: \`$OPEN_PR\`). Run: $RUN_URL"
+              echo "Updated issue #$existing."
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+            exit 0
+          fi
+          if [ "$REFRESH" = "success" ] && [ -n "$existing" ]; then
+            gh issue close "$existing" --reason completed --comment "The prices refresh passed again. Run: $RUN_URL"
+            echo "Closed issue #$existing."
+          else
+            echo "Refresh: $REFRESH, open-pr: $OPEN_PR. Nothing to report."
+          fi
