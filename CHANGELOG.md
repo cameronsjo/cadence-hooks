@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The `session heartbeat` subcommand.** No plugin has called it since 2026-09-08; the liveness refresh it did rides `session persist-plan-approval`, unchanged. Its self-switch re-baseline path and `guard::redirects_to_other_tree` went with it, since nothing else reached them (cameronsjo/cadence-hooks#902).
 - **The never-wired `guardrails warn-amend-pushed` subcommand.** Its plugin wiring never landed, so it has not run in any session. `cadence git-safety` still nudges on every `git commit --amend` (cameronsjo/cadence-hooks#610).
 - **The never-wired `cadence warn-live-memory-write` subcommand.** No plugin calls it, so it has not run in any session. Its `anchor_to_cwd` helper moves to `crates/cadence/src/anchor.rs` (cameronsjo/cadence-hooks#618).
+- **Dead code in `cadence-hooks-core` is gone: about 2,250 lines with no caller.** No hook used the `path → class` map in `pathclass` (only `normalize` stays), the unread-shape and anchor helpers in `shell`, `extract_title` and `is_flag` in `gh_bodies`, `is_allowed` and `load_cadence_section` in `config`, or `run_check`, `run_check_from_stdin`, `run_logger_from_stdin` and `updated_tool_output_envelope` in the crate root. Their tests went with them. No hook verdict changes (cameronsjo/cadence-hooks#1634, cameronsjo/cadence-hooks#1644).
 
 ### Fixed
 

@@ -51,7 +51,6 @@ pub mod git_fixtures;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{IsTerminal, Read};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process;
 
 // Every panic guard in the workspace — the binary's `src/dispatch.rs` seam,
@@ -2271,24 +2270,6 @@ fn render_output(
     }
 }
 
-/// Run a single check, emit output, and exit.
-///
-/// Routing (delegated to the pure [`render_output`], then written and exited):
-/// - `skip_at_effort()` matches `$CLAUDE_EFFORT` → silent Allow (exit 0),
-///   `check.run()` is not called.
-/// - Nudge / Ask → JSON to stdout (exit 0). Claude Code parses this and
-///   injects the message into Claude's context.
-/// - Block → text to stderr **only** (exit 2). Claude Code ignores stdout on a
-///   block, so no JSON envelope is emitted there; the structured [`BlockMetadata`]
-///   `fix` is folded into the stderr text instead (see [`render_output`]).
-/// - Allow → silent exit 0.
-pub fn run_check(check: &dyn Check, input: &HookInput, event: HookEvent) -> ! {
-    match decide_check(check, input) {
-        None => process::exit(Outcome::Allow.code()),
-        Some(result) => emit_and_exit(&result, event),
-    }
-}
-
 /// The decide half of [`run_check`]: honor `skip_at_effort()`, then run the
 /// check. `None` means the check was short-circuited to Allow for the current
 /// `$CLAUDE_EFFORT` and `check.run()` was **not** called — the caller must treat
@@ -2374,13 +2355,6 @@ pub fn render_result(result: &CheckResult, event: HookEvent) -> (Option<String>,
         .flatten();
     let (rendered, _) = render_check_result(result, event, footer.as_deref());
     (rendered.stdout, rendered.stderr)
-}
-
-/// The `hookSpecificOutput` envelope that replaces a tool's output
-/// (cameronsjo/cadence-hooks#776). Shared by the single-check path and the
-/// `group` merge so the two cannot drift.
-pub fn updated_tool_output_envelope(event: HookEvent, output: &serde_json::Value) -> String {
-    updated_tool_output_json(event, output, None)
 }
 
 /// [`updated_tool_output_envelope`] with an optional `additionalContext`.
@@ -2530,67 +2504,6 @@ pub fn guard_interactive_terminal(
     }
 }
 
-/// Run a single check from stdin. Convenience wrapper for subcommands.
-///
-/// Routes through [`HookInput::normalized_inputs`], so a harness payload that
-/// expands into several targets (a Codex `apply_patch` carrying N file
-/// operations) is judged per target and the strictest verdict wins — the same
-/// semantics the shipped binary gets from `dispatch::run_logged_plan`.
-///
-/// It was left unnormalized when patch expansion landed, which made it a second,
-/// *weaker* entry point wearing the name "convenience wrapper": an `apply_patch`
-/// payload reached the check as one opaque input with no `file_path`, so every
-/// path- and content-scanning guard saw nothing to judge. Nothing shipped was
-/// exposed — every `src/main.rs` hook arm calls the dispatch wrapper — but this
-/// is public API, and the next caller to reach for the convenient one would have
-/// silently got less enforcement.
-///
-/// What it deliberately does NOT gain is the dispatch wrapper's telemetry tail
-/// (denial ledger, timing, panic guard) or its fail-closed arm for an
-/// unenumerable patch on a security-critical hook: both need the canonical
-/// registry hook name, which lives in the binary. So this stays the *unlogged*
-/// path — and, for that one arm, a genuinely weaker one; every shipped hook goes
-/// through the dispatch wrapper.
-pub fn run_check_from_stdin(check: &dyn Check, event: HookEvent) -> ! {
-    guard_interactive_terminal(check.name(), Some(event), None);
-    let input = match HookInput::from_stdin() {
-        Ok(input) => input,
-        Err(e) => {
-            eprintln!("cadence-hooks: {e}");
-            process::exit(0); // Fail open on parse errors
-        }
-    };
-    let targets = match input.normalized_inputs() {
-        Ok(targets) => targets,
-        Err(e) => {
-            eprintln!("cadence-hooks: {e}");
-            process::exit(0); // Fail open on normalization errors
-        }
-    };
-    // Strictest-wins, ties to the earlier target — the same rule as the binary's
-    // `aggregate_results`, kept here rather than shared because that function
-    // lives in the binary (which depends on core, not the reverse). This half
-    // does not join the losers' messages: the binary needs that for its denial
-    // ledger, an unlogged wrapper does not.
-    let mut merged: Option<CheckResult> = None;
-    for target in &targets {
-        let Some(result) = decide_check(check, target) else {
-            continue;
-        };
-        let strictest = match &merged {
-            None => true,
-            Some(previous) => previous.outcome.merge(result.outcome) != previous.outcome,
-        };
-        if strictest {
-            merged = Some(result);
-        }
-    }
-    match merged {
-        None => process::exit(Outcome::Allow.code()),
-        Some(result) => emit_and_exit(&result, event),
-    }
-}
-
 /// A fire-and-forget metrics logger.
 ///
 /// Unlike [`Check`], a `Logger` makes no allow/block decision — it performs a
@@ -2604,29 +2517,6 @@ pub trait Logger {
     /// Perform the logging side effect. Must not panic on bad input — degrade
     /// to a no-op instead, so a malformed payload never disrupts the session.
     fn run(&self, input: &MetricsInput);
-}
-
-/// Run a logger from stdin, then **always exit 0**.
-///
-/// Logging is fire-and-forget: a parse error, a missing field, or a failed
-/// write must never block the operation that triggered the hook. This mirrors
-/// the bash `|| true` discipline — loggers never emit exit 2, never block.
-///
-/// `sample_override` is the per-hook sample payload from the binary's registry
-/// (`registry::sample_for`), shown in the interactive-terminal guidance.
-/// Loggers react to different `hook_event_name` values, so the generic
-/// [`LOGGER_SAMPLE_PAYLOAD`] fallback may exercise the wrong branch for a
-/// specific logger.
-pub fn run_logger_from_stdin(logger: &dyn Logger, sample_override: Option<&str>) -> ! {
-    guard_interactive_terminal(logger.name(), None, sample_override);
-    if let Ok(input) = MetricsInput::from_stdin() {
-        // A panicking logger must not skip the exit-0 below. Catch the unwind so
-        // the contract holds even on a buggy implementation. `AssertUnwindSafe`
-        // is required because `&dyn Logger` is not `UnwindSafe`; we exit
-        // immediately afterward, so there is no post-panic state to corrupt.
-        let _ = catch_unwind(AssertUnwindSafe(|| logger.run(&input)));
-    }
-    process::exit(0);
 }
 
 #[cfg(test)]
