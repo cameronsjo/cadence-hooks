@@ -47,9 +47,7 @@ pub(crate) fn resolve(spec: &str) -> Result<(&'static str, dispatch::CheckPlan),
     };
     let name = hook_name(&cmd).ok_or(Rejected::NotAToolCheck)?;
     let plan = check_plan(&cmd).ok_or(Rejected::NotAToolCheck)?;
-    if plan.is_payload_event()
-        || !matches!(plan.event(), HookEvent::PreToolUse | HookEvent::PostToolUse)
-    {
+    if !matches!(plan.event(), HookEvent::PreToolUse | HookEvent::PostToolUse) {
         return Err(Rejected::NotAToolCheck);
     }
     Ok((name, plan))
@@ -173,7 +171,6 @@ mod tests {
             "guardrails/dismiss-main-branch-warn",
             "session/start",
             "cadence/platform-drift",
-            "cadence/model-posture",
         ] {
             assert_eq!(
                 resolve(spec).err(),

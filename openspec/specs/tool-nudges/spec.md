@@ -1,7 +1,7 @@
 # tool-nudges Specification
 
 ## Purpose
-Tool nudges are the advisory and narrow gating hooks around single tools and session events: cron (`cadence-hooks guardrails warn-cron-datetime`), chezmoi and dotfiles (`cadence-hooks guardrails warn-chezmoi-apply`, `cadence-hooks guardrails guard-dotfiles`), model and device gates (`cadence-hooks guardrails guard-read-model`, `cadence-hooks guardrails guard-browser-device`), subagent dispatch (`cadence-hooks guardrails warn-agent-dispatch`), AskUserQuestion (`cadence-hooks rules warn-recommended-option`, `cadence-hooks rules warn-empty-answers`), and session posture (`cadence-hooks cadence model-posture`, `cadence-hooks cadence platform-drift`). The retired alias hooks (`cadence-hooks guardrails warn-curl-alias`, `cadence-hooks guardrails warn-alias-parsing`) keep their subcommands and exit silently.
+Tool nudges are the advisory and narrow gating hooks around single tools and session events: cron (`cadence-hooks guardrails warn-cron-datetime`), chezmoi and dotfiles (`cadence-hooks guardrails warn-chezmoi-apply`, `cadence-hooks guardrails guard-dotfiles`), model and device gates (`cadence-hooks guardrails guard-read-model`, `cadence-hooks guardrails guard-browser-device`), subagent dispatch (`cadence-hooks guardrails warn-agent-dispatch`), AskUserQuestion (`cadence-hooks rules warn-recommended-option`, `cadence-hooks rules warn-empty-answers`), and session posture (`cadence-hooks cadence platform-drift`).
 
 ## Requirements
 
@@ -163,25 +163,6 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 - **WHEN** one answer is `Option A (Recommended)`
 - **THEN** the hook allows silently
 
-### Requirement: Fable posture line on entering Fable
-`model-posture` SHALL emit only the fixed line `Session is on Fable. Load cadence:using-fable before substantive work.`: on SessionStart when `model` contains `claude-fable` (case-insensitive), and on PostModelSwitch when `to_model` does and `from_model` does not. No payload value MUST appear in the output. Every other case MUST exit 0 with no output. The switch `source`, `resume` included, MUST NOT suppress the line.
-
-#### Scenario: Switch onto Fable
-- **WHEN** a PostModelSwitch payload has `from_model` `claude-opus-5` and `to_model` `claude-fable-5-1[1m]`
-- **THEN** the hook emits the posture line
-
-#### Scenario: Already on Fable
-- **WHEN** a PostModelSwitch payload has `from_model` `claude-fable-5-1` and `to_model` `claude-fable-5-1[1m]`
-- **THEN** the hook exits 0 with no output
-
-#### Scenario: Session starts on another model
-- **WHEN** a SessionStart payload has `model` `claude-opus-5`
-- **THEN** the hook exits 0 with no output
-
-#### Scenario: Switch not yet made
-- **WHEN** a PreModelSwitch payload targets a Fable model, or `hook_event_name` is missing
-- **THEN** the hook exits 0 with no output
-
 ### Requirement: Platform drift nudge against the plugin baseline
 `platform-drift` SHALL read `--baseline <path>` at SessionStart and nudge when the running cadence-hooks version differs from `cadence_hooks.current_version`, or the transcript's last assistant Claude Code version differs from `claude_code.last_swept_version`, by major, minor, or a patch gap of 5 or more. An older binary SHALL be told to upgrade; a newer one, that the plugin pin is behind. It MUST NOT use the network or spawn a process.
 
@@ -219,13 +200,6 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 #### Scenario: One half resolved the same day
 - **WHEN** both halves fired this morning and the binary is then upgraded
 - **THEN** the remaining Claude Code nudge fires again the same day
-
-### Requirement: Retired alias hooks exit silently
-`warn-curl-alias` and `warn-alias-parsing` SHALL exit 0 with no output on every input, so plugin wiring that still names them prints nothing and blocks nothing.
-
-#### Scenario: Old wiring calls a retired hook
-- **WHEN** `cadence-hooks guardrails warn-alias-parsing` runs on `ls | grep config`, or `cadence-hooks guardrails warn-curl-alias` runs on `curl -H 'Accept: application/json' https://api.example.com`
-- **THEN** the hook exits 0 with no output
 
 ### Requirement: Advisory tool nudges can be silenced per repo
 Nudges from `warn-cron-datetime`, `warn-chezmoi-apply`, `warn-agent-dispatch`, `warn-recommended-option`, and `warn-empty-answers` SHALL be silenceable by the repository's `.claude/cadence.json` `nudges` map. The other five hooks in this capability MUST NOT be, and suppression MUST never turn a block into an allow. Every hook here SHALL run unchanged in a cloud session.

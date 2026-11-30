@@ -1,7 +1,7 @@
 # git-safety Specification
 
 ## Purpose
-Guards on Bash commands that run git: `cadence-hooks cadence git-safety` blocks git operations that destroy local work or rewrite a protected branch and nudges on milder history edits, while `cadence-hooks guardrails warn-amend-pushed`, `cadence-hooks guardrails warn-untracked` and `cadence-hooks guardrails warn-branch-base` are advisory nudges that never block.
+Guards on Bash commands that run git: `cadence-hooks cadence git-safety` blocks git operations that destroy local work or rewrite a protected branch and nudges on milder history edits, while `cadence-hooks guardrails warn-untracked` and `cadence-hooks guardrails warn-branch-base` are advisory nudges that never block.
 
 ## Requirements
 
@@ -84,24 +84,6 @@ Per ADR-0046, `git-safety` MUST NOT refuse a command because part of it could no
 #### Scenario: Branch probe times out
 - **WHEN** `git push --force origin HEAD` runs and the branch probe hits the deadline
 - **THEN** the push is not blocked for an unresolved branch
-
-### Requirement: Amend of a published commit
-`warn-amend-pushed` SHALL nudge (exit 0, never block) when a segment runs `git commit --amend` in a repository whose remote-tracking refs already contain `HEAD`, naming those refs (sanitized) and suggesting a new commit instead. It MUST stay silent when no remote-tracking ref has the commit, and on every resolution failure (no repository, unborn `HEAD`, git missing, deadline).
-
-#### Scenario: Amending a pushed commit
-- **WHEN** `git commit --amend --no-edit` runs and `origin/feat` contains `HEAD`
-- **THEN** the hook exits 0 with a nudge naming `origin/feat`
-
-#### Scenario: Unpublished amend
-- **WHEN** `git commit --amend` runs and no remote-tracking ref contains `HEAD`
-- **THEN** the hook exits 0 with no message
-
-### Requirement: Amend check follows only provable directories
-`warn-amend-pushed` SHALL follow only a top-level `cd <dir>` joined by `&&`, `;` or a newline. It MUST stay silent when any other segment could move the directory (`pushd`, `eval`, `source`, a subshell, a non-git command), or the amend uses `--git-dir`, `--work-tree`, `GIT_DIR=` or `GIT_WORK_TREE=`.
-
-#### Scenario: Directory moved by an unknown command
-- **WHEN** a command runs `make prep && git commit --amend` on a published commit
-- **THEN** the hook exits 0 with no message
 
 ### Requirement: Untracked files at commit
 `warn-untracked` SHALL nudge (exit 0, never block) on a `git add` or `git commit` segment when the target repository has untracked, non-ignored files that are not already being staged by a `git add` segment in the same command, listing up to 20 sanitized names and a count of the rest, and filtering build artifacts (`.log`, `.tmp`, `.cache`, `.pyc`, `.class`, `.o`, `.a`, `.so`, `.dylib`). Any git failure or unresolvable directory MUST yield silence.

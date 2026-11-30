@@ -1,8 +1,9 @@
 //! End-to-end: the `nudges` map and `feedbackFooter` of `.claude/cadence.json`
 //! (cameronsjo/cadence-hooks#216, ADR-0002 §3).
 //!
-//! The nudge under test is `warn-plugin-root-cruft` (advisory, path-scoped, and
-//! deterministic from files alone). The block under test is `git-safety`.
+//! The nudge under test is `warn-overshare` on a field-report write (advisory,
+//! path-scoped, and deterministic: a payload with no `session_id` is never
+//! deduplicated). The block under test is `git-safety`.
 
 mod support;
 
@@ -15,17 +16,11 @@ fn scratch_metrics_dir() -> &'static std::path::Path {
         .path()
 }
 
-/// A git-root tempdir declaring plugin `foo` in its marketplace manifest, with
-/// `cadence_json` (when given) as `.claude/cadence.json`.
+/// A git-root tempdir with `cadence_json` (when given) as
+/// `.claude/cadence.json`.
 fn repo(cadence_json: Option<&str>) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".git")).unwrap();
-    std::fs::create_dir(dir.path().join(".claude-plugin")).unwrap();
-    std::fs::write(
-        dir.path().join(".claude-plugin/marketplace.json"),
-        r#"{"plugins":[{"source":"./plugins/foo"}]}"#,
-    )
-    .unwrap();
     if let Some(body) = cadence_json {
         std::fs::create_dir(dir.path().join(".claude")).unwrap();
         std::fs::write(dir.path().join(".claude/cadence.json"), body).unwrap();
@@ -41,6 +36,8 @@ fn run(dir: &std::path::Path, args: &[&str], payload: &str, env: &[(&str, &str)]
         "CADENCE_ALLOW_MAIN",
         "CADENCE_NO_FEEDBACK_FOOTER",
         "CLAUDECODE",
+        "CADENCE_SKIP_OVERSHARE_AUDIT",
+        "OBSIDIAN_VAULT",
     ] {
         cmd.env_remove(var);
     }
@@ -58,16 +55,16 @@ fn run(dir: &std::path::Path, args: &[&str], payload: &str, env: &[(&str, &str)]
 
 fn write_payload(dir: &std::path::Path, rel: &str) -> String {
     serde_json::json!({
-        "session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Write",
+        "hook_event_name": "PreToolUse", "tool_name": "Write",
         "cwd": dir, "tool_input": {"file_path": dir.join(rel), "content": "x"},
     })
     .to_string()
 }
 
-fn cruft(dir: &std::path::Path, rel: &str, env: &[(&str, &str)]) -> (i32, String) {
+fn nudge(dir: &std::path::Path, rel: &str, env: &[(&str, &str)]) -> (i32, String) {
     let out = run(
         dir,
-        &["cadence", "warn-plugin-root-cruft"],
+        &["cadence", "warn-overshare"],
         &write_payload(dir, rel),
         env,
     );
@@ -77,63 +74,60 @@ fn cruft(dir: &std::path::Path, rel: &str, env: &[(&str, &str)]) -> (i32, String
     )
 }
 
-const CRUFT_PATH: &str = "plugins/foo/docs/plan.md";
+const NUDGE_PATH: &str = "docs/field-reports/plan.md";
 
 #[test]
 fn baseline_nudges_without_a_config() {
     let dir = repo(None);
-    let (code, stdout) = cruft(dir.path(), CRUFT_PATH, &[]);
+    let (code, stdout) = nudge(dir.path(), NUDGE_PATH, &[]);
     assert_eq!(code, 0);
-    assert!(
-        stdout.contains("plugin-runtime-only"),
-        "expected the nudge: {stdout}"
-    );
+    assert!(stdout.contains("overshare"), "expected the nudge: {stdout}");
 }
 
 #[test]
 fn config_suppresses_by_boolean_and_by_glob() {
     let rows: &[(&str, &str, bool)] = &[
         (
-            r#"{"nudges":{"warn-plugin-root-cruft":{"suppress":true}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"warn-overshare":{"suppress":true}}}"#,
+            NUDGE_PATH,
             true,
         ),
         (
-            r#"{"nudges":{"warn-plugin-root-cruft":{"suppress":["plugins/foo/docs/**"]}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"warn-overshare":{"suppress":["docs/field-reports/**"]}}}"#,
+            NUDGE_PATH,
             true,
         ),
         (
-            r#"{"nudges":{"warn-plugin-root-cruft":{"suppress":["*.md"]}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"warn-overshare":{"suppress":["*.md"]}}}"#,
+            NUDGE_PATH,
             true,
         ),
         // the glob scopes it: a non-matching glob leaves the nudge live
         (
-            r#"{"nudges":{"warn-plugin-root-cruft":{"suppress":["plugins/bar/**"]}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"warn-overshare":{"suppress":["plugins/**"]}}}"#,
+            NUDGE_PATH,
             false,
         ),
         (
-            r#"{"nudges":{"warn-plugin-root-cruft":{"suppress":["docs/**"]}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"warn-overshare":{"suppress":["field-reports/**"]}}}"#,
+            NUDGE_PATH,
             false,
         ),
         (
-            r#"{"nudges":{"warn-plugin-root-cruft":{"suppress":false}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"warn-overshare":{"suppress":false}}}"#,
+            NUDGE_PATH,
             false,
         ),
         // another hook's entry does not silence this one
         (
-            r#"{"nudges":{"warn-overshare":{"suppress":true}}}"#,
-            CRUFT_PATH,
+            r#"{"nudges":{"terminology":{"suppress":true}}}"#,
+            NUDGE_PATH,
             false,
         ),
     ];
     for (cfg, rel, suppressed) in rows {
         let dir = repo(Some(cfg));
-        let (code, stdout) = cruft(dir.path(), rel, &[]);
+        let (code, stdout) = nudge(dir.path(), rel, &[]);
         assert_eq!(code, 0, "{cfg}");
         assert_eq!(stdout.trim().is_empty(), *suppressed, "{cfg}: {stdout}");
     }
@@ -146,14 +140,14 @@ fn malformed_config_fails_open_and_keeps_the_nudge() {
         "{not json",
         "[]",
         r#"{"nudges": []}"#,
-        r#"{"nudges": {"warn-plugin-root-cruft": {"suppress": "yes"}}}"#,
-        r#"{"nudges": {"warn-plugin-root-cruft": 7}}"#,
-        r#"{"nudges": {"warn-plugin-root-cruft": {"suppress": ["[oops"]}}}"#,
+        r#"{"nudges": {"warn-overshare": {"suppress": "yes"}}}"#,
+        r#"{"nudges": {"warn-overshare": 7}}"#,
+        r#"{"nudges": {"warn-overshare": {"suppress": ["[oops"]}}}"#,
     ] {
         let dir = repo(Some(cfg));
-        let (code, stdout) = cruft(dir.path(), CRUFT_PATH, &[]);
+        let (code, stdout) = nudge(dir.path(), NUDGE_PATH, &[]);
         assert_eq!(code, 0, "{cfg}");
-        assert!(stdout.contains("plugin-runtime-only"), "{cfg}: {stdout}");
+        assert!(stdout.contains("overshare"), "{cfg}: {stdout}");
     }
 }
 
@@ -162,13 +156,13 @@ fn malformed_config_fails_open_and_keeps_the_nudge() {
 /// unaffected by their absence.
 #[test]
 fn env_and_config_are_additive() {
-    let dir = repo(Some(r#"{"nudges":{"warn-overshare":{"suppress":true}}}"#));
+    let dir = repo(Some(r#"{"nudges":{"terminology":{"suppress":true}}}"#));
     // the env-only hook toggle: CADENCE_DISABLE still switches the nudge off
     let out = run(
         dir.path(),
-        &["cadence", "warn-plugin-root-cruft"],
-        &write_payload(dir.path(), CRUFT_PATH),
-        &[("CADENCE_DISABLE", "warn-plugin-root-cruft")],
+        &["cadence", "warn-overshare"],
+        &write_payload(dir.path(), NUDGE_PATH),
+        &[("CADENCE_DISABLE", "warn-overshare")],
     );
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty());

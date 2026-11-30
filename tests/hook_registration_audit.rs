@@ -297,36 +297,6 @@ const PENDING_PLUGIN_GROUPS: &[(&str, &str)] = &[];
 /// until that PR lands.
 /// (`<plugin> <subcommand>`, tracking_reference)
 const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
-    // Deliberately unwired, not awaiting a wiring PR: the per-tool-call
-    // `PostToolUse: *` registration was removed as a trial while the hook's
-    // cost is evaluated (cadence plugin CHANGELOG, cameronsjo/cadence-hooks#902).
-    // The subcommand stays in the binary so the trial is reversible. Its
-    // liveness job now rides `session persist-plan-approval`
-    // (`heartbeat::beat_if_due`); #902 retires this entry when the subcommand
-    // is removed or rewired.
-    ("session heartbeat", "cameronsjo/cadence-hooks#902"),
-    // The `cadence-guardrails` hooks.json entry lands in the monorepo wiring PR
-    // that follows this one; the fixture refresh + this entry's removal ride the
-    // follow-up PR named in cameronsjo/cadence-hooks#610.
-    (
-        "guardrails warn-amend-pushed",
-        "cameronsjo/cadence-hooks#610",
-    ),
-    (
-        "cadence warn-live-memory-write",
-        "cameronsjo/cadence-hooks#618",
-    ),
-    // Retired to a silent stub and unwired on purpose: the subcommands stay so
-    // an installed plugin pin that still calls them exits 0 with no output.
-    // Both entries leave when the stubs are deleted.
-    (
-        "guardrails warn-alias-parsing",
-        "cameronsjo/cadence-hooks#1634",
-    ),
-    (
-        "guardrails warn-curl-alias",
-        "cameronsjo/cadence-hooks#1634",
-    ),
     // The cadence-guardrails hooks.json entries land in the cadence monorepo
     // PR that ships the c3 event pump (deterministic-cadence plan, 2026-11-27);
     // the fixture refresh and these entries' removal follow it.
@@ -456,11 +426,6 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
     ),
     (
         "cadence",
-        "session heartbeat",
-        "multi-session registry hook; moved from the retired cadence-canon plugin (cadence-ecosystem ADR-0030 Phase 2), `session` is its clap namespace",
-    ),
-    (
-        "cadence",
         "session end",
         "multi-session registry hook; moved from the retired cadence-canon plugin (cadence-ecosystem ADR-0030 Phase 2), `session` is its clap namespace",
     ),
@@ -507,11 +472,7 @@ const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
     "guardrails guard-op-vault-scan",
     "guardrails verify-pr-autoclose",
     "guardrails warn-branch-base",
-    "guardrails warn-going-public",
     "guardrails warn-issue-tracker",
-    // Wired as two single-rule `if:` entries (`Bash(*git push*)` and
-    // `Bash(*gh pr merge*)`) because `if:` alternation is unsupported.
-    "guardrails warn-stacked-base-delete",
     // Wired as two single-rule `if:` entries (`Bash(glab *)`, `Bash(tea *)`).
     "guardrails guard-forge-write",
     "metrics log-polish-nudge",
@@ -2497,13 +2458,11 @@ fn main_rs_event_types() -> BTreeMap<String, String> {
     // variable, then look backwards for the enum variant.
 
     let lines: Vec<&str> = content.lines().collect();
-    // A dispatch site is a `check_plan` row (`CheckPlan::new(` /
-    // `CheckPlan::payload_event(`, the table both the standalone and the
-    // `group` dispatch read), or a legacy direct `run_logged_check` /
-    // `run_check_from_stdin` call.
+    // A dispatch site is a `check_plan` row (`CheckPlan::new(`, the table
+    // both the standalone and the `group` dispatch read), or a legacy direct
+    // `run_logged_check` / `run_check_from_stdin` call.
     let is_dispatch_site = |line: &str| {
         line.contains("CheckPlan::new(")
-            || line.contains("CheckPlan::payload_event(")
             || line.contains("run_logged_check")
             || line.contains("run_check_from_stdin")
     };
@@ -2790,16 +2749,15 @@ fn multi_event_hooks() -> BTreeMap<String, Vec<String>> {
     map
 }
 
-/// The derivation is live: `model-posture` is the multi-event hook today and a
-/// single-event hook must not appear (cameronsjo/cadence-hooks#957).
+/// The derivation is live: a single-event hook must not appear, and every
+/// derived hook carries more than one event (cameronsjo/cadence-hooks#957).
 #[test]
 fn multi_event_hooks_derive_from_the_registry() {
     let derived = multi_event_hooks();
-    assert_eq!(
-        derived.get("cadence model-posture").map(Vec::as_slice),
-        Some(&["SessionStart".to_string(), "PostModelSwitch".to_string()][..])
-    );
     assert!(!derived.contains_key("cadence terminology"));
+    for (command, events) in &derived {
+        assert!(events.len() > 1, "{command}: {events:?}");
+    }
 }
 
 fn check_hook_event_types_match_hooks_json(
@@ -3316,18 +3274,6 @@ const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
     (
         "metrics log-subagent",
         &[("SubagentStart", None), ("SubagentStop", None)],
-    ),
-    (
-        "cadence model-posture",
-        &[("SessionStart", Some("startup")), ("PostModelSwitch", None)],
-    ),
-    (
-        "cadence audit-runner-pool",
-        &[
-            ("PostToolUse", Some("Write")),
-            ("PostToolUse", Some("Edit")),
-            ("PostToolUse", Some("MultiEdit")),
-        ],
     ),
 ];
 

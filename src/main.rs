@@ -253,8 +253,6 @@ enum ConfigureCommands {
 enum CadenceCommands {
     /// Nudge on inclusive terminology violations
     Terminology,
-    /// Block orphaned code markers without issue references
-    OrphanedTodos,
     /// Guard against reading/ingesting secrets
     PreventSecretLeaks,
     /// Guard against writing/editing/deleting secrets
@@ -265,28 +263,14 @@ enum CadenceCommands {
     MemoryGuard,
     /// Block dangerous git operations
     GitSafety,
-    /// Validate shell script line endings
-    LineEndings,
-    /// Warn about generic environment variable names
-    EnvVars,
     /// Nudge to review docs when creating a PR
     WarnDocsUpdate,
     /// Nudge to add a CHANGELOG.md entry when shipping code changes
     WarnChangelogEntry,
     /// Nudge to audit about-to-ship content for personal-context overshare
     WarnOvershare,
-    /// Nudge when an always-loaded instruction file (CLAUDE.md, AGENTS.md) gains narrative
-    WarnInstructionNarrative,
-    /// Nudge on a direct write to live auto-memory outside a dream adoption window
-    WarnLiveMemoryWrite,
-    /// Nudge on a write creating plugin-root docs/ or scripts/ in a plugin marketplace
-    WarnPluginRootCruft,
     /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR
     NudgePolishBeforePr,
-    /// Run markdownlint on markdown files
-    MarkdownLint,
-    /// Run the runner-pool workflow audit after a `.github/workflows/*.y{a,}ml` edit (PostToolUse)
-    AuditRunnerPool,
     /// Block `gh issue close` against the HELD-issue ledger
     GuardHeldClose {
         /// Ledger file: whitespace-separated `owner/repo#N` entries
@@ -307,9 +291,6 @@ enum CadenceCommands {
         #[arg(long, value_name = "PATH")]
         baseline: Option<String>,
     },
-    /// Inject the Fable seat posture when the session starts on Fable or
-    /// switches onto it (SessionStart + PostModelSwitch)
-    ModelPosture,
     /// Scan text (stdin or --file) for redaction hits at a destination
     /// audience tier. CLI action — the single engine behind the redaction
     /// skill's pre-post scan; scans the identity tier and the four shaped
@@ -432,12 +413,8 @@ enum GuardrailsCommands {
     WarnBranchBase,
     /// Remind to check datetime before scheduling cron jobs
     WarnCronDatetime,
-    /// Nudge to schedule a brew upgrade after pushing cadence-hooks to main
-    NudgeUpgradeAfterPush,
     /// Warn about untracked files during git commit operations
     WarnUntracked,
-    /// Warn when `git commit --amend` would rewrite a commit a remote already has
-    WarnAmendPushed,
     /// Block direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
     GuardDotfiles,
     /// SessionStart report of CADENCE_BYPASS=1 or a CADENCE_DISABLE naming a protected guard
@@ -448,10 +425,6 @@ enum GuardrailsCommands {
     WarnPrIssueLink,
     /// Nudge when `gh issue create` targets a repo other than the canonical issue tracker
     WarnIssueTracker,
-    /// Nudge on repo create/publicize when name or description telegraphs sensitive content
-    WarnGoingPublic,
-    /// Nudge when gh pr/issue create posts a long body inline instead of via --body-file
-    WarnInlineBody,
     /// Verify issue auto-close after PR create/merge; close stragglers
     VerifyPrAutoclose,
     /// Block uninvited 1Password vault enumeration (op item list)
@@ -462,8 +435,6 @@ enum GuardrailsCommands {
     GuardSopsDecrypt,
     /// Block an unscrubbed Write/Edit (or any Bash write) into $CADENCE_RUNBOOKS_DIR
     GuardRunbookScrub,
-    /// Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring
-    WarnCurlAlias,
     /// Pre-flight checklist nudge before gh pr merge (draft, worktree, verify)
     WarnGhMergePreflight,
     /// Block gh pr merge on facts forgectl read (checks, review, CITL at the head); confirm tier
@@ -477,12 +448,8 @@ enum GuardrailsCommands {
     WarnChezmoiApply,
     /// Warn on a session's first write in a worktree with no upstream or no open PR
     WarnEntryPosture,
-    /// Warn before deleting a branch that open PRs use as their base
-    WarnStackedBaseDelete,
     /// Warn on gh pr ready/merge when the PR body was never edited since the branch gained commits
     WarnStalePrBody,
-    /// Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring
-    WarnAliasParsing,
     /// Block the first Claude-in-Chrome action per session until the device is confirmed
     GuardBrowserDevice,
     /// Re-inject the gh-write allowlist + `-R` rule before an untargeted gh write
@@ -621,8 +588,6 @@ enum MetricsCommands {
 enum SessionCommands {
     /// Register this session in the repo registry and disclose live peers (SessionStart)
     Start,
-    /// Touch this session's registry file — mtime is the liveness signal (PostToolUse)
-    Heartbeat,
     /// Warn when an action intersects a live peer's lane (PreToolUse)
     Guard,
     /// Warn when HEAD drifted from the session's recorded branch at git commit (PreToolUse)
@@ -708,29 +673,20 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
     Some(match namespace {
         "cadence" => Commands::Cadence(match hook {
             "terminology" => CadenceCommands::Terminology,
-            "orphaned-todos" => CadenceCommands::OrphanedTodos,
             "prevent-secret-leaks" => CadenceCommands::PreventSecretLeaks,
             "prevent-secret-writes" => CadenceCommands::PreventSecretWrites,
             "prevent-secret-push" => CadenceCommands::PreventSecretPush,
             "memory-guard" => CadenceCommands::MemoryGuard,
             "git-safety" => CadenceCommands::GitSafety,
-            "line-endings" => CadenceCommands::LineEndings,
-            "env-vars" => CadenceCommands::EnvVars,
             "warn-docs-update" => CadenceCommands::WarnDocsUpdate,
             "warn-changelog-entry" => CadenceCommands::WarnChangelogEntry,
             "warn-overshare" => CadenceCommands::WarnOvershare,
-            "warn-instruction-narrative" => CadenceCommands::WarnInstructionNarrative,
-            "warn-live-memory-write" => CadenceCommands::WarnLiveMemoryWrite,
-            "warn-plugin-root-cruft" => CadenceCommands::WarnPluginRootCruft,
             "nudge-polish-before-pr" => CadenceCommands::NudgePolishBeforePr,
-            "markdown-lint" => CadenceCommands::MarkdownLint,
-            "audit-runner-pool" => CadenceCommands::AuditRunnerPool,
             "guard-held-close" => CadenceCommands::GuardHeldClose { ledger: None },
             "redact-external-content" => CadenceCommands::RedactExternalContent,
             "redact-secret-output" => CadenceCommands::RedactSecretOutput,
             "guard-secret-dump" => CadenceCommands::GuardSecretDump,
             "platform-drift" => CadenceCommands::PlatformDrift { baseline: None },
-            "model-posture" => CadenceCommands::ModelPosture,
             _ => return None,
         }),
         "guardrails" => Commands::Guardrails(match hook {
@@ -745,31 +701,24 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-agent-dispatch" => GuardrailsCommands::WarnAgentDispatch,
             "warn-branch-base" => GuardrailsCommands::WarnBranchBase,
             "warn-cron-datetime" => GuardrailsCommands::WarnCronDatetime,
-            "nudge-upgrade-after-push" => GuardrailsCommands::NudgeUpgradeAfterPush,
             "warn-untracked" => GuardrailsCommands::WarnUntracked,
-            "warn-amend-pushed" => GuardrailsCommands::WarnAmendPushed,
             "guard-dotfiles" => GuardrailsCommands::GuardDotfiles,
             "enforcement-status" => GuardrailsCommands::EnforcementStatus,
             "guard-read-model" => GuardrailsCommands::GuardReadModel,
             "warn-pr-issue-link" => GuardrailsCommands::WarnPrIssueLink,
             "warn-issue-tracker" => GuardrailsCommands::WarnIssueTracker,
-            "warn-going-public" => GuardrailsCommands::WarnGoingPublic,
-            "warn-inline-body" => GuardrailsCommands::WarnInlineBody,
             "verify-pr-autoclose" => GuardrailsCommands::VerifyPrAutoclose,
             "guard-op-vault-scan" => GuardrailsCommands::GuardOpVaultScan,
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
-            "warn-curl-alias" => GuardrailsCommands::WarnCurlAlias,
             "warn-gh-merge-preflight" => GuardrailsCommands::WarnGhMergePreflight,
             "guard-gh-merge" => GuardrailsCommands::GuardGhMerge,
             "watch-created-pr" => GuardrailsCommands::WatchCreatedPr,
             "warn-unreviewed-ready-flip" => GuardrailsCommands::WarnUnreviewedReadyFlip,
             "warn-chezmoi-apply" => GuardrailsCommands::WarnChezmoiApply,
             "warn-entry-posture" => GuardrailsCommands::WarnEntryPosture,
-            "warn-stacked-base-delete" => GuardrailsCommands::WarnStackedBaseDelete,
             "warn-stale-pr-body" => GuardrailsCommands::WarnStalePrBody,
-            "warn-alias-parsing" => GuardrailsCommands::WarnAliasParsing,
             "guard-browser-device" => GuardrailsCommands::GuardBrowserDevice,
             "inject-gh-write-context" => GuardrailsCommands::InjectGhWriteContext,
             "enforce-worktree" => GuardrailsCommands::EnforceWorktree,
@@ -801,7 +750,6 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
         }),
         "session" => Commands::Session(match hook {
             "start" => SessionCommands::Start,
-            "heartbeat" => SessionCommands::Heartbeat,
             "guard" => SessionCommands::Guard,
             "warn-branch-drift" => SessionCommands::WarnBranchDrift,
             "warn-branch-intent" => SessionCommands::WarnBranchIntent,
@@ -866,29 +814,20 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
     match cmd {
         Commands::Cadence(c) => Some(match c {
             CadenceCommands::Terminology => "terminology",
-            CadenceCommands::OrphanedTodos => "orphaned-todos",
             CadenceCommands::PreventSecretLeaks => "prevent-secret-leaks",
             CadenceCommands::PreventSecretWrites => "prevent-secret-writes",
             CadenceCommands::PreventSecretPush => "prevent-secret-push",
             CadenceCommands::MemoryGuard => "memory-guard",
             CadenceCommands::GitSafety => "git-safety",
-            CadenceCommands::LineEndings => "line-endings",
-            CadenceCommands::EnvVars => "env-vars",
             CadenceCommands::WarnDocsUpdate => "warn-docs-update",
             CadenceCommands::WarnChangelogEntry => "warn-changelog-entry",
             CadenceCommands::WarnOvershare => "warn-overshare",
-            CadenceCommands::WarnInstructionNarrative => "warn-instruction-narrative",
-            CadenceCommands::WarnLiveMemoryWrite => "warn-live-memory-write",
-            CadenceCommands::WarnPluginRootCruft => "warn-plugin-root-cruft",
             CadenceCommands::NudgePolishBeforePr => "nudge-polish-before-pr",
-            CadenceCommands::MarkdownLint => "markdown-lint",
-            CadenceCommands::AuditRunnerPool => "audit-runner-pool",
             CadenceCommands::GuardHeldClose { .. } => "guard-held-close",
             CadenceCommands::RedactExternalContent => "redact-external-content",
             CadenceCommands::RedactSecretOutput => "redact-secret-output",
             CadenceCommands::GuardSecretDump => "guard-secret-dump",
             CadenceCommands::PlatformDrift { .. } => "platform-drift",
-            CadenceCommands::ModelPosture => "model-posture",
             // record-polish and redact-scan are CLI actions, not hooks — no
             // hooks.json wiring and not subject to CADENCE_DISABLE (same
             // treatment as declare / status / dismiss-*).
@@ -908,31 +847,24 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WarnAgentDispatch => "warn-agent-dispatch",
             GuardrailsCommands::WarnBranchBase => "warn-branch-base",
             GuardrailsCommands::WarnCronDatetime => "warn-cron-datetime",
-            GuardrailsCommands::NudgeUpgradeAfterPush => "nudge-upgrade-after-push",
             GuardrailsCommands::WarnUntracked => "warn-untracked",
-            GuardrailsCommands::WarnAmendPushed => "warn-amend-pushed",
             GuardrailsCommands::GuardDotfiles => "guard-dotfiles",
             GuardrailsCommands::EnforcementStatus => "enforcement-status",
             GuardrailsCommands::GuardReadModel => "guard-read-model",
             GuardrailsCommands::WarnPrIssueLink => "warn-pr-issue-link",
             GuardrailsCommands::WarnIssueTracker => "warn-issue-tracker",
-            GuardrailsCommands::WarnGoingPublic => "warn-going-public",
-            GuardrailsCommands::WarnInlineBody => "warn-inline-body",
             GuardrailsCommands::VerifyPrAutoclose => "verify-pr-autoclose",
             GuardrailsCommands::GuardOpVaultScan => "guard-op-vault-scan",
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
-            GuardrailsCommands::WarnCurlAlias => "warn-curl-alias",
             GuardrailsCommands::WarnGhMergePreflight => "warn-gh-merge-preflight",
             GuardrailsCommands::GuardGhMerge => "guard-gh-merge",
             GuardrailsCommands::WatchCreatedPr => "watch-created-pr",
             GuardrailsCommands::WarnUnreviewedReadyFlip => "warn-unreviewed-ready-flip",
             GuardrailsCommands::WarnChezmoiApply => "warn-chezmoi-apply",
             GuardrailsCommands::WarnEntryPosture => "warn-entry-posture",
-            GuardrailsCommands::WarnStackedBaseDelete => "warn-stacked-base-delete",
             GuardrailsCommands::WarnStalePrBody => "warn-stale-pr-body",
-            GuardrailsCommands::WarnAliasParsing => "warn-alias-parsing",
             GuardrailsCommands::GuardBrowserDevice => "guard-browser-device",
             GuardrailsCommands::InjectGhWriteContext => "inject-gh-write-context",
             GuardrailsCommands::EnforceWorktree => "enforce-worktree",
@@ -973,7 +905,6 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         }),
         Commands::Session(s) => Some(match s {
             SessionCommands::Start => "start",
-            SessionCommands::Heartbeat => "heartbeat",
             SessionCommands::Guard => "guard",
             SessionCommands::WarnBranchDrift => "warn-branch-drift",
             SessionCommands::WarnBranchIntent => "warn-branch-intent",
@@ -1026,10 +957,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_cadence::terminology::TerminologyGuard),
                 pre,
             ),
-            CadenceCommands::OrphanedTodos => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::block_orphaned_todos::OrphanedTodoGuard),
-                pre,
-            ),
             CadenceCommands::PreventSecretLeaks => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::prevent_secret_leaks::SecretLeaksGuard::default()),
                 pre,
@@ -1052,14 +979,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_cadence::git_safety::GitSafetyGuard),
                 pre,
             ),
-            CadenceCommands::LineEndings => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::validate_line_endings::LineEndingsGuard),
-                pre,
-            ),
-            CadenceCommands::EnvVars => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::validate_env_vars::EnvVarGuard),
-                pre,
-            ),
             CadenceCommands::WarnDocsUpdate => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::warn_docs_update::WarnDocsUpdate),
                 pre,
@@ -1072,31 +991,9 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_cadence::warn_overshare::WarnOvershare),
                 pre,
             ),
-            CadenceCommands::WarnInstructionNarrative => CheckPlan::new(
-                Box::new(
-                    cadence_hooks_cadence::warn_instruction_narrative::WarnInstructionNarrative,
-                ),
-                pre,
-            ),
-            CadenceCommands::WarnLiveMemoryWrite => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::warn_live_memory_write::WarnLiveMemoryWrite),
-                pre,
-            ),
-            CadenceCommands::WarnPluginRootCruft => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::warn_plugin_root_cruft::WarnPluginRootCruft),
-                pre,
-            ),
             CadenceCommands::NudgePolishBeforePr => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::nudge_polish_before_pr::NudgePolishBeforePr),
                 pre,
-            ),
-            CadenceCommands::MarkdownLint => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::markdown_lint::MarkdownLint),
-                pre,
-            ),
-            CadenceCommands::AuditRunnerPool => CheckPlan::new(
-                Box::new(cadence_hooks_cadence::audit_runner_pool::AuditRunnerPool),
-                post,
             ),
             CadenceCommands::GuardHeldClose { ledger } => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::guard_held_close::GuardHeldClose {
@@ -1120,13 +1017,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_cadence::platform_drift::PlatformDrift {
                     baseline_path: baseline.clone(),
                 }),
-                session,
-            ),
-            // Wired on SessionStart *and* PostModelSwitch, so the emitted
-            // `hookEventName` has to follow the payload rather than a fixed
-            // event — see the payload-event dispatch in `src/dispatch.rs`.
-            CadenceCommands::ModelPosture => CheckPlan::payload_event(
-                Box::new(cadence_hooks_cadence::model_posture::ModelPosture),
                 session,
             ),
             _ => return None,
@@ -1176,16 +1066,8 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_guardrails::warn_cron_datetime::WarnCronDatetime),
                 pre,
             ),
-            GuardrailsCommands::NudgeUpgradeAfterPush => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::nudge_upgrade_after_push::NudgeUpgradeAfterPush),
-                post,
-            ),
             GuardrailsCommands::WarnUntracked => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_untracked::WarnUntrackedFiles),
-                pre,
-            ),
-            GuardrailsCommands::WarnAmendPushed => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::warn_amend_pushed::WarnAmendPushed),
                 pre,
             ),
             GuardrailsCommands::GuardDotfiles => CheckPlan::new(
@@ -1208,14 +1090,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_guardrails::warn_issue_tracker::WarnIssueTracker),
                 pre,
             ),
-            GuardrailsCommands::WarnGoingPublic => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::warn_going_public::GoingPublicGuard),
-                pre,
-            ),
-            GuardrailsCommands::WarnInlineBody => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::warn_inline_body::WarnInlineBody),
-                pre,
-            ),
             GuardrailsCommands::VerifyPrAutoclose => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::verify_pr_autoclose::VerifyPrAutoclose),
                 post,
@@ -1234,12 +1108,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::GuardRunbookScrub => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::guard_runbook_scrub::RunbookScrubGuard),
-                pre,
-            ),
-            GuardrailsCommands::WarnCurlAlias => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::retired::Retired(
-                    "warn-curl-alias",
-                )),
                 pre,
             ),
             GuardrailsCommands::WarnGhMergePreflight => CheckPlan::new(
@@ -1268,18 +1136,8 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_guardrails::warn_entry_posture::WarnEntryPosture),
                 pre,
             ),
-            GuardrailsCommands::WarnStackedBaseDelete => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::warn_stacked_base_delete::WarnStackedBaseDelete),
-                pre,
-            ),
             GuardrailsCommands::WarnStalePrBody => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_stale_pr_body::WarnStalePrBody),
-                pre,
-            ),
-            GuardrailsCommands::WarnAliasParsing => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::retired::Retired(
-                    "warn-alias-parsing",
-                )),
                 pre,
             ),
             GuardrailsCommands::GuardBrowserDevice => CheckPlan::new(
@@ -1501,8 +1359,9 @@ fn print_hook_manifest(format: ManifestFormat) {
 /// A `String` payload is withheld, because a formatted panic can carry
 /// runtime data — Rust's own messages are designed to (`slice_error_fail`
 /// quotes the offending string, `Result::unwrap` prints `{:?}` of the error),
-/// and a panic anywhere in the process lands here, including inside `regex`
-/// and `serde_json`, which is fed raw tool input (cadence-hooks#959). Only
+/// and a panic anywhere in the process lands here, including inside `regex`,
+/// `serde_json`, and `brush-parser`, which is fed raw `tool_input.command`
+/// (cadence-hooks#959). Only
 /// its length is kept. Running the text through `scan_secret_values` was
 /// rejected: it finds secrets, and misses the
 /// ordinary non-secret payload text (paths, commands, prose) that is just as
@@ -1641,6 +1500,20 @@ fn main() {
     // exiting, so the waiting `catch_unwind` can finish the dispatch tail and
     // fail open at exit 0 (see the flag's doc, cameronsjo/cadence-hooks#349).
     std::panic::set_hook(Box::new(|info| {
+        // The command parser's thread is contained: its panic drops the
+        // channel `shell::ast::read` waits on, which reads that as a parse
+        // failure, and the guard judges the command with the hand parser.
+        // Nothing failed open, so no fail-open row, and no exit: exiting
+        // would end every `group` member, and drop their blocks, over one
+        // parse.
+        if std::thread::current().name() == Some(cadence_hooks_core::shell::ast::PARSE_THREAD_NAME)
+        {
+            eprintln!(
+                "cadence-hooks: the command parser panicked; judging the command without it.\n{}",
+                panic_stderr_text(info.payload(), info.location())
+            );
+            return;
+        }
         eprintln!(
             "cadence-hooks: internal error (panic). This hook will not block your operation.\n\
              {}",
@@ -1786,7 +1659,7 @@ fn main() {
     };
 
     // Selective disable — skip specific hooks by name via CADENCE_DISABLE.
-    // Comma-separated list of hook names (e.g., "warn-main-branch,line-endings").
+    // Comma-separated list of hook names (e.g., "warn-main-branch,terminology").
     // Set per-project in .claude/settings.json `env` block, or ad-hoc in shell.
     // Emits a one-line stderr notice whenever it disables (or refuses to
     // disable) a hook, so suppression always leaves a trace (#89).
@@ -2140,15 +2013,10 @@ fn main() {
             _ => unreachable!("check subcommands dispatch through check_plan"),
         },
         Commands::Session(cmd) => match cmd {
-            // Heartbeat/End/BackstopRecord run through the logged dispatcher so
+            // End/BackstopRecord run through the logged dispatcher so
             // the #271 subprocess deadline is armed (they spawn git) and its
             // degradation rows have an emission path — core cannot reach the
             // metrics crate to report a deadline hit itself.
-            SessionCommands::Heartbeat => dispatch::run_logged_logger(
-                &cadence_hooks_session::heartbeat::Heartbeat,
-                registry::sample_for("session", "heartbeat"),
-                canonical_hook,
-            ),
             SessionCommands::End => dispatch::run_logged_logger(
                 &cadence_hooks_session::end::End,
                 registry::sample_for("session", "end"),
@@ -2582,7 +2450,6 @@ mod tests {
             match (check_plan(&fast), check_plan(&clap.command)) {
                 (Some(fp), Some(cp)) => {
                     assert_eq!(fp.event(), cp.event());
-                    assert_eq!(fp.is_payload_event(), cp.is_payload_event());
                 }
                 (None, None) => {}
                 (f, c) => panic!(

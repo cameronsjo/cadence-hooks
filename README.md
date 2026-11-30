@@ -8,16 +8,16 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 
 ## Hooks
 
-91 hooks across 6 namespaces, each named for the plugin it serves:
+74 hooks across 6 namespaces, each named for the plugin it serves:
 
 | Namespace | Plugin | Hooks | Focus |
 |-----------|--------|-------|-------|
-| `cadence` | cadence | 24 | Terminology, secret guards, git safety, memory limits, markdown/docs nudges |
-| `guardrails` | git-guardrails | 39 | Push & gh-write allowlists, branch/PR/issue nudges, the forgectl-fed merge gate, dotfile & vault guards, container-removal confirm |
+| `cadence` | cadence | 15 | Terminology, secret guards, git safety, memory limits, docs nudges |
+| `guardrails` | git-guardrails | 32 | Push & gh-write allowlists, branch/PR/issue nudges, the forgectl-fed merge gate, dotfile & vault guards, container-removal confirm |
 | `rules` | cadence-rules | 4 | Frontmatter validation + a security anti-pattern scan |
 | `obsidian` | cadence-obsidian | 2 | Block `rm` and empty `Write`s inside the Obsidian vault; SessionStart liveness check |
 | `metrics` | cadence-metrics | 9 | Cost-per-commit and subagent JSONL loggers (never block) |
-| `session` | cadence | 15 | Multi-session identity, peer disclosure, lane warnings, living-plan guards |
+| `session` | cadence | 14 | Multi-session identity, peer disclosure, lane warnings, living-plan guards |
 
 **Full catalog:** [docs/hooks.md](docs/hooks.md) — every hook with its event and behavior, plus the CLI actions (`session declare`/`status`, `dismiss-main-branch-warn`) that are commands rather than hooks.
 
@@ -131,7 +131,6 @@ cadence-hooks (binary)
 ├── crates/rules       — Rules plugin hooks
 ├── crates/obsidian    — Obsidian plugin hooks
 ├── crates/metrics     — Fire-and-forget cost/usage loggers
-├── crates/lab         — Experimental hooks (currently empty; landing pad)
 ├── crates/session     — Multi-session coordination (cadence)
 └── src/main.rs        — CLI: routes subcommands to checks
 ```

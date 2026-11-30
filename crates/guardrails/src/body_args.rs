@@ -1,6 +1,6 @@
 //! Where the body of a `gh` posting command comes from.
 //!
-//! Shared by `warn-inline-body` and `warn-unreviewed-ready-flip`: the body
+//! Used by `warn-unreviewed-ready-flip`: the body
 //! flag `gh` actually uses ([`last_body_flag`]), whether the body file is
 //! written earlier in the same command so the copy on disk is stale
 //! ([`body_written_earlier`]), and, for the one shape that can be read

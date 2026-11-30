@@ -1,8 +1,8 @@
 //! Integration tests for the `denials.jsonl` audit log written at the dispatch
 //! outcome→exit-code seam (O1).
 //!
-//! Drives the built binary end to end: a CRLF-introducing Edit piped to
-//! `cadence line-endings` must (a) still block byte-identically, and (b) append
+//! Drives the built binary end to end: an Edit to `.env` piped to
+//! `cadence prevent-secret-writes` must (a) still block byte-identically, and (b) append
 //! exactly one privacy-safe deny row to `denials.jsonl`. A companion run against
 //! an unwritable metrics dir proves the write is fail-open and never perturbs
 //! the block (ADR-0001).
@@ -23,23 +23,23 @@ fn cadence_hooks() -> Command {
     cmd
 }
 
-/// A CRLF-introducing Edit against a shell script. `cadence line-endings`
-/// fires a hard block (exit 2) without touching git state.
+/// An Edit to a `.env` file. `cadence prevent-secret-writes` fires a hard
+/// block (exit 2) on the path alone, without touching git state.
 fn run_blocking_edit(
     metrics_dir: &std::path::Path,
     payload_cwd: &std::path::Path,
     old_private_content: &str,
     new_private_content: &str,
 ) -> Output {
-    let file_path = payload_cwd.join("script.sh");
-    std::fs::write(&file_path, format!("echo {old_private_content}\n"))
+    let file_path = payload_cwd.join(".env");
+    std::fs::write(&file_path, format!("A={old_private_content}\n"))
         .expect("failed to create controlled Edit target");
     let payload = serde_json::json!({
         "tool_name": "Edit",
         "tool_input": {
             "file_path": file_path,
-            "new_string": format!("echo {new_private_content}\r\n"),
-            "old_string": format!("echo {old_private_content}\n"),
+            "new_string": format!("A={new_private_content}\n"),
+            "old_string": format!("A={old_private_content}\n"),
         },
         "session_id": "itsess",
         "cwd": payload_cwd,
@@ -47,7 +47,7 @@ fn run_blocking_edit(
     .to_string();
 
     let mut cmd = cadence_hooks();
-    cmd.args(["cadence", "line-endings"]);
+    cmd.args(["cadence", "prevent-secret-writes"]);
     cmd.env("CADENCE_METRICS_DIR", metrics_dir);
     cmd.stdin(std::process::Stdio::piped());
     cmd.stdout(std::process::Stdio::piped());
@@ -98,10 +98,14 @@ fn block_writes_one_privacy_safe_deny_row() {
     );
 
     // The block itself is unchanged: exit 2, block message + feedback footer.
-    assert_eq!(out.status.code(), Some(2), "line-endings block must exit 2");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "prevent-secret-writes block must exit 2"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("BLOCKED: Shell script contains Windows-style CRLF"),
+        stderr.contains("BLOCKED: '.env' is a protected file"),
         "block message present: {stderr}"
     );
     assert!(
@@ -115,7 +119,7 @@ fn block_writes_one_privacy_safe_deny_row() {
     assert_eq!(rows.len(), 1, "exactly one denial row: {rows:?}");
     let row = &rows[0];
     assert_eq!(
-        row["hook"], "line-endings",
+        row["hook"], "prevent-secret-writes",
         "canonical registry name, not Check::name()"
     );
     assert_eq!(row["decision"], "deny");
