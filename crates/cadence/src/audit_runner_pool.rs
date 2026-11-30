@@ -56,7 +56,7 @@ impl Check for AuditRunnerPool {
         let Some(path) = input.file_path() else {
             return CheckResult::allow();
         };
-        let path = crate::warn_live_memory_write::anchor_to_cwd(&path, input.cwd.as_deref());
+        let path = crate::anchor::anchor_to_cwd(&path, input.cwd.as_deref());
         let Some(root) = workflow_repo_root(&path) else {
             return CheckResult::allow();
         };

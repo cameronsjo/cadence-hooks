@@ -93,7 +93,6 @@ Rules for wiring:
 | `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes | run |
 | `warn-overshare` | PreToolUse (Bash, Write, Edit) | Nudge to audit about-to-ship content for personal-context overshare | run |
 | `warn-instruction-narrative` | PreToolUse (Write, Edit, MultiEdit) | Nudge when an edit to `CLAUDE.md`/`CLAUDE.local.md`/`AGENTS.md` adds narrative: 3+ past-event markers (ISO date, `measured`, `incident`, …), or a paragraph past 8 sentences or 1200 characters (fences and table rows stripped) that carries a marker. A pointer phrase (`commit history`, `see`, …) clears both; length alone never fires. Judges only added lines | run |
-| `warn-live-memory-write` | PreToolUse (Write, Edit, MultiEdit) | Nudge on a direct write to live auto-memory (`<config dir>/projects/<slug>/memory/`) while no fresh dream run lock (`<config dir>/cadence/dreams/<slug>/.dream-lock`, under 6 hours old) is held | run |
 | `warn-plugin-root-cruft` | PreToolUse (Write, Edit, MultiEdit) | Nudge on a write under `plugins/<name>/docs/` or `plugins/<name>/scripts/` when the repo's `.claude-plugin/marketplace.json` declares `./plugins/<name>` (skill-nested `scripts/` never match) | run |
 | `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/polish` (cadence-forge:polish) before `gh pr create` | run |
 | `markdown-lint` | PreToolUse (Write) | Run markdownlint on markdown files (allows when the CLI is missing; `doctor` notes it) | run |

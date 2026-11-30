@@ -3,6 +3,8 @@
 //! Code quality, secret protection, and development hygiene checks
 //! that run on every tool invocation during a Claude Code session.
 
+/// Resolve a payload's relative path against its `cwd`.
+pub mod anchor;
 /// Run the runner-pool workflow audit after a workflow file is edited (PostToolUse).
 pub mod audit_runner_pool;
 /// Require `MARKER(#issue):` format for TODO, FIXME, HACK, and other code markers.
@@ -56,8 +58,6 @@ pub mod warn_changelog_entry;
 pub mod warn_docs_update;
 /// Nudge when an always-loaded instruction file gains narrative.
 pub mod warn_instruction_narrative;
-/// Nudge on a direct write to live auto-memory outside a dream adoption window.
-pub mod warn_live_memory_write;
 /// Nudge to audit about-to-ship content for personal-context overshare.
 pub mod warn_overshare;
 /// Nudge on a write that creates plugin-root `docs/` or `scripts/` content.

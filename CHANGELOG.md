@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The retired `guardrails warn-curl-alias` and `guardrails warn-alias-parsing` subcommands, and the empty `crates/lab` crate.** The cadence-guardrails plugin stopped calling the two stubs on 2026-11-22. An older plugin pin that still calls them now prints the version notice and exits 1, which never blocks; updating the plugin clears it (cameronsjo/cadence-hooks#1634, cameronsjo/cadence-hooks#1699).
 - **The `session heartbeat` subcommand.** No plugin has called it since 2026-09-08; the liveness refresh it did rides `session persist-plan-approval`, unchanged. Its self-switch re-baseline path and `guard::redirects_to_other_tree` went with it, since nothing else reached them (cameronsjo/cadence-hooks#902).
 - **The never-wired `guardrails warn-amend-pushed` subcommand.** Its plugin wiring never landed, so it has not run in any session. `cadence git-safety` still nudges on every `git commit --amend` (cameronsjo/cadence-hooks#610).
+- **The never-wired `cadence warn-live-memory-write` subcommand.** No plugin calls it, so it has not run in any session. Its `anchor_to_cwd` helper moves to `crates/cadence/src/anchor.rs` (cameronsjo/cadence-hooks#618).
 
 ### Fixed
 

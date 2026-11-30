@@ -44,7 +44,7 @@ impl Check for WarnPluginRootCruft {
         let Some(path) = input.file_path() else {
             return CheckResult::allow();
         };
-        let path = crate::warn_live_memory_write::anchor_to_cwd(&path, input.cwd.as_deref());
+        let path = crate::anchor::anchor_to_cwd(&path, input.cwd.as_deref());
         for candidate in candidates(&path) {
             let manifest = candidate
                 .repo_root

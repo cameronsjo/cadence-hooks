@@ -1,7 +1,7 @@
 # content-checks Specification
 
 ## Purpose
-Write-time content checks that judge the text a Write, Edit or MultiEdit puts on disk: `cadence-hooks cadence terminology`, `cadence orphaned-todos`, `cadence memory-guard`, `cadence line-endings`, `cadence env-vars`, `cadence markdown-lint`, `cadence warn-instruction-narrative`, `cadence warn-live-memory-write`, `cadence warn-plugin-root-cruft`, `cadence audit-runner-pool`, `rules validate-frontmatter` and `rules security-patterns`. All run on PreToolUse except `audit-runner-pool` and `security-patterns` (PostToolUse), and all run unchanged in a cloud session.
+Write-time content checks that judge the text a Write, Edit or MultiEdit puts on disk: `cadence-hooks cadence terminology`, `cadence orphaned-todos`, `cadence memory-guard`, `cadence line-endings`, `cadence env-vars`, `cadence markdown-lint`, `cadence warn-instruction-narrative`, `cadence warn-plugin-root-cruft`, `cadence audit-runner-pool`, `rules validate-frontmatter` and `rules security-patterns`. All run on PreToolUse except `audit-runner-pool` and `security-patterns` (PostToolUse), and all run unchanged in a cloud session.
 
 ## Requirements
 
@@ -149,17 +149,6 @@ A pointer phrase anywhere in the addition (`commit history`, `see`, `memory`, `f
 - **WHEN** the added text is a short rule with a date and `The incident is in commit history.`
 - **THEN** the hook exits 0 with no output
 
-### Requirement: Direct writes to live auto-memory
-`cadence warn-live-memory-write` SHALL nudge on a Write, Edit or MultiEdit to a file under `<config dir>/projects/<slug>/memory/` (relative paths resolved against the payload `cwd`) unless `<config dir>/cadence/dreams/<slug>/.dream-lock` exists and is under 6 hours old. A lock older than that MUST be named as a crashed run's leftover. The hook MUST read only the lock's metadata, echo the slug only when it is a plain `[A-Za-z0-9._-]+` name, and never block.
-
-#### Scenario: No dream run in flight
-- **WHEN** a Write targets `~/.claude/projects/foo/memory/notes.md` and no lock exists
-- **THEN** the hook exits 0 with a nudge naming project `foo`
-
-#### Scenario: Inside the adoption window
-- **WHEN** the same Write happens while a lock under 6 hours old exists
-- **THEN** the hook exits 0 with no output
-
 ### Requirement: Plugin-root docs and scripts
 `cadence warn-plugin-root-cruft` SHALL nudge on a write to `<root>/plugins/<name>/docs/...` or `<root>/plugins/<name>/scripts/...` only when `<root>/.claude-plugin/marketplace.json` lists a plugin whose string `source` is `plugins/<name>`, with or without `./` and a trailing slash. A skill-nested `skills/<skill>/scripts/` path, a missing manifest, an undeclared directory and an unparseable manifest MUST all be allowed. It MUST never block.
 
@@ -250,7 +239,7 @@ After a Write or Edit, `rules security-patterns` SHALL scan the resulting docume
 - **THEN** the hook exits 0 with no output
 
 ### Requirement: Advisory nudges can be silenced per repo
-`warn-instruction-narrative`, `warn-live-memory-write` and `warn-plugin-root-cruft` SHALL honor the `nudges` map of `.claude/cadence.json`: `{"<hook>": {"suppress": true}}` silences every call, and a glob list silences calls whose file path matches. The other hooks in this capability MUST NOT be silenced by that map, and a malformed entry MUST yield no suppression.
+`warn-instruction-narrative` and `warn-plugin-root-cruft` SHALL honor the `nudges` map of `.claude/cadence.json`: `{"<hook>": {"suppress": true}}` silences every call, and a glob list silences calls whose file path matches. The other hooks in this capability MUST NOT be silenced by that map, and a malformed entry MUST yield no suppression.
 
 #### Scenario: Suppressed narrative nudge
 - **WHEN** `.claude/cadence.json` sets `"nudges": {"warn-instruction-narrative": {"suppress": true}}` and a CLAUDE.md edit would nudge

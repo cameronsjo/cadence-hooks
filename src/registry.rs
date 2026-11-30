@@ -246,15 +246,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
-        name: "warn-live-memory-write",
-        description: "Nudge on a direct write to live auto-memory outside a dream adoption window",
-        namespace: "cadence",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only nudge; harmless when the local memory dir is absent.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
         name: "warn-plugin-root-cruft",
         description: "Nudge on a write creating plugin-root docs/ or scripts/ in a plugin marketplace",
         namespace: "cadence",
