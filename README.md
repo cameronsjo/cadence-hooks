@@ -13,7 +13,7 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 | Namespace | Plugin | Hooks | Focus |
 |-----------|--------|-------|-------|
 | `cadence` | cadence | 24 | Terminology, secret guards, git safety, memory limits, markdown/docs nudges |
-| `guardrails` | git-guardrails | 37 | Push & gh-write allowlists, branch/PR/issue nudges, dotfile & vault guards, container-removal confirm |
+| `guardrails` | git-guardrails | 35 | Push & gh-write allowlists, branch/PR/issue nudges, dotfile & vault guards, container-removal confirm |
 | `rules` | cadence-rules | 4 | Frontmatter validation + a security anti-pattern scan |
 | `obsidian` | cadence-obsidian | 2 | Block `rm` and empty `Write`s inside the Obsidian vault; SessionStart liveness check |
 | `metrics` | cadence-metrics | 9 | Cost-per-commit and subagent JSONL loggers (never block) |
@@ -131,7 +131,6 @@ cadence-hooks (binary)
 ├── crates/rules       — Rules plugin hooks
 ├── crates/obsidian    — Obsidian plugin hooks
 ├── crates/metrics     — Fire-and-forget cost/usage loggers
-├── crates/lab         — Experimental hooks (currently empty; landing pad)
 ├── crates/session     — Multi-session coordination (cadence)
 └── src/main.rs        — CLI: routes subcommands to checks
 ```

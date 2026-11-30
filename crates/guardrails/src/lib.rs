@@ -224,8 +224,6 @@ pub mod issue_refs;
 pub mod messages;
 /// Nudge to schedule a brew upgrade after pushing cadence-hooks to main.
 pub mod nudge_upgrade_after_push;
-/// Retired hooks kept as silent subcommands for older plugin wiring.
-pub mod retired;
 /// Shared provenance sidecar for the `dismiss-*` snooze markers.
 pub mod snooze_meta;
 /// Warn about broken issue refs on PR create; close straggler issues on PR merge.
