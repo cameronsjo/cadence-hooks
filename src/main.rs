@@ -1485,8 +1485,9 @@ fn print_hook_manifest(format: ManifestFormat) {
 /// A `String` payload is withheld, because a formatted panic can carry
 /// runtime data — Rust's own messages are designed to (`slice_error_fail`
 /// quotes the offending string, `Result::unwrap` prints `{:?}` of the error),
-/// and a panic anywhere in the process lands here, including inside `regex`
-/// and `serde_json`, which is fed raw tool input (cadence-hooks#959). Only
+/// and a panic anywhere in the process lands here, including inside `regex`,
+/// `serde_json`, and `brush-parser`, which is fed raw `tool_input.command`
+/// (cadence-hooks#959). Only
 /// its length is kept. Running the text through `scan_secret_values` was
 /// rejected: it finds secrets, and misses the
 /// ordinary non-secret payload text (paths, commands, prose) that is just as
@@ -1625,6 +1626,20 @@ fn main() {
     // exiting, so the waiting `catch_unwind` can finish the dispatch tail and
     // fail open at exit 0 (see the flag's doc, cameronsjo/cadence-hooks#349).
     std::panic::set_hook(Box::new(|info| {
+        // The command parser's thread is contained: its panic drops the
+        // channel `shell::ast::read` waits on, which reads that as a parse
+        // failure, and the guard judges the command with the hand parser.
+        // Nothing failed open, so no fail-open row, and no exit: exiting
+        // would end every `group` member, and drop their blocks, over one
+        // parse.
+        if std::thread::current().name() == Some(cadence_hooks_core::shell::ast::PARSE_THREAD_NAME)
+        {
+            eprintln!(
+                "cadence-hooks: the command parser panicked; judging the command without it.\n{}",
+                panic_stderr_text(info.payload(), info.location())
+            );
+            return;
+        }
         eprintln!(
             "cadence-hooks: internal error (panic). This hook will not block your operation.\n\
              {}",
