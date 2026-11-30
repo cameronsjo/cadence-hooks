@@ -98,10 +98,12 @@ pub enum TranscriptScan {
 pub(crate) fn from_scan_result(scan: Option<ScanResult>) -> TranscriptScan {
     match scan {
         Some(scan) => {
-            let total_tokens = scan.tokens.input
-                + scan.tokens.cache_create
-                + scan.tokens.cache_read
-                + scan.tokens.output;
+            let total_tokens = scan
+                .tokens
+                .input
+                .saturating_add(scan.tokens.cache_create)
+                .saturating_add(scan.tokens.cache_read)
+                .saturating_add(scan.tokens.output);
             TranscriptScan::Usage(UsageScan {
                 scan,
                 harness: "claude",
