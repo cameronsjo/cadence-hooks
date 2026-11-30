@@ -178,6 +178,7 @@ mod tests {
                     cache_write_per_mtok: 3.75,
                     cache_write_1h_per_mtok: None,
                     cache_read_per_mtok: 0.0,
+                    over_prompt: None,
                 },
             )]),
         };
@@ -277,6 +278,7 @@ mod tests {
             cache_write_per_mtok: 0.0,
             cache_write_1h_per_mtok: Some(0.0),
             cache_read_per_mtok: 0.0,
+            over_prompt: None,
         };
         let prices = Prices {
             models: HashMap::from([
