@@ -135,6 +135,24 @@ class ParseTable(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(gp.PricingError):
                 gp.parse_pricing(page(*rows))
 
+    def test_a_lone_tier_in_other_wording_is_refused(self):
+        # cadence-hooks#1710: with the lower row gone, the remaining row must
+        # not be read as the base price, whatever case or word it uses.
+        for wording in ("(Prompts > 100K)", "(long context)", "(INPUT over 100K)", "(TOKENS over 100K)"):
+            lone = HAIKU_OVER.replace("(for prompts over 100,000 tokens)", wording)
+            with self.subTest(wording=wording), self.assertRaises(gp.PricingError):
+                gp.parse_pricing(page(OPUS, lone))
+
+    def test_a_link_target_is_not_read_as_tier_wording(self):
+        # cadence-hooks#1710: a URL containing `tokens` in the name cell used
+        # to fail the whole refresh.
+        linked = row(
+            "Claude Haiku 3.5 ([retired](https://example.com/docs/tokens-and-context))",
+            "$0.80 / MTok", "$1 / MTok", "$1.60 / MTok", "$0.08 / MTok", "$4 / MTok",
+        )
+        models, _ = gp.parse_pricing(page(OPUS, linked))
+        self.assertIn("claude-haiku-3-5", models)
+
     def test_zero_rate_in_the_dropped_tier_is_rejected(self):
         with self.assertRaises(gp.PricingError):
             gp.parse_pricing(page(HAIKU_UP_TO, HAIKU_OVER.replace("$2.50", "$0.00")))
