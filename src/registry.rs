@@ -592,15 +592,6 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
-        name: "warn-curl-alias",
-        description: "Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring",
-        namespace: "guardrails",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only guard or nudge over the command or repo.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
         name: "warn-gh-merge-preflight",
         description: "Pre-flight checklist nudge before gh pr merge (draft, worktree, verify)",
         namespace: "guardrails",
@@ -648,15 +639,6 @@ pub const HOOKS: &[HookEntry] = &[
     HookEntry {
         name: "warn-stale-pr-body",
         description: "Warn on `gh pr ready`/`gh pr merge` when the PR body was never edited since creation while the branch gained commits",
-        namespace: "guardrails",
-        events: &[HookEvent::PreToolUse],
-        // Remote: read-only guard or nudge over the command or repo.
-        remote: RemotePolicy::Run,
-        suppressible: true,
-    },
-    HookEntry {
-        name: "warn-alias-parsing",
-        description: "Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring",
         namespace: "guardrails",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only guard or nudge over the command or repo.

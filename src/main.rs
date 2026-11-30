@@ -462,8 +462,6 @@ enum GuardrailsCommands {
     GuardSopsDecrypt,
     /// Block an unscrubbed Write/Edit (or any Bash write) into $CADENCE_RUNBOOKS_DIR
     GuardRunbookScrub,
-    /// Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring
-    WarnCurlAlias,
     /// Pre-flight checklist nudge before gh pr merge (draft, worktree, verify)
     WarnGhMergePreflight,
     /// Warn on gh pr ready/merge when the PR head has no reviewed signal, and on
@@ -477,8 +475,6 @@ enum GuardrailsCommands {
     WarnStackedBaseDelete,
     /// Warn on gh pr ready/merge when the PR body was never edited since the branch gained commits
     WarnStalePrBody,
-    /// Retired (cadence-hooks#1443): exits 0 silently for older plugin wiring
-    WarnAliasParsing,
     /// Block the first Claude-in-Chrome action per session until the device is confirmed
     GuardBrowserDevice,
     /// Re-inject the gh-write allowlist + `-R` rule before an untargeted gh write
@@ -756,14 +752,12 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
-            "warn-curl-alias" => GuardrailsCommands::WarnCurlAlias,
             "warn-gh-merge-preflight" => GuardrailsCommands::WarnGhMergePreflight,
             "warn-unreviewed-ready-flip" => GuardrailsCommands::WarnUnreviewedReadyFlip,
             "warn-chezmoi-apply" => GuardrailsCommands::WarnChezmoiApply,
             "warn-entry-posture" => GuardrailsCommands::WarnEntryPosture,
             "warn-stacked-base-delete" => GuardrailsCommands::WarnStackedBaseDelete,
             "warn-stale-pr-body" => GuardrailsCommands::WarnStalePrBody,
-            "warn-alias-parsing" => GuardrailsCommands::WarnAliasParsing,
             "guard-browser-device" => GuardrailsCommands::GuardBrowserDevice,
             "inject-gh-write-context" => GuardrailsCommands::InjectGhWriteContext,
             "enforce-worktree" => GuardrailsCommands::EnforceWorktree,
@@ -917,14 +911,12 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
-            GuardrailsCommands::WarnCurlAlias => "warn-curl-alias",
             GuardrailsCommands::WarnGhMergePreflight => "warn-gh-merge-preflight",
             GuardrailsCommands::WarnUnreviewedReadyFlip => "warn-unreviewed-ready-flip",
             GuardrailsCommands::WarnChezmoiApply => "warn-chezmoi-apply",
             GuardrailsCommands::WarnEntryPosture => "warn-entry-posture",
             GuardrailsCommands::WarnStackedBaseDelete => "warn-stacked-base-delete",
             GuardrailsCommands::WarnStalePrBody => "warn-stale-pr-body",
-            GuardrailsCommands::WarnAliasParsing => "warn-alias-parsing",
             GuardrailsCommands::GuardBrowserDevice => "guard-browser-device",
             GuardrailsCommands::InjectGhWriteContext => "inject-gh-write-context",
             GuardrailsCommands::EnforceWorktree => "enforce-worktree",
@@ -1228,12 +1220,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_guardrails::guard_runbook_scrub::RunbookScrubGuard),
                 pre,
             ),
-            GuardrailsCommands::WarnCurlAlias => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::retired::Retired(
-                    "warn-curl-alias",
-                )),
-                pre,
-            ),
             GuardrailsCommands::WarnGhMergePreflight => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_gh_merge_preflight::WarnGhMergePreflight),
                 pre,
@@ -1258,12 +1244,6 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnStalePrBody => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_stale_pr_body::WarnStalePrBody),
-                pre,
-            ),
-            GuardrailsCommands::WarnAliasParsing => CheckPlan::new(
-                Box::new(cadence_hooks_guardrails::retired::Retired(
-                    "warn-alias-parsing",
-                )),
                 pre,
             ),
             GuardrailsCommands::GuardBrowserDevice => CheckPlan::new(

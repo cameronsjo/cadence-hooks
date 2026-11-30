@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **The retired `guardrails warn-curl-alias` and `guardrails warn-alias-parsing` subcommands, and the empty `crates/lab` crate.** The cadence-guardrails plugin stopped calling the two stubs on 2026-11-22. An older plugin pin that still calls them now prints the version notice and exits 1, which never blocks; updating the plugin clears it (cameronsjo/cadence-hooks#1634, cameronsjo/cadence-hooks#1699).
+
 ### Fixed
 
 - **Session, commit and subagent costs count each message once.** Claude Code writes one transcript line per content block and repeats the message's usage on each, and the token scan added every line. Over 30 days on one machine that made session cost 2.26x and subagent cost 1.93x too high. Each field now counts at the largest value any line of the message carries, and later lines of a commit's marker message are no longer billed to the next commit. Rows already written keep their inflated tokens and costs, so do not add them to new rows: `commits` and `sessions` rows now carry `schemaVersion` 3, and `SubagentStop` rows gain it. `metrics price` uses the same scan, so its figures drop too.

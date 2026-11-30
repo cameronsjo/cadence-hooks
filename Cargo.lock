@@ -259,10 +259,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cadence-hooks-lab"
-version = "0.139.0"
-
-[[package]]
 name = "cadence-hooks-metrics"
 version = "0.139.0"
 dependencies = [
