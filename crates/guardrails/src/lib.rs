@@ -232,8 +232,6 @@ pub mod snooze_meta;
 pub mod verify_pr_autoclose;
 /// Warn when dispatching a subagent from main while a sibling worktree exists.
 pub mod warn_agent_dispatch;
-/// Warn when `git commit --amend` would rewrite a commit a remote already has.
-pub mod warn_amend_pushed;
 /// Warn when creating a branch from a non-main base.
 pub mod warn_branch_base;
 /// Warn when `chezmoi apply` would overwrite locally drifted files.

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Removed
+
+- **The never-wired `guardrails warn-amend-pushed` subcommand.** Its plugin wiring never landed, so it has not run in any session. `cadence git-safety` still nudges on every `git commit --amend` (cameronsjo/cadence-hooks#610).
+
 ### Fixed
 
 - **Session, commit and subagent costs count each message once.** Claude Code writes one transcript line per content block and repeats the message's usage on each, and the token scan added every line. Over 30 days on one machine that made session cost 2.26x and subagent cost 1.93x too high. Each field now counts at the largest value any line of the message carries, and later lines of a commit's marker message are no longer billed to the next commit. Rows already written keep their inflated tokens and costs, so do not add them to new rows: `commits` and `sessions` rows now carry `schemaVersion` 3, and `SubagentStop` rows gain it. `metrics price` uses the same scan, so its figures drop too.

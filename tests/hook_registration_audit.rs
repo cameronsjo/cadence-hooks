@@ -305,13 +305,6 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
     // (`heartbeat::beat_if_due`); #902 retires this entry when the subcommand
     // is removed or rewired.
     ("session heartbeat", "cameronsjo/cadence-hooks#902"),
-    // The `cadence-guardrails` hooks.json entry lands in the monorepo wiring PR
-    // that follows this one; the fixture refresh + this entry's removal ride the
-    // follow-up PR named in cameronsjo/cadence-hooks#610.
-    (
-        "guardrails warn-amend-pushed",
-        "cameronsjo/cadence-hooks#610",
-    ),
     (
         "cadence warn-live-memory-write",
         "cameronsjo/cadence-hooks#618",
