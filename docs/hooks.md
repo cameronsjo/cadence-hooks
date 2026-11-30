@@ -158,7 +158,6 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-branch-base` | PreToolUse (Bash) | Warn when creating a branch from a non-main base | run |
 | `warn-cron-datetime` | PreToolUse (CronCreate) | Inject current datetime before scheduling cron jobs | run |
 | `warn-untracked` | PreToolUse (Bash) | Warn about untracked files during git commit | run |
-| `warn-amend-pushed` | PreToolUse (Bash) | Warn when `git commit --amend` rewrites a commit the remote-tracking refs already carry | run |
 | `nudge-upgrade-after-push` | PostToolUse (Bash) | Nudge to schedule a brew upgrade after pushing cadence-hooks to main | self-disable |
 | `guard-dotfiles` | PreToolUse (Edit, Write) | Block direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
 | `warn-pr-issue-link` | PreToolUse (Bash) | Nudge when `gh pr create` has no closing issue keyword (`Closes #N`) in the body | run |
