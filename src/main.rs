@@ -1986,6 +1986,7 @@ fn main() {
                 process::exit(
                     cadence_hooks_metrics::ledger_cat::run_cat_cli(
                         &cadence_hooks_metrics::metrics_dir(),
+                        cadence_hooks_metrics::legacy_metrics_dir().as_deref(),
                         &ledger,
                         since.as_deref(),
                         include_test_rows,

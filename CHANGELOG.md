@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`metrics cat` reads the legacy metrics root again.** Once `<config>/cadence/metrics/` existed, rows under the legacy `<config>/metrics/` root no longer printed, so readers saw only the days since the cutover. They now print first, then the new root's (#1735).
+
 ### Added
 
 - **`shell::ast::read`, a `brush-parser` command reader for moving guards off the hand-rolled parser (cameronsjo/cadence-hooks#1698).** It lists each simple command with its words, quote-removed literals, redirections, the operator after it and every substitution body, flattening groups, `if`, loops and `case`. Substitutions inside `[[ ]]`, `(( ))`, arithmetic `for` headers, case patterns, `${…}` operands, `$(( ))` and unquoted heredoc bodies are read too, a backgrounded command keeps its `&` across a newline, and a process-substitution redirect keeps its `<(`/`>(` direction (cameronsjo/cadence-hooks#1731). A command it rejects, that runs past 1 s, is over 12 KB or 64 levels deep, or hits `brush-parser`'s misread of a `$(…)` after a heredoc operator reads as `None`, so a guard falls back to the hand parser. It reads all 570 rows of the everyday and secret-value corpora. No guard calls it yet, so no verdict changes.

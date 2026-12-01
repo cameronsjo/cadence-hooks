@@ -241,8 +241,16 @@ pub fn cat(
 }
 
 /// `metrics cat` (CLI): exit 0 on success, 2 on a bad argument, 1 on a read
-/// failure.
-pub fn run_cat_cli(dir: &Path, ledger: &str, since: Option<&str>, include_test_rows: bool) -> u8 {
+/// failure. `legacy` is the legacy metrics root when it still holds history
+/// ([`common::legacy_metrics_dir`]): its rows print first, as they are older,
+/// then `dir`'s. A failure reading it is reported, and `dir` still prints.
+pub fn run_cat_cli(
+    dir: &Path,
+    legacy: Option<&Path>,
+    ledger: &str,
+    since: Option<&str>,
+    include_test_rows: bool,
+) -> u8 {
     let ledger = ledger.strip_suffix(".jsonl").unwrap_or(ledger);
     if !is_ledger_name(ledger) {
         eprintln!(
@@ -264,8 +272,29 @@ pub fn run_cat_cli(dir: &Path, ledger: &str, since: Option<&str>, include_test_r
     };
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
+    let mut legacy_failed = false;
+    if let Some(legacy) = legacy {
+        match cat(
+            legacy,
+            ledger,
+            since.as_deref(),
+            include_test_rows,
+            &mut out,
+        ) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => return 0,
+            Err(err) => {
+                eprintln!(
+                    "metrics cat: {ledger}: legacy root {}: {err}; the current root still prints",
+                    common::display_safe(&legacy.display().to_string())
+                );
+                legacy_failed = true;
+            }
+        }
+    }
     match cat(dir, ledger, since.as_deref(), include_test_rows, &mut out).and_then(|()| out.flush())
     {
+        Ok(()) if legacy_failed => 1,
         Ok(()) => 0,
         Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => 0,
         Err(err) => {

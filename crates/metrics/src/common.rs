@@ -89,6 +89,34 @@ fn metrics_dir_from(override_dir: Option<String>, config_dir: PathBuf) -> PathBu
     new_root
 }
 
+/// The legacy `<config_dir>/metrics` root, when it is a second place to read
+/// history from (cadence-hooks#1735): no `CADENCE_METRICS_DIR` override, the
+/// new `<config_dir>/cadence/metrics` root exists (so [`metrics_dir`] returns
+/// it), and the legacy root exists too, as a different directory. The first
+/// write to the new root used to hide every legacy row from `metrics cat`.
+/// Read-only: nothing is ever written there.
+pub fn legacy_metrics_dir() -> Option<PathBuf> {
+    legacy_metrics_dir_from(
+        std::env::var("CADENCE_METRICS_DIR").ok(),
+        cadence_hooks_core::paths::claude_config_dir(),
+    )
+}
+
+/// Pure-ish resolver behind [`legacy_metrics_dir`], as [`metrics_dir_from`].
+fn legacy_metrics_dir_from(override_dir: Option<String>, config_dir: PathBuf) -> Option<PathBuf> {
+    if override_dir.is_some_and(|dir| !dir.is_empty()) {
+        return None;
+    }
+    let new_root = config_dir.join("cadence").join("metrics");
+    let legacy_root = config_dir.join("metrics");
+    if !new_root.is_dir() || !legacy_root.is_dir() {
+        return None;
+    }
+    let legacy = std::fs::canonicalize(&legacy_root).unwrap_or(legacy_root);
+    let new = std::fs::canonicalize(&new_root).unwrap_or(new_root);
+    (legacy != new).then_some(legacy)
+}
+
 /// Open a metrics ledger for appending, creating it owner-only (`0600`).
 ///
 /// Every `<metrics_dir>/*.jsonl` writer goes through here (cadence-hooks#425).
@@ -1626,6 +1654,55 @@ mod tests {
 
         let dir = metrics_dir_from(None, tmp.path().to_path_buf());
         assert_eq!(dir, new_root);
+    }
+
+    #[test]
+    fn legacy_root_is_a_second_read_once_both_exist() {
+        // cadence-hooks#1735: with both roots on disk, writes go to the new
+        // root and the legacy root is still read for history.
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("metrics");
+        let new_root = tmp.path().join("cadence").join("metrics");
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(
+            legacy_metrics_dir_from(None, tmp.path().to_path_buf()),
+            None
+        );
+        std::fs::create_dir_all(&new_root).unwrap();
+        assert_eq!(
+            legacy_metrics_dir_from(None, tmp.path().to_path_buf()),
+            Some(std::fs::canonicalize(&legacy).unwrap())
+        );
+        // An override names one directory: no second root.
+        assert_eq!(
+            legacy_metrics_dir_from(Some("/tmp/m".into()), tmp.path().to_path_buf()),
+            None
+        );
+        // An empty override falls through, as it does for `metrics_dir`.
+        assert!(legacy_metrics_dir_from(Some(String::new()), tmp.path().to_path_buf()).is_some());
+    }
+
+    #[test]
+    fn no_legacy_read_without_a_legacy_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("cadence").join("metrics")).unwrap();
+        assert_eq!(
+            legacy_metrics_dir_from(None, tmp.path().to_path_buf()),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_legacy_root_linked_to_the_new_one_is_not_read_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new_root = tmp.path().join("cadence").join("metrics");
+        std::fs::create_dir_all(&new_root).unwrap();
+        std::os::unix::fs::symlink(&new_root, tmp.path().join("metrics")).unwrap();
+        assert_eq!(
+            legacy_metrics_dir_from(None, tmp.path().to_path_buf()),
+            None
+        );
     }
 
     #[cfg(unix)]

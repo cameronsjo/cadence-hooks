@@ -74,8 +74,8 @@ pub mod warn_stale;
 /// resolution instead of re-deriving it.
 pub use common::{
     DEFAULT_LEDGER_MAX_BYTES, LEDGER_MAX_BYTES_ENV, is_ledger_segment, ledger_max_bytes,
-    ledger_segment_path, ledger_segments, metrics_dir, open_ledger, read_ledger,
-    read_ledger_recent, read_ledger_since,
+    ledger_segment_path, ledger_segments, legacy_metrics_dir, metrics_dir, open_ledger,
+    read_ledger, read_ledger_recent, read_ledger_since,
 };
 
 pub use log_askuserquestion::LogAskUserQuestion;
