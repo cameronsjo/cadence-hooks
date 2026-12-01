@@ -389,13 +389,109 @@ impl Check for WarnStale {
     }
 
     fn run(&self, _input: &HookInput) -> CheckResult {
-        run_warn_stale(
-            &metrics_dir(),
+        let dir = metrics_dir();
+        let stale = run_warn_stale(
+            &dir,
             &extra_watched_paths(),
             stale_threshold(),
             SystemTime::now(),
-        )
+        );
+        let hidden = run_warn_hidden_legacy(
+            std::env::var("CADENCE_METRICS_DIR").ok().as_deref(),
+            &cadence_hooks_core::paths::claude_config_dir(),
+            &dir,
+        );
+        join_nudges(stale, hidden)
     }
+}
+
+/// One result from two independent alarms: a nudge when either fired, carrying
+/// both messages when both did.
+fn join_nudges(a: CheckResult, b: CheckResult) -> CheckResult {
+    match (a.message, b.message) {
+        (Some(x), Some(y)) => CheckResult::nudge(format!("{x}\n\n{y}")),
+        (Some(m), None) | (None, Some(m)) => CheckResult::nudge(m),
+        (None, None) => CheckResult::allow(),
+    }
+}
+
+/// Marker the migration script's `--merge` mode leaves in the new root once it
+/// has copied the legacy ledgers in (cameronsjo/cadence `scripts/migrate-config-dir.py`).
+const LEGACY_MERGE_MARKER: &str = ".legacy-merge.json";
+
+/// Marker for the hidden-legacy alarm's once-per-day gate, beside
+/// [`MARKER_FILE`] so the two alarms never silence each other.
+const HIDDEN_LEGACY_MARKER_FILE: &str = "legacy_root_warn.date";
+
+/// How many non-empty top-level ledgers the legacy root holds that the reader
+/// can no longer see, or `None` when nothing is hidden (cadence-hooks#1735).
+///
+/// Once `<config>/cadence/metrics` exists, [`metrics_dir`] reads only it, so
+/// every row still under `<config>/metrics` drops out of `metrics cat` and every
+/// reader built on it, with no error. Nothing is hidden when:
+///
+/// - `CADENCE_METRICS_DIR` names the directory (an explicit choice);
+/// - either root is missing;
+/// - the legacy root resolves to the new root (the migration's compat symlink);
+/// - the new root carries the `--merge` marker (the history was copied in).
+///
+/// Every IO error reads as "nothing hidden": this is an alarm, never a block.
+pub fn hidden_legacy_ledgers(override_dir: Option<&str>, config_dir: &Path) -> Option<usize> {
+    if override_dir.is_some_and(|d| !d.is_empty()) {
+        return None;
+    }
+    let new_root = config_dir.join("cadence").join("metrics");
+    let legacy_root = config_dir.join("metrics");
+    if !new_root.is_dir() || !legacy_root.is_dir() {
+        return None;
+    }
+    let (Ok(new_real), Ok(legacy_real)) = (
+        std::fs::canonicalize(&new_root),
+        std::fs::canonicalize(&legacy_root),
+    ) else {
+        return None;
+    };
+    if new_real == legacy_real || new_root.join(LEGACY_MERGE_MARKER).exists() {
+        return None;
+    }
+    let count = std::fs::read_dir(&legacy_real)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .filter(|entry| std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file() && m.len() > 0))
+        .count();
+    (count > 0).then_some(count)
+}
+
+/// The hidden-legacy nudge text. Names no path from disk: the config dir is
+/// written as `<config dir>` so nothing file-sourced reaches the agent context.
+fn hidden_legacy_message(count: usize) -> String {
+    format!(
+        "cadence-metrics: {count} ledger file(s) under the legacy root `<config dir>/metrics` \
+         are hidden from `cadence-hooks metrics cat` and every report built on it, because \
+         the new root `<config dir>/cadence/metrics` now exists and only it is read. \
+         Claude: tell the user in one line, and offer to run \
+         `python3 scripts/migrate-config-dir.py --merge --apply` from a cameronsjo/cadence \
+         checkout, which copies that history into the new root without moving or deleting \
+         anything."
+    )
+}
+
+/// Testable core of the hidden-legacy alarm: nudge once per UTC day while
+/// legacy ledgers are hidden. `marker_dir` is the metrics dir whose `state/`
+/// holds the daily marker. Never blocks.
+pub fn run_warn_hidden_legacy(
+    override_dir: Option<&str>,
+    config_dir: &Path,
+    marker_dir: &Path,
+) -> CheckResult {
+    let Some(count) = hidden_legacy_ledgers(override_dir, config_dir) else {
+        return CheckResult::allow();
+    };
+    if !crate::common::claim_daily_alarm(marker_dir, HIDDEN_LEGACY_MARKER_FILE, "hidden-legacy") {
+        return CheckResult::allow();
+    }
+    CheckResult::nudge(hidden_legacy_message(count))
 }
 
 /// Testable core: dir, extra paths, threshold, and clock injected. Reads the
@@ -1009,6 +1105,114 @@ mod tests {
             again.outcome,
             Outcome::Allow,
             "same stream set, just older — no re-nag"
+        );
+    }
+
+    // --- hidden legacy root (cadence-hooks#1735) ---
+
+    /// `<cfg>/metrics` with one non-empty ledger and `<cfg>/cadence/metrics`.
+    fn both_roots() -> TempDir {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("metrics")).unwrap();
+        fs::create_dir_all(tmp.path().join("cadence").join("metrics")).unwrap();
+        write_jsonl(&tmp.path().join("metrics"), "denials.jsonl");
+        fs::write(tmp.path().join("metrics").join("empty.jsonl"), "").unwrap();
+        fs::write(tmp.path().join("metrics").join("notes.txt"), "x").unwrap();
+        tmp
+    }
+
+    #[test]
+    fn hidden_legacy_counts_non_empty_ledgers_only() {
+        let tmp = both_roots();
+        assert_eq!(hidden_legacy_ledgers(None, tmp.path()), Some(1));
+        assert_eq!(hidden_legacy_ledgers(Some(""), tmp.path()), Some(1));
+    }
+
+    #[test]
+    fn hidden_legacy_is_silent_when_nothing_is_hidden() {
+        let tmp = both_roots();
+        assert_eq!(
+            hidden_legacy_ledgers(Some("/m"), tmp.path()),
+            None,
+            "override"
+        );
+
+        let merged = both_roots();
+        fs::write(
+            merged
+                .path()
+                .join("cadence")
+                .join("metrics")
+                .join(LEGACY_MERGE_MARKER),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(hidden_legacy_ledgers(None, merged.path()), None, "merged");
+
+        let fresh = TempDir::new().unwrap();
+        fs::create_dir_all(fresh.path().join("cadence").join("metrics")).unwrap();
+        assert_eq!(
+            hidden_legacy_ledgers(None, fresh.path()),
+            None,
+            "no legacy root"
+        );
+
+        let unmigrated = TempDir::new().unwrap();
+        fs::create_dir_all(unmigrated.path().join("metrics")).unwrap();
+        write_jsonl(&unmigrated.path().join("metrics"), "denials.jsonl");
+        assert_eq!(
+            hidden_legacy_ledgers(None, unmigrated.path()),
+            None,
+            "no new root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_legacy_ignores_the_migration_compat_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let new_root = tmp.path().join("cadence").join("metrics");
+        fs::create_dir_all(&new_root).unwrap();
+        write_jsonl(&new_root, "denials.jsonl");
+        std::os::unix::fs::symlink(&new_root, tmp.path().join("metrics")).unwrap();
+        assert_eq!(hidden_legacy_ledgers(None, tmp.path()), None);
+    }
+
+    #[test]
+    fn hidden_legacy_nudges_once_a_day_and_names_the_fix() {
+        let tmp = both_roots();
+        let marker_dir = tmp.path().join("cadence").join("metrics");
+        let first = run_warn_hidden_legacy(None, tmp.path(), &marker_dir);
+        assert_eq!(first.outcome, Outcome::Nudge);
+        let msg = first.message.unwrap();
+        assert!(msg.contains("1 ledger file(s)"), "{msg}");
+        assert!(
+            msg.contains("migrate-config-dir.py --merge --apply"),
+            "{msg}"
+        );
+        assert!(msg.contains("Claude: tell the user"), "{msg}");
+        assert!(
+            !msg.contains(&*tmp.path().to_string_lossy()),
+            "no disk path: {msg}"
+        );
+        let again = run_warn_hidden_legacy(None, tmp.path(), &marker_dir);
+        assert_eq!(again.outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn join_nudges_keeps_both_messages() {
+        let both = join_nudges(CheckResult::nudge("a"), CheckResult::nudge("b"));
+        assert_eq!(both.outcome, Outcome::Nudge);
+        assert_eq!(both.message.as_deref(), Some("a\n\nb"));
+        assert_eq!(
+            join_nudges(CheckResult::allow(), CheckResult::nudge("b"))
+                .message
+                .as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            join_nudges(CheckResult::allow(), CheckResult::allow()).outcome,
+            Outcome::Allow
         );
     }
 }
