@@ -636,6 +636,25 @@ pub fn grade_transcript_with(
     grade_events(events, prices, grind_turns_per_prompt)
 }
 
+/// Turn-1 usage of a whole transcript, sidechain rows included: the earliest
+/// timestamped assistant turn. For an agent's own transcript, where every row
+/// is a sidechain row, so [`SessionGrade::startup_tokens`] would find none.
+/// `None` with no such turn. A line that does not parse is skipped.
+pub fn startup_tokens(transcript: &str) -> Option<StartupTokens> {
+    transcript
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Record>(line).ok())
+        .filter_map(to_event)
+        .filter_map(|e| e.turn)
+        .min_by_key(|t| t.ts_ms)
+        .map(|t| StartupTokens {
+            input: t.input,
+            cache_create: t.cache_creation,
+            cache_read: t.cache_read,
+            total: t.context,
+        })
+}
+
 /// String field that preserves both lenient semantics (for grading: wrong type
 /// degrades to `None` so the record's timestamp survives) and strict semantics
 /// (for token scanning: wrong type rejects the line).
@@ -1839,6 +1858,23 @@ mod tests {
         let none =
             r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T00:00:00Z"}"#;
         assert_eq!(grade_transcript(none, &prices).startup_tokens, None);
+    }
+
+    /// An agent transcript is all sidechain rows; its turn 1 still counts.
+    #[test]
+    fn an_agent_transcripts_startup_tokens_include_sidechain_rows() {
+        let t = [
+            r#"{"type":"assistant","timestamp":"2020-01-01T00:00:05Z","isSidechain":true,"message":{"model":"claude-opus-4-1","usage":{"input_tokens":4,"cache_creation_input_tokens":10,"cache_read_input_tokens":0}}}"#,
+            r#"{"type":"assistant","timestamp":"2020-01-01T00:00:02Z","isSidechain":true,"message":{"model":"claude-opus-4-1","usage":{"input_tokens":2,"cache_creation_input_tokens":300,"cache_read_input_tokens":9000}}}"#,
+            "not json",
+        ]
+        .join("\n");
+        let got = startup_tokens(&t).expect("a turn");
+        assert_eq!(
+            (got.input, got.cache_create, got.cache_read, got.total),
+            (2, 300, 9000, 9302)
+        );
+        assert_eq!(startup_tokens("{}"), None);
     }
 
     /// A session with one prompt still has one span, closing at the last
