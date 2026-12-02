@@ -950,7 +950,7 @@ pub fn filename_safe(s: &str, max_chars: usize) -> String {
 // so consumers branch on a declared contract version instead of probing field
 // presence. Each stream's version is a `*_SCHEMA_VERSION` constant defined here
 // — one greppable source of truth — read by that stream's logger. Keep the
-// constant and the stream's row in `plugins/cadence-metrics/docs/schema.md`
+// constant and the stream's row in `plugins/cadence-metrics/references/schema.md`
 // (cadence repo) in lockstep.
 //
 // Bump policy (Keep-a-Changelog for the data contract):
@@ -972,7 +972,10 @@ pub const SKILL_SCHEMA_VERSION: u32 = 1;
 
 /// Schema version stamped on every `askuserquestion.jsonl` row (both
 /// `asked` and `answered` phases).
-pub const ASKUSERQUESTION_SCHEMA_VERSION: u32 = 1;
+///
+/// 2: the always-null `model` key is no longer written; the session's model is
+/// on its `sessions.jsonl` row (cameronsjo/cadence-hooks#1591).
+pub const ASKUSERQUESTION_SCHEMA_VERSION: u32 = 2;
 
 /// Schema version for commit, session and subagent token records.
 ///
