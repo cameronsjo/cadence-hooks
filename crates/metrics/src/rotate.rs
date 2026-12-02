@@ -974,8 +974,9 @@ pub(crate) fn move_state(
                     Ok(MoveState::Pending { remaining: kept })
                 }
                 (Some(_), None) => Ok(MoveState::Unproven(format!(
-                    "expected {} to start with the quarantined original (sha256 {}), found different bytes",
-                    manifest.segment, manifest.sha256
+                    "expected {} to start with the quarantined original (sha256 {}), found different bytes; \
+                     compare it with {} by hand, then remove {MANIFEST_FILE}",
+                    manifest.segment, manifest.sha256, manifest.archive
                 ))),
                 (None, _) => Ok(MoveState::Unproven(format!(
                     "expected {} to hold its kept rows, found it missing",
