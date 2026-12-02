@@ -106,9 +106,10 @@ fn is_debug() -> bool {
 /// Build the `"asked"` phase record. Pure — no I/O.
 ///
 /// `multiSelect` is true when *any* question in the call is multi-select;
-/// `nOptions` is the total option count across all questions. `model` and
-/// `sessionId` are recorded verbatim (null when the payload omits them) — they
-/// are JSON values only, never used to build a path, so no sanitizing is needed.
+/// `nOptions` is the total option count across all questions. `sessionId` is
+/// recorded verbatim (null when the payload omits it) — a JSON value only, never
+/// used to build a path, so no sanitizing is needed. The session's model is on
+/// its `sessions.jsonl` row, joined on `sessionId`.
 fn build_asked_record(
     ts: &str,
     input: &MetricsInput,
@@ -129,7 +130,6 @@ fn build_asked_record(
         "nQuestions": questions.len(),
         "nOptions": n_options,
         "sessionId": input.session_id,
-        "model": input.model,
     });
     if include_keys && let Some(obj) = record.as_object_mut() {
         obj.insert("_keys".to_string(), json!(input.raw_keys));
@@ -215,7 +215,6 @@ fn build_answered_record(
         "ts": ts,
         "phase": "answered",
         "sessionId": input.session_id,
-        "model": input.model,
         "answers": answered,
     });
     if include_keys && let Some(obj) = record.as_object_mut() {
@@ -359,7 +358,7 @@ mod tests {
             &qs,
             false,
         );
-        assert_eq!(rec["schemaVersion"], common::ASKUSERQUESTION_SCHEMA_VERSION);
+        assert_eq!(rec["schemaVersion"], 2);
         assert_eq!(rec["phase"], "asked");
         assert_eq!(rec["ts"], "2026-06-22T00:00:00Z");
         assert_eq!(rec["stance"], "silent");
@@ -367,7 +366,9 @@ mod tests {
         assert_eq!(rec["nQuestions"], 1);
         assert_eq!(rec["nOptions"], 3);
         assert_eq!(rec["sessionId"], "s1");
-        assert_eq!(rec["model"], "claude-opus-4-8");
+        // Pre/PostToolUse payloads carry no model (cameronsjo/cadence-hooks#1591);
+        // the input sets one so a returning key would fail here.
+        assert!(rec.get("model").is_none());
     }
 
     #[test]
@@ -375,8 +376,6 @@ mod tests {
         let qs = vec![q("Which?", "H", &["A (Recommended)", "B"], false)];
         let rec = build_asked_record("ts", &input_with_model(None), &qs, false);
         assert_eq!(rec["stance"], "recommended");
-        // Absent model → null, not omitted.
-        assert!(rec["model"].is_null());
     }
 
     #[test]
@@ -434,11 +433,11 @@ mod tests {
             &answers,
             false,
         );
-        assert_eq!(rec["schemaVersion"], common::ASKUSERQUESTION_SCHEMA_VERSION);
+        assert_eq!(rec["schemaVersion"], 2);
         assert_eq!(rec["phase"], "answered");
         assert_eq!(rec["ts"], "2026-07-09T00:00:00Z");
         assert_eq!(rec["sessionId"], "s1");
-        assert_eq!(rec["model"], "claude-opus-4-8");
+        assert!(rec.get("model").is_none());
         let answered = rec["answers"].as_array().unwrap();
         assert_eq!(answered.len(), 1);
         assert_eq!(answered[0]["header"], "Approach");
