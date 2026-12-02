@@ -612,3 +612,41 @@ fn session_end_row_carries_a_grading() {
         "no prompt text may reach a metrics record: {contents}"
     );
 }
+
+#[test]
+fn session_end_records_outcomes_links_and_interrupts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transcript = dir.path().join("transcript.jsonl");
+    write_transcript(&transcript);
+    let extra = [
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git push -u origin feat"}}]}}"#,
+        r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/r/a.rs"}}]}}"#,
+        r#"{"type":"pr-link","sessionId":"sess-1","prUrl":"https://github.com/o/r/pull/7"}"#,
+        r#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#,
+    ];
+    let mut body = std::fs::read_to_string(&transcript).expect("read transcript");
+    for line in extra {
+        body.push('\n');
+        body.push_str(line);
+    }
+    std::fs::write(&transcript, body).expect("write transcript");
+
+    let mut cmd = cadence_hooks();
+    cmd.env("CADENCE_METRICS_DIR", dir.path());
+    cmd.args(["metrics", "log-session"]);
+    let output = run_with_stdin(
+        cmd,
+        &session_payload("sess-1", "SessionEnd", &transcript, None),
+    );
+    assert_eq!(output.status.code(), Some(0), "loggers always exit 0");
+
+    let contents = std::fs::read_to_string(dir.path().join("sessions.jsonl")).expect("row written");
+    let row: serde_json::Value = serde_json::from_str(contents.trim()).expect("row parses");
+    assert_eq!(row["outcomes"]["pushes"], 1);
+    assert_eq!(row["outcomes"]["filesWritten"], 1);
+    assert_eq!(
+        row["prLinks"],
+        serde_json::json!(["https://github.com/o/r/pull/7"])
+    );
+    assert_eq!(row["interrupts"], 1);
+}
