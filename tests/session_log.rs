@@ -702,3 +702,46 @@ fn subagent_stop_row_carries_the_agents_startup_tokens() {
     );
     assert!(!contents.contains("brief"), "no prompt text: {contents}");
 }
+
+#[test]
+fn hook_runs_roll_up_onto_the_session_row() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let transcript = dir.path().join("transcript.jsonl");
+    write_timestamped_transcript(&transcript);
+
+    // Two logger runs in this session, each timed at the dispatch seam.
+    for _ in 0..2 {
+        let mut cmd = cadence_hooks();
+        cmd.env("CADENCE_METRICS_DIR", dir.path());
+        cmd.args(["metrics", "log-subagent"]);
+        let payload = serde_json::json!({
+            "session_id": "sess-ht",
+            "hook_event_name": "SubagentStart",
+            "cwd": "/tmp",
+        });
+        let out = run_with_stdin(cmd, &payload.to_string());
+        assert_eq!(out.status.code(), Some(0));
+    }
+    let times = dir.path().join("state/hooktime/sess-ht/times");
+    assert!(times.is_file(), "the seam recorded each run");
+
+    let mut cmd = cadence_hooks();
+    cmd.env("CADENCE_METRICS_DIR", dir.path());
+    cmd.args(["metrics", "log-session"]);
+    let out = run_with_stdin(
+        cmd,
+        &session_payload("sess-ht", "SessionEnd", &transcript, None),
+    );
+    assert_eq!(out.status.code(), Some(0));
+
+    let contents = std::fs::read_to_string(dir.path().join("sessions.jsonl")).expect("row");
+    let row: serde_json::Value = serde_json::from_str(contents.trim()).expect("row parses");
+    let sub = &row["hookTime"]["byHook"]["log-subagent"];
+    assert_eq!(sub["calls"], 2, "{row}");
+    assert_eq!(sub["event"], "logger");
+    assert!(row["hookTime"]["totalMs"].is_u64());
+    assert!(
+        !dir.path().join("state/hooktime/sess-ht").exists(),
+        "the session's times are removed once rolled up"
+    );
+}

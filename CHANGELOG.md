@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`sessions.jsonl` rows roll up every hook's wall-clock time.** The dispatch seam appends each run to the session's state, and `log-session` folds it into `hookTime` (per hook: `calls`, `totalMs`, `p50Ms`, `p95Ms`, `maxMs`), so routine drag under the 1 s slow-hook threshold shows. `CADENCE_HOOK_TIMING_ROLLUP=0` turns it off. (#1742, rollup part)
 - **`subagents.jsonl` rows record each agent's startup tax.** `SubagentStop` rows gain `startupTokens` from the agent transcript's first assistant turn, so a heavy agent definition shows up per dispatch. The transcript is read once for cost and this. (#1743, subagents part)
 - **`sessions.jsonl` rows record the startup tax.** Each gains `startupTokens` (`input`, `cacheCreate`, `cacheRead`, `total`) from the first main-thread assistant turn, so a hook, skill or MCP server that grows the fixed turn-1 context shows up. (#1743, sessions part)
 - **`session nudge-context` warns before the context ceiling.** On each prompt it reads the transcript tail and says once per session when context passes `CADENCE_CONTEXT_NUDGE_TOKENS` (default 450000), suggesting `/compact` at a clean point or a fresh session, and once when the last prompt ran `CADENCE_GRIND_NUDGE_TURNS` (default 30) assistant turns. Advisory; `CADENCE_NO_CONTEXT_NUDGE` turns it off. Wiring on the cadence plugin follows. (#1739)
