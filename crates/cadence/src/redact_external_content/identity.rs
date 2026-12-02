@@ -547,8 +547,9 @@ pub(crate) fn validate(list: &IdentityList) -> Vec<String> {
 /// Build the match regex for one term: case-insensitive, and word-boundary
 /// anchored only on the sides where the term's own edge is a word character
 /// (an unconditional `\b` around a term starting with `.` or `/` would never
-/// match). Multi-word terms match across space, hyphen, and underscore, because
-/// that is how the same name is spelled in prose, in a hostname, and in a slug.
+/// match). Multi-word terms match across any run of whitespace, hyphens, and
+/// underscores, because that is how the same name is spelled in prose (wrapped
+/// or not), in a hostname, and in a slug.
 fn term_pattern(term: &str) -> Option<String> {
     let t = term.trim();
     if t.is_empty() {
@@ -557,7 +558,7 @@ fn term_pattern(term: &str) -> Option<String> {
     // `regex::escape` leaves spaces untouched (they are not regex metachars),
     // so a single replace on the bare space is the whole job — an earlier
     // version also replaced `"\\ "`, which never matched anything.
-    let body = regex::escape(t).replace(' ', "[ _-]");
+    let body = regex::escape(t).replace(' ', r"[\s_-]+");
     let starts_word = t
         .chars()
         .next()
@@ -651,7 +652,13 @@ fn is_allowed(
     pattern.is_some_and(|re| re.is_match(text))
 }
 
-/// Scan `text` for identity terms.
+/// Scan `text` for identity terms, as written and as rendered.
+///
+/// The rendered view ([`crate::text_view::scan_view`]) drops terminal colour
+/// codes and decodes JSON/C backslash escapes, so a term written right after
+/// `ESC[31m` or a literal `\n` matches as it reads (cameronsjo/cadence-hooks#1637).
+/// A view hit reports the original offset it maps to, its snippet comes from
+/// the view, and a hit found by both passes counts once.
 ///
 /// **Config-blind by signature.** There is no `RedactionConfig` parameter, no
 /// audience tier, no repo allowlist — so no committed file can reach this
@@ -669,6 +676,37 @@ pub(crate) fn scan_identity(
     if !list.is_armed() {
         return Vec::new();
     }
+    let mut hits = scan_terms(text, None, list, file_path, destination);
+    if let Some((view, map)) = crate::text_view::scan_view(text) {
+        hits.extend(scan_terms(
+            text,
+            Some((&view, &map)),
+            list,
+            file_path,
+            destination,
+        ));
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|h| seen.insert((h.id.clone(), h.offset)));
+    }
+    hits.sort_by_key(|h| h.offset);
+    hits
+}
+
+/// One scan pass. Without `view`, terms match `raw`. With `view` (the rendered
+/// text and its byte map), terms match the view and each hit's offset is mapped
+/// back to `raw` through the map. A `pattern` allow is a whole-text test, so in
+/// the view pass a term is excused when an allow matches `raw` or the view: an
+/// allow that covers the text as written keeps covering it, and the view pass
+/// can never excuse less than the raw pass.
+fn scan_terms(
+    raw: &str,
+    view: Option<(&str, &[usize])>,
+    list: &IdentityList,
+    file_path: Option<&str>,
+    destination: Option<&str>,
+) -> Vec<IdentityHit> {
+    let text = view.map_or(raw, |(v, _)| v);
+    let map = view.map(|(_, m)| m);
     let compiled = list.compiled();
     let mut hits: Vec<IdentityHit> = Vec::new();
     let mut check_term = |i: usize| {
@@ -682,15 +720,22 @@ pub(crate) fn scan_identity(
             .iter()
             .zip(&compiled.term_allows[i])
             .chain(list.allow.iter().zip(&compiled.global_allows))
-            .any(|(a, pat)| is_allowed(a, pat.as_ref(), text, file_path, destination));
+            .any(|(a, pat)| {
+                is_allowed(a, pat.as_ref(), raw, file_path, destination)
+                    || (view.is_some() && is_allowed(a, pat.as_ref(), text, file_path, destination))
+            });
         if excused {
             return;
         }
         for m in re.find_iter(text) {
+            let offset = match map {
+                Some(map) => map.get(m.start()).copied().unwrap_or(m.start()),
+                None => m.start(),
+            };
             hits.push(IdentityHit {
                 id: term.id.clone(),
                 snippet: m.as_str().to_string(),
-                offset: m.start(),
+                offset,
             });
         }
     };
@@ -707,7 +752,6 @@ pub(crate) fn scan_identity(
             check_term(i);
         }
     }
-    hits.sort_by_key(|h| h.offset);
     hits
 }
 
@@ -753,11 +797,117 @@ mod tests {
     #[test]
     fn multiword_matches_across_separators() {
         let l = list_of(&[("T9", "acme widget")]);
-        for spelling in ["acme widget", "acme-widget", "acme_widget", "Acme Widget"] {
+        for spelling in [
+            "acme widget",
+            "acme-widget",
+            "acme_widget",
+            "Acme Widget",
+            "acme  widget",
+            "acme\nwidget",
+            "acme\twidget",
+            "acme - widget",
+        ] {
             assert_eq!(
                 scan_identity(spelling, &l, None, None).len(),
                 1,
                 "should match: {spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn glued_to_sgr_matches() {
+        let l = list_of(&[("T1", "acme")]);
+        for text in ["\x1b[31macme\x1b[0m", "\x1b[1;31macme"] {
+            assert_eq!(
+                scan_identity(text, &l, None, None).len(),
+                1,
+                "should match: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glued_to_json_escape_matches() {
+        let l = list_of(&[("T1", "acme")]);
+        // Literal backslash text, as a JSON body or a shell string carries it.
+        for text in [r"line1\nacme", r"\tacme"] {
+            assert_eq!(
+                scan_identity(text, &l, None, None).len(),
+                1,
+                "should match: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiword_term_split_by_colour_codes_matches() {
+        let l = list_of(&[("T9", "acme widget")]);
+        let text = "\x1b[1macme\x1b[0m widget";
+        assert_eq!(scan_identity(text, &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn view_hit_offset_maps_to_original() {
+        let l = list_of(&[("T1", "acme")]);
+        let text = "x\\n\x1b[31macme";
+        let hits = scan_identity(text, &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, text.find("acme").unwrap());
+        assert_eq!(hits[0].snippet, "acme");
+    }
+
+    #[test]
+    fn plain_term_in_text_with_escape_is_counted_once() {
+        let l = list_of(&[("T1", "acme")]);
+        assert_eq!(scan_identity("\x1b[1m x acme", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn pattern_allow_across_literal_newline_stays_excused() {
+        // The allow's `.*` crosses the literal `\n` in the text as written,
+        // but not the real newline in the view.
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            path: None,
+            pattern: Some(r"(?i)sentence.*acme".to_string()),
+            ..Default::default()
+        });
+        assert!(scan_identity(r"a sentence\nacme", &l, None, None).is_empty());
+        assert_eq!(scan_identity(r"other\nacme", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn pattern_allow_on_a_windows_path_stays_excused() {
+        // The view decodes `\t` in `C:\temp` to a TAB, so the allow no longer
+        // matches the view; it still matches the path as written.
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            path: None,
+            pattern: Some("temp.acme".to_string()),
+            ..Default::default()
+        });
+        assert!(scan_identity(r"C:\temp\acme", &l, None, None).is_empty());
+    }
+
+    #[test]
+    fn term_after_decoded_escape_counts_once() {
+        // `\/` decodes to `/`, the term's first char: both passes find the same
+        // occurrence and it must count once.
+        let l = list_of(&[("T1", "/acme-internal")]);
+        let text = r"see \/acme-internal";
+        let hits = scan_identity(text, &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, text.find("/acme").unwrap());
+    }
+
+    #[test]
+    fn view_keeps_boundaries() {
+        let l = list_of(&[("T1", "acme")]);
+        for text in [r"\nacmecorp", "acmecorp", "\x1b[31macmecorp"] {
+            assert!(
+                scan_identity(text, &l, None, None).is_empty(),
+                "should not match: {text:?}"
             );
         }
     }
