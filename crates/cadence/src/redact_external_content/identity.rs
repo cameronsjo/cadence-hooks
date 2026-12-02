@@ -413,10 +413,14 @@ pub(crate) mod test_seam {
 /// Defaults to **false** (not recognised, so no block) whenever the answer is
 /// not certain. A false positive here would block an edit to an arbitrary
 /// file, the error ADR-0046 rule 3 rules out: an unresolvable path is not
-/// refused, and goes on to the identity scan like any other file. Both the
-/// literal and canonicalized comparisons are tried,
-/// because the file may not exist yet (the first write that creates it) and
-/// because the home directory is often reached through a symlink.
+/// refused, and goes on to the identity scan like any other file.
+///
+/// The literal path always matches, so the first write that creates the term
+/// source is recognised by its own spelling. Symlink resolution applies only
+/// when the term source exists: both paths are canonicalized, which handles a
+/// home reached through a symlink and the /tmp vs /private/tmp split. A
+/// symlinked or `..` spelling of a term source that does not exist yet
+/// cannot be resolved, so it is not recognised and does not block.
 pub(crate) fn is_term_source(file_path: Option<&str>) -> bool {
     let Some(fp) = file_path.filter(|p| !p.is_empty()) else {
         return false;

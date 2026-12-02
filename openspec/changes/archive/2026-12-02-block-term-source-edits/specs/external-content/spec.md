@@ -14,7 +14,7 @@ On Write and Edit calls, `redact-external-content` SHALL run the identity tier o
 ## ADDED Requirements
 
 ### Requirement: Agent edits to the term source block
-A Write or Edit to the term source, by its literal path or after resolving symlinks, MUST block (exit 2) whatever the tier's state, with a message naming the operator's terminal and the `~` form of the path. The block MUST apply before the local-config exemption.
+A Write or Edit to the term source by its literal path MUST block (exit 2) whatever the tier's state, with a message naming the operator's terminal and the `~` form of the path. When the term source exists, a path that resolves to it through symlinks MUST block too. A non-literal spelling of a term source that does not exist yet is not recognised: the check cannot resolve it, so it does not block. The block MUST apply before the local-config exemption.
 
 #### Scenario: Agent edit to the term source
 - **WHEN** a Write to the term source adds an allow entry
@@ -23,3 +23,7 @@ A Write or Edit to the term source, by its literal path or after resolving symli
 #### Scenario: A file next to the term source
 - **WHEN** a Write to `redaction.toml.bak` beside the term source carries the same content
 - **THEN** the hook exits 0
+
+#### Scenario: First write through a symlinked spelling
+- **WHEN** the term source does not exist and a Write names it through a symlinked parent directory
+- **THEN** the hook does not block on the term-source check

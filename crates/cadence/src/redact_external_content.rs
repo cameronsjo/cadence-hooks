@@ -2271,6 +2271,17 @@ fn build_identity_message(
          yourself (see `cadence-hooks cadence redact-scan --help`). Per-repo config cannot \
          excuse these.",
     );
+    // A PreToolUse block stops only the call it blocks; sibling calls sent in
+    // the same assistant message still run (measured across transcripts,
+    // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
+    // warn mode or the bypass this call itself runs, so "did not run" is false.
+    if mode == identity::Mode::Enforce && !bypassed {
+        out.push_str(
+            "\nThis call did not run. Other tool calls sent in the same message were not \
+             stopped by this block and may already have run; check any that depended on this \
+             one (a deploy, a commit, a push) before you retry.",
+        );
+    }
     out
 }
 
@@ -6043,6 +6054,10 @@ term = "acmecorp"
             assert!(msg.contains("BLOCKED"), "labels the block: {msg}");
             assert!(msg.contains("acmecorp"), "names the term verbatim: {msg}");
             assert!(msg.contains("[T1]"), "names the authored id: {msg}");
+            assert!(
+                msg.contains("same message"),
+                "names the rest of the batch (#1673): {msg}"
+            );
         });
     }
 
@@ -6270,6 +6285,31 @@ term = "acmecorp"
             hit_line.contains("acme") && hit_line.contains("corp"),
             "{hit_line:?}"
         );
+    }
+
+    #[test]
+    fn identity_block_message_names_the_batch_on_block_only() {
+        // Pure — no env, no lock (#1673). A PreToolUse block stops only its
+        // own call, so the blocking arm must say the rest of the batch ran;
+        // the warn and bypass arms let this call run, so they must not.
+        let hits = [identity::IdentityHit {
+            id: "T1".to_string(),
+            snippet: "acmecorp".to_string(),
+            offset: 0,
+        }];
+        let batch = "Other tool calls sent in the same message";
+        let block = build_identity_message(&hits, identity::Mode::Enforce, false);
+        assert!(
+            block.contains(batch),
+            "blocking arm names the batch: {block}"
+        );
+        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true);
+        assert!(
+            !bypass.contains(batch),
+            "bypass arm runs the call: {bypass}"
+        );
+        let warn = build_identity_message(&hits, identity::Mode::Warn, false);
+        assert!(!warn.contains(batch), "warn arm runs the call: {warn}");
     }
 
     #[test]
@@ -6638,6 +6678,32 @@ term = "acmecorp"
         let r = RedactExternalContent.run(&edit(notes.to_str().unwrap()));
         assert_eq!(r.outcome, Outcome::Block);
         assert!(!r.message.unwrap_or_default().contains("own terminal"));
+
+        // An absent term source: the literal path still blocks its first
+        // write, but a symlinked spelling cannot be resolved while the file is
+        // missing, so it is not recognised (uncertain means allow, ADR-0046
+        // rule 3). Neutral content, so only the term-source check could block.
+        #[cfg(unix)]
+        {
+            let absent_dir = tempfile::tempdir().unwrap();
+            let absent = absent_dir.path().join("redaction.toml");
+            set_terms(&absent);
+            assert_blocked(
+                &write(absent.to_str().unwrap(), ALLOW_ENTRY),
+                "the first Write by the literal path",
+            );
+            let link = tempfile::tempdir().unwrap();
+            let via = link.path().join("cfg");
+            std::os::unix::fs::symlink(absent_dir.path(), &via).unwrap();
+            let via = via.join("redaction.toml");
+            assert_eq!(
+                RedactExternalContent
+                    .run(&write(via.to_str().unwrap(), ALLOW_ENTRY))
+                    .outcome,
+                Outcome::Allow,
+                "a symlinked spelling of an absent term source is not recognised"
+            );
+        }
 
         // An unarmed tier: a term source with no terms still blocks the edit.
         let unarmed = tempfile::tempdir().unwrap();

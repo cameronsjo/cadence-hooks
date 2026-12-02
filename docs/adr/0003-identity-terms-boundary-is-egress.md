@@ -16,8 +16,7 @@ Transcripts feed other artifacts: transcript search, session mining into a
 vault, field reports, and anything that quotes a hook's stderr. #827 asked
 where the boundary sits for those derived artifacts. There were two options:
 
-1. The term source's own exemption covers them, because they stay on the
-   machine.
+1. They are exempt, because they stay on the machine.
 2. Every mining or search tool runs the identity scan before it writes a
    derived artifact anywhere.
 
@@ -27,9 +26,11 @@ where the boundary sits for those derived artifacts. There were two options:
 the machine.**
 
 Transcripts, session logs, vault notes, search indexes and field reports that
-stay local are covered by the same exemption as the term source itself. The
-terms are the user's own, `redaction.toml` already holds every one of them in
-plain text, and a copy in a second local file publishes nothing. Tools that
+stay local are exempt. The terms are the user's own, `redaction.toml` already
+holds every one of them in plain text, and a copy in a second local file
+publishes nothing. (The term source itself is no longer an exemption: an agent
+edit to it now blocks, because it changes what the guard lets through, not
+because it leaves the machine; cameronsjo/cadence-hooks#1627.) Tools that
 derive local artifacts do **not** run the identity scan, and they need no
 cadence-hooks dependency to stay correct.
 
