@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`subagents.jsonl` rows record each agent's startup tax.** `SubagentStop` rows gain `startupTokens` from the agent transcript's first assistant turn, so a heavy agent definition shows up per dispatch. The transcript is read once for cost and this. (#1743, subagents part)
 - **`sessions.jsonl` rows record the startup tax.** Each gains `startupTokens` (`input`, `cacheCreate`, `cacheRead`, `total`) from the first main-thread assistant turn, so a hook, skill or MCP server that grows the fixed turn-1 context shows up. (#1743, sessions part)
 - **`session nudge-context` warns before the context ceiling.** On each prompt it reads the transcript tail and says once per session when context passes `CADENCE_CONTEXT_NUDGE_TOKENS` (default 450000), suggesting `/compact` at a clean point or a fresh session, and once when the last prompt ran `CADENCE_GRIND_NUDGE_TURNS` (default 30) assistant turns. Advisory; `CADENCE_NO_CONTEXT_NUDGE` turns it off. Wiring on the cadence plugin follows. (#1739)
 - **Approved plans record their estimate.** `persist-plan-approval` reads the plan's `Estimate:` line (minutes, hours or days) and writes `estimate_minutes` on its `plan-links.jsonl` row, so the story can set approval-to-merge time against it. Omitted when the plan states none. (cameronsjo/cadence#2412)

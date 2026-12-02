@@ -662,3 +662,43 @@ fn session_end_records_outcomes_links_and_interrupts() {
         "no timestamped assistant turn, so no startup tax: {row}"
     );
 }
+
+#[test]
+fn subagent_stop_row_carries_the_agents_startup_tokens() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let parent = dir.path().join("sess-sub.jsonl");
+    std::fs::write(&parent, "").expect("write parent");
+    let agents = dir.path().join("sess-sub").join("subagents");
+    std::fs::create_dir_all(&agents).expect("agent dir");
+    let agent = [
+        r#"{"type":"user","isSidechain":true,"timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"brief"}}"#,
+        r#"{"type":"assistant","isSidechain":true,"timestamp":"2020-01-01T00:00:01Z","message":{"id":"m1","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":3,"cache_creation_input_tokens":12000,"cache_read_input_tokens":20000,"output_tokens":10}}}"#,
+        r#"{"type":"assistant","isSidechain":true,"timestamp":"2020-01-01T00:00:09Z","message":{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":5,"cache_creation_input_tokens":100,"cache_read_input_tokens":32000,"output_tokens":10}}}"#,
+    ]
+    .join("\n");
+    std::fs::write(agents.join("agent-a1.jsonl"), agent).expect("write agent");
+
+    let mut cmd = cadence_hooks();
+    cmd.env("CADENCE_METRICS_DIR", dir.path());
+    cmd.args(["metrics", "log-subagent"]);
+    let payload = serde_json::json!({
+        "session_id": "sess-sub",
+        "hook_event_name": "SubagentStop",
+        "transcript_path": parent.to_string_lossy(),
+        "agent_id": "a1",
+        "agent_type": "Explore",
+        "cwd": "/tmp",
+    });
+    let output = run_with_stdin(cmd, &payload.to_string());
+    assert_eq!(output.status.code(), Some(0), "loggers always exit 0");
+
+    let contents =
+        std::fs::read_to_string(dir.path().join("subagents.jsonl")).expect("row written");
+    let row: serde_json::Value = serde_json::from_str(contents.trim()).expect("row parses");
+    assert_eq!(
+        row["startupTokens"],
+        serde_json::json!({"input": 3, "cacheCreate": 12000, "cacheRead": 20000, "total": 32003}),
+        "{row}"
+    );
+    assert!(!contents.contains("brief"), "no prompt text: {contents}");
+}

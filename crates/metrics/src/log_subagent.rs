@@ -14,6 +14,7 @@
 use crate::common;
 use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
+use crate::session_grade::startup_tokens;
 use crate::transcript::{TranscriptScan, UsageScan, scan_transcript};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
@@ -65,10 +66,18 @@ impl Logger for LogSubagent {
                 record["durationMs"] = json!(elapsed);
             }
             let prices = Prices::load(None);
-            let usage = agent_transcript_path(input)
+            let transcript = agent_transcript_path(input)
                 .map(|p| in_workflow_run(&p).unwrap_or(p))
-                .and_then(|p| scan_agent_transcript(&p));
+                .and_then(|p| {
+                    cadence_hooks_core::paths::read_capped(&p, MAX_AGENT_TRANSCRIPT_BYTES)
+                });
+            let usage = transcript.as_deref().and_then(scan_usage);
             add_cost_fields(&mut record, usage.as_ref(), &prices);
+            // The agent's own turn-1 context: its system prompt, tools and
+            // brief, which every dispatch pays again (#1743).
+            if let Some(startup) = transcript.as_deref().and_then(startup_tokens) {
+                record["startupTokens"] = startup.to_json();
+            }
         }
 
         if let Ok(mut file) = common::open_ledger(dir.join("subagents.jsonl")) {
@@ -221,15 +230,23 @@ const MAX_AGENT_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 /// non-regular, or oversized file, or one with no assistant usage yet (e.g. not
 /// flushed at the hook tick) — the caller then records the cost fields as
 /// `null`.
+#[cfg(test)]
 fn scan_agent_transcript(path: &Path) -> Option<UsageScan> {
     scan_agent_transcript_capped(path, MAX_AGENT_TRANSCRIPT_BYTES)
 }
 
 /// [`scan_agent_transcript`] with the cap as a parameter, so the over-cap arm
 /// is testable without a 256 MiB fixture.
+#[cfg(test)]
 fn scan_agent_transcript_capped(path: &Path, cap: u64) -> Option<UsageScan> {
     let transcript = cadence_hooks_core::paths::read_capped(path, cap)?;
-    match scan_transcript(&transcript, None) {
+    scan_usage(&transcript)
+}
+
+/// Usage from an agent transcript already in memory; `None` with no assistant
+/// usage. Pure.
+fn scan_usage(transcript: &str) -> Option<UsageScan> {
+    match scan_transcript(transcript, None) {
         TranscriptScan::Usage(usage) => Some(usage),
         TranscriptScan::Diagnostic(_) | TranscriptScan::Empty => None,
     }
