@@ -621,6 +621,17 @@ A `sessions.jsonl` row SHALL carry `interrupts`: the number of user rows whose c
 - **WHEN** a transcript has one interrupt notice as plain content and one as a text block
 - **THEN** its row has `interrupts` 2
 
+### Requirement: Workflow agents are priced from their run's transcript
+When the agent transcript at `<parent>/subagents/agent-<id>.jsonl` is not a file, `log-subagent` SHALL price a `SubagentStop` from the first (by path order) `<parent>/subagents/workflows/<run>/agent-<id>.jsonl` that is. The plain path MUST win when it exists.
+
+#### Scenario: A workflow's agent stops
+- **WHEN** an agent's transcript exists only under `subagents/workflows/run-1/`
+- **THEN** its `SubagentStop` row carries the `model`, `byModel` and `costUsd` from that transcript
+
+#### Scenario: A plain agent stops
+- **WHEN** the agent's transcript exists at `subagents/agent-<id>.jsonl`
+- **THEN** that file is priced, whatever a workflow run holds
+
 ### Requirement: Rows name their machine
 `sessions.jsonl` and `commits.jsonl` rows SHALL carry `machineId`. It MUST be `CADENCE_MACHINE_ID`, trimmed, when that is 1 to 32 characters of `A-Za-z0-9._-`; otherwise the salted 12-hex machine digest of the host name that committed plans and `plan-links.jsonl` already carry; otherwise null. The host name itself MUST NOT be written.
 
