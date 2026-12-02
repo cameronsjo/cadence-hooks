@@ -243,3 +243,60 @@ fn logging_does_not_perturb_the_block_when_write_fails() {
     assert!(!unwritable_metrics.join("denials.jsonl").exists());
     assert_eq!(denial_rows(ok.path()).len(), 1);
 }
+
+#[test]
+fn a_block_then_a_changed_call_writes_one_changed_verdict() {
+    let metrics = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (old, new) = private_content_sentinels(cwd.path());
+    let out = run_blocking_edit(metrics.path(), cwd.path(), &old, &new);
+    assert_eq!(out.status.code(), Some(2), "the .env edit blocks");
+    let pending = metrics
+        .path()
+        .join("state/blocks/itsess/prevent-secret-writes");
+    assert!(pending.is_file(), "the block leaves a pending marker");
+
+    // The session reworks the call: a plain file, allowed.
+    let payload = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": cwd.path().join("notes.md"),
+            "old_string": "a",
+            "new_string": "b",
+        },
+        "session_id": "itsess",
+        "cwd": cwd.path(),
+    })
+    .to_string();
+    let mut cmd = cadence_hooks();
+    cmd.args(["cadence", "prevent-secret-writes"]);
+    cmd.env("CADENCE_METRICS_DIR", metrics.path());
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "the reworked call is allowed");
+
+    let text = std::fs::read_to_string(metrics.path().join("block-verdicts.jsonl"))
+        .expect("a verdict row");
+    let rows: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1, "{text}");
+    assert_eq!(rows[0]["hook"], "prevent-secret-writes");
+    assert_eq!(rows[0]["verdict"], "changed");
+    assert_eq!(rows[0]["sessionId"], "itsess");
+    assert!(rows[0]["afterMs"].is_u64());
+    assert!(!pending.exists(), "a verdict clears the marker");
+    for secret in [old.as_str(), new.as_str(), ".env", "notes.md"] {
+        assert!(!text.contains(secret), "no content: {text}");
+    }
+}

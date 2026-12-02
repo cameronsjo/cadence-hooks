@@ -190,7 +190,13 @@ impl Logger for LogSession {
 // A session that never reaches SessionEnd (crash, kill) leaves its three
 // dirs behind; `metrics rotate` sweeps them once untouched for 7 days (#1590).
 fn clear_session_state(state_dir: &std::path::Path, session_id: &str) {
-    for kind in ["subagents", "bypass", "commits", crate::hook_time::KIND] {
+    for kind in [
+        "subagents",
+        "bypass",
+        "commits",
+        crate::hook_time::KIND,
+        crate::block_verdict::KIND,
+    ] {
         let _ = std::fs::remove_dir_all(state_dir.join(kind).join(session_id));
     }
     prune_stale_hook_times(state_dir, std::time::SystemTime::now());
