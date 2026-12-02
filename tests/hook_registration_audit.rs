@@ -312,6 +312,11 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "obsidian vault-git-guard",
         "CAM-1949: dotfiles settings.json wiring PR",
     ),
+    // UserPromptSubmit wiring on the cadence plugin follows in a cadence PR.
+    (
+        "session nudge-context",
+        "cameronsjo/cadence-hooks#1739: cadence wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).

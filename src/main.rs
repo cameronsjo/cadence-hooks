@@ -614,6 +614,8 @@ enum SessionCommands {
     LintPlanShape,
     /// Mark a long idle gap ("6 hours later…") on the next prompt; opt-in via CADENCE_AFK_GAP=1 (UserPromptSubmit)
     NudgeAfkGap,
+    /// Say once when context or a prompt's turn count runs high; CADENCE_NO_CONTEXT_NUDGE opts out (UserPromptSubmit)
+    NudgeContext,
     /// Wall-clock stopwatch: start, lap, or stop a named timer (stop logs to timers.jsonl)
     Timer {
         /// start | lap | stop
@@ -765,6 +767,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-plan-ready-flip" => SessionCommands::WarnPlanReadyFlip,
             "lint-plan-shape" => SessionCommands::LintPlanShape,
             "nudge-afk-gap" => SessionCommands::NudgeAfkGap,
+            "nudge-context" => SessionCommands::NudgeContext,
             "plan-driver" => SessionCommands::PlanDriver,
             _ => return None,
         }),
@@ -921,6 +924,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             SessionCommands::WarnPlanReadyFlip => "warn-plan-ready-flip",
             SessionCommands::LintPlanShape => "lint-plan-shape",
             SessionCommands::NudgeAfkGap => "nudge-afk-gap",
+            SessionCommands::NudgeContext => "nudge-context",
             SessionCommands::PlanDriver => "plan-driver",
             // declare, status, plans, and timer are CLI actions, not hooks — no
             // hooks.json wiring and not subject to CADENCE_DISABLE (same
@@ -1239,6 +1243,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             SessionCommands::NudgeAfkGap => CheckPlan::new(
                 Box::new(cadence_hooks_session::afk_gap::NudgeAfkGap),
+                prompt,
+            ),
+            SessionCommands::NudgeContext => CheckPlan::new(
+                Box::new(cadence_hooks_session::context_nudge::NudgeContext),
                 prompt,
             ),
             SessionCommands::PlanDriver => CheckPlan::new(

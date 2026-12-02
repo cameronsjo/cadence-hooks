@@ -811,6 +811,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
+        name: "nudge-context",
+        description: "Say once per session when the last turn's context passes CADENCE_CONTEXT_NUDGE_TOKENS (default 450000) or the last prompt ran CADENCE_GRIND_NUDGE_TURNS (default 30) assistant turns; CADENCE_NO_CONTEXT_NUDGE opts out (UserPromptSubmit)",
+        namespace: "session",
+        events: &[HookEvent::UserPromptSubmit],
+        // Remote: reads the transcript tail and a per-session state marker only.
+        remote: RemotePolicy::Run,
+        suppressible: false,
+    },
+    HookEntry {
         name: "nudge-afk-gap",
         description: "Mark a long idle gap (\"6 hours later…\") on the next prompt; opt-in via CADENCE_AFK_GAP=1, threshold CADENCE_AFK_GAP_MINUTES (default 240) (UserPromptSubmit)",
         namespace: "session",

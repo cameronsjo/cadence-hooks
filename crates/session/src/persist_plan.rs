@@ -2813,7 +2813,7 @@ fn persist_and_nudge(
         },
     };
 
-    append_plan_links_row(&plan_links_row(
+    let mut row = plan_links_row(
         utc_now,
         parent_session_id,
         child_session_id,
@@ -2821,7 +2821,9 @@ fn persist_and_nudge(
         &recognizer.ledger_path(&path),
         &recognizer.body_hash,
         recommended_tier.map(Tier::as_str),
-    ));
+    );
+    add_estimate(&mut row, crate::plan_scan::estimate_minutes(plan_body));
+    append_plan_links_row(&row);
 
     // The path is the one interpolation here that is not static: the plans
     // dir and an adopted name are charset-checked upstream, but the checkout
@@ -2934,6 +2936,15 @@ fn plan_links_row(
         row["recommended_model"] = Value::from(tier);
     }
     row
+}
+
+/// The plan's own effort estimate on its `plan-links.jsonl` row, omitted like
+/// `recommended_model` when the plan states none, so the story can set
+/// approval-to-merge time against it (cameronsjo/cadence#2412).
+fn add_estimate(row: &mut Value, estimate_minutes: Option<u64>) {
+    if let Some(minutes) = estimate_minutes {
+        row["estimate_minutes"] = Value::from(minutes);
+    }
 }
 
 /// How much of `plan-links.jsonl`'s tail [`PlanLedger::load`] reads.
@@ -4411,6 +4422,8 @@ mod tests {
             "hash",
             Some("sonnet"),
         );
+        let mut row = row;
+        add_estimate(&mut row, Some(180));
         assert_eq!(row["schemaVersion"], 3);
         assert_eq!(row["ts"], "2026-07-20T00:00:00Z");
         assert_eq!(row["parent_session_id"], "parent-sid");
@@ -4419,6 +4432,7 @@ mod tests {
         assert_eq!(row["plan_path"], "docs/plans/2026-07-20-x.md");
         assert_eq!(row["body_sha256"], "hash");
         assert_eq!(row["recommended_model"], "sonnet");
+        assert_eq!(row["estimate_minutes"], 180);
         assert!(
             row.get("host").is_none() && row.get("repo").is_none(),
             "v3 still drops both the raw host and the repo field: {row}"
@@ -4457,6 +4471,7 @@ mod tests {
             row.get("recommended_model").is_none(),
             "recommended_model must be omitted, not null, when unrecognized: {row}"
         );
+        assert!(row.get("estimate_minutes").is_none(), "{row}");
     }
 
     // --- end-to-end (tempdir git repo) ---
