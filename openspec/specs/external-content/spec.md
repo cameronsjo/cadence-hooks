@@ -42,6 +42,14 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** the hook's environment sets `HOME` to a directory with no term source and the account home has one
 - **THEN** the term source in the account home is loaded and a post carrying one of its terms exits 2
 
+#### Scenario: Term written right after a colour code or a JSON escape
+- **WHEN** the term source lists a term and a posted text carries it right after `ESC[31m` or a literal `\n`
+- **THEN** the hook exits 2 and stderr names the term's id
+
+#### Scenario: Multi-word term split by a newline
+- **WHEN** the term source lists a two-word term and a posted text carries the two words separated by a newline or several spaces
+- **THEN** the hook exits 2
+
 ### Requirement: Identity tier softening switches
 A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
 
@@ -344,4 +352,3 @@ A `git commit` SHALL NOT trigger the overshare reminder when its command text ne
 #### Scenario: Commit plus a target that never spells push
 - **WHEN** a Bash call runs `git commit -m x && make deploy`
 - **THEN** the hook exits 0 with no output
-

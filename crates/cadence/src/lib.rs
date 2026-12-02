@@ -38,6 +38,8 @@ pub mod redact_secret_output;
 pub mod secret_patterns;
 /// Block inclusive terminology violations in written content.
 pub mod terminology;
+/// The rendered view of a text (colour codes dropped, backslash escapes decoded).
+pub(crate) mod text_view;
 /// Warn on generic environment variable names (DEBUG, PORT) that should be prefixed.
 /// Block CRLF line endings in shell scripts.
 /// Nudge to add a CHANGELOG.md entry when shipping code changes.

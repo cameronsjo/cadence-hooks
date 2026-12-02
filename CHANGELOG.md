@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The identity tier of `redact-external-content` and `redact-scan` catches a term written right after a colour code or a JSON escape.** It now also scans the rendered text, with CSI colour codes removed and `\n \r \t \" \\ \/` decoded, so `ESC[31m` + term or a literal `\n` + term blocks. A multi-word term now matches across any run of whitespace, hyphens and underscores, so a term wrapped onto a new line still blocks. Word boundaries are unchanged. The credential tier is not changed here (cameronsjo/cadence-hooks#1637).
+
 ### Added
 
 - **`log-session` records what a session produced.** Each `sessions.jsonl` row gains `outcomes`: `pushes`, `prsOpened`, `prsMerged`, `issuesFiled` and `filesWritten`, counted from the transcript it already scans. They count tool calls that tried the action (`git push`, `gh pr create`/`merge`, `gh issue create`, the GitHub MCP tools, and distinct `Write`/`Edit` paths), so the numbers outlive transcript cleanup. Counts only, no names. Code Mode's inner calls are not in the transcript, so a Code Mode session reads low. (#1736)
