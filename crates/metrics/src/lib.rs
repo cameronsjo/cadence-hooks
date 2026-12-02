@@ -60,6 +60,8 @@ pub mod scan_tokens;
 pub mod session_commits;
 /// Deterministic session grading: gaps, cold-restart dollars, peak context.
 pub mod session_grade;
+/// What a session produced (pushes, PRs, issues, files written), from its transcript.
+pub mod session_outcomes;
 /// Snapshot HEAD before a `git commit`.
 pub mod snapshot;
 /// Versioned Claude transcript usage scanner.

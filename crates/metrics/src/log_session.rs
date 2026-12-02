@@ -5,7 +5,7 @@
 //! the last commit marker, `log-session` scans the *whole* transcript once at
 //! session end. `sum(commits) ≤ session` — the gap is uncommitted-work cost;
 //! each `/clear` segment mints a new session id and so writes its own row.
-//! The row also records `codeMode`, read from the same transcript string.
+//! The row also records `codeMode` and `outcomes`, read in the same pass.
 //!
 //! Fire-and-forget: silent no-op on any failure, never blocks.
 
@@ -13,6 +13,7 @@ use crate::common;
 use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
 use crate::session_grade;
+use crate::session_outcomes::OutcomeScanner;
 use crate::transcript::{TranscriptScan, UsageScan};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
@@ -73,10 +74,14 @@ impl Logger for LogSession {
         // `grading.coldRestartUsdTotal` can never be quoted at different rates)
         // without reading the whole file into memory or deserializing twice.
         let mut code_mode_scanner = CodeModeScanner::default();
+        let mut outcome_scanner = OutcomeScanner::default();
         let Ok((scan, grade)) = session_grade::scan_and_grade_reader_with_line_hook(
             BufReader::new(file),
             &prices,
-            |line| code_mode_scanner.feed_line(line),
+            |line| {
+                code_mode_scanner.feed_line(line);
+                outcome_scanner.feed_line(line);
+            },
         ) else {
             return;
         };
@@ -113,6 +118,7 @@ impl Logger for LogSession {
 
         let grading = grade.to_json();
         let code_mode = code_mode_scanner.finish();
+        let outcomes = outcome_scanner.finish();
 
         let record = build_session_record(
             &ts,
@@ -127,6 +133,7 @@ impl Logger for LogSession {
             commits,
             grading,
             code_mode,
+            outcomes,
         );
 
         let sessions_path = dir.join("sessions.jsonl");
@@ -281,6 +288,7 @@ fn build_session_record(
     commits: u64,
     grading: Value,
     code_mode: Option<bool>,
+    outcomes: Value,
 ) -> Value {
     let scan = &usage.scan;
     let (by_model, unpriced) = usage.priced_breakdown(prices);
@@ -316,6 +324,9 @@ fn build_session_record(
         "grading": grading,
         // Additive like `grading`. See [`code_mode`] for what null means.
         "codeMode": code_mode,
+        // Additive like `grading`: counts of tool calls that tried each
+        // outcome. See [`crate::session_outcomes`].
+        "outcomes": outcomes,
     });
     record["costUsd"] = json!(cost);
     record
@@ -374,6 +385,7 @@ mod tests {
                 0,
                 Value::Null,
                 mode,
+                Value::Null,
             );
             assert_eq!(record["codeMode"], want);
             assert_eq!(record["schemaVersion"], common::TOKEN_RECORD_SCHEMA_VERSION);
@@ -464,6 +476,7 @@ mod tests {
             2,
             Value::Null,
             Some(false),
+            json!({"pushes": 1}),
         );
         assert_eq!(record["sessionId"], "s1");
         assert_eq!(record["transcriptPath"], "/tmp/t.jsonl");
@@ -472,6 +485,7 @@ mod tests {
         assert_eq!(record["reason"], "prompt_input_exit");
         assert_eq!(record["durationApproxMs"], 4567);
         assert_eq!(record["commits"], 2);
+        assert_eq!(record["outcomes"], json!({"pushes": 1}));
         assert_eq!(record["model"], "claude-opus-4-7");
         assert_eq!(record["tokens"]["input"], 100);
         assert_eq!(record["tokens"]["cacheCreate"], 50);
@@ -516,6 +530,7 @@ mod tests {
             0,
             Value::Null,
             Some(false),
+            Value::Null,
         );
         // Absent → null, not omitted.
         assert!(record["reason"].is_null());
@@ -564,6 +579,7 @@ mod tests {
             0,
             Value::Null,
             Some(false),
+            Value::Null,
         );
         let unpriced = record["unpricedModels"].as_array().unwrap();
         assert_eq!(unpriced.len(), 1);
@@ -586,6 +602,7 @@ mod tests {
             5,
             Value::Null,
             Some(false),
+            Value::Null,
         );
         assert_eq!(record["startTs"], "2026-07-02T00:10:00Z");
         assert_eq!(record["endTs"], "2026-07-02T00:10:30Z");
@@ -683,6 +700,7 @@ mod tests {
             0,
             Value::Null,
             Some(false),
+            Value::Null,
         );
         assert_eq!(record["costUsd"], 0.004_2);
         assert!(record.get("estimatedCostUsd").is_none());
