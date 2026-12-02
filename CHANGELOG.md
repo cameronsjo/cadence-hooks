@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Guard blocks get a verdict.** After a block, the hook's next allowed run in the session writes one `block-verdicts.jsonl` row: `changed` (the input changed, likely a real catch), `false-alarm` (the same input rode a bypass), or `unclear`. Counts only: the input digest stays in local state and is removed. (#1737)
 - **`sessions.jsonl` rows roll up every hook's wall-clock time.** The dispatch seam appends each run to the session's state, and `log-session` folds it into `hookTime` (per hook: `calls`, `totalMs`, `p50Ms`, `p95Ms`, `maxMs`), so routine drag under the 1 s slow-hook threshold shows. `CADENCE_HOOK_TIMING_ROLLUP=0` turns it off. (#1742, rollup part)
 - **`subagents.jsonl` rows record each agent's startup tax.** `SubagentStop` rows gain `startupTokens` from the agent transcript's first assistant turn, so a heavy agent definition shows up per dispatch. The transcript is read once for cost and this. (#1743, subagents part)
 - **`sessions.jsonl` rows record the startup tax.** Each gains `startupTokens` (`input`, `cacheCreate`, `cacheRead`, `total`) from the first main-thread assistant turn, so a hook, skill or MCP server that grows the fixed turn-1 context shows up. (#1743, sessions part)

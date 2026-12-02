@@ -13,11 +13,13 @@
 /// growing a second that can drift.
 pub mod common;
 
+/// `metrics cat`: one ledger's archives, segments and live file as JSONL.
+/// Infer whether a guard's block was a real catch or a false alarm.
+pub mod block_verdict;
 /// USD cost from token totals and a model name.
 pub mod compute_cost;
 /// Disclose at SessionStart when the guard suite has recently been failing open.
 pub mod failopen_disclose;
-/// `metrics cat`: one ledger's archives, segments and live file as JSONL.
 /// Per-session rollup of every hook's wall-clock time.
 pub mod hook_time;
 pub mod ledger_cat;
