@@ -7,8 +7,10 @@
 //! the state is removed with the session's other state.
 //!
 //! A line is `hook<TAB>event<TAB>ms`: registry names only, never a command or
-//! path. `CADENCE_HOOK_TIMING_ROLLUP=0` turns the per-run write off. Every
-//! step fails open (ADR-0001): an I/O error is a no-op.
+//! path. `CADENCE_HOOK_TIMING_ROLLUP=0` turns off both the per-run write and
+//! the fold. The state is private (`0700` directory, `0600` file), like the
+//! other per-session state. Every step fails open (ADR-0001): an I/O error is
+//! a no-op.
 
 use crate::common;
 use serde_json::{Map, Value, json};
@@ -47,21 +49,29 @@ pub fn record(state_dir: &Path, session_id: &str, hook: &str, event: &str, elaps
         return;
     };
     if let Some(dir) = path.parent()
-        && std::fs::create_dir_all(dir).is_err()
+        && common::create_private_dir(dir).is_err()
     {
         return;
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(&path) {
         let _ = file.write_all(format!("{hook}\t{event}\t{elapsed_ms}\n").as_bytes());
     }
 }
 
-/// The session's `hookTime` block, or `None` when nothing was recorded.
+/// The session's `hookTime` block, or `None` when nothing was recorded or
+/// the rollup is off. Checking here too means a switch turned off mid-session
+/// still leaves the row without `hookTime`.
 pub fn rollup(state_dir: &Path, session_id: &str) -> Option<Value> {
+    if !enabled() {
+        return None;
+    }
     let path = times_path(state_dir, session_id)?;
     let text = cadence_hooks_core::paths::read_capped(&path, MAX_TIMES_BYTES)?;
     rollup_text(&text)
@@ -171,5 +181,28 @@ mod tests {
         // SAFETY: serialized by ENV_LOCK.
         unsafe { std::env::remove_var("CADENCE_HOOK_TIMING_ROLLUP") };
         assert_eq!(rollup(tmp.path(), "s2"), None, "opted out");
+
+        // Turned off after runs were recorded: the fold still reports nothing.
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe { std::env::set_var("CADENCE_HOOK_TIMING_ROLLUP", "0") };
+        let folded = rollup(tmp.path(), "s1");
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe { std::env::remove_var("CADENCE_HOOK_TIMING_ROLLUP") };
+        assert_eq!(folded, None, "opted out at the fold");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = common::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        // SAFETY: serialized by ENV_LOCK.
+        unsafe { std::env::remove_var("CADENCE_HOOK_TIMING_ROLLUP") };
+        record(tmp.path(), "s1", "git-safety", "PreToolUse", 12);
+        let file = times_path(tmp.path(), "s1").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(mode(file.parent().unwrap()), 0o700);
     }
 }

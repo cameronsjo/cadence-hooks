@@ -211,8 +211,11 @@ fn prune_stale_hook_times(state_dir: &std::path::Path, now: std::time::SystemTim
         return;
     };
     for entry in entries.flatten() {
-        let stale = entry
-            .metadata()
+        // Appends change the `times` file's mtime, not its directory's, so a
+        // long session is judged by the file; an empty directory by itself.
+        let times = entry.path().join("times");
+        let stale = std::fs::metadata(&times)
+            .or_else(|_| entry.metadata())
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| now.duration_since(t).ok())
