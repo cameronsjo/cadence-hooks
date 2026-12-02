@@ -101,6 +101,23 @@
 //!   [`crate::secret_patterns::SAFE_SUFFIXES`] suffix: `.example`,
 //!   `.template`, `.sample`, `.defaults`, `.test`, `.ci`, `.pub`). Their
 //!   CONTENT is still scanned;
+//! - a secret-*named* check skipped for a path the repository vouches for:
+//!   one exact repo-relative path per line of `.cadence/secret-name-exceptions`
+//!   ([`EXCEPTIONS_FILE`]), `#` comments and blank lines ignored, read from
+//!   the tree of the commit that carries the file (so the entry must be
+//!   committed with it or before it; a working-tree edit counts for nothing).
+//!   Entries are literals: absolute, `..`, backslash and glob entries are
+//!   dropped. Only a `<stem>.env` name whose stem names no secret
+//!   (`deploy-pins.env`) can be listed: the canonical dotenv files (`.env`,
+//!   `.env.local`, `.env.keys`, `.envrc`) hold secrets by convention, and key
+//!   material and credential stores are binary or base64, neither of which
+//!   the token scan can judge. The CONTENT of a listed path is still scanned, and in a
+//!   content-exempt repository the list is ignored, so no path skips both
+//!   checks. The list is read only when a name check would block (at most
+//!   [`MAX_EXCEPTION_COMMITS`] commits), so pushes without one pay nothing.
+//!   A session can add an entry in the same push; the entry is visible in
+//!   the diff, and the threat model here is a cooperative model's mistake,
+//!   not evasion (cameronsjo/cadence-hooks#983 is the same trust model);
 //! - deleting a secret-named file (removal publishes no content);
 //! - a submodule-recursing push in a repository with no submodules;
 //! - secrets outside the corpus (no entropy scan; token *grammar* only), and
@@ -138,7 +155,8 @@
 
 use crate::credential_scan;
 use crate::secret_patterns::{
-    is_blocked, is_safe_template, is_secret_scan_exempt, scan_secret_values,
+    BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, is_blocked, is_env_family_secret_at,
+    is_key_material_name, is_safe_template, is_secret_scan_exempt, scan_secret_values,
 };
 use cadence_hooks_core::deadline::{self, BudgetState};
 use cadence_hooks_core::push::{PushInvocation, is_safe_ref, push_invocations};
@@ -189,6 +207,86 @@ const LONG_CAP: Duration = Duration::from_secs(20);
 
 /// Decides, from the ABSOLUTE path, whether the content scan is skipped.
 type Exempt = fn(&str) -> bool;
+
+/// The repository's list of reviewed non-secret paths, at the repo root of
+/// each outbound commit's tree.
+const EXCEPTIONS_FILE: &str = ".cadence/secret-name-exceptions";
+/// Most bytes of one exceptions list read.
+const MAX_EXCEPTIONS_BYTES: usize = 64 << 10;
+/// Most distinct commits whose exceptions list is read; past this, every
+/// secret-named hit stands.
+const MAX_EXCEPTION_COMMITS: usize = 32;
+
+/// Per outbound commit (full SHA), the paths its own tree lists in
+/// [`EXCEPTIONS_FILE`].
+type Exceptions = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
+/// Fragments that, anywhere in a `<stem>.env` stem, say the file may hold a
+/// secret. Matched as substrings so `apikey`, `dbpassword` and `aws-creds`
+/// are caught; a benign stem that happens to contain one (`keycloak-pins`)
+/// stays blocked, which is the safe direction.
+const SECRET_STEM_FRAGMENTS: &[&str] = &[
+    "key", "secret", "token", "passw", "pwd", "cred", "private", "auth", "signing", "jwt", "cert",
+];
+
+/// May [`EXCEPTIONS_FILE`] spare this blocked name? Only a `<stem>.env` file
+/// whose stem names no secret, such as `deploy-pins.env`. The canonical
+/// dotenv files (`.env`, `.env.local`, `.env.keys`, `.envrc`, …) hold
+/// secrets by convention, often as hex or base64 the token scan cannot
+/// recognize, and key material and credential stores are binary or base64;
+/// sparing any of those names would leave the file effectively unchecked.
+fn listable(name: &str, path: &str) -> bool {
+    let (name, path) = (name.to_lowercase(), path.to_lowercase());
+    let Some(stem) = name.strip_suffix(".env") else {
+        return false;
+    };
+    !stem.is_empty()
+        && !SECRET_STEM_FRAGMENTS.iter().any(|f| stem.contains(f))
+        && is_env_family_secret_at(&name, Filename::Known)
+        && !BLOCKED_FILENAMES.contains(&name.as_str())
+        && !is_key_material_name(&name, Filename::Known)
+        && !BLOCKED_PATH_FRAGMENTS.iter().any(|f| path.contains(f))
+}
+
+/// The entries of an exceptions list: one repo-relative path per line, `#`
+/// comments and blank lines ignored, one leading `./` tolerated. An entry
+/// that is absolute, holds a `..` or empty component, a backslash or a glob
+/// character is dropped, so nothing matches more than the one path it spells.
+fn parse_exceptions(body: &str) -> std::collections::HashSet<String> {
+    body.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.strip_prefix("./").unwrap_or(l))
+        .filter(|l| {
+            !l.starts_with('/')
+                && !l.contains(['*', '?', '[', ']', '{', '}', '\\'])
+                && l.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Read [`EXCEPTIONS_FILE`] from each commit's own tree. A commit whose tree
+/// has no list gets none; a list git cannot read (too large, git down) also
+/// gets none, so its hits stand.
+fn read_exceptions(work_dir: &str, shas: &[String]) -> Exceptions {
+    let mut out = Exceptions::new();
+    if shas.len() > MAX_EXCEPTION_COMMITS {
+        return out;
+    }
+    for sha in shas {
+        let spec = format!("{sha}:{EXCEPTIONS_FILE}");
+        if let Git::Ok(body) = git(
+            work_dir,
+            &["cat-file", "blob", &spec],
+            MAX_EXCEPTIONS_BYTES,
+            Budget::Probe,
+        ) {
+            out.insert(sha.clone(), parse_exceptions(&body));
+        }
+    }
+    out
+}
 
 /// One git answer, with the four outcomes kept apart.
 enum Git<T = String> {
@@ -1018,19 +1116,37 @@ struct FileState {
 }
 
 /// Judge one commit's patch text (the output of the `git log -p` pass).
-/// `exempt_repo` skips the content scan (names are still judged).
-fn scan_patch(output: &str, exempt_repo: bool, hits: &mut Vec<Hit>) {
+/// `exempt_repo` skips the content scan (names are still judged). A path the
+/// commit's own tree lists in `exceptions` skips only the name check, and only
+/// while the content scan runs; the full SHA of every commit that held a
+/// secret-named hit goes to `named`.
+fn scan_patch(
+    output: &str,
+    exempt_repo: bool,
+    exceptions: &Exceptions,
+    hits: &mut Vec<Hit>,
+    named: &mut Vec<String>,
+) {
     let mut sha = String::new();
+    let mut full = String::new();
     let mut file = FileState::default();
     let mut cols = 0usize;
     let mut in_hunk = false;
 
-    let flush = |sha: &str, file: &mut FileState, hits: &mut Vec<Hit>| {
+    let flush = |sha: &str,
+                 full: &str,
+                 file: &mut FileState,
+                 hits: &mut Vec<Hit>,
+                 named: &mut Vec<String>| {
         let f = std::mem::take(file);
-        if hits.len() > MAX_HITS {
-            return;
-        }
+        // Past the cap no hit is recorded, but a listable name still notes its
+        // commit: the second pass judges past this point once the listed hits
+        // free the budget, and needs those commits' lists in hand.
+        let capped = hits.len() > MAX_HITS;
         if f.unreadable {
+            if capped {
+                return;
+            }
             hits.push(Hit {
                 sha: sha.to_string(),
                 path: "(unreadable diff header)".into(),
@@ -1044,16 +1160,28 @@ fn scan_patch(output: &str, exempt_repo: bool, hits: &mut Vec<Hit>) {
         }
         let name = path.rsplit('/').next().unwrap_or(&path);
         // A safe-template NAME is not a secret name; its content still is
-        // scanned below.
+        // scanned below. So is a path the commit's own tree vouches for, but
+        // never in a repository whose content scan is off: a listed path
+        // must not skip both checks.
         if !is_safe_template(name) && is_blocked(name, &path) {
-            hits.push(Hit {
-                sha: sha.to_string(),
-                path,
-                what: "secret-named file".into(),
-            });
-            return;
+            let can_list = !exempt_repo && listable(name, &path);
+            let listed = can_list && exceptions.get(full).is_some_and(|l| l.contains(&path));
+            if !listed {
+                if can_list && !named.iter().any(|s| s == full) {
+                    named.push(full.to_string());
+                }
+                if capped {
+                    return;
+                }
+                hits.push(Hit {
+                    sha: sha.to_string(),
+                    path,
+                    what: "secret-named file".into(),
+                });
+                return;
+            }
         }
-        if f.added.is_empty() || exempt_repo {
+        if capped || f.added.is_empty() || exempt_repo {
             return;
         }
         if let Some(what) = scan_text(&f.added) {
@@ -1067,11 +1195,12 @@ fn scan_patch(output: &str, exempt_repo: bool, hits: &mut Vec<Hit>) {
 
     for line in output.split('\n') {
         if let Some(rest) = line.strip_prefix('\u{1}') {
-            flush(&sha, &mut file, hits);
-            sha = rest.chars().take(8).collect();
+            flush(&sha, &full, &mut file, hits, named);
+            full = rest.trim().to_string();
+            sha = full.chars().take(8).collect();
             in_hunk = false;
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush(&sha, &mut file, hits);
+            flush(&sha, &full, &mut file, hits, named);
             in_hunk = false;
             match header_path(rest) {
                 Some(p) => file.path = Some(p),
@@ -1081,7 +1210,7 @@ fn scan_patch(output: &str, exempt_repo: bool, hits: &mut Vec<Hit>) {
             .strip_prefix("diff --cc ")
             .or_else(|| line.strip_prefix("diff --combined "))
         {
-            flush(&sha, &mut file, hits);
+            flush(&sha, &full, &mut file, hits, named);
             in_hunk = false;
             file.path = Some(combined_path(rest));
         } else if !in_hunk && line.starts_with("deleted file mode") {
@@ -1104,7 +1233,7 @@ fn scan_patch(output: &str, exempt_repo: bool, hits: &mut Vec<Hit>) {
             }
         }
     }
-    flush(&sha, &mut file, hits);
+    flush(&sha, &full, &mut file, hits, named);
 }
 
 /// The directory paths are joined to for the exemption: the work tree's top,
@@ -1168,10 +1297,28 @@ fn scan_commits(work_dir: &str, range: &Range, exempt: Exempt) -> Result<Vec<Hit
     match git(work_dir, &args, MAX_LOG_BYTES, Budget::Scan) {
         Git::Ok(text) => {
             let mut hits = Vec::new();
+            let mut named = Vec::new();
             // The exemption keys on the repository's own location, never on a
             // path inside it: a `cadence-hooks/` directory in any other
             // repository is scanned like the rest.
-            scan_patch(&text, exempt(&toplevel), &mut hits);
+            let exempt_repo = exempt(&toplevel);
+            scan_patch(
+                &text,
+                exempt_repo,
+                &Exceptions::new(),
+                &mut hits,
+                &mut named,
+            );
+            // Only a push with a secret-named hit pays for reading the lists;
+            // the second pass re-judges every file with them in hand.
+            if !named.is_empty() && !exempt_repo {
+                let exceptions = read_exceptions(work_dir, &named);
+                if !exceptions.is_empty() {
+                    hits.clear();
+                    named.clear();
+                    scan_patch(&text, exempt_repo, &exceptions, &mut hits, &mut named);
+                }
+            }
             Ok(hits)
         }
         Git::Capped => Err(Stop::Refused(format!(
@@ -1937,6 +2084,16 @@ fn render_found(hits: &[Hit]) -> String {
         "If the secret is real, rotate it and rewrite the commit before pushing: \
          removing it in a later commit does not help, the history is what is published.\n",
     );
+    if hits.iter().any(|h| {
+        h.what == "secret-named file"
+            && listable(h.path.rsplit('/').next().unwrap_or(&h.path), &h.path)
+    }) {
+        out.push_str(&format!(
+            "If a secret-named file holds no secret (pins, versions, digests), list its exact \
+             repo-relative path in `{EXCEPTIONS_FILE}`, committed in or before the commit that \
+             carries it; its content is still scanned.\n"
+        ));
+    }
     out.push_str(ACK);
     out.push('\n');
     out.push_str(cadence_hooks_core::confirm::OPERATOR_HANDOFF);
@@ -2300,6 +2457,256 @@ mod tests {
         assert_blocks(
             &fx.run("git push origin main"),
             &[".env", "secret-named file"],
+        );
+    }
+
+    const PINS: &str = "k8s/deploy-pins.env";
+    const PINS_BODY: &str = "CHART_VERSION=1.2.3\n";
+
+    /// Write every `(path, body)` and commit them together.
+    fn commit_files(fx: &Fx, files: &[(&str, &str)], msg: &str) {
+        for (path, body) in files {
+            let full = fx.work.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+            fx.git(&["add", "-f", path]);
+        }
+        fx.git(&["commit", "-q", "-m", msg]);
+    }
+
+    #[test]
+    fn a_listed_path_in_the_same_commit_skips_the_name_check() {
+        let fx = Fx::new("exc-same");
+        commit_files(
+            &fx,
+            &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
+            "pins",
+        );
+        assert_allows(&fx.run("git push origin main"));
+    }
+
+    #[test]
+    fn a_list_committed_earlier_covers_a_later_edit_of_a_published_file() {
+        let fx = Fx::new("exc-bump");
+        commit_files(
+            &fx,
+            &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("./{PINS}\n"))],
+            "pins",
+        );
+        fx.git(&["push", "-q", "origin", "main"]);
+        fx.commit(PINS, "CHART_VERSION=1.2.4\n", "bump");
+        assert_allows(&fx.run("git push origin main"));
+    }
+
+    #[test]
+    fn a_published_file_edit_blocks_without_a_list() {
+        // The control for the bump case: the same edit, no list.
+        let fx = Fx::new("exc-bump-none");
+        commit_files(&fx, &[(PINS, PINS_BODY)], "pins");
+        fx.git(&["push", "-q", "origin", "main"]);
+        fx.commit(PINS, "CHART_VERSION=1.2.4\n", "bump");
+        assert_blocks(
+            &fx.run("git push origin main"),
+            &[PINS, "secret-named file"],
+        );
+    }
+
+    #[test]
+    fn a_listed_path_still_has_its_content_scanned() {
+        let fx = Fx::new("exc-content");
+        commit_files(
+            &fx,
+            &[
+                (PINS, &format!("TOKEN={}\n", gh_token())),
+                (EXCEPTIONS_FILE, &format!("{PINS}\n")),
+            ],
+            "pins",
+        );
+        assert_blocks(&fx.run("git push origin main"), &[PINS, "GitHub token"]);
+    }
+
+    #[test]
+    fn a_list_only_in_the_working_tree_counts_for_nothing() {
+        let fx = Fx::new("exc-worktree");
+        commit_files(&fx, &[(PINS, PINS_BODY)], "pins");
+        let list = fx.work.join(EXCEPTIONS_FILE);
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(&list, format!("{PINS}\n")).unwrap();
+        assert_blocks(
+            &fx.run("git push origin main"),
+            &[PINS, "secret-named file"],
+        );
+    }
+
+    #[test]
+    fn an_entry_added_after_the_file_does_not_cover_the_commit_that_added_it() {
+        let fx = Fx::new("exc-late");
+        commit_files(&fx, &[(PINS, PINS_BODY)], "pins");
+        commit_files(&fx, &[(EXCEPTIONS_FILE, &format!("{PINS}\n"))], "list");
+        assert_blocks(
+            &fx.run("git push origin main"),
+            &[PINS, "secret-named file"],
+        );
+    }
+
+    #[test]
+    fn only_the_listed_path_is_spared() {
+        let fx = Fx::new("exc-other");
+        commit_files(
+            &fx,
+            &[
+                (PINS, PINS_BODY),
+                (".env", "FOO=bar\n"),
+                (EXCEPTIONS_FILE, &format!("{PINS}\n")),
+            ],
+            "pins",
+        );
+        let r = fx.run("git push origin main");
+        assert_blocks(&r, &[".env", "secret-named file"]);
+        assert!(
+            !r.message.as_deref().unwrap_or("").contains(PINS),
+            "{:?}",
+            r.message
+        );
+    }
+
+    #[test]
+    fn glob_relative_and_absolute_entries_match_nothing() {
+        for (tag, entry) in [
+            ("exc-glob", "k8s/*.env"),
+            ("exc-dotdot", "k8s/../k8s/deploy-pins.env"),
+            ("exc-abs", "/k8s/deploy-pins.env"),
+            ("exc-base", "deploy-pins.env"),
+        ] {
+            let fx = Fx::new(tag);
+            commit_files(
+                &fx,
+                &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{entry}\n"))],
+                "pins",
+            );
+            assert_blocks(
+                &fx.run("git push origin main"),
+                &[PINS, "secret-named file"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_content_exempt_repository_ignores_the_list() {
+        // No path may skip both the name check and the content scan.
+        let fx = Fx::new("exc-exempt");
+        commit_files(
+            &fx,
+            &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
+            "pins",
+        );
+        let input = make_bash_with_cwd("git push origin main", fx.work.to_str().unwrap());
+        let r = PreventSecretPushGuard.run_with(&input, None, |_| true);
+        assert_blocks(&r, &[PINS, "secret-named file"]);
+    }
+
+    #[test]
+    fn parse_exceptions_keeps_only_literal_repo_relative_paths() {
+        let got = parse_exceptions(
+            "# pins\n\n  ./k8s/a.env  \nk8s/b.env\n/abs.env\na/../b.env\na//b.env\n\
+             ./.env\n*.env\nk8s/[ab].env\nx\\y.env\n",
+        );
+        let mut got: Vec<_> = got.into_iter().collect();
+        got.sort();
+        assert_eq!(got, vec![".env", "k8s/a.env", "k8s/b.env"]);
+    }
+
+    #[test]
+    fn the_name_block_names_the_exceptions_list_and_a_token_block_does_not() {
+        let named = render_found(&[Hit {
+            sha: "abc".into(),
+            path: PINS.into(),
+            what: "secret-named file".into(),
+        }]);
+        assert!(named.contains(EXCEPTIONS_FILE), "{named}");
+        let token = render_found(&[Hit {
+            sha: "abc".into(),
+            path: "notes.md".into(),
+            what: "GitHub token".into(),
+        }]);
+        assert!(!token.contains(EXCEPTIONS_FILE), "{token}");
+        let key = render_found(&[Hit {
+            sha: "abc".into(),
+            path: "certs/client.p12".into(),
+            what: "secret-named file".into(),
+        }]);
+        assert!(!key.contains(EXCEPTIONS_FILE), "{key}");
+    }
+
+    #[test]
+    fn a_listed_path_survives_more_bumps_than_the_hit_cap() {
+        // Past MAX_HITS the first pass stops recording hits; the commits it
+        // stopped judging must still get their lists read.
+        let fx = Fx::new("exc-many");
+        commit_files(
+            &fx,
+            &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
+            "pins",
+        );
+        for i in 0..(MAX_HITS + 3) {
+            fx.commit(PINS, &format!("CHART_VERSION=1.2.{i}\n"), "bump");
+        }
+        assert_allows(&fx.run("git push origin main"));
+    }
+
+    #[test]
+    fn only_a_stem_env_name_that_names_no_secret_can_be_listed() {
+        // Key material and credential stores are binary or base64, and the
+        // canonical dotenv files hold secrets by convention (`.env.keys` is
+        // hex private keys): the token scan judges none of them.
+        for (tag, path) in [
+            ("exc-p12", "certs/client.p12"),
+            ("exc-key", "certs/prod.key"),
+            ("exc-kube", "ops/.kube/config"),
+            ("exc-npmrc", ".npmrc"),
+            ("exc-dotenv", ".env"),
+            ("exc-local", "app/.env.local"),
+            ("exc-keys", ".env.keys"),
+            ("exc-secret", ".env.secret"),
+            ("exc-prod", ".env.production"),
+            ("exc-envrc", ".envrc"),
+            ("exc-stem-secret", "k8s/api-secret.env"),
+            ("exc-stem-token", "k8s/deploy_token.env"),
+            ("exc-stem-apikey", "k8s/apikey.env"),
+            ("exc-stem-dbpass", "k8s/dbpassword.env"),
+            ("exc-stem-creds", "k8s/aws-creds.env"),
+        ] {
+            let fx = Fx::new(tag);
+            commit_files(
+                &fx,
+                &[(path, "opaque\n"), (EXCEPTIONS_FILE, &format!("{path}\n"))],
+                "creds",
+            );
+            assert_blocks(
+                &fx.run("git push origin main"),
+                &[path, "secret-named file"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_elsewhere_still_blocks_when_the_list_spares_the_name() {
+        let fx = Fx::new("exc-token-elsewhere");
+        commit_files(
+            &fx,
+            &[
+                (PINS, PINS_BODY),
+                ("notes.md", &format!("{}\n", aws_key())),
+                (EXCEPTIONS_FILE, &format!("{PINS}\n")),
+            ],
+            "pins",
+        );
+        let r = fx.run("git push origin main");
+        assert_blocks(&r, &["notes.md"]);
+        assert!(
+            !r.message.as_deref().unwrap_or("").contains(PINS),
+            "{:?}",
+            r.message
         );
     }
 
