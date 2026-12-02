@@ -124,10 +124,11 @@ fn command_kinds(command: &str) -> Kinds {
 }
 
 /// `(noun, verb)` of a `gh` command, skipping flags and the value of `-R` /
-/// `--repo`, which may come before the noun.
+/// `--repo`, which may come before the noun. A call that asks for help does
+/// nothing, so it has none.
 fn gh_verb(tokens: &[String]) -> Option<(&str, &str)> {
     let (head, rest) = tokens.split_first()?;
-    if basename(head) != "gh" {
+    if basename(head) != "gh" || rest.iter().any(|t| t == "--help" || t == "-h") {
         return None;
     }
     let mut words = Vec::with_capacity(2);
@@ -195,7 +196,10 @@ mod tests {
             bash("3", "gh pr create -R o/r --title t --body b"),
             bash("4", "gh -R o/r pr merge 7 --merge"),
             bash("5", "gh issue create --title t"),
-            bash("6", "git status && gh pr list && gh issue view 3"),
+            bash(
+                "6",
+                "git status && gh pr list && gh issue view 3 && gh pr create --help",
+            ),
             call("7", "mcp__github__create_pull_request", json!({})),
             call("8", "mcp__github__merge_pull_request", json!({})),
             call("9", "mcp__github__create_issue", json!({})),
