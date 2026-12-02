@@ -3,8 +3,7 @@
 //! Code quality, secret protection, and development hygiene checks
 //! that run on every tool invocation during a Claude Code session.
 
-/// Require `MARKER(#issue):` format for TODO, FIXME, HACK, and other code markers.
-/// Nudge before internal harness vocabulary leaks into an external post.
+/// Credential-token scanner shared by the secret and redaction hooks.
 pub mod credential_scan;
 /// The `forgectl env` line the secret guards append to an env-file block.
 mod forgectl_hint;
@@ -40,8 +39,6 @@ pub mod secret_patterns;
 pub mod terminology;
 /// The rendered view of a text (colour codes dropped, backslash escapes decoded).
 pub(crate) mod text_view;
-/// Warn on generic environment variable names (DEBUG, PORT) that should be prefixed.
-/// Block CRLF line endings in shell scripts.
 /// Nudge to add a CHANGELOG.md entry when shipping code changes.
 pub mod warn_changelog_entry;
 /// Nudge to review documentation when creating a pull request.
