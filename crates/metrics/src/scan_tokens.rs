@@ -442,10 +442,17 @@ pub fn scan_tokens_file(
         if offset < file_len {
             file.seek(SeekFrom::Start(offset))?;
             let mut reader = BufReader::new(&mut file);
-            let mut marker_line = String::new();
-            let n = reader.read_line(&mut marker_line)?;
-            let trimmed = marker_line.trim_end_matches(['\r', '\n']);
-            if n > 0 && line_matches_marker(trimmed, marker) {
+            // Read bytes, not a String: a stale offset can start partway
+            // through a multi-byte character, and `read_line` would return
+            // `InvalidData` before the rewind below runs. A line that is not
+            // valid UTF-8 cannot be the marker line, so it counts as stale.
+            let mut raw = Vec::new();
+            let n = reader.read_until(b'\n', &mut raw)?;
+            let matched = n > 0
+                && std::str::from_utf8(&raw).is_ok_and(|line| {
+                    line_matches_marker(line.trim_end_matches(['\r', '\n']), marker)
+                });
+            if matched {
                 // Verified the marker line at `offset`; stream only the tail.
                 return scan_with(TokenScanner::resumed(marker), reader, offset + n as u64);
             }
@@ -931,5 +938,24 @@ mod tests {
             .unwrap();
         assert_eq!(res_eof.tokens.input, 25);
         assert_eq!(res_eof.last_message_id, "m2");
+    }
+
+    #[test]
+    fn scan_tokens_file_rewinds_when_offset_splits_a_multibyte_char() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let line0 = r#"{"type":"user","message":{"role":"user","content":"price in €"}}"#;
+        let line1 = r#"{"message":{"id":"m1","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":10,"output_tokens":1}}}"#;
+        let line2 = r#"{"message":{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":25,"output_tokens":4}}}"#;
+        std::fs::write(&path, format!("{line0}\n{line1}\n{line2}\n")).unwrap();
+
+        // An offset one byte into the 3-byte euro sign is stale: the scan must
+        // rewind and find m1 -> m2 instead of failing with InvalidData.
+        let split = (line0.find('€').unwrap() + 1) as u64;
+        let (res, _) = scan_tokens_file(&path, Some("m1"), Some(split))
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.tokens.input, 25);
+        assert_eq!(res.last_message_id, "m2");
     }
 }
