@@ -6,7 +6,7 @@
 
 - A repository can list exact repo-relative paths in `.cadence/secret-name-exceptions`, read from the tree of the commit that carries the file. A listed path skips only the name check; its content is still scanned.
 - Only a `<stem>.env` name whose stem names no secret can be listed. Canonical dotenv files, key material and credential stores cannot be listed.
-- A listed name whose stem is only an environment (`production.env`, `dev.env`) asks the operator instead of going ahead.
+- A listed name whose stem is only an environment (`production.env`, `dev.env`), or whose entry no remote has yet, asks the operator instead of going ahead.
 - In a content-exempt repository the list is ignored.
 
 ## Impact

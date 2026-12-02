@@ -118,9 +118,11 @@
 //!   A listed name whose stem is only an environment (`production.env`,
 //!   `dev.env`; [`BARE_ENV_STEMS`]) asks the operator instead of going
 //!   ahead, since that is where real secrets usually sit.
-//!   A session can add an entry in the same push; the entry is visible in
-//!   the diff, and the threat model here is a cooperative model's mistake,
-//!   not evasion (cameronsjo/cadence-hooks#983 is the same trust model);
+//!   An entry no remote has yet ([`NEW_ENTRY_WHAT`]) asks too: the list is
+//!   the one allow source here the agent can write, so the push that adds an
+//!   entry is confirmed by the operator, and only entries already published
+//!   (in a boundary commit's list) go ahead silently (cadence-ecosystem
+//!   ADR-0046 rule 2);
 //! - deleting a secret-named file (removal publishes no content);
 //! - a submodule-recursing push in a repository with no submodules;
 //! - secrets outside the corpus (no entropy scan; token *grammar* only), and
@@ -229,7 +231,8 @@ type Exceptions = std::collections::HashMap<String, std::collections::HashSet<St
 /// are caught; a benign stem that happens to contain one (`keycloak-pins`)
 /// stays blocked, which is the safe direction.
 const SECRET_STEM_FRAGMENTS: &[&str] = &[
-    "key", "secret", "token", "passw", "pwd", "cred", "private", "auth", "signing", "jwt", "cert",
+    "key", "secret", "token", "pass", "pwd", "pw", "cred", "private", "auth", "signing", "jwt",
+    "cert", "salt", "dsn",
 ];
 
 /// Stems that name only an environment (`production.env`). Such a file can be
@@ -250,6 +253,15 @@ const BARE_ENV_STEMS: &[&str] = &[
 ];
 /// The `what` of a listed environment-named file: its push asks, never blocks.
 const LISTED_ENV_WHAT: &str = "listed environment-named file";
+/// The `what` of a listed path whose entry no remote has yet: the push that
+/// adds the entry asks, so an agent's own edit to the list is never a silent
+/// allow (cadence-ecosystem ADR-0046 rule 2).
+const NEW_ENTRY_WHAT: &str = "list entry not yet on a remote";
+
+/// Does this hit ask the operator rather than block?
+fn is_ask(h: &Hit) -> bool {
+    h.what == LISTED_ENV_WHAT || h.what == NEW_ENTRY_WHAT
+}
 
 /// Is this a `<stem>.env` name whose stem is only an environment name?
 fn bare_env_stem(name: &str) -> bool {
@@ -315,6 +327,29 @@ fn read_exceptions(work_dir: &str, shas: &[String]) -> Exceptions {
         }
     }
     out
+}
+
+/// Entries some remote already has: the union of the lists in the range's
+/// boundary commits, the published parents of the outbound commits. A first
+/// push has no boundary, so nothing is published and every listed path asks.
+/// A boundary git cannot read, or one past [`MAX_EXCEPTION_COMMITS`], also
+/// publishes nothing: the fail direction is an ask, never a silent allow.
+fn published_exceptions(work_dir: &str, range: &Range) -> std::collections::HashSet<String> {
+    let mut args = vec!["rev-list", "--boundary"];
+    args.extend(range_args(range));
+    args.push("--");
+    let Git::Ok(out) = git(work_dir, &args, MAX_LOG_BYTES, Budget::Probe) else {
+        return std::collections::HashSet::new();
+    };
+    let boundary: Vec<String> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix('-'))
+        .map(str::to_string)
+        .collect();
+    read_exceptions(work_dir, &boundary)
+        .into_values()
+        .flatten()
+        .collect()
 }
 
 /// One git answer, with the four outcomes kept apart.
@@ -1153,6 +1188,7 @@ fn scan_patch(
     output: &str,
     exempt_repo: bool,
     exceptions: &Exceptions,
+    published: &std::collections::HashSet<String>,
     hits: &mut Vec<Hit>,
     named: &mut Vec<String>,
 ) {
@@ -1173,7 +1209,7 @@ fn scan_patch(
         // free the budget, and needs those commits' lists in hand.
         // Only blocking hits count: a capped push always has blocks to show,
         // so an ask can never stand in for a block the cap dropped.
-        let capped = hits.iter().filter(|h| h.what != LISTED_ENV_WHAT).count() > MAX_HITS;
+        let capped = hits.iter().filter(|h| !is_ask(h)).count() > MAX_HITS;
         if f.unreadable {
             if capped {
                 return;
@@ -1211,13 +1247,20 @@ fn scan_patch(
                 });
                 return;
             }
-            if bare_env_stem(name) {
-                // Recorded past the cap too: a listed name that asks must
-                // never go ahead unasked. Its content is still scanned below.
+            // Recorded past the cap too: a listed name that asks must never go
+            // ahead unasked. Its content is still scanned below.
+            let ask = if !published.contains(&path) {
+                Some(NEW_ENTRY_WHAT)
+            } else if bare_env_stem(name) {
+                Some(LISTED_ENV_WHAT)
+            } else {
+                None
+            };
+            if let Some(what) = ask {
                 hits.push(Hit {
                     sha: sha.to_string(),
                     path: path.clone(),
-                    what: LISTED_ENV_WHAT.into(),
+                    what: what.into(),
                 });
             }
         }
@@ -1346,6 +1389,7 @@ fn scan_commits(work_dir: &str, range: &Range, exempt: Exempt) -> Result<Vec<Hit
                 &text,
                 exempt_repo,
                 &Exceptions::new(),
+                &std::collections::HashSet::new(),
                 &mut hits,
                 &mut named,
             );
@@ -1354,9 +1398,17 @@ fn scan_commits(work_dir: &str, range: &Range, exempt: Exempt) -> Result<Vec<Hit
             if !named.is_empty() && !exempt_repo {
                 let exceptions = read_exceptions(work_dir, &named);
                 if !exceptions.is_empty() {
+                    let published = published_exceptions(work_dir, range);
                     hits.clear();
                     named.clear();
-                    scan_patch(&text, exempt_repo, &exceptions, &mut hits, &mut named);
+                    scan_patch(
+                        &text,
+                        exempt_repo,
+                        &exceptions,
+                        &published,
+                        &mut hits,
+                        &mut named,
+                    );
                 }
             }
             Ok(hits)
@@ -2131,7 +2183,8 @@ fn render_found(hits: &[Hit]) -> String {
         out.push_str(&format!(
             "If a secret-named file holds no secret (pins, versions, digests), list its exact \
              repo-relative path in `{EXCEPTIONS_FILE}`, committed in or before the commit that \
-             carries it; its content is still scanned.\n"
+             carries it; its content is still scanned, and the push that adds the entry asks the \
+             operator to confirm.\n"
         ));
     }
     out.push_str(ACK);
@@ -2144,20 +2197,22 @@ fn render_found(hits: &[Hit]) -> String {
 /// files: the operator confirms each holds no secret.
 fn render_ask(hits: &[Hit]) -> String {
     let mut out = format!(
-        "prevent-secret-push: this push carries a file named only for an environment, which \
-         `{EXCEPTIONS_FILE}` lists as holding no secret. Its content was scanned and no \
-         credential token was found, but the scan does not recognize passwords or hex keys. \
-         Go ahead only if each file holds no secret:\n"
+        "prevent-secret-push: this push carries a secret-named file that `{EXCEPTIONS_FILE}` \
+         lists as holding no secret, and the entry is new to every remote or the name is only \
+         an environment. Its content was scanned and no credential token was found, but the \
+         scan does not recognize passwords or hex keys. Go ahead only if each file holds no \
+         secret:\n"
     );
     for h in hits.iter().take(MAX_HITS) {
-        out.push_str(&format!("  {}  {}\n", h.sha, sane(&h.path)));
+        out.push_str(&format!("  {}  {}  ({})\n", h.sha, sane(&h.path), h.what));
     }
     if hits.len() > MAX_HITS {
         out.push_str("  ...and more\n");
     }
     out.push_str(
-        "A name that says what the file holds (`deploy-pins.env` rather than `production.env`) \
-         stops this question.",
+        "Once the entry is on a remote, later edits go ahead without asking, unless the name is \
+         only an environment (`production.env`); a name that says what the file holds \
+         (`deploy-pins.env`) stops that question.",
     );
     out
 }
@@ -2220,8 +2275,7 @@ impl PreventSecretPushGuard {
                 }
             }
         }
-        let (asks, hits): (Vec<Hit>, Vec<Hit>) =
-            hits.into_iter().partition(|h| h.what == LISTED_ENV_WHAT);
+        let (asks, hits): (Vec<Hit>, Vec<Hit>) = hits.into_iter().partition(is_ask);
         if hits.is_empty() && asks.is_empty() {
             // A push this guard cannot read goes ahead with a warning naming
             // why (cameronsjo/cadence-hooks#1373): only a secret it found
@@ -2542,14 +2596,45 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_path_in_the_same_commit_skips_the_name_check() {
+    fn a_list_entry_new_to_every_remote_asks() {
+        // An entry the push itself adds is the agent's own edit to the
+        // guard's allow source: it asks, never allows silently.
         let fx = Fx::new("exc-same");
         commit_files(
             &fx,
             &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
             "pins",
         );
-        assert_allows(&fx.run("git push origin main"));
+        let r = fx.run("git push origin main");
+        assert_eq!(r.outcome, Outcome::Ask, "{:?}", r.message);
+        let msg = r.message.as_deref().unwrap_or("");
+        assert!(msg.contains(PINS) && msg.contains(NEW_ENTRY_WHAT), "{msg}");
+    }
+
+    #[test]
+    fn a_new_entry_beside_a_published_one_asks_only_for_itself() {
+        let fx = Fx::new("exc-new-beside");
+        commit_files(
+            &fx,
+            &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
+            "pins",
+        );
+        fx.git(&["push", "-q", "origin", "main"]);
+        let other = "k8s/chart-pins.env";
+        commit_files(
+            &fx,
+            &[
+                (PINS, "CHART_VERSION=1.2.4\n"),
+                (other, PINS_BODY),
+                (EXCEPTIONS_FILE, &format!("{PINS}\n{other}\n")),
+            ],
+            "more pins",
+        );
+        let r = fx.run("git push origin main");
+        assert_eq!(r.outcome, Outcome::Ask, "{:?}", r.message);
+        let msg = r.message.as_deref().unwrap_or("");
+        assert!(msg.contains(other), "{msg}");
+        assert!(!msg.contains(PINS), "{msg}");
     }
 
     #[test]
@@ -2715,6 +2800,7 @@ mod tests {
             &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
             "pins",
         );
+        fx.git(&["push", "-q", "origin", "main"]);
         for i in 0..(MAX_HITS + 3) {
             fx.commit(PINS, &format!("CHART_VERSION=1.2.{i}\n"), "bump");
         }
@@ -2784,16 +2870,19 @@ mod tests {
             ("exc-ask-dev", "dev.env"),
             ("exc-ask-case", "ops/Staging.env"),
         ] {
+            // Published first, so the ask comes from the name, not a new entry.
             let fx = Fx::new(tag);
             commit_files(
                 &fx,
                 &[(path, PINS_BODY), (EXCEPTIONS_FILE, &format!("{path}\n"))],
                 "env",
             );
+            fx.git(&["push", "-q", "origin", "main"]);
+            fx.commit(path, "CHART_VERSION=1.2.4\n", "bump");
             let r = fx.run("git push origin main");
             assert_eq!(r.outcome, Outcome::Ask, "{path}: {:?}", r.message);
             let msg = r.message.as_deref().unwrap_or("");
-            assert!(msg.contains(path), "{msg}");
+            assert!(msg.contains(path) && msg.contains(LISTED_ENV_WHAT), "{msg}");
         }
     }
 
