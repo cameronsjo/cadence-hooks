@@ -25,6 +25,8 @@ pub mod nudges;
 pub mod patch;
 pub mod pathclass;
 pub mod paths;
+/// Salted machine digest (cadence#248): committed provenance and ledger `machineId`.
+pub mod provenance;
 pub mod push;
 pub mod remote;
 pub mod repo_cache;

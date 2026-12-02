@@ -305,6 +305,7 @@ fn build_session_record(
         "schemaVersion": common::TOKEN_RECORD_SCHEMA_VERSION,
         "ts": ts,
         "harness": usage.harness,
+        "machineId": common::machine_id(),
         "sourceFormat": usage.source_format,
         "sessionId": session_id,
         "transcriptPath": input.transcript_path,
@@ -499,6 +500,10 @@ mod tests {
         assert_eq!(record["costUsd"], 0.001234);
         assert_eq!(record["schemaVersion"], 3);
         assert_eq!(record["harness"], "claude");
+        assert!(
+            record.get("machineId").is_some(),
+            "machineId key is always written"
+        );
         assert_eq!(record["tokens"]["total"], 380);
         assert_eq!(record["messagesScanned"], 3);
         assert_eq!(record["lastMessageId"], "m9");
