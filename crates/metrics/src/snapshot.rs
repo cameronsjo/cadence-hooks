@@ -2,7 +2,11 @@
 //! logger can tell whether the commit actually landed.
 //!
 //! Port of `pre-commit-snapshot.sh`. Writes the current HEAD SHA to
-//! `<state_dir>/<session_id>.before`. Silent no-op on anything unexpected.
+//! `<state_dir>/<session_id>.before`. When the command's unconditional leading
+//! `cd` chain lands in a repo inside the session's tree, HEAD is read there and
+//! the marker records that repo on a second line, so `log-commit` reads the
+//! after-SHA, branch and repo from the same place
+//! (cameronsjo/cadence-hooks#1734). Silent no-op on anything unexpected.
 
 use crate::common;
 use cadence_hooks_core::{Logger, MetricsInput};
@@ -36,11 +40,19 @@ impl Logger for Snapshot {
             return;
         }
 
-        if let Some(sha) = common::head_sha(input.cwd.as_deref())
+        // PreToolUse `cwd` is the directory before the command runs, so the
+        // `cd` chain resolves against the right base. `command_repo_dir` names
+        // only repos inside the session's own tree; anything else keeps the
+        // SHA-only marker read from `cwd`.
+        let cwd = input.cwd.as_deref();
+        let repo_dir =
+            cwd.and_then(|c| cadence_hooks_core::target_repo::command_repo_dir(command, c));
+        if let Some(sha) = common::head_sha(repo_dir.as_deref().or(cwd))
             && let Ok(mut file) =
                 common::open_state_marker(&dir.join(format!("{session_id}.before")), false)
         {
-            let _ = std::io::Write::write_all(&mut file, sha.as_bytes());
+            let marker = common::format_before_marker(&sha, repo_dir.as_deref());
+            let _ = std::io::Write::write_all(&mut file, marker.as_bytes());
         }
     }
 }

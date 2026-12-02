@@ -50,16 +50,21 @@ impl Logger for LogCommit {
         // The snapshot from the PreToolUse partner. Consume it (the bash hook
         // `rm`s it) so a later non-commit Bash call can't reuse a stale SHA.
         let before_file = common::state_dir().join(format!("{session_id}.before"));
-        let Ok(sha_before) = std::fs::read_to_string(&before_file) else {
+        let Ok(marker) = std::fs::read_to_string(&before_file) else {
             return;
         };
         let _ = std::fs::remove_file(&before_file);
-        let sha_before = sha_before.trim().to_string();
-        if sha_before.is_empty() {
+        let Some((sha_before, marker_dir)) = common::parse_before_marker(&marker) else {
             return;
-        }
+        };
+        // The repo `snapshot` read the before-SHA from. PostToolUse `cwd`
+        // follows a `cd` that persisted, so it can name a different repo than
+        // the snapshot did, or the same old directory when the `cd` did not
+        // persist; reading before and after from one directory avoids both
+        // (cameronsjo/cadence-hooks#1734).
+        let repo_dir = marker_dir.as_deref().or(input.cwd.as_deref());
 
-        let Some(sha_after) = common::head_sha(input.cwd.as_deref()) else {
+        let Some(sha_after) = common::head_sha(repo_dir) else {
             return;
         };
         if sha_before == sha_after {
@@ -110,8 +115,8 @@ impl Logger for LogCommit {
         let cost = compute_cost_by_model(&usage.scan.by_model, &prices);
 
         let since_marker = last_message_id.as_deref().unwrap_or("session-start");
-        let branch = common::branch(input.cwd.as_deref());
-        let repo = common::repo_basename(input.cwd.as_deref());
+        let branch = common::branch(repo_dir);
+        let repo = common::repo_basename(repo_dir);
 
         let record = build_commit_record(
             &common::utc_timestamp(),
