@@ -2862,6 +2862,16 @@ pub fn run_scan_to(
         }
     };
 
+    // Credential tier (cameronsjo/cadence-hooks#1621): the hook blocks a
+    // posted token before it reads the term source, whatever the identity
+    // mode, audience or CADENCE_ALLOW_SENSITIVE_TERMS, so the CLI does too.
+    // It scans the whole input (the split-token pass joins pieces across
+    // lines) and prints first: the other tiers' findings follow this block.
+    let cred_hits = credential_scan::scan(&input);
+    if !cred_hits.is_empty() {
+        eprintln!("{}", credential_scan::render(&cred_hits));
+    }
+
     // Legacy-config warning, ported from the script: a lingering
     // .claude/redaction.json means its allowlist and additionalPatterns have
     // silently stopped applying.
@@ -2910,7 +2920,7 @@ pub fn run_scan_to(
     let d = resolve_dest_tier(audience.as_deref().or(env_audience.as_deref()), &config);
 
     // Identity tier, before the shaped loop (#665). Without it the CLI is
-    // structurally blind to the only tier that BLOCKS, so an armed term
+    // structurally blind to a tier that BLOCKS, so an armed term
     // returns a clean exit 0 here while the hook exits 2 on the same body —
     // and every surface the hook's `EXTERNAL_POST` command shape does not
     // cover has this scan as its only gate.
@@ -3008,7 +3018,7 @@ pub fn run_scan_to(
     {
         eprintln!("redact-scan: {}", foreign_destination_note(dest));
     }
-    if source_unreadable || identity_blocks || any {
+    if source_unreadable || !cred_hits.is_empty() || identity_blocks || any {
         1
     } else {
         0
@@ -6160,6 +6170,76 @@ term = "acmecorp"
             // above is the shaped hit and not a warn-mode misfire.
             let (_dir2, ident_only) = scan_fixture("see acmecorp here\n");
             assert_eq!(run_scan(Some(ident_only), Some("public".into()), false), 0);
+        });
+    }
+
+    #[test]
+    fn run_scan_and_hook_agree_on_credential_bodies() {
+        // cameronsjo/cadence-hooks#1621: the CLI exited 0 on a body the hook
+        // blocked. Each body is written once and handed to both paths, so the
+        // two verdicts are about the same bytes. The identity tier is off
+        // (absent term source), so only the credential tier can make the CLI
+        // exit 1 on these rows.
+        let _guard = lock_terms_env();
+        let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+        // SAFETY: serialized by TERMS_ENV_LOCK, held for this whole scope.
+        unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", "/nonexistent/redaction.toml") };
+        let t = fake_ghp();
+        let (a, b) = t.split_at(8);
+        let rows: [(String, bool); 6] = [
+            (format!("see token {t} in log"), true),
+            (format!("\"{a}\"\"{b}\""), true),
+            (
+                "3f786850e387550fdab836ed7e6dc881de23001b".to_string(),
+                false,
+            ),
+            ("550e8400-e29b-41d4-a716-446655440000".to_string(), false),
+            ("use sk-learn for this".to_string(), false),
+            ("Fixes the parser".to_string(), false),
+        ];
+        for (body, blocks) in rows {
+            let (_dir, path) = scan_fixture(&body);
+            let hook_blocks =
+                run(&format!("gh pr comment 1 --body-file {path}")).outcome == Outcome::Block;
+            let cli_blocks = run_scan(Some(path), Some("public".into()), false) == 1;
+            assert_eq!(hook_blocks, blocks, "hook verdict on {body:?}");
+            assert_eq!(cli_blocks, blocks, "CLI verdict on {body:?}");
+        }
+    }
+
+    #[test]
+    fn run_scan_credential_ignores_audience_mode_and_bypass() {
+        // The credential tier is not gated by the audience, the identity
+        // mode, or the identity bypass (cameronsjo/cadence-hooks#1621).
+        let body = format!("see token {} in log", fake_ghp());
+        {
+            let _guard = lock_terms_env();
+            let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+            // SAFETY: serialized by TERMS_ENV_LOCK, held for this whole scope.
+            unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", "/nonexistent/redaction.toml") };
+            let (_dir, path) = scan_fixture(&body);
+            assert_eq!(
+                run_scan(Some(path), Some("owned-internal".into()), false),
+                1,
+                "a token exits 1 at the lowest audience"
+            );
+        }
+        with_terms(WARN_FIXTURE, || {
+            let (_dir, path) = scan_fixture(&body);
+            assert_eq!(
+                run_scan(Some(path), Some("public".into()), false),
+                1,
+                "identity warn mode does not soften the credential tier"
+            );
+            // `with_terms`'s EnvCleanup already covers this variable.
+            // SAFETY: serialized by TERMS_ENV_LOCK, held for this whole scope.
+            unsafe { std::env::set_var("CADENCE_ALLOW_SENSITIVE_TERMS", "1") };
+            let (_dir2, path2) = scan_fixture(&body);
+            assert_eq!(
+                run_scan(Some(path2), Some("public".into()), false),
+                1,
+                "the identity bypass does not reach the credential tier"
+            );
         });
     }
 

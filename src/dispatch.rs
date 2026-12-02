@@ -449,6 +449,14 @@ fn decide_member(
             // with no strictest-wins ordering, and losing one loses the only
             // record that a guardrail was stepped outside of.
             cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes);
+            // Settle or open this hook's pending block, so a later run can say
+            // whether the block was a catch or a false alarm (#1737).
+            cadence_hooks_metrics::block_verdict::observe(
+                hook_name,
+                input,
+                result.outcome,
+                !bypasses.is_empty(),
+            );
             for provenance in &bypasses {
                 cadence_hooks_metrics::log_bypass(cadence_hooks_metrics::BypassEvent::used(
                     hook_name, input, provenance,

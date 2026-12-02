@@ -42,6 +42,18 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** the hook's environment sets `HOME` to a directory with no term source and the account home has one
 - **THEN** the term source in the account home is loaded and a post carrying one of its terms exits 2
 
+#### Scenario: Term written right after a colour code or a JSON escape
+- **WHEN** the term source lists a term and a posted text carries it right after `ESC[31m` or a literal `\n`
+- **THEN** the hook exits 2 and stderr names the term's id
+
+#### Scenario: Multi-word term split by a newline
+- **WHEN** the term source lists a two-word term and a posted text carries the two words separated by a newline or several spaces
+- **THEN** the hook exits 2
+
+#### Scenario: Allow pattern is written against the text as posted
+- **WHEN** a term-source allow `pattern` matches the posted text as written but not its rendered form (`temp.acme` over `C:\temp\acme`, where `\t` renders as a tab)
+- **THEN** the match stays excused and the hook allows it
+
 ### Requirement: Identity tier softening switches
 A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
 
@@ -135,7 +147,7 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 - **THEN** the hit is still reported, with a note naming the foreign destination
 
 ### Requirement: redact-scan CLI scan
-`cadence-hooks cadence redact-scan` SHALL scan stdin, or the file named by `--file`, with the same identity and shaped tiers, printing each shaped hit to stderr as `[<category>]:<line>:<snippet>`. Exit MUST be 0 when clean, 1 on a shaped hit, an enforced identity hit or an unreadable source, and 2 on a usage error (a bad `--audience` or `--repo`, an unreadable file). `--repo OWNER/REPO` names the destination; the audience is `--audience`, then `CADENCE_AUDIENCE`, then config, then `public`.
+`cadence-hooks cadence redact-scan` SHALL scan stdin or `--file <path>` with the same credential, identity and shaped tiers, printing shaped hits to stderr as `[<category>]:<line>:<snippet>`. Exit MUST be 0 when clean, 1 on a credential token, a shaped hit, an enforced identity hit or an unreadable source, and 2 on usage errors (bad `--audience` or `--repo`, unreadable file). `--repo OWNER/REPO` sets the destination; audience resolves from `--audience`, `CADENCE_AUDIENCE`, config, then `public`.
 
 #### Scenario: Clean body
 - **WHEN** `echo "Fixes the parser" | cadence-hooks cadence redact-scan` runs
@@ -144,6 +156,10 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 #### Scenario: Shaped hit
 - **WHEN** the scanned text mentions `tool_response` with no audience set
 - **THEN** stderr carries `[harness-noun]:1:tool_response` and the exit status is 1
+
+#### Scenario: Credential token
+- **WHEN** the scanned text carries a GitHub token, at any `--audience`, in either identity mode, or with `CADENCE_ALLOW_SENSITIVE_TERMS=1` set
+- **THEN** stderr carries the credential block and the exit status is 1
 
 #### Scenario: Unarmed identity tier
 - **WHEN** no term source exists

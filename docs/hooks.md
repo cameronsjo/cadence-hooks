@@ -59,7 +59,7 @@ Claude Code starts one process per hooks.json entry, and on a Write that used to
 Each member keeps what its own process gave it:
 
 - **Its own thread and git budget.** Members run in parallel, and each has the full `CADENCE_HOOK_DEADLINE_MS` budget. One slow member cannot use up another's budget.
-- **Its own audit rows.** Every member writes the same `denials.jsonl`, `bypasses.jsonl`, and `hooks.jsonl` rows under its own name.
+- **Its own audit rows.** Every member writes the same `denials.jsonl`, `bypasses.jsonl`, `hooks.jsonl`, and `block-verdicts.jsonl` rows under its own name. A block is settled by the hook's next allowed run in the session: `changed`, `false-alarm` (same input on a bypass), or `unclear`.
 - **Its own switches.** `CADENCE_DISABLE` applies per member, protected guards still refuse it, and a panic is caught for that member alone. `CADENCE_BYPASS=1` still skips everything.
 
 The results merge the way Claude Code combines separate processes:
