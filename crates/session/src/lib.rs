@@ -65,9 +65,9 @@ pub mod plan_guards;
 /// (cadence-hooks#429). Not `pub`: its one consumer, [`start`], lives in this
 /// same crate.
 pub mod plan_scan;
-/// Salted machine digest for committed provenance blocks (cadence#248) —
-/// shared with a future commit-message provenance check.
-pub mod provenance;
+/// Salted machine digest for committed provenance blocks (cadence#248). It
+/// lives in core so the metrics ledgers' `machineId` uses the same value.
+pub use cadence_hooks_core::provenance;
 /// Registry I/O: the `.claude/sessions/` directory and peer discovery.
 pub mod registry;
 /// SessionStart hook: register self, sweep stale, disclose live peers.
