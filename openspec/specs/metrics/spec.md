@@ -149,7 +149,7 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 - **THEN** the row's `markerTarget` is `cannot_check` and `markerPresent` is false
 
 ### Requirement: AskUserQuestion stance and answers
-`log-ask-user-question` SHALL append to `askuserquestion.jsonl` an `asked` row on PreToolUse with `stance` (`recommended`, `declared_no_rec`, or `silent`, classified as `warn-recommended-option` classifies it), `multiSelect`, `nQuestions`, `nOptions`, `sessionId`, and `model`, and an `answered` row on PostToolUse holding each answer verbatim with its `header` and `matchedRecommended`. A call with no questions, or no answers, MUST write nothing.
+`log-ask-user-question` SHALL append to `askuserquestion.jsonl` an `asked` row on PreToolUse with `stance` (`recommended`, `declared_no_rec`, or `silent`, classified as `warn-recommended-option` classifies it), `multiSelect`, `nQuestions`, `nOptions`, and `sessionId`, and an `answered` row on PostToolUse holding each answer verbatim with its `header` and `matchedRecommended`. A call with no questions, or no answers, MUST write nothing.
 
 #### Scenario: Silent question asked
 - **WHEN** an AskUserQuestion with two unlabeled options is about to run
@@ -478,7 +478,7 @@ Before a move replaces or empties a segment that keeps bytes, the manifest SHALL
 - **THEN** `metrics cat` prints every row once, and the next run finishes and clears the manifest
 
 ### Requirement: Only whole rows move
-A move SHALL hold back a last row with no newline only while its segment changed within the last minute (or over a day in the future); an older segment's last row SHALL move with the rest, closed with a newline, and bytes appended after that read SHALL stay as their own fragment. A quarantine whose moved prefix ends mid-row and has bytes after it MUST be unproven. A writer still holding the file open after the move re-reads it loses its later writes.
+A move SHALL hold back a last row with no newline only while its segment changed within the last minute or up to a day in the future; an older segment's last row SHALL move with the rest, closed with a newline, and bytes appended after that read SHALL stay as their own fragment. A quarantine whose moved prefix ends mid-row and has bytes after it MUST be unproven. A writer still holding the file open after the move re-reads it loses its later writes.
 
 #### Scenario: Last row half written
 - **WHEN** a fresh segment is read while its last row is half written, and the writer appends the rest by path before the move re-reads it
@@ -491,6 +491,10 @@ A move SHALL hold back a last row with no newline only while its segment changed
 #### Scenario: Old fragment finished after the read
 - **WHEN** the writer of an old segment's fragment appends its end after the move read the segment
 - **THEN** the run completes, the archive holds the fragment as read, the end stays in the segment as its own fragment, and `metrics cat` prints each once
+
+#### Scenario: A segment dated over a day ahead
+- **WHEN** a segment past retention ends in a fragment and its mtime is a year in the future
+- **THEN** one run archives it whole and the segment is gone
 
 ### Requirement: Sessions record Code Mode
 A `sessions.jsonl` row SHALL carry `codeMode`. It MUST be `true` when the transcript has a row with `type` `repl-mode` and `replMode` `true`, `null` when it has no such row but contains a `REPL` tool call, and `false` otherwise. It MUST be read from the transcript `log-session` already scanned, with no second read.
@@ -616,6 +620,17 @@ A `sessions.jsonl` row SHALL carry `interrupts`: the number of user rows whose c
 #### Scenario: Two interrupts
 - **WHEN** a transcript has one interrupt notice as plain content and one as a text block
 - **THEN** its row has `interrupts` 2
+
+### Requirement: Workflow agents are priced from their run's transcript
+When the agent transcript at `<parent>/subagents/agent-<id>.jsonl` is not a file, `log-subagent` SHALL price a `SubagentStop` from the first (by path order) `<parent>/subagents/workflows/<run>/agent-<id>.jsonl` that is. The plain path MUST win when it exists.
+
+#### Scenario: A workflow's agent stops
+- **WHEN** an agent's transcript exists only under `subagents/workflows/run-1/`
+- **THEN** its `SubagentStop` row carries the `model`, `byModel` and `costUsd` from that transcript
+
+#### Scenario: A plain agent stops
+- **WHEN** the agent's transcript exists at `subagents/agent-<id>.jsonl`
+- **THEN** that file is priced, whatever a workflow run holds
 
 ### Requirement: Rows name their machine
 `sessions.jsonl` and `commits.jsonl` rows SHALL carry `machineId`. It MUST be `CADENCE_MACHINE_ID`, trimmed, when that is 1 to 32 characters of `A-Za-z0-9._-`; otherwise the salted 12-hex machine digest of the host name that committed plans and `plan-links.jsonl` already carry; otherwise null. The host name itself MUST NOT be written.
