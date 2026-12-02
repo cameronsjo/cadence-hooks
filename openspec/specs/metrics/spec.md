@@ -478,7 +478,7 @@ Before a move replaces or empties a segment that keeps bytes, the manifest SHALL
 - **THEN** `metrics cat` prints every row once, and the next run finishes and clears the manifest
 
 ### Requirement: Only whole rows move
-A move SHALL hold back a last row with no newline only while its segment changed within the last minute (or over a day in the future); an older segment's last row SHALL move with the rest, closed with a newline, and bytes appended after that read SHALL stay as their own fragment. A quarantine whose moved prefix ends mid-row and has bytes after it MUST be unproven. A writer still holding the file open after the move re-reads it loses its later writes.
+A move SHALL hold back a last row with no newline only while its segment changed within the last minute or up to a day in the future; an older segment's last row SHALL move with the rest, closed with a newline, and bytes appended after that read SHALL stay as their own fragment. A quarantine whose moved prefix ends mid-row and has bytes after it MUST be unproven. A writer still holding the file open after the move re-reads it loses its later writes.
 
 #### Scenario: Last row half written
 - **WHEN** a fresh segment is read while its last row is half written, and the writer appends the rest by path before the move re-reads it
@@ -491,6 +491,10 @@ A move SHALL hold back a last row with no newline only while its segment changed
 #### Scenario: Old fragment finished after the read
 - **WHEN** the writer of an old segment's fragment appends its end after the move read the segment
 - **THEN** the run completes, the archive holds the fragment as read, the end stays in the segment as its own fragment, and `metrics cat` prints each once
+
+#### Scenario: A segment dated over a day ahead
+- **WHEN** a segment past retention ends in a fragment and its mtime is a year in the future
+- **THEN** one run archives it whole and the segment is gone
 
 ### Requirement: Sessions record Code Mode
 A `sessions.jsonl` row SHALL carry `codeMode`. It MUST be `true` when the transcript has a row with `type` `repl-mode` and `replMode` `true`, `null` when it has no such row but contains a `REPL` tool call, and `false` otherwise. It MUST be read from the transcript `log-session` already scanned, with no second read.
