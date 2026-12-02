@@ -195,6 +195,7 @@ fn build_commit_record(
         "schemaVersion": common::TOKEN_RECORD_SCHEMA_VERSION,
         "ts": ts,
         "harness": usage.harness,
+        "machineId": common::machine_id(),
         "sourceFormat": usage.source_format,
         "sessionId": input.session_id,
         "transcriptPath": input.transcript_path,
