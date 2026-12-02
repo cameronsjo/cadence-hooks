@@ -32,6 +32,7 @@
 //! | `backstop-warn`     | SessionStart | [`backstop`]    |
 //! | `persist-plan-approval` | PostToolUse | [`persist_plan`] |
 //! | `nudge-afk-gap`     | UserPromptSubmit (opt-in) | [`afk_gap`] |
+//! | `nudge-context`     | UserPromptSubmit          | [`context_nudge`] |
 //! | `timer`             | CLI action   | [`timer`]       |
 
 /// Opt-in UserPromptSubmit marker for a long idle gap ("6 hours later…", #480).
@@ -44,6 +45,7 @@ pub mod branch_drift;
 pub mod branch_intent;
 /// CLI actions: `declare` (lane declaration) and `status` (registry listing).
 pub mod cli;
+pub mod context_nudge;
 /// SessionEnd logger: deregister this session's registry file (#97).
 pub mod end;
 /// PreToolUse lane warnings — never blocks.
