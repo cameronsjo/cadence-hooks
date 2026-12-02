@@ -218,3 +218,19 @@ A `git rm` with `--cached` among its options takes the path out of the index and
 #### Scenario: Shell syntax or xargs around a --cached
 - **WHEN** the cwd is the vault and a Bash call runs `git rm --cached --ignore-unmatch note.md '>' --no-cached`, `git rm --ignore-unmatch '\--cached' note.md`, `git ls-files -z | xargs -0 git rm --cached` or `find . -exec git rm --cached {} \;`
 - **THEN** the hook exits 2
+
+### Requirement: Single-writer git guard for vault working tree
+`obsidian vault-git-guard` SHALL, when `OBSIDIAN_VAULT` is non-empty, block (exit 2) Bash `git` writes or unrecognised verbs targeting the vault unless every target path resolves under `<vault>/.claude/`. Read-only verbs, `git pull --ff-only`, non-destructive `git push`, and leading `CLAUDE_VAULT_GIT_OVERRIDE=1` MUST be allowed; `CADENCE_DISABLE` MUST NOT turn it off.
+
+#### Scenario: In-vault git write blocked, .claude-scoped write allowed
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git add .`
+- **THEN** the hook exits 2
+- **AND** `git add .claude/memory/note.md` exits 0
+
+#### Scenario: Vault redirect from outside the vault
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/tmp`, and a Bash call runs `git -C /vault commit -am wip`
+- **THEN** the hook exits 2
+
+#### Scenario: Read-only git command and non-git command allowed
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git status` or `ls -la`
+- **THEN** the hook exits 0 with no output

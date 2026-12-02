@@ -198,6 +198,7 @@ review, install the official `security-guidance` plugin
 |------|-------|--------------|--------|
 | `trash-guard` | PreToolUse (Bash, Edit, Write, destructive `mcp__*` tools) | Block destructive vault operations (`rm`, `git rm` (not `--cached`), `unlink`, `shred`, `truncate`, `find -delete`, `coproc` of any of those, clobber redirects, and an empty or whitespace-only `Write` over an existing vault file); use `.trash/` instead | run |
 | `trash-guard-liveness` | SessionStart | Nudge when `OBSIDIAN_VAULT` is set but is not a directory, or a trash-guard route no longer judges as contracted | self-disable |
+| `vault-git-guard` | PreToolUse (Bash) | Block git write operations inside `OBSIDIAN_VAULT` unless every target path resolves inside `.claude/`; allows read-only verbs, `git pull --ff-only`, non-destructive `git push`, and leading `CLAUDE_VAULT_GIT_OVERRIDE=1` | run |
 
 A verb counts only where the shell runs an executable, and there are two such
 positions: the head of a segment, and a `find` exec-family action

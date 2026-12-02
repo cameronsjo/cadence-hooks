@@ -500,6 +500,8 @@ enum ObsidianCommands {
     TrashGuard,
     /// Report at SessionStart when a trash-guard route no longer judges as contracted
     TrashGuardLiveness,
+    /// Block git write operations inside an Obsidian vault unless scoped to .claude/
+    VaultGitGuard,
 }
 
 #[derive(Subcommand)]
@@ -734,6 +736,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
         "obsidian" => Commands::Obsidian(match hook {
             "trash-guard" => ObsidianCommands::TrashGuard,
             "trash-guard-liveness" => ObsidianCommands::TrashGuardLiveness,
+            "vault-git-guard" => ObsidianCommands::VaultGitGuard,
             _ => return None,
         }),
         "metrics" => Commands::Metrics(match hook {
@@ -884,6 +887,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         Commands::Obsidian(o) => Some(match o {
             ObsidianCommands::TrashGuard => "trash-guard",
             ObsidianCommands::TrashGuardLiveness => "trash-guard-liveness",
+            ObsidianCommands::VaultGitGuard => "vault-git-guard",
         }),
         Commands::Metrics(m) => Some(match m {
             MetricsCommands::Snapshot => "snapshot",
@@ -1180,6 +1184,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ObsidianCommands::TrashGuardLiveness => CheckPlan::new(
                 Box::new(cadence_hooks_obsidian::trash_guard_liveness::TrashGuardLiveness),
                 session,
+            ),
+            ObsidianCommands::VaultGitGuard => CheckPlan::new(
+                Box::new(cadence_hooks_obsidian::vault_git_guard::ObsidianVaultGitGuard),
+                pre,
             ),
         },
         // warn-stale is a SessionStart *check*, not a logger — it reads the

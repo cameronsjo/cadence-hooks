@@ -308,6 +308,10 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails watch-created-pr",
         "deterministic-cadence plan: cadence wiring PR",
     ),
+    (
+        "obsidian vault-git-guard",
+        "CAM-1949: dotfiles settings.json wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
