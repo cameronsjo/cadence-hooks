@@ -917,7 +917,7 @@ pub fn filename_safe(s: &str, max_chars: usize) -> String {
 // so consumers branch on a declared contract version instead of probing field
 // presence. Each stream's version is a `*_SCHEMA_VERSION` constant defined here
 // — one greppable source of truth — read by that stream's logger. Keep the
-// constant and the stream's row in `plugins/cadence-metrics/docs/schema.md`
+// constant and the stream's row in `plugins/cadence-metrics/references/schema.md`
 // (cadence repo) in lockstep.
 //
 // Bump policy (Keep-a-Changelog for the data contract):

@@ -721,6 +721,7 @@ mod tests {
             0,
             Value::Null,
             Some(false),
+            Value::Null,
         );
         for key in [
             "durationApproxMs",
