@@ -1726,6 +1726,17 @@ fn line_mark(text: &str, eol: usize, cache: &mut (usize, Option<usize>)) -> Opti
     cache.1
 }
 
+/// The end of the line ending at `eol` with its trailing blanks dropped,
+/// found once per line: a value after a placeholder is read again for each
+/// field, and trimming from the end each time would walk a long blank tail
+/// once per field. The line holds a name, so the trim stops on it.
+fn trimmed_line_end(text: &str, eol: usize, cache: &mut (usize, usize)) -> usize {
+    if cache.0 != eol {
+        *cache = (eol, text[..eol].trim_end().len());
+    }
+    cache.1
+}
+
 fn at_line_start(text: &str, at: usize) -> bool {
     at == 0 || text.as_bytes()[at - 1] == b'\n'
 }
@@ -1741,6 +1752,11 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         let mut arg_run = ArgRun::new();
         let mut parens = Parens::default();
         let mut mark_cache = (usize::MAX, None);
+        // End of the last parenthesis run skipped for a placeholder. A field
+        // before it is read only because of that placeholder, so its value
+        // stops at the next field: read to the end of the line, it could hide
+        // a later field that a whole-run skip still read (`(sensitive value)`).
+        let mut read_ahead = 0;
         let mut it = INLINE_EQ.find_iter(text).peekable();
         while let Some(m) = it.next() {
             let head = m.as_str();
@@ -1780,6 +1796,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                         spans.push(named(start, end));
                     }
                     done = next;
+                    read_ahead = read_ahead.max(start + len);
                 }
                 continue;
             }
@@ -1837,18 +1854,26 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 }
             };
             done = ve.max(start);
-            if ve == eol
-                && vs == start
-                && line_mark(text, eol, &mut mark_cache).is_some_and(|mk| mk >= vs)
-            {
-                if let Some(next) = it.peek().map(|n| n.start()).filter(|&c| c < ve) {
-                    let end = vs + text[vs..next].trim_end().len();
-                    if end > vs && value_masks(strength, &text[vs..end], false) {
-                        spans.push(named(vs, end));
+            // A quoted value read after a placeholder can run past the run's
+            // end, over a field a whole-run skip still read.
+            if start < read_ahead {
+                done = done.min(read_ahead);
+            }
+            if ve == eol && vs == start {
+                let own_mark = line_mark(text, eol, &mut mark_cache).is_some_and(|mk| mk >= vs);
+                if own_mark || start < read_ahead {
+                    if let Some(next) = it.peek().map(|n| n.start()).filter(|&c| c < ve) {
+                        let end = vs + text[vs..next].trim_end().len();
+                        if end > vs && value_masks(strength, &text[vs..end], false) {
+                            spans.push(named(vs, end));
+                        }
+                        done = next;
+                        continue;
                     }
-                    done = next;
+                    if own_mark {
+                        continue;
+                    }
                 }
-                continue;
             }
             if value_masks(strength, &text[vs..ve], false) {
                 spans.push(named(vs, ve));
@@ -1859,6 +1884,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         let mut done = 0;
         let mut eol_cache = (usize::MAX, 0);
         let mut mark_cache = (usize::MAX, None);
+        let mut trim_cache = (usize::MAX, 0);
         let mut it = INLINE_COLON.find_iter(text).peekable();
         while let Some(m) = it.next() {
             let head = m.as_str();
@@ -1938,7 +1964,9 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // (`lastpass: 5 lastpass: 5 …`) reaches here once per match.
                     (
                         from,
-                        tally.flatten().unwrap_or_else(|| rest.trim_end().len()),
+                        tally.flatten().unwrap_or_else(|| {
+                            trimmed_line_end(text, eol, &mut trim_cache).saturating_sub(start)
+                        }),
                         false,
                     )
                 }
@@ -1950,7 +1978,9 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     continue;
                 };
                 done = next;
-                ve = (next - start).max(vs);
+                // `start` sits past the blanks after the colon, and the next
+                // `name:` may lead with one of them, so `next` can be below it.
+                ve = next.saturating_sub(start).max(vs);
                 ve = vs + rest[vs..ve].trim_end().len();
                 if ve == vs {
                     continue;
@@ -4509,6 +4539,50 @@ mod tests {
                 format!("x token={v} user=bob note=redacted"),
                 Some(format!("x token={m} user=bob note=redacted")),
             ),
+            // An empty colon value: the next `name:` starts inside the blanks
+            // after this colon, before where the value would start. The field
+            // after it is still read, and nothing panics.
+            (
+                format!("x password: token: {v} auth: ****"),
+                Some(format!("x password: token: {m} auth: ****")),
+            ),
+            (
+                format!("x token: password: {v} note: redacted"),
+                Some(format!("x token: password: {m} note: redacted")),
+            ),
+            ("x password: token: redacted".to_string(), None),
+            ("x token: password: a ****".to_string(), None),
+            ("x lastpass: password: foo redacted".to_string(), None),
+            // A placeholder at the end of the secret's own value still hides
+            // it: the trailing-placeholder gap tracked apart from #1552.
+            (format!("x password: token: {v} ****"), None),
+            // A field read after a placeholder stops at the next field, so a
+            // placeholder that is not a mark (`(sensitive value)`, `<…>`)
+            // does not hide the field after it.
+            (
+                format!("INFO (user=bob auth=redacted api_key=(sensitive value) token={v})"),
+                Some(format!(
+                    "INFO (user=bob auth=redacted api_key=(sensitive value) token={m}"
+                )),
+            ),
+            (
+                format!("INFO (user=bob password=**** api_key=(sensitive value) token={v})"),
+                Some(format!(
+                    "INFO (user=bob password=**** api_key=(sensitive value) token={m}"
+                )),
+            ),
+            (
+                format!("INFO (user=bob auth=redacted api_key=(known after apply) password={v})"),
+                Some(format!(
+                    "INFO (user=bob auth=redacted api_key=(known after apply) password={m}"
+                )),
+            ),
+            // A quoted value read after a placeholder runs past the run's end;
+            // the field after the run is still read, as a whole-run skip did.
+            (
+                format!("f(x pass=****\tpwd=\"a), password={v}\",session='{v}'     )"),
+                Some(format!("f(x pass=****\tpwd=\"{m}")),
+            ),
             // A placeholder or a variable stays unmasked.
             ("x secret=foo redacted bar token=$TOKEN".to_string(), None),
             (
@@ -4625,6 +4699,18 @@ mod tests {
             format!("x{}{} ****", " token=a".repeat(1_000), " ".repeat(4 * MB)),
             format!("x{}{} ****", " token: a".repeat(1_000), " ".repeat(4 * MB)),
             format!("f(x{}{} ****)", " auth=a".repeat(1_000), " ".repeat(4 * MB)),
+            // Blanks after the placeholder: each field read again after it
+            // must not trim the line's blank tail again (Gate 2, #1552).
+            format!("x{} ****{}", " token: ab".repeat(1_000), " ".repeat(4 * MB)),
+            format!("x{} ****{}", " token: ab".repeat(10_000), " ".repeat(MB)),
+            format!("x{} ****{}", " token=ab".repeat(1_000), " ".repeat(4 * MB)),
+            // Fields after a placeholder in a parenthesis run are each read
+            // only up to the next field.
+            format!(
+                "f(x auth=redacted{}{})",
+                " api_key=(sensitive value".repeat(1_000),
+                " ".repeat(4 * MB)
+            ),
             // A quoted value ends before the blanks ahead of its closing
             // quote, and that end is also found once per run.
             format!(
