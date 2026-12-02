@@ -385,7 +385,9 @@ where
 struct Turn {
     ts_ms: i64,
     context: u64,
+    input: u64,
     cache_creation: u64,
+    cache_read: u64,
     model: String,
 }
 
@@ -517,6 +519,30 @@ pub struct SessionGrade {
     /// Time from each turn's last record to the next prompt, each span capped
     /// at [`STEERING_CAP_MS`], summed. Also kept out of `to_json`.
     pub human_steering_ms: i64,
+    /// The first main-thread assistant turn's usage: the fixed context every
+    /// session pays before any work. `None` with no assistant turn. Kept out
+    /// of `to_json`, like the time split (cadence-hooks#1743).
+    pub startup_tokens: Option<StartupTokens>,
+}
+
+/// Turn-1 usage. `total` is the context that turn carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupTokens {
+    pub input: u64,
+    pub cache_create: u64,
+    pub cache_read: u64,
+    pub total: u64,
+}
+
+impl StartupTokens {
+    pub fn to_json(self) -> Value {
+        json!({
+            "input": self.input,
+            "cacheCreate": self.cache_create,
+            "cacheRead": self.cache_read,
+            "total": self.total,
+        })
+    }
 }
 
 /// The longest wait for the next prompt that counts as steering. A longer
@@ -904,15 +930,16 @@ impl CombinedRecord {
                     return None;
                 }
                 let cache_creation = usage.cache_creation_input_tokens.as_lenient().unwrap_or(0);
+                let input = usage.input_tokens.as_lenient().unwrap_or(0);
+                let cache_read = usage.cache_read_input_tokens.as_lenient().unwrap_or(0);
                 Some(Turn {
                     ts_ms,
-                    context: usage
-                        .input_tokens
-                        .as_lenient()
-                        .unwrap_or(0)
-                        .saturating_add(usage.cache_read_input_tokens.as_lenient().unwrap_or(0))
+                    context: input
+                        .saturating_add(cache_read)
                         .saturating_add(cache_creation),
+                    input,
                     cache_creation,
+                    cache_read,
                     model: model.to_string(),
                 })
             })
@@ -1037,6 +1064,14 @@ fn grade_events(
     );
 
     let peak_context_tokens = turns.iter().map(|t| t.context).max().unwrap_or(0);
+    // Events are time-sorted, so the first turn is turn 1. Repeated content
+    // blocks of one message carry the same usage, so no dedup is needed here.
+    let startup_tokens = turns.first().map(|t| StartupTokens {
+        input: t.input,
+        cache_create: t.cache_creation,
+        cache_read: t.cache_read,
+        total: t.context,
+    });
     let compactions = tally_compactions(&events);
     let model_refusal_fallbacks = events
         .iter()
@@ -1094,6 +1129,7 @@ fn grade_events(
         grind_turns_per_prompt,
         assistant_exec_ms,
         human_steering_ms,
+        startup_tokens,
     }
 }
 
@@ -1122,18 +1158,20 @@ fn to_event(r: Record) -> Option<Event> {
                 return None;
             }
             let cache_creation = usage.cache_creation_input_tokens.unwrap_or(0);
+            let input = usage.input_tokens.unwrap_or(0);
+            let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
             Some(Turn {
                 ts_ms,
                 // Saturating: these three come straight from an untrusted
                 // file, and a plain `+` panics in debug and wraps in release.
                 // The release arm is the worse one — a wrapped sum reports a
                 // confident wrong `contextTier` rather than crashing.
-                context: usage
-                    .input_tokens
-                    .unwrap_or(0)
-                    .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+                context: input
+                    .saturating_add(cache_read)
                     .saturating_add(cache_creation),
+                input,
                 cache_creation,
+                cache_read,
                 model: model.to_string(),
             })
         })
@@ -1760,6 +1798,47 @@ mod tests {
             grade.to_json().get("assistantExecMs").is_none(),
             "the grading contract's shape stays as it was"
         );
+    }
+
+    /// Turn 1's usage is the startup tax: cache-create heavy on a cold start,
+    /// cache-read heavy on a warm prefix. A sidechain turn earlier in the
+    /// file and a later turn do not change it; no turn means none.
+    #[test]
+    fn startup_tokens_are_the_first_main_thread_turn() {
+        let turn = |ts: &str, side: bool, input: u64, create: u64, read: u64| {
+            json!({"type": "assistant", "timestamp": ts, "isSidechain": side,
+                "message": {"model": "claude-opus-4-1", "usage": {"input_tokens": input,
+                "cache_creation_input_tokens": create, "cache_read_input_tokens": read}}})
+            .to_string()
+        };
+        let prices = contract_prices();
+        let cold = [
+            turn("2020-01-01T00:00:01Z", true, 9, 9, 9),
+            turn("2020-01-01T00:00:02Z", false, 3, 40_000, 0),
+            turn("2020-01-01T00:00:03Z", false, 5, 100, 40_000),
+        ]
+        .join("\n");
+        let want = StartupTokens {
+            input: 3,
+            cache_create: 40_000,
+            cache_read: 0,
+            total: 40_003,
+        };
+        assert_eq!(grade_transcript(&cold, &prices).startup_tokens, Some(want));
+        let (_, streamed) = scan_and_grade_reader(cold.as_bytes(), &prices).unwrap();
+        assert_eq!(streamed.startup_tokens, Some(want));
+
+        let warm = turn("2020-01-01T00:00:02Z", false, 2, 500, 38_000);
+        let got = grade_transcript(&warm, &prices).startup_tokens.unwrap();
+        assert_eq!((got.cache_read, got.total), (38_000, 38_502));
+        assert_eq!(
+            got.to_json(),
+            json!({"input": 2, "cacheCreate": 500, "cacheRead": 38_000, "total": 38_502})
+        );
+
+        let none =
+            r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T00:00:00Z"}"#;
+        assert_eq!(grade_transcript(none, &prices).startup_tokens, None);
     }
 
     /// A session with one prompt still has one span, closing at the last
