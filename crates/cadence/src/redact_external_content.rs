@@ -2920,7 +2920,7 @@ pub fn run_scan_to(
     let d = resolve_dest_tier(audience.as_deref().or(env_audience.as_deref()), &config);
 
     // Identity tier, before the shaped loop (#665). Without it the CLI is
-    // structurally blind to the only tier that BLOCKS, so an armed term
+    // structurally blind to a tier that BLOCKS, so an armed term
     // returns a clean exit 0 here while the hook exits 2 on the same body —
     // and every surface the hook's `EXTERNAL_POST` command shape does not
     // cover has this scan as its only gate.
