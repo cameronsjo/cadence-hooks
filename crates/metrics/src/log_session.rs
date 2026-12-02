@@ -13,7 +13,7 @@ use crate::common;
 use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
 use crate::session_grade;
-use crate::session_outcomes::OutcomeScanner;
+use crate::session_outcomes::{LinkScanner, OutcomeScanner};
 use crate::transcript::{TranscriptScan, UsageScan};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
@@ -75,12 +75,14 @@ impl Logger for LogSession {
         // without reading the whole file into memory or deserializing twice.
         let mut code_mode_scanner = CodeModeScanner::default();
         let mut outcome_scanner = OutcomeScanner::default();
+        let mut link_scanner = LinkScanner::default();
         let Ok((scan, grade)) = session_grade::scan_and_grade_reader_with_line_hook(
             BufReader::new(file),
             &prices,
             |line| {
                 code_mode_scanner.feed_line(line);
                 outcome_scanner.feed_line(line);
+                link_scanner.feed_line(line);
             },
         ) else {
             return;
@@ -119,8 +121,9 @@ impl Logger for LogSession {
         let grading = grade.to_json();
         let code_mode = code_mode_scanner.finish();
         let outcomes = outcome_scanner.finish();
+        let (pr_links, interrupts) = link_scanner.finish();
 
-        let record = build_session_record(
+        let mut record = build_session_record(
             &ts,
             input,
             session_id,
@@ -135,6 +138,10 @@ impl Logger for LogSession {
             code_mode,
             outcomes,
         );
+        // Additive: the PRs the transcript linked and how often the operator
+        // stopped a turn, so they outlive transcript cleanup (#1738).
+        record["prLinks"] = pr_links;
+        record["interrupts"] = json!(interrupts);
 
         let sessions_path = dir.join("sessions.jsonl");
 
