@@ -14,6 +14,7 @@
 use crate::common;
 use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
+use crate::session_grade::startup_tokens;
 use crate::transcript::{TranscriptScan, UsageScan, scan_transcript};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
@@ -65,8 +66,18 @@ impl Logger for LogSubagent {
                 record["durationMs"] = json!(elapsed);
             }
             let prices = Prices::load(None);
-            let usage = agent_transcript_path(input).and_then(|p| scan_agent_transcript(&p));
+            let transcript = agent_transcript_path(input)
+                .map(|p| in_workflow_run(&p).unwrap_or(p))
+                .and_then(|p| {
+                    cadence_hooks_core::paths::read_capped(&p, MAX_AGENT_TRANSCRIPT_BYTES)
+                });
+            let usage = transcript.as_deref().and_then(scan_usage);
             add_cost_fields(&mut record, usage.as_ref(), &prices);
+            // The agent's own turn-1 context: its system prompt, tools and
+            // brief, which every dispatch pays again (#1743).
+            if let Some(startup) = transcript.as_deref().and_then(startup_tokens) {
+                record["startupTokens"] = startup.to_json();
+            }
         }
 
         if let Ok(mut file) = common::open_ledger(dir.join("subagents.jsonl")) {
@@ -189,6 +200,25 @@ fn agent_transcript_path(input: &MetricsInput) -> Option<PathBuf> {
     )
 }
 
+/// A workflow's agents write their transcripts one level deeper, under the
+/// run: `<parent>/subagents/workflows/<run>/agent-<id>.jsonl`. When the plain
+/// path is not a file, return the first run directory that holds one; `None`
+/// keeps the plain path (cameronsjo/cadence#2423: those Stop rows logged a
+/// null `model` and cost).
+fn in_workflow_run(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return None;
+    }
+    let name = path.file_name()?;
+    let mut runs: Vec<PathBuf> = std::fs::read_dir(path.parent()?.join("workflows"))
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path().join(name)))
+        .filter(|candidate| candidate.is_file())
+        .collect();
+    runs.sort();
+    runs.into_iter().next()
+}
+
 /// Upper bound on how much of an agent transcript is read. The path is built
 /// from payload fields, so the file behind it is not trusted to be small; a
 /// transcript past this size records `null` cost rather than holding the hook
@@ -200,15 +230,23 @@ const MAX_AGENT_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 /// non-regular, or oversized file, or one with no assistant usage yet (e.g. not
 /// flushed at the hook tick) — the caller then records the cost fields as
 /// `null`.
+#[cfg(test)]
 fn scan_agent_transcript(path: &Path) -> Option<UsageScan> {
     scan_agent_transcript_capped(path, MAX_AGENT_TRANSCRIPT_BYTES)
 }
 
 /// [`scan_agent_transcript`] with the cap as a parameter, so the over-cap arm
 /// is testable without a 256 MiB fixture.
+#[cfg(test)]
 fn scan_agent_transcript_capped(path: &Path, cap: u64) -> Option<UsageScan> {
     let transcript = cadence_hooks_core::paths::read_capped(path, cap)?;
-    match scan_transcript(&transcript, None) {
+    scan_usage(&transcript)
+}
+
+/// Usage from an agent transcript already in memory; `None` with no assistant
+/// usage. Pure.
+fn scan_usage(transcript: &str) -> Option<UsageScan> {
+    match scan_transcript(transcript, None) {
         TranscriptScan::Usage(usage) => Some(usage),
         TranscriptScan::Diagnostic(_) | TranscriptScan::Empty => None,
     }
@@ -440,6 +478,28 @@ mod tests {
         r#"{"message":{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50}}}"#,
         "\n",
     );
+
+    #[test]
+    fn a_workflow_agents_transcript_is_found_under_its_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let subagents = tmp.path().join("sess-1").join("subagents");
+        let plain = subagents.join("agent-a1.jsonl");
+        assert_eq!(
+            in_workflow_run(&plain),
+            None,
+            "no workflows dir: keep the plain path"
+        );
+        let run = subagents.join("workflows").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("agent-a1.jsonl"), "{}\n").unwrap();
+        assert_eq!(in_workflow_run(&plain), Some(run.join("agent-a1.jsonl")));
+        std::fs::write(&plain, "{}\n").unwrap();
+        assert_eq!(
+            in_workflow_run(&plain),
+            None,
+            "the plain path wins when it exists"
+        );
+    }
 
     #[test]
     fn agent_transcript_path_derives_from_parent_and_agent_id() {

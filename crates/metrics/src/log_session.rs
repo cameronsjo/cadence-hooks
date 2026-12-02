@@ -47,6 +47,7 @@ impl Logger for LogSession {
         };
         let state = common::state_dir();
         let counted = crate::session_commits::count(&state, session_id);
+        let hook_time = crate::hook_time::rollup(&state, session_id);
         clear_session_state(&state, session_id);
         let Some(transcript_path) = input.transcript_path.as_deref() else {
             return;
@@ -118,6 +119,8 @@ impl Logger for LogSession {
         let commits =
             counted.unwrap_or_else(|| commits_in_ledger(&dir.join("commits.jsonl"), session_id));
 
+        let (exec_ms, steering_ms) = (grade.assistant_exec_ms, grade.human_steering_ms);
+        let startup = grade.startup_tokens;
         let grading = grade.to_json();
         let code_mode = code_mode_scanner.finish();
         let outcomes = outcome_scanner.finish();
@@ -142,6 +145,19 @@ impl Logger for LogSession {
         // stopped a turn, so they outlive transcript cleanup (#1738).
         record["prLinks"] = pr_links;
         record["interrupts"] = json!(interrupts);
+        // Where the session's time went: the assistant working a turn, or
+        // the operator reading and deciding before the next prompt (#1738).
+        record["assistantExecMs"] = json!(exec_ms);
+        record["humanSteeringMs"] = json!(steering_ms);
+        // Every hook's wall-clock time this session, per hook (#1742).
+        if let Some(hook_time) = hook_time {
+            record["hookTime"] = hook_time;
+        }
+        // The fixed context turn 1 carried, so a hook, skill or MCP server
+        // that grows it shows up (#1743). Absent with no assistant turn.
+        if let Some(startup) = startup {
+            record["startupTokens"] = startup.to_json();
+        }
 
         let sessions_path = dir.join("sessions.jsonl");
 
@@ -174,10 +190,34 @@ impl Logger for LogSession {
 // A session that never reaches SessionEnd (crash, kill) leaves its three
 // dirs behind; `metrics rotate` sweeps them once untouched for 7 days (#1590).
 fn clear_session_state(state_dir: &std::path::Path, session_id: &str) {
-    for kind in ["subagents", "bypass", "commits"] {
+    for kind in ["subagents", "bypass", "commits", crate::hook_time::KIND] {
         let _ = std::fs::remove_dir_all(state_dir.join(kind).join(session_id));
     }
+    prune_stale_hook_times(state_dir, std::time::SystemTime::now());
 }
+
+/// A SessionEnd hook that finishes after `log-session` writes its time into
+/// a directory this session already cleared, and a session that never ends
+/// leaves its file behind. Remove hook-time directories untouched for
+/// [`STALE_HOOK_TIME`].
+fn prune_stale_hook_times(state_dir: &std::path::Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(state_dir.join(crate::hook_time::KIND)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > STALE_HOOK_TIME);
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+const STALE_HOOK_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
 
 /// Fallback for a session with no commit counter (it started before the
 /// counter existed): commit rows for the session in the commits ledger, the newest rotated
@@ -419,6 +459,14 @@ mod tests {
         }
         clear_session_state(state, "s1");
         assert!(!state.join("subagents/s1").exists());
+        assert!(state.join("subagents/s2").exists());
+        // A hook-time dir survives inside the window and is pruned past it.
+        let left = state.join("hooktime/never-ended");
+        std::fs::create_dir_all(&left).unwrap();
+        prune_stale_hook_times(state, std::time::SystemTime::now());
+        assert!(left.exists(), "inside the window");
+        prune_stale_hook_times(state, std::time::SystemTime::now() + STALE_HOOK_TIME * 2);
+        assert!(!left.exists(), "past the window");
         assert!(!state.join("bypass/s1").exists());
         assert!(state.join("subagents/s2/a2.start").exists());
     }

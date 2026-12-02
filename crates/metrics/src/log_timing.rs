@@ -36,6 +36,12 @@ pub fn log_timing(
     elapsed_ms: u128,
     session_id: Option<&str>,
 ) {
+    // Every run, slow or not, goes into the session's rollup (#1742): one
+    // short append to the state dir, folded into `sessions.jsonl` at
+    // SessionEnd. `CADENCE_HOOK_TIMING_ROLLUP=0` turns it off.
+    if let Some(session) = session_id {
+        crate::hook_time::record(&common::state_dir(), session, hook, event, elapsed_ms);
+    }
     if !over_threshold(elapsed_ms, threshold_ms()) {
         return;
     }

@@ -18,6 +18,8 @@ pub mod compute_cost;
 /// Disclose at SessionStart when the guard suite has recently been failing open.
 pub mod failopen_disclose;
 /// `metrics cat`: one ledger's archives, segments and live file as JSONL.
+/// Per-session rollup of every hook's wall-clock time.
+pub mod hook_time;
 pub mod ledger_cat;
 /// Append AskUserQuestion stance/shape records to `askuserquestion.jsonl`.
 pub mod log_askuserquestion;
