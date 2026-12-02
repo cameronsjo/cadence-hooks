@@ -5,9 +5,9 @@ Ledgers are per machine, while GitHub counts span every machine. With no machine
 ## What Changes
 
 - `sessions.jsonl` and `commits.jsonl` rows gain `machineId`, beside `harness`.
-- `CADENCE_MACHINE_ID` sets it when it is a short safe label. Otherwise it is a hash of the host name, so the name itself never reaches a ledger.
+- `CADENCE_MACHINE_ID` sets it when it is a short safe label. Otherwise it is the salted machine digest committed plans and `plan-links.jsonl` already carry, so rows join across them and the name itself never reaches a ledger.
 
 ## Impact
 
-- `crates/metrics/src/common.rs` (`machine_id`), `log_session.rs`, `log_commit.rs`.
+- `crates/core/src/provenance.rs` (moved from the session crate, re-exported there), `crates/metrics/src/common.rs` (`machine_id`), `log_session.rs`, `log_commit.rs`.
 - Additive field: no schema version bump.

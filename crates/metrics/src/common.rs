@@ -651,9 +651,12 @@ fn valid_machine_label(label: &str) -> bool {
 /// merged and told apart (cameronsjo/cadence-hooks#1738).
 ///
 /// `CADENCE_MACHINE_ID` wins when it is a valid label (1–32 of `A-Za-z0-9._-`).
-/// Otherwise it is `h-` and the first 12 hex digits of a SHA-256 of the host
-/// name, so the name itself never reaches a ledger. `None` when neither is
-/// usable; the row then carries `null` (ADR-0001: never block on it).
+/// Otherwise it is the salted 12-hex [`provenance::machine_digest`] of the host
+/// name, the value `plan-links.jsonl` and committed plans already carry, so the
+/// name itself never reaches a ledger. `None` when neither is usable; the row
+/// then carries `null` (ADR-0001: never block on it).
+///
+/// [`provenance::machine_digest`]: cadence_hooks_core::provenance::machine_digest
 pub fn machine_id() -> Option<String> {
     machine_id_from(
         std::env::var("CADENCE_MACHINE_ID").ok().as_deref(),
@@ -662,17 +665,11 @@ pub fn machine_id() -> Option<String> {
 }
 
 fn machine_id_from(label: Option<&str>, host: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
     if let Some(label) = label.map(str::trim).filter(|l| valid_machine_label(l)) {
         return Some(label.to_string());
     }
     let host = host.trim();
-    if host.is_empty() {
-        return None;
-    }
-    let digest = Sha256::digest(format!("cadence-machine:{host}").as_bytes());
-    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
-    Some(format!("h-{hex}"))
+    (!host.is_empty()).then(|| cadence_hooks_core::provenance::machine_digest(host))
 }
 
 /// The per-session state directory: `<metrics_dir>/state`.
@@ -1916,18 +1913,20 @@ mod tests {
 
     #[test]
     fn machine_id_hashes_the_host_when_the_label_is_bad_or_absent() {
-        let hashed = machine_id_from(None, "my-host.local").unwrap();
-        assert!(hashed.starts_with("h-") && hashed.len() == 14, "{hashed}");
-        assert!(!hashed.contains("my-host"));
+        let hashed = machine_id_from(None, "sjomba.local").unwrap();
         assert_eq!(
-            machine_id_from(Some("has space"), "my-host.local"),
+            hashed, "cf6e768835c7",
+            "same digest plan-links and committed plans carry"
+        );
+        assert_eq!(
+            machine_id_from(Some("has space"), "sjomba.local"),
             Some(hashed.clone())
         );
         assert_eq!(
-            machine_id_from(Some(&"x".repeat(33)), "my-host.local"),
+            machine_id_from(Some(&"x".repeat(33)), "sjomba.local"),
             Some(hashed.clone())
         );
-        assert_eq!(machine_id_from(Some(""), "my-host.local"), Some(hashed));
+        assert_eq!(machine_id_from(Some(""), "sjomba.local"), Some(hashed));
     }
 
     #[test]
