@@ -63,14 +63,16 @@ fn strip_csi(src: &str) -> (String, Vec<usize>) {
 }
 
 /// `src` with `\n \r \t \" \\ \/` decoded, and each output byte's offset in
-/// `src` (a decoded char maps to its backslash).
+/// `src`. A decoded char maps to the byte after its backslash, where the raw
+/// text has the same char for `\" \\ \/`, so a hit both passes find gets one
+/// offset.
 fn decode_escapes(src: &str) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(src.len());
     let mut map = Vec::with_capacity(src.len());
     let mut chars = src.char_indices().peekable();
     while let Some((k, c)) = chars.next() {
         if c == '\\'
-            && let Some(&(_, next)) = chars.peek()
+            && let Some(&(nk, next)) = chars.peek()
         {
             let decoded = match next {
                 'n' => Some('\n'),
@@ -84,7 +86,7 @@ fn decode_escapes(src: &str) -> (String, Vec<usize>) {
             if let Some(d) = decoded {
                 chars.next();
                 out.push(d);
-                map.push(k);
+                map.push(nk);
                 continue;
             }
         }
@@ -119,11 +121,11 @@ mod tests {
     }
 
     #[test]
-    fn decodes_escapes_and_maps_to_the_backslash() {
+    fn decodes_escapes_and_maps_past_the_backslash() {
         let text = r"x\nacme";
         let (view, map) = scan_view(text).expect("view");
         assert_eq!(view, "x\nacme");
-        assert_eq!(map[1], 1);
+        assert_eq!(map[1], 2);
         assert_eq!(map[2], text.find("acme").unwrap());
     }
 

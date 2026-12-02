@@ -22,3 +22,7 @@
 #### Scenario: Multi-word term split by a newline
 - **WHEN** the term source lists a two-word term and a posted text carries the two words separated by a newline or several spaces
 - **THEN** the hook exits 2
+
+#### Scenario: Allow pattern is written against the text as posted
+- **WHEN** a term-source allow `pattern` matches the posted text as written but not its rendered form (`temp.acme` over `C:\temp\acme`, where `\t` renders as a tab)
+- **THEN** the match stays excused and the hook allows it

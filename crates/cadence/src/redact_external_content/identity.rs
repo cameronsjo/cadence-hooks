@@ -678,7 +678,13 @@ pub(crate) fn scan_identity(
     }
     let mut hits = scan_terms(text, None, list, file_path, destination);
     if let Some((view, map)) = crate::text_view::scan_view(text) {
-        hits.extend(scan_terms(&view, Some(&map), list, file_path, destination));
+        hits.extend(scan_terms(
+            text,
+            Some((&view, &map)),
+            list,
+            file_path,
+            destination,
+        ));
         let mut seen = std::collections::HashSet::new();
         hits.retain(|h| seen.insert((h.id.clone(), h.offset)));
     }
@@ -686,16 +692,21 @@ pub(crate) fn scan_identity(
     hits
 }
 
-/// One scan pass over `text`. With `map`, `text` is a view and each hit's
-/// offset is mapped back to the original text through it. Allow patterns run
-/// against `text`, so a `pattern` allow sees the same text the term matched.
+/// One scan pass. Without `view`, terms match `raw`. With `view` (the rendered
+/// text and its byte map), terms match the view and each hit's offset is mapped
+/// back to `raw` through the map. A `pattern` allow is a whole-text test, so in
+/// the view pass a term is excused when an allow matches `raw` or the view: an
+/// allow that covers the text as written keeps covering it, and the view pass
+/// can never excuse less than the raw pass.
 fn scan_terms(
-    text: &str,
-    map: Option<&[usize]>,
+    raw: &str,
+    view: Option<(&str, &[usize])>,
     list: &IdentityList,
     file_path: Option<&str>,
     destination: Option<&str>,
 ) -> Vec<IdentityHit> {
+    let text = view.map_or(raw, |(v, _)| v);
+    let map = view.map(|(_, m)| m);
     let compiled = list.compiled();
     let mut hits: Vec<IdentityHit> = Vec::new();
     let mut check_term = |i: usize| {
@@ -709,7 +720,10 @@ fn scan_terms(
             .iter()
             .zip(&compiled.term_allows[i])
             .chain(list.allow.iter().zip(&compiled.global_allows))
-            .any(|(a, pat)| is_allowed(a, pat.as_ref(), text, file_path, destination));
+            .any(|(a, pat)| {
+                is_allowed(a, pat.as_ref(), raw, file_path, destination)
+                    || (view.is_some() && is_allowed(a, pat.as_ref(), text, file_path, destination))
+            });
         if excused {
             return;
         }
@@ -847,6 +861,44 @@ mod tests {
     fn plain_term_in_text_with_escape_is_counted_once() {
         let l = list_of(&[("T1", "acme")]);
         assert_eq!(scan_identity("\x1b[1m x acme", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn pattern_allow_across_literal_newline_stays_excused() {
+        // The allow's `.*` crosses the literal `\n` in the text as written,
+        // but not the real newline in the view.
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            path: None,
+            pattern: Some(r"(?i)sentence.*acme".to_string()),
+            ..Default::default()
+        });
+        assert!(scan_identity(r"a sentence\nacme", &l, None, None).is_empty());
+        assert_eq!(scan_identity(r"other\nacme", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn pattern_allow_on_a_windows_path_stays_excused() {
+        // The view decodes `\t` in `C:\temp` to a TAB, so the allow no longer
+        // matches the view; it still matches the path as written.
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            path: None,
+            pattern: Some("temp.acme".to_string()),
+            ..Default::default()
+        });
+        assert!(scan_identity(r"C:\temp\acme", &l, None, None).is_empty());
+    }
+
+    #[test]
+    fn term_after_decoded_escape_counts_once() {
+        // `\/` decodes to `/`, the term's first char: both passes find the same
+        // occurrence and it must count once.
+        let l = list_of(&[("T1", "/acme-internal")]);
+        let text = r"see \/acme-internal";
+        let hits = scan_identity(text, &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, text.find("/acme").unwrap());
     }
 
     #[test]
