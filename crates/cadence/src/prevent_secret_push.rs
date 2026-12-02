@@ -115,6 +115,9 @@
 //!   content-exempt repository the list is ignored, so no path skips both
 //!   checks. The list is read only when a name check would block (at most
 //!   [`MAX_EXCEPTION_COMMITS`] commits), so pushes without one pay nothing.
+//!   A listed name whose stem is only an environment (`production.env`,
+//!   `dev.env`; [`BARE_ENV_STEMS`]) asks the operator instead of going
+//!   ahead, since that is where real secrets usually sit.
 //!   A session can add an entry in the same push; the entry is visible in
 //!   the diff, and the threat model here is a cooperative model's mistake,
 //!   not evasion (cameronsjo/cadence-hooks#983 is the same trust model);
@@ -228,6 +231,32 @@ type Exceptions = std::collections::HashMap<String, std::collections::HashSet<St
 const SECRET_STEM_FRAGMENTS: &[&str] = &[
     "key", "secret", "token", "passw", "pwd", "cred", "private", "auth", "signing", "jwt", "cert",
 ];
+
+/// Stems that name only an environment (`production.env`). Such a file can be
+/// listed, but a push carrying it asks the operator instead of going ahead:
+/// an environment's settings file is where real secrets usually sit, often as
+/// passwords or hex keys the token scan cannot recognize.
+const BARE_ENV_STEMS: &[&str] = &[
+    "production",
+    "prod",
+    "staging",
+    "stage",
+    "development",
+    "dev",
+    "local",
+    "test",
+    "qa",
+    "uat",
+];
+/// The `what` of a listed environment-named file: its push asks, never blocks.
+const LISTED_ENV_WHAT: &str = "listed environment-named file";
+
+/// Is this a `<stem>.env` name whose stem is only an environment name?
+fn bare_env_stem(name: &str) -> bool {
+    name.to_lowercase()
+        .strip_suffix(".env")
+        .is_some_and(|stem| BARE_ENV_STEMS.contains(&stem))
+}
 
 /// May [`EXCEPTIONS_FILE`] spare this blocked name? Only a `<stem>.env` file
 /// whose stem names no secret, such as `deploy-pins.env`. The canonical
@@ -1142,7 +1171,9 @@ fn scan_patch(
         // Past the cap no hit is recorded, but a listable name still notes its
         // commit: the second pass judges past this point once the listed hits
         // free the budget, and needs those commits' lists in hand.
-        let capped = hits.len() > MAX_HITS;
+        // Only blocking hits count: a capped push always has blocks to show,
+        // so an ask can never stand in for a block the cap dropped.
+        let capped = hits.iter().filter(|h| h.what != LISTED_ENV_WHAT).count() > MAX_HITS;
         if f.unreadable {
             if capped {
                 return;
@@ -1179,6 +1210,15 @@ fn scan_patch(
                     what: "secret-named file".into(),
                 });
                 return;
+            }
+            if bare_env_stem(name) {
+                // Recorded past the cap too: a listed name that asks must
+                // never go ahead unasked. Its content is still scanned below.
+                hits.push(Hit {
+                    sha: sha.to_string(),
+                    path: path.clone(),
+                    what: LISTED_ENV_WHAT.into(),
+                });
             }
         }
         if capped || f.added.is_empty() || exempt_repo {
@@ -2100,6 +2140,28 @@ fn render_found(hits: &[Hit]) -> String {
     out
 }
 
+/// The question for a push whose only findings are listed environment-named
+/// files: the operator confirms each holds no secret.
+fn render_ask(hits: &[Hit]) -> String {
+    let mut out = format!(
+        "prevent-secret-push: this push carries a file named only for an environment, which \
+         `{EXCEPTIONS_FILE}` lists as holding no secret. Its content was scanned and no \
+         credential token was found, but the scan does not recognize passwords or hex keys. \
+         Go ahead only if each file holds no secret:\n"
+    );
+    for h in hits.iter().take(MAX_HITS) {
+        out.push_str(&format!("  {}  {}\n", h.sha, sane(&h.path)));
+    }
+    if hits.len() > MAX_HITS {
+        out.push_str("  ...and more\n");
+    }
+    out.push_str(
+        "A name that says what the file holds (`deploy-pins.env` rather than `production.env`) \
+         stops this question.",
+    );
+    out
+}
+
 /// The warning for a push this guard let through without a full scan: the
 /// first reason, with its fix when it has one.
 fn render_unscanned(stop: &Stop) -> String {
@@ -2148,7 +2210,7 @@ impl PreventSecretPushGuard {
         };
         let cwd = input.cwd.as_deref().unwrap_or(".");
         let stops = judge(command, cwd, exempt);
-        let mut hits = Vec::new();
+        let mut hits: Vec<Hit> = Vec::new();
         let mut unscanned = None;
         for stop in stops {
             match stop {
@@ -2158,7 +2220,9 @@ impl PreventSecretPushGuard {
                 }
             }
         }
-        if hits.is_empty() {
+        let (asks, hits): (Vec<Hit>, Vec<Hit>) =
+            hits.into_iter().partition(|h| h.what == LISTED_ENV_WHAT);
+        if hits.is_empty() && asks.is_empty() {
             // A push this guard cannot read goes ahead with a warning naming
             // why (cameronsjo/cadence-hooks#1373): only a secret it found
             // blocks.
@@ -2171,6 +2235,9 @@ impl PreventSecretPushGuard {
         // not write a bypass row for every unrelated push.
         if is_truthy(escape) {
             return CheckResult::allow_bypassed(BypassProvenance::env_switch(ESCAPE_ENV));
+        }
+        if hits.is_empty() {
+            return CheckResult::ask(render_ask(&asks));
         }
         CheckResult::block(render_found(&hits))
     }
@@ -2708,6 +2775,82 @@ mod tests {
             "{:?}",
             r.message
         );
+    }
+
+    #[test]
+    fn a_listed_environment_named_file_asks_instead_of_going_ahead() {
+        for (tag, path) in [
+            ("exc-ask-prod", "deploy/production.env"),
+            ("exc-ask-dev", "dev.env"),
+            ("exc-ask-case", "ops/Staging.env"),
+        ] {
+            let fx = Fx::new(tag);
+            commit_files(
+                &fx,
+                &[(path, PINS_BODY), (EXCEPTIONS_FILE, &format!("{path}\n"))],
+                "env",
+            );
+            let r = fx.run("git push origin main");
+            assert_eq!(r.outcome, Outcome::Ask, "{path}: {:?}", r.message);
+            let msg = r.message.as_deref().unwrap_or("");
+            assert!(msg.contains(path), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_listed_environment_named_file_still_blocks_on_a_token() {
+        let fx = Fx::new("exc-ask-token");
+        let path = "deploy/production.env";
+        commit_files(
+            &fx,
+            &[
+                (path, &format!("AWS_ACCESS_KEY_ID={}\n", aws_key())),
+                (EXCEPTIONS_FILE, &format!("{path}\n")),
+            ],
+            "env",
+        );
+        assert_blocks(&fx.run("git push origin main"), &[path]);
+    }
+
+    #[test]
+    fn a_block_elsewhere_wins_over_a_listed_environment_ask() {
+        let fx = Fx::new("exc-ask-and-block");
+        let path = "deploy/prod.env";
+        commit_files(
+            &fx,
+            &[
+                (path, PINS_BODY),
+                ("certs/client.p12", "opaque\n"),
+                (EXCEPTIONS_FILE, &format!("{path}\n")),
+            ],
+            "env",
+        );
+        let r = fx.run("git push origin main");
+        assert_blocks(&r, &["certs/client.p12"]);
+    }
+
+    #[test]
+    fn asks_do_not_count_toward_the_hit_cap() {
+        // Each bump of a listed environment file records an ask; if asks
+        // counted toward MAX_HITS, a real secret-named file after them would
+        // go unrecorded and the push would only ask.
+        // The key sits in the oldest commit: commits are read newest first,
+        // so the bumps' asks are recorded before it.
+        let fx = Fx::new("exc-ask-cap");
+        let path = "deploy/production.env";
+        commit_files(
+            &fx,
+            &[
+                ("certs/client.p12", "opaque\n"),
+                (path, PINS_BODY),
+                (EXCEPTIONS_FILE, &format!("{path}\n")),
+            ],
+            "env",
+        );
+        for i in 0..(MAX_HITS + 3) {
+            fx.commit(path, &format!("CHART_VERSION=1.2.{i}\n"), "bump");
+        }
+        assert_blocks(&fx.run("git push origin main"), &["certs/client.p12"]);
     }
 
     #[test]
