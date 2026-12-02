@@ -400,28 +400,22 @@ pub(crate) mod test_seam {
 
 /// Is this edit targeting the term source itself?
 ///
-/// # Why this exemption has to exist
+/// # Why it is recognised
 ///
-/// The term source contains every term, so writing a term into it is, by the
-/// introduced-only rule, "introducing" one — and the tier blocks. That makes
-/// the deny-list **unmaintainable through the harness**: adding a term is
-/// exactly the edit the guard refuses. Worse, the block message asks the
-/// operator for an `allow` entry *in the term source*, which is the edit it
-/// would just have blocked. A perfectly circular instruction.
-///
-/// Writing terms into the deny-list is definitionally legitimate — it is what
-/// the file is for. Same reasoning that makes the removal edit possible: a
-/// guard that cannot be maintained gets bypassed or disabled, and then it
-/// protects nothing.
+/// `run_command_or_edit` refuses an agent `Write`/`Edit` to the term source
+/// (#1627; cadence-ecosystem ADR-0046 rule 2: an agent edit to a guard's own
+/// deny or allow source). Adding a term or an `allow` entry changes what this
+/// guard lets through, so the operator makes that edit in their own terminal,
+/// which no hook sees.
 ///
 /// # Fail direction
 ///
-/// Defaults to **false** (scan) whenever the answer is not certain. A false
-/// positive here would exempt an arbitrary file from the identity scan, which
-/// is the far worse error — so an unresolvable path is scanned, not skipped.
-/// Both the literal and canonicalized comparisons are tried, because the file
-/// may not exist yet (the first write that creates it) and because the home
-/// directory is often reached through a symlink.
+/// Defaults to **false** (not recognised, so no block) whenever the answer is
+/// not certain. A false positive here would block an edit to an arbitrary
+/// file, the error ADR-0046 rule 3 rules out: when the check cannot resolve a
+/// path it allows. Both the literal and canonicalized comparisons are tried,
+/// because the file may not exist yet (the first write that creates it) and
+/// because the home directory is often reached through a symlink.
 pub(crate) fn is_term_source(file_path: Option<&str>) -> bool {
     let Some(fp) = file_path.filter(|p| !p.is_empty()) else {
         return false;
