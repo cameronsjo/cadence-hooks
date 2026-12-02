@@ -6,6 +6,12 @@
 //! linked worktree would start at `R`'s HEAD and hide the bug.
 //!
 //! The binary runs with `CADENCE_METRICS_DIR` pointed at a per-test tempdir.
+//!
+//! Unix only: the fixture paths go into shell `cd` commands and are
+//! canonicalized, and on Windows that yields `\\?\` verbatim paths the shell
+//! reader would take as escapes. The marker parse is covered on every
+//! platform by `common`'s unit tests.
+#![cfg(unix)]
 
 mod support;
 

@@ -41,12 +41,16 @@ impl Logger for Snapshot {
         }
 
         // PreToolUse `cwd` is the directory before the command runs, so the
-        // `cd` chain resolves against the right base. `command_repo_dir` names
-        // only repos inside the session's own tree; anything else keeps the
-        // SHA-only marker read from `cwd`.
+        // `cd` chain resolves against the right base. `command_repo_dir` returns
+        // `cwd` itself when the command has no `cd`, and names only repos inside
+        // the session's own tree; a `cd` it cannot resolve keeps the SHA-only
+        // marker read from `cwd`.
         let cwd = input.cwd.as_deref();
-        let repo_dir =
-            cwd.and_then(|c| cadence_hooks_core::target_repo::command_repo_dir(command, c));
+        // A directory name holding a newline cannot ride the line-based
+        // marker, so it reads as unresolved.
+        let repo_dir = cwd
+            .and_then(|c| cadence_hooks_core::target_repo::command_repo_dir(command, c))
+            .filter(|d| !d.contains('\n'));
         if let Some(sha) = common::head_sha(repo_dir.as_deref().or(cwd))
             && let Ok(mut file) =
                 common::open_state_marker(&dir.join(format!("{session_id}.before")), false)

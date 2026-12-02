@@ -593,7 +593,6 @@ pub fn parse_before_marker(contents: &str) -> Option<(String, Option<String>)> {
     }
     let dir = lines
         .next()
-        .map(str::trim)
         .filter(|d| !d.contains('\0') && Path::new(d).is_absolute())
         .map(String::from);
     Some((sha.to_string(), dir))
