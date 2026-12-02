@@ -12,8 +12,74 @@
 
 use cadence_hooks_core::push::push_locations;
 use cadence_hooks_core::shell::{basename, command_segments, executable_tokens};
+use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::LazyLock;
+
+/// A plain pull request URL, as Claude Code's `pr-link` rows record it.
+static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9][\w.-]*/[\w.-]+/pull/[0-9]{1,9}$")
+        .expect("static regex")
+});
+
+/// The text Claude Code writes in a user row when the operator stops a turn.
+const INTERRUPTED: &str = "[Request interrupted by user";
+
+/// Links and interrupts read from the transcript, kept on the sessions row so
+/// they outlive transcript cleanup (cameronsjo/cadence-hooks#1738). Unlike
+/// [`OutcomeScanner`]'s counts, `prLinks` holds URLs: the ledger is local,
+/// and a URL is what lets a report join a session to its PR later.
+#[derive(Default)]
+pub struct LinkScanner {
+    pr_links: BTreeSet<String>,
+    interrupts: u64,
+}
+
+impl LinkScanner {
+    pub fn feed_line(&mut self, line: &str) {
+        let link = line.contains(r#""pr-link""#);
+        let stop = line.contains(INTERRUPTED);
+        if !link && !stop {
+            return;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        match row.get("type").and_then(Value::as_str) {
+            Some("pr-link") => {
+                if let Some(url) = row.get("prUrl").and_then(Value::as_str)
+                    && PR_URL.is_match(url)
+                {
+                    self.pr_links.insert(url.to_string());
+                }
+            }
+            Some("user") if stop && interrupted(&row) => self.interrupts += 1,
+            _ => {}
+        }
+    }
+
+    /// `(prLinks, interrupts)` for the sessions row.
+    pub fn finish(self) -> (Value, u64) {
+        (json!(self.pr_links), self.interrupts)
+    }
+}
+
+/// Whether a user row is Claude Code's interrupt notice: its content, or one
+/// of its text blocks, starts with [`INTERRUPTED`]. A user who types the phrase
+/// mid-sentence is not counted.
+fn interrupted(row: &Value) -> bool {
+    match row.pointer("/message/content") {
+        Some(Value::String(text)) => text.starts_with(INTERRUPTED),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.starts_with(INTERRUPTED))
+        }),
+        _ => false,
+    }
+}
 
 /// File-writing tools and the input key that names their file.
 const WRITE_TOOLS: [(&str, &str); 4] = [
@@ -239,6 +305,40 @@ mod tests {
             "not json \"tool_use\"".to_string(),
         ]);
         assert_eq!(got["pushes"], json!(1));
+    }
+
+    #[test]
+    fn links_and_interrupts_are_read_from_their_own_rows() {
+        let link =
+            |url: &str| json!({"type": "pr-link", "sessionId": "s", "prUrl": url}).to_string();
+        let user = |content: Value| {
+            json!({"type": "user", "message": {"role": "user", "content": content}}).to_string()
+        };
+        let lines = [
+            link("https://github.com/o/r/pull/7"),
+            link("https://github.com/o/r/pull/7"),
+            link("https://github.com/o/r/pull/8"),
+            link("https://github.com/o/r/issues/9"),
+            link("javascript:alert(1)"),
+            user(json!("[Request interrupted by user]")),
+            user(json!([{"type": "text", "text": "[Request interrupted by user for tool use]"}])),
+            user(json!("why did it say [Request interrupted by user] there?")),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
+                .to_string(),
+        ];
+        let mut scanner = LinkScanner::default();
+        for line in &lines {
+            scanner.feed_line(line);
+        }
+        let (links, interrupts) = scanner.finish();
+        assert_eq!(
+            links,
+            json!([
+                "https://github.com/o/r/pull/7",
+                "https://github.com/o/r/pull/8"
+            ])
+        );
+        assert_eq!(interrupts, 2);
     }
 
     #[test]
