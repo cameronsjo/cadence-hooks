@@ -66,6 +66,10 @@ const RECORDING: &[(&str, &[&str])] = &[
 /// Switches that look like escape hatches but are not bypasses, with why.
 const NOT_A_BYPASS: &[(&str, &str)] = &[
     (
+        "CADENCE_NO_CONTEXT_NUDGE",
+        "turns off an advisory nudge that never blocks (context_nudge.rs)",
+    ),
+    (
         "CADENCE_NO_PERSIST_PLAN",
         "opts out of an advisory write, not out of a block (documented on persist_plan_opted_out)",
     ),
