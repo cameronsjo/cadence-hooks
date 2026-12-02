@@ -1374,6 +1374,58 @@ pub(crate) fn recommended_tier(body: &str) -> Option<Tier> {
     legacy_recommended_model(body)
 }
 
+/// The plan's effort estimate in minutes (cameronsjo/cadence#2412), from the
+/// first visible line shaped `Estimate: <n> <unit>`, bold or plain, list
+/// bullet or not, frontmatter included (`estimate: 3h`). Units: `m`/`min`/
+/// `minutes`, `h`/`hr`/`hours`, `d`/`day`/`days`. A day is 24 hours, the
+/// same calendar clock the approval-to-merge time it is compared with runs
+/// on. `None` when absent, unparseable, zero, or over a year.
+pub(crate) fn estimate_minutes(body: &str) -> Option<u64> {
+    visible_lines_with_frontmatter(body).find_map(estimate_line)
+}
+
+fn estimate_line(line: &str) -> Option<u64> {
+    let mut rest = line.trim_start();
+    rest = rest
+        .strip_prefix("- ")
+        .or_else(|| rest.strip_prefix("* "))
+        .unwrap_or(rest)
+        .trim_start_matches('*');
+    let (key, value) = rest.split_once(':')?;
+    if !key
+        .trim()
+        .trim_end_matches('*')
+        .eq_ignore_ascii_case("estimate")
+    {
+        return None;
+    }
+    let value = value
+        .trim_start_matches('*')
+        .trim()
+        .trim_start_matches('~')
+        .trim_start();
+    let digits = value
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(value.len());
+    let amount: f64 = value[..digits].parse().ok()?;
+    let unit: String = value[digits..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let per = match unit.as_str() {
+        "m" | "min" | "mins" | "minute" | "minutes" => 1.0,
+        "h" | "hr" | "hrs" | "hour" | "hours" => 60.0,
+        "d" | "day" | "days" => 1440.0,
+        _ => return None,
+    };
+    let minutes = (amount * per).round();
+    (1.0..=525_600.0)
+        .contains(&minutes)
+        .then_some(minutes as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3117,6 +3169,25 @@ mod tests {
         ];
         for (line, ch, len, want) in closers {
             assert_eq!(fence_closes(line, *ch, *len), *want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn estimate_minutes_reads_the_common_shapes() {
+        for (body, want) in [
+            ("## Orchestrator\n\n**Estimate:** 3 hours\n", Some(180)),
+            ("Estimate: 90m", Some(90)),
+            ("- Estimate: ~2 days", Some(2880)),
+            ("---\nestimate: 1.5h\n---\n# Plan\n", Some(90)),
+            ("**Estimate**: 45 min", Some(45)),
+            ("Estimate: soon", None),
+            ("Estimate: 3 weeks", None),
+            ("Estimate: 0h", None),
+            ("No estimate here: 3h", None),
+            ("```\nEstimate: 2h\n```\n", None),
+            ("", None),
+        ] {
+            assert_eq!(estimate_minutes(body), want, "{body:?}");
         }
     }
 }

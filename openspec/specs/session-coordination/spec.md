@@ -1,7 +1,7 @@
 # session-coordination Specification
 
 ## Purpose
-Session coordination gives concurrent Claude Code sessions in one checkout an identity, a liveness signal, and advisory warnings when they step on each other or leave work behind. It covers `cadence-hooks session start`, `session guard`, `session end`, `session warn-branch-drift`, `session warn-branch-intent`, `session warn-commit-provenance`, `session backstop-record`, `session backstop-warn`, `session nudge-afk-gap`, and the CLI actions `session declare`, `session status`, and `session timer start|lap|stop`.
+Session coordination gives concurrent Claude Code sessions in one checkout an identity, a liveness signal, and advisory warnings when they step on each other or leave work behind. It covers `cadence-hooks session start`, `session guard`, `session end`, `session warn-branch-drift`, `session warn-branch-intent`, `session warn-commit-provenance`, `session backstop-record`, `session backstop-warn`, `session nudge-afk-gap`, `session nudge-context`, and the CLI actions `session declare`, `session status`, and `session timer start|lap|stop`.
 
 ## Requirements
 
@@ -235,3 +235,14 @@ Under `CLAUDE_CODE_REMOTE=true`, `start`, `guard`, `end`, `backstop-record`, `ba
 #### Scenario: No trailers above the block
 - **WHEN** the merge was started with `-m "fix: resolve the merge"` and a session runs `git commit --no-edit`
 - **THEN** the hook adds no conflicts nudge
+
+### Requirement: Context and grind nudge
+`session nudge-context` SHALL, on UserPromptSubmit, read the transcript tail and nudge once per session when the last main-thread assistant turn's context reached `CADENCE_CONTEXT_NUDGE_TOKENS` (default 450000), and once per session when the previous prompt ran `CADENCE_GRIND_NUDGE_TURNS` (default 30) distinct assistant turns. It MUST NOT block. With `CADENCE_NO_CONTEXT_NUDGE` non-empty it MUST read and write no file.
+
+#### Scenario: Context crosses the threshold
+- **WHEN** the last main-thread turn carried 470000 tokens of context and the session has not had this nudge
+- **THEN** the hook nudges with `Context is at 470k tokens.` and a checkpoint suggestion, and says it no more that session
+
+#### Scenario: Turned off
+- **WHEN** `CADENCE_NO_CONTEXT_NUDGE` is `1`
+- **THEN** the hook allows silently and reads no transcript
