@@ -705,3 +705,14 @@ Every hook run with a safe session id SHALL record its hook name, event and mill
 #### Scenario: Opted out
 - **WHEN** `CADENCE_HOOK_TIMING_ROLLUP` is `0`
 - **THEN** no hook-time state is written and the row has no `hookTime`
+
+### Requirement: The hook-time rollup has stated limits
+`log-session` itself SHALL NOT be recorded, and a hook that finishes after the `SessionEnd` fold is not in that row. With `CADENCE_HOOK_TIMING_ROLLUP` at `0` at `SessionEnd`, the row MUST have no `hookTime` even when earlier runs were recorded. The state SHALL be readable only by its owner.
+
+#### Scenario: Turned off mid-session
+- **WHEN** runs were recorded and `CADENCE_HOOK_TIMING_ROLLUP` is `0` at `SessionEnd`
+- **THEN** the row has no `hookTime`
+
+#### Scenario: Private state
+- **WHEN** a run is recorded on Unix
+- **THEN** its session directory is mode `0700` and its `times` file is mode `0600`

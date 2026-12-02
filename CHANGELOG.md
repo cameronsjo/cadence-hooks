@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The hook-time rollup keeps its state private and honors its off switch at the fold.** The `hookTime` state is now `0700`/`0600` like other session state, `CADENCE_HOOK_TIMING_ROLLUP=0` at `SessionEnd` leaves the row without `hookTime`, and pruning judges a session by its `times` file, so a session running past three days keeps its history. (#1742 follow-up)
 - **`metrics snapshot` and `log-commit` read a `cd <dir> && git commit` from the repo the `cd` lands in.** `snapshot` resolves an unconditional leading `cd` chain into a repo inside the session's tree, reads HEAD there and records the repo in its `.before` marker; `log-commit` reads the after-SHA, `branch` and `repo` from that same repo. Before, each hook read its own payload `cwd`, so such a commit got the old repo's SHA as `commitHashBefore`, a no-op commit wrote a row, or a real commit wrote none. A `cd` outside the session's tree, and `git -C`, behave as before (cameronsjo/cadence-hooks#1734).
 
 ### Removed

@@ -713,6 +713,8 @@ fn hook_runs_roll_up_onto_the_session_row() {
     for _ in 0..2 {
         let mut cmd = cadence_hooks();
         cmd.env("CADENCE_METRICS_DIR", dir.path());
+        // Pinned on: an inherited opt-out would skip the recording under test.
+        cmd.env("CADENCE_HOOK_TIMING_ROLLUP", "1");
         cmd.args(["metrics", "log-subagent"]);
         let payload = serde_json::json!({
             "session_id": "sess-ht",
@@ -727,6 +729,7 @@ fn hook_runs_roll_up_onto_the_session_row() {
 
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", dir.path());
+    cmd.env("CADENCE_HOOK_TIMING_ROLLUP", "1");
     cmd.args(["metrics", "log-session"]);
     let out = run_with_stdin(
         cmd,
