@@ -658,7 +658,11 @@ A `SubagentStop` row in `subagents.jsonl` SHALL carry `startupTokens` with `inpu
 - **THEN** its `SubagentStop` row has `startupTokens` `{"input":3,"cacheCreate":12000,"cacheRead":20000,"total":32003}`
 
 ### Requirement: Sessions roll up hook time
-Every hook run whose payload names a safe session id SHALL append its canonical hook name, event and wall-clock milliseconds to that session's hook-time state, unless `CADENCE_HOOK_TIMING_ROLLUP` is `0`. At `SessionEnd`, `log-session` SHALL write a `hookTime` block on the `sessions.jsonl` row with `calls`, `totalMs` and `byHook`, where each hook has `event`, `calls`, `totalMs`, `p50Ms`, `p95Ms` and `maxMs`, and SHALL then remove that state. No command text or path MAY be recorded. With no recorded run the key MUST be absent. A failure to record MUST NOT change the hook's verdict or exit code.
+Every hook run with a safe session id SHALL record its hook name, event and milliseconds in that session's state, unless `CADENCE_HOOK_TIMING_ROLLUP` is `0`. At `SessionEnd`, `log-session` SHALL write them to the row as `hookTime` (`calls`, `totalMs`, and per hook `event`, `calls`, `totalMs`, `p50Ms`, `p95Ms`, `maxMs`) and remove the state. No command or path MAY be recorded, and a failed write MUST NOT change a verdict.
+
+#### Scenario: No recorded run
+- **WHEN** a session ends with no hook-time state
+- **THEN** its row has no `hookTime`
 
 #### Scenario: Two logger runs
 - **WHEN** `log-subagent` runs twice in session `s` and the session then ends
