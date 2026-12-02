@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`redact-external-content`'s identity block says the rest of the batch still ran.** A PreToolUse block stops only its own call, so the blocking message now adds that other tool calls sent in the same message were not stopped and may already have run, and to check any that depended on the blocked one before retrying. Warn mode and the `CADENCE_ALLOW_SENSITIVE_TERMS` bypass, where the call runs, do not carry the line. (#1673)
 - **`metrics snapshot` and `log-commit` read a `cd <dir> && git commit` from the repo the `cd` lands in.** `snapshot` resolves an unconditional leading `cd` chain into a repo inside the session's tree, reads HEAD there and records the repo in its `.before` marker; `log-commit` reads the after-SHA, `branch` and `repo` from that same repo. Before, each hook read its own payload `cwd`, so such a commit got the old repo's SHA as `commitHashBefore`, a no-op commit wrote a row, or a real commit wrote none. A `cd` outside the session's tree, and `git -C`, behave as before (cameronsjo/cadence-hooks#1734).
 
 ### Removed
