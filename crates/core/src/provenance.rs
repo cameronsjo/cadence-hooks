@@ -4,9 +4,8 @@
 //! git-committed artifact — it leaks environment topology to anyone who reads
 //! the repo's history. Every COMMITTED provenance block (persisted plans,
 //! and the `warn-commit-provenance` nudge's computed trailer) uses
-//! [`machine_digest`] instead. Local-only telemetry (e.g. `plan-links.jsonl`)
-//! is unaffected and keeps the bare hostname — this module exists only for
-//! the committed-artifact path.
+//! [`machine_digest`] instead, and so do the local `plan-links.jsonl` rows and
+//! the metrics ledgers' `machineId`, so rows from one machine join across them.
 
 use sha2::{Digest, Sha256};
 
