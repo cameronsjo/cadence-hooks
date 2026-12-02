@@ -149,7 +149,7 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 - **THEN** the row's `markerTarget` is `cannot_check` and `markerPresent` is false
 
 ### Requirement: AskUserQuestion stance and answers
-`log-ask-user-question` SHALL append to `askuserquestion.jsonl` an `asked` row on PreToolUse with `stance` (`recommended`, `declared_no_rec`, or `silent`, classified as `warn-recommended-option` classifies it), `multiSelect`, `nQuestions`, `nOptions`, `sessionId`, and `model`, and an `answered` row on PostToolUse holding each answer verbatim with its `header` and `matchedRecommended`. A call with no questions, or no answers, MUST write nothing.
+`log-ask-user-question` SHALL append to `askuserquestion.jsonl` an `asked` row on PreToolUse with `stance` (`recommended`, `declared_no_rec`, or `silent`, classified as `warn-recommended-option` classifies it), `multiSelect`, `nQuestions`, `nOptions`, and `sessionId`, and an `answered` row on PostToolUse holding each answer verbatim with its `header` and `matchedRecommended`. A call with no questions, or no answers, MUST write nothing.
 
 #### Scenario: Silent question asked
 - **WHEN** an AskUserQuestion with two unlabeled options is about to run
