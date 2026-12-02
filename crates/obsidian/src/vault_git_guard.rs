@@ -169,7 +169,6 @@ static VALUE_FLAGS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "--author",
         "--date",
         "--cleanup",
-        "--allow-empty-message",
         "--fixup",
         "--squash",
         "--gpg-sign",
@@ -180,8 +179,6 @@ static VALUE_FLAGS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "--onto",
         "--exec",
         "--ref",
-        "--keep-base",
-        "--rebase-merges",
     ]
     .into_iter()
     .collect()
@@ -297,7 +294,7 @@ fn strip_heredocs(s: &str) -> String {
 
         let marker = caps.get(1).expect("marker").as_str();
         let Some(rel_nl) = s[abs_end..].find('\n') else {
-            out.push_str(&s[pos..abs_end]);
+            out.push_str(&s[pos..]);
             pos = s.len();
             break;
         };
@@ -446,7 +443,7 @@ fn lexical_normpath(path: &Path) -> PathBuf {
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if !out.pop() && !out.has_root() {
                     out.push("..");
                 }
             }
@@ -659,10 +656,6 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
         return CheckResult::allow();
     }
 
-    if command.contains("CLAUDE_VAULT_GIT_OVERRIDE=1") && OVERRIDE_RE.is_match(command) {
-        return CheckResult::allow();
-    }
-
     let scrubbed_owned;
     let scrubbed: &str = if command.contains("<<") {
         scrubbed_owned = strip_heredocs(command);
@@ -670,6 +663,15 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
     } else {
         command
     };
+
+    if scrubbed.contains("CLAUDE_VAULT_GIT_OVERRIDE=1")
+        && OVERRIDE_RE.find_iter(scrubbed).any(|m| {
+            let (dq, sq) = count_unescaped_quotes(&scrubbed[..m.start()]);
+            dq % 2 == 0 && sq % 2 == 0
+        })
+    {
+        return CheckResult::allow();
+    }
 
     if !GIT_PREFIX_RE.is_match(scrubbed) {
         return CheckResult::allow();
@@ -691,6 +693,7 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
         .join(".claude")
         .to_string_lossy()
         .into_owned();
+    let claude_id = file_ident(&claude_root);
 
     let cd_events: Vec<(usize, &str)> = CD_RE
         .captures_iter(scrubbed)
@@ -1029,7 +1032,7 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
             let all_claude = !path_tokens.is_empty()
                 && path_tokens.iter().all(|tok| {
                     resolve_path(tok, &op_cwd)
-                        .map(|r| is_path_under_casefold(&r, &claude_root))
+                        .map(|r| in_vault(&r, &claude_root, claude_id))
                         .unwrap_or(false)
                 });
             if all_claude {
@@ -1058,8 +1061,8 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
     ];
     for (label, args) in &violations {
         let mut snippet = format!("git {label} {args}").trim().to_string();
-        if snippet.len() > 140 {
-            snippet.truncate(137);
+        if snippet.chars().count() > 140 {
+            snippet = snippet.chars().take(137).collect::<String>();
             snippet.push_str("...");
         }
         msg.push(format!("  - {snippet}"));
@@ -1187,5 +1190,65 @@ mod tests {
             &v
         )));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multibyte_utf8_over_140_chars_blocks_without_panicking() {
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-6");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        let long_msg = format!("git commit -m '{}'", "—".repeat(80));
+        let res = judge(&make_bash_cwd(&long_msg, &v), &v);
+        assert!(is_block(&res));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_line_heredoc_does_not_drop_trailing_git_command() {
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-7");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        assert!(is_block(&judge(
+            &make_bash_cwd("cat <<EOF && git add .", &v),
+            &v
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_inside_heredoc_or_multiline_quote_does_not_bypass() {
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-8");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        let heredoc = "cat <<'EOF'\nCLAUDE_VAULT_GIT_OVERRIDE=1\nEOF\ngit add .";
+        assert!(is_block(&judge(&make_bash_cwd(heredoc, &v), &v)));
+        let quoted = "git commit -m \"docs\nCLAUDE_VAULT_GIT_OVERRIDE=1\n\"";
+        assert!(is_block(&judge(&make_bash_cwd(quoted, &v), &v)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boolean_flags_do_not_skip_following_path_token() {
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-9");
+        let _ = std::fs::create_dir_all(dir.join(".claude"));
+        let v = dir.to_string_lossy().into_owned();
+        assert!(is_block(&judge(
+            &make_bash_cwd("git commit --allow-empty-message note.md .claude/foo", &v),
+            &v
+        )));
+        assert!(!is_block(&judge(
+            &make_bash_cwd("git commit --allow-empty-message .claude/foo", &v),
+            &v
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lexical_normpath_clamps_parent_at_root() {
+        assert_eq!(
+            lexical_normpath(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+        assert_eq!(lexical_normpath(Path::new("/..")), PathBuf::from("/"));
     }
 }
