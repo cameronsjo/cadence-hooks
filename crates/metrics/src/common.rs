@@ -569,6 +569,35 @@ pub fn open_state_marker(path: &Path, exclusive: bool) -> std::io::Result<std::f
     options.open(path)
 }
 
+/// The `.before` marker `snapshot` writes for `log-commit`: HEAD's SHA, then
+/// on a second line the repo directory HEAD was read from when the command's
+/// leading `cd` moved it (cameronsjo/cadence-hooks#1734). A SHA-only marker is
+/// the format before that, and still what `snapshot` writes when it reads HEAD
+/// from the hook's own cwd.
+pub fn format_before_marker(sha: &str, dir: Option<&str>) -> String {
+    match dir {
+        Some(dir) => format!("{sha}\n{dir}"),
+        None => sha.to_string(),
+    }
+}
+
+/// Parse a `.before` marker into the SHA and the recorded repo directory.
+/// `None` when the SHA line is empty. The directory is kept only when it is
+/// absolute and holds no NUL; anything else reads as no directory, so
+/// `log-commit` falls back to its own cwd.
+pub fn parse_before_marker(contents: &str) -> Option<(String, Option<String>)> {
+    let mut lines = contents.lines();
+    let sha = lines.next()?.trim();
+    if sha.is_empty() {
+        return None;
+    }
+    let dir = lines
+        .next()
+        .filter(|d| !d.contains('\0') && Path::new(d).is_absolute())
+        .map(String::from);
+    Some((sha.to_string(), dir))
+}
+
 fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -637,6 +666,39 @@ fn append_transcript_diagnostic_to(
         line.push('\n');
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+/// The label `CADENCE_MACHINE_ID` may set: short, and safe to print anywhere.
+fn valid_machine_label(label: &str) -> bool {
+    (1..=32).contains(&label.len())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A short, stable id for this machine, so ledgers from several machines can be
+/// merged and told apart (cameronsjo/cadence-hooks#1738).
+///
+/// `CADENCE_MACHINE_ID` wins when it is a valid label (1–32 of `A-Za-z0-9._-`).
+/// Otherwise it is the salted 12-hex [`provenance::machine_digest`] of the host
+/// name, the value `plan-links.jsonl` and committed plans already carry, so the
+/// name itself never reaches a ledger. `None` when neither is usable; the row
+/// then carries `null` (ADR-0001: never block on it).
+///
+/// [`provenance::machine_digest`]: cadence_hooks_core::provenance::machine_digest
+pub fn machine_id() -> Option<String> {
+    machine_id_from(
+        std::env::var("CADENCE_MACHINE_ID").ok().as_deref(),
+        &gethostname::gethostname().to_string_lossy(),
+    )
+}
+
+fn machine_id_from(label: Option<&str>, host: &str) -> Option<String> {
+    if let Some(label) = label.map(str::trim).filter(|l| valid_machine_label(l)) {
+        return Some(label.to_string());
+    }
+    let host = host.trim();
+    (!host.is_empty()).then(|| cadence_hooks_core::provenance::machine_digest(host))
 }
 
 /// The per-session state directory: `<metrics_dir>/state`.
@@ -965,6 +1027,40 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn before_marker_parses_each_shape() {
+        type Want<'a> = Option<(&'a str, Option<&'a str>)>;
+        #[allow(unused_mut)] // pushed to only on Unix
+        let mut cases: Vec<(&str, Want)> = vec![
+            ("abc", Some(("abc", None))),
+            ("abc\n", Some(("abc", None))),
+            ("abc\nrel/dir", Some(("abc", None))),
+            ("abc\n/x\0y", Some(("abc", None))),
+            ("", None),
+            ("\n/x", None),
+        ];
+        // `/x/y` is absolute only on Unix; Windows needs a drive prefix.
+        #[cfg(unix)]
+        cases.push(("abc\n/x/y\n", Some(("abc", Some("/x/y")))));
+        for (input, want) in cases {
+            let got = parse_before_marker(input);
+            let want = want.map(|(s, d)| (s.to_string(), d.map(String::from)));
+            assert_eq!(got, want, "input {input:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn before_marker_round_trips() {
+        for dir in [None, Some("/repo/inner")] {
+            let marker = format_before_marker("abc123", dir);
+            assert_eq!(
+                parse_before_marker(&marker),
+                Some(("abc123".to_string(), dir.map(String::from)))
+            );
+        }
+    }
 
     #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
@@ -1871,5 +1967,36 @@ mod tests {
 
             assert_eq!(repo_basename(Some(&dir.path().to_string_lossy())), expected);
         }
+    }
+
+    #[test]
+    fn machine_id_prefers_a_valid_label() {
+        assert_eq!(
+            machine_id_from(Some(" laptop-1 "), "host").as_deref(),
+            Some("laptop-1")
+        );
+    }
+
+    #[test]
+    fn machine_id_hashes_the_host_when_the_label_is_bad_or_absent() {
+        let hashed = machine_id_from(None, "sjomba.local").unwrap();
+        assert_eq!(
+            hashed, "cf6e768835c7",
+            "same digest plan-links and committed plans carry"
+        );
+        assert_eq!(
+            machine_id_from(Some("has space"), "sjomba.local"),
+            Some(hashed.clone())
+        );
+        assert_eq!(
+            machine_id_from(Some(&"x".repeat(33)), "sjomba.local"),
+            Some(hashed.clone())
+        );
+        assert_eq!(machine_id_from(Some(""), "sjomba.local"), Some(hashed));
+    }
+
+    #[test]
+    fn machine_id_is_none_with_no_label_and_no_host() {
+        assert_eq!(machine_id_from(None, "  "), None);
     }
 }

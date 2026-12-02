@@ -32,6 +32,7 @@
 //! | `backstop-warn`     | SessionStart | [`backstop`]    |
 //! | `persist-plan-approval` | PostToolUse | [`persist_plan`] |
 //! | `nudge-afk-gap`     | UserPromptSubmit (opt-in) | [`afk_gap`] |
+//! | `nudge-context`     | UserPromptSubmit          | [`context_nudge`] |
 //! | `timer`             | CLI action   | [`timer`]       |
 
 /// Opt-in UserPromptSubmit marker for a long idle gap ("6 hours later…", #480).
@@ -44,6 +45,7 @@ pub mod branch_drift;
 pub mod branch_intent;
 /// CLI actions: `declare` (lane declaration) and `status` (registry listing).
 pub mod cli;
+pub mod context_nudge;
 /// SessionEnd logger: deregister this session's registry file (#97).
 pub mod end;
 /// PreToolUse lane warnings — never blocks.
@@ -65,9 +67,9 @@ pub mod plan_guards;
 /// (cadence-hooks#429). Not `pub`: its one consumer, [`start`], lives in this
 /// same crate.
 pub mod plan_scan;
-/// Salted machine digest for committed provenance blocks (cadence#248) —
-/// shared with a future commit-message provenance check.
-pub mod provenance;
+/// Salted machine digest for committed provenance blocks (cadence#248). It
+/// lives in core so the metrics ledgers' `machineId` uses the same value.
+pub use cadence_hooks_core::provenance;
 /// Registry I/O: the `.claude/sessions/` directory and peer discovery.
 pub mod registry;
 /// SessionStart hook: register self, sweep stale, disclose live peers.
