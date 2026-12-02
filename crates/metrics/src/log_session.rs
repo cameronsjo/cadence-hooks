@@ -118,6 +118,8 @@ impl Logger for LogSession {
         let commits =
             counted.unwrap_or_else(|| commits_in_ledger(&dir.join("commits.jsonl"), session_id));
 
+        let (exec_ms, steering_ms) = (grade.assistant_exec_ms, grade.human_steering_ms);
+        let startup = grade.startup_tokens;
         let grading = grade.to_json();
         let code_mode = code_mode_scanner.finish();
         let outcomes = outcome_scanner.finish();
@@ -142,6 +144,15 @@ impl Logger for LogSession {
         // stopped a turn, so they outlive transcript cleanup (#1738).
         record["prLinks"] = pr_links;
         record["interrupts"] = json!(interrupts);
+        // Where the session's time went: the assistant working a turn, or
+        // the operator reading and deciding before the next prompt (#1738).
+        record["assistantExecMs"] = json!(exec_ms);
+        record["humanSteeringMs"] = json!(steering_ms);
+        // The fixed context turn 1 carried, so a hook, skill or MCP server
+        // that grows it shows up (#1743). Absent with no assistant turn.
+        if let Some(startup) = startup {
+            record["startupTokens"] = startup.to_json();
+        }
 
         let sessions_path = dir.join("sessions.jsonl");
 

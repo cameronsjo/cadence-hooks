@@ -586,6 +586,12 @@ fn session_end_row_carries_a_grading() {
     // Additive — the version does not move for a new key.
     assert_eq!(row["schemaVersion"], 3, "additive fields do not bump");
 
+    assert_eq!(
+        row["startupTokens"],
+        serde_json::json!({"input": 1000, "cacheCreate": 500000, "cacheRead": 0, "total": 501000}),
+        "turn 1's usage is the startup tax"
+    );
+
     let g = &row["grading"];
     assert!(
         g.is_object(),
@@ -649,4 +655,10 @@ fn session_end_records_outcomes_links_and_interrupts() {
         serde_json::json!(["https://github.com/o/r/pull/7"])
     );
     assert_eq!(row["interrupts"], 1);
+    assert!(row["assistantExecMs"].is_i64(), "{row}");
+    assert!(row["humanSteeringMs"].is_i64(), "{row}");
+    assert!(
+        row.get("startupTokens").is_none(),
+        "no timestamped assistant turn, so no startup tax: {row}"
+    );
 }

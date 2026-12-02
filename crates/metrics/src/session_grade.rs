@@ -385,7 +385,9 @@ where
 struct Turn {
     ts_ms: i64,
     context: u64,
+    input: u64,
     cache_creation: u64,
+    cache_read: u64,
     model: String,
 }
 
@@ -510,6 +512,65 @@ pub struct SessionGrade {
     pub flags: Flags,
     /// The grind threshold this grading ran under.
     pub grind_turns_per_prompt: f64,
+    /// Time from each prompt to the last record of its turn, summed. Kept
+    /// out of [`SessionGrade::to_json`]: `log-session` writes it beside
+    /// `grading`, so the grading contract's shape does not change.
+    pub assistant_exec_ms: i64,
+    /// Time from each turn's last record to the next prompt, each span capped
+    /// at [`STEERING_CAP_MS`], summed. Also kept out of `to_json`.
+    pub human_steering_ms: i64,
+    /// The first main-thread assistant turn's usage: the fixed context every
+    /// session pays before any work. `None` with no assistant turn. Kept out
+    /// of `to_json`, like the time split (cadence-hooks#1743).
+    pub startup_tokens: Option<StartupTokens>,
+}
+
+/// Turn-1 usage. `total` is the context that turn carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupTokens {
+    pub input: u64,
+    pub cache_create: u64,
+    pub cache_read: u64,
+    pub total: u64,
+}
+
+impl StartupTokens {
+    pub fn to_json(self) -> Value {
+        json!({
+            "input": self.input,
+            "cacheCreate": self.cache_create,
+            "cacheRead": self.cache_read,
+            "total": self.total,
+        })
+    }
+}
+
+/// The longest wait for the next prompt that counts as steering. A longer
+/// wait is the operator away, not reading and deciding (cadence-hooks#1738).
+pub const STEERING_CAP_MS: i64 = 30 * 60_000;
+
+/// `(assistantExecMs, humanSteeringMs)` from time-sorted events: each prompt
+/// opens a turn that runs to the record before the next prompt; the wait from
+/// there to that next prompt is steering, capped at [`STEERING_CAP_MS`].
+/// Records before the first prompt count toward neither.
+fn time_split(events: &[Event]) -> (i64, i64) {
+    let (mut exec, mut steer) = (0i64, 0i64);
+    let mut open: Option<(i64, i64)> = None; // (prompt, last record)
+    for event in events {
+        if event.is_user_prompt {
+            if let Some((prompt, last)) = open {
+                exec += (last - prompt).max(0);
+                steer += (event.ts_ms - last).clamp(0, STEERING_CAP_MS);
+            }
+            open = Some((event.ts_ms, event.ts_ms));
+        } else if let Some((_, last)) = open.as_mut() {
+            *last = event.ts_ms;
+        }
+    }
+    if let Some((prompt, last)) = open {
+        exec += (last - prompt).max(0);
+    }
+    (exec, steer)
 }
 
 /// Compaction boundaries bucketed by `compactMetadata.trigger`.
@@ -869,15 +930,16 @@ impl CombinedRecord {
                     return None;
                 }
                 let cache_creation = usage.cache_creation_input_tokens.as_lenient().unwrap_or(0);
+                let input = usage.input_tokens.as_lenient().unwrap_or(0);
+                let cache_read = usage.cache_read_input_tokens.as_lenient().unwrap_or(0);
                 Some(Turn {
                     ts_ms,
-                    context: usage
-                        .input_tokens
-                        .as_lenient()
-                        .unwrap_or(0)
-                        .saturating_add(usage.cache_read_input_tokens.as_lenient().unwrap_or(0))
+                    context: input
+                        .saturating_add(cache_read)
                         .saturating_add(cache_creation),
+                    input,
                     cache_creation,
+                    cache_read,
                     model: model.to_string(),
                 })
             })
@@ -1002,6 +1064,14 @@ fn grade_events(
     );
 
     let peak_context_tokens = turns.iter().map(|t| t.context).max().unwrap_or(0);
+    // Events are time-sorted, so the first turn is turn 1. Repeated content
+    // blocks of one message carry the same usage, so no dedup is needed here.
+    let startup_tokens = turns.first().map(|t| StartupTokens {
+        input: t.input,
+        cache_create: t.cache_creation,
+        cache_read: t.cache_read,
+        total: t.context,
+    });
     let compactions = tally_compactions(&events);
     let model_refusal_fallbacks = events
         .iter()
@@ -1017,6 +1087,7 @@ fn grade_events(
         )
     });
 
+    let (assistant_exec_ms, human_steering_ms) = time_split(&events);
     let gap_spans: Vec<(i64, i64)> = gaps.iter().map(|g| (g.start_ms, g.end_ms)).collect();
     let longest_turn_ms = longest_turn_ms(&prompt_times, last_ms, &gap_spans);
 
@@ -1056,6 +1127,9 @@ fn grade_events(
         turns_per_prompt,
         flags,
         grind_turns_per_prompt,
+        assistant_exec_ms,
+        human_steering_ms,
+        startup_tokens,
     }
 }
 
@@ -1084,18 +1158,20 @@ fn to_event(r: Record) -> Option<Event> {
                 return None;
             }
             let cache_creation = usage.cache_creation_input_tokens.unwrap_or(0);
+            let input = usage.input_tokens.unwrap_or(0);
+            let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
             Some(Turn {
                 ts_ms,
                 // Saturating: these three come straight from an untrusted
                 // file, and a plain `+` panics in debug and wraps in release.
                 // The release arm is the worse one — a wrapped sum reports a
                 // confident wrong `contextTier` rather than crashing.
-                context: usage
-                    .input_tokens
-                    .unwrap_or(0)
-                    .saturating_add(usage.cache_read_input_tokens.unwrap_or(0))
+                context: input
+                    .saturating_add(cache_read)
                     .saturating_add(cache_creation),
+                input,
                 cache_creation,
+                cache_read,
                 model: model.to_string(),
             })
         })
@@ -1690,6 +1766,79 @@ mod tests {
             "an unmeasurable gap contributes nothing to the total"
         );
         assert!(grade.flags.cold_restart, "the gap happened regardless");
+    }
+
+    /// Each prompt's turn runs to its last record; the wait to the next prompt
+    /// is steering, capped at 30 minutes. Tool results, meta rows and records
+    /// before the first prompt are not prompts and open no turn.
+    #[test]
+    fn session_time_splits_into_exec_and_steering() {
+        let t = [
+            r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T00:00:00Z"}"#,
+            r#"{"type":"user","timestamp":"2020-01-01T00:01:00Z","message":{"content":"first"}}"#,
+            r#"{"type":"user","timestamp":"2020-01-01T00:02:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]}}"#,
+            r#"{"type":"user","timestamp":"2020-01-01T00:03:00Z","isMeta":true,"message":{"content":"meta"}}"#,
+            r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T00:04:00Z"}"#,
+            r#"{"type":"user","timestamp":"2020-01-01T00:09:00Z","message":{"content":"second"}}"#,
+            r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T00:11:00Z"}"#,
+            r#"{"type":"user","timestamp":"2020-01-01T02:00:00Z","message":{"content":"third"}}"#,
+            r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T02:00:30Z"}"#,
+        ]
+        .join("\n");
+        let prices = contract_prices();
+        let grade = grade_transcript(&t, &prices);
+        // Turns: 1->4 (3m), 9->11 (2m), 120->120.5 (30s).
+        assert_eq!(grade.assistant_exec_ms, (3 * 60 + 2 * 60 + 30) * 1000);
+        // Waits: 4->9 (5m), then 11->120 capped at 30m.
+        assert_eq!(grade.human_steering_ms, (5 + 30) * 60_000);
+        let (_, streamed) = scan_and_grade_reader(t.as_bytes(), &prices).unwrap();
+        assert_eq!(streamed.assistant_exec_ms, grade.assistant_exec_ms);
+        assert_eq!(streamed.human_steering_ms, grade.human_steering_ms);
+        assert!(
+            grade.to_json().get("assistantExecMs").is_none(),
+            "the grading contract's shape stays as it was"
+        );
+    }
+
+    /// Turn 1's usage is the startup tax: cache-create heavy on a cold start,
+    /// cache-read heavy on a warm prefix. A sidechain turn earlier in the
+    /// file and a later turn do not change it; no turn means none.
+    #[test]
+    fn startup_tokens_are_the_first_main_thread_turn() {
+        let turn = |ts: &str, side: bool, input: u64, create: u64, read: u64| {
+            json!({"type": "assistant", "timestamp": ts, "isSidechain": side,
+                "message": {"model": "claude-opus-4-1", "usage": {"input_tokens": input,
+                "cache_creation_input_tokens": create, "cache_read_input_tokens": read}}})
+            .to_string()
+        };
+        let prices = contract_prices();
+        let cold = [
+            turn("2020-01-01T00:00:01Z", true, 9, 9, 9),
+            turn("2020-01-01T00:00:02Z", false, 3, 40_000, 0),
+            turn("2020-01-01T00:00:03Z", false, 5, 100, 40_000),
+        ]
+        .join("\n");
+        let want = StartupTokens {
+            input: 3,
+            cache_create: 40_000,
+            cache_read: 0,
+            total: 40_003,
+        };
+        assert_eq!(grade_transcript(&cold, &prices).startup_tokens, Some(want));
+        let (_, streamed) = scan_and_grade_reader(cold.as_bytes(), &prices).unwrap();
+        assert_eq!(streamed.startup_tokens, Some(want));
+
+        let warm = turn("2020-01-01T00:00:02Z", false, 2, 500, 38_000);
+        let got = grade_transcript(&warm, &prices).startup_tokens.unwrap();
+        assert_eq!((got.cache_read, got.total), (38_000, 38_502));
+        assert_eq!(
+            got.to_json(),
+            json!({"input": 2, "cacheCreate": 500, "cacheRead": 38_000, "total": 38_502})
+        );
+
+        let none =
+            r#"{"type":"system","subtype":"informational","timestamp":"2020-01-01T00:00:00Z"}"#;
+        assert_eq!(grade_transcript(none, &prices).startup_tokens, None);
     }
 
     /// A session with one prompt still has one span, closing at the last

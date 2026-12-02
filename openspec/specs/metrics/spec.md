@@ -61,6 +61,25 @@ The eight loggers MUST exit 0 with no stdout on every input, including an unpars
 - **WHEN** the session id is `../../etc/passwd`
 - **THEN** no marker or row is written
 
+### Requirement: Commit repo follows a leading cd
+When a commit command's unconditional leading `cd` chain lands in a repo inside the session's tree, `snapshot` SHALL read HEAD in that repo and record its directory on the `.before` marker's second line. `log-commit` SHALL read HEAD, `branch` and `repo` from the recorded directory, or from its own `cwd` when the marker records none.
+
+#### Scenario: A persisted cd into a nested repo
+- **WHEN** `cd inner && git commit -m two` runs from repo `R`, the commit lands in `R/inner`, and the PostToolUse `cwd` is `R/inner`
+- **THEN** one row records `inner`'s old HEAD as `commitHashBefore`, its new HEAD as `commitHashAfter`, and `repo` `inner`
+
+#### Scenario: A cd that did not persist
+- **WHEN** the same commit lands but the PostToolUse `cwd` is still `R`
+- **THEN** one row is written with `inner`'s before and after HEADs
+
+#### Scenario: A cd commit that lands nothing
+- **WHEN** `cd inner && git commit -m two` commits nothing and the PostToolUse `cwd` is `R/inner`
+- **THEN** no row is written
+
+#### Scenario: A cd outside the session's tree
+- **WHEN** the command `cd`s into a repo outside the session's tree
+- **THEN** `snapshot` reads HEAD from its own `cwd` and writes a SHA-only marker
+
 ### Requirement: Cost per commit
 A `commits.jsonl` row SHALL carry `commitHashBefore`, `commitHashAfter`, `branch`, `repo`, `tokens`, `byModel`, `unpricedModels`, `costUsd`, `lastMessageId`, and `sinceMarker`, pricing only transcript usage since the session's previous row. `sinceMarker` MUST be that previous row's `lastMessageId`, or `session-start` for the session's first commit.
 
@@ -621,6 +640,17 @@ A `sessions.jsonl` row SHALL carry `interrupts`: the number of user rows whose c
 - **WHEN** a transcript has one interrupt notice as plain content and one as a text block
 - **THEN** its row has `interrupts` 2
 
+### Requirement: Workflow agents are priced from their run's transcript
+When the agent transcript at `<parent>/subagents/agent-<id>.jsonl` is not a file, `log-subagent` SHALL price a `SubagentStop` from the first (by path order) `<parent>/subagents/workflows/<run>/agent-<id>.jsonl` that is. The plain path MUST win when it exists.
+
+#### Scenario: A workflow's agent stops
+- **WHEN** an agent's transcript exists only under `subagents/workflows/run-1/`
+- **THEN** its `SubagentStop` row carries the `model`, `byModel` and `costUsd` from that transcript
+
+#### Scenario: A plain agent stops
+- **WHEN** the agent's transcript exists at `subagents/agent-<id>.jsonl`
+- **THEN** that file is priced, whatever a workflow run holds
+
 ### Requirement: Rows name their machine
 `sessions.jsonl` and `commits.jsonl` rows SHALL carry `machineId`. It MUST be `CADENCE_MACHINE_ID`, trimmed, when that is 1 to 32 characters of `A-Za-z0-9._-`; otherwise the salted 12-hex machine digest of the host name that committed plans and `plan-links.jsonl` already carry; otherwise null. The host name itself MUST NOT be written.
 
@@ -631,3 +661,25 @@ A `sessions.jsonl` row SHALL carry `interrupts`: the number of user rows whose c
 #### Scenario: No label
 - **WHEN** `CADENCE_MACHINE_ID` is unset or holds a space
 - **THEN** `machineId` is the 12-hex machine digest, and the row does not contain the host name
+
+### Requirement: Sessions split their time
+A `sessions.jsonl` row SHALL carry `assistantExecMs` and `humanSteeringMs`. A prompt is a main-thread user row with string content that is not `isMeta`. Each prompt's turn MUST run to the last timestamped record before the next prompt, and `assistantExecMs` is the sum of those spans. `humanSteeringMs` MUST be the sum of the waits from each turn's last record to the next prompt, each wait capped at 30 minutes. Records before the first prompt MUST count toward neither.
+
+#### Scenario: Two turns and a long break
+- **WHEN** a prompt's turn lasts 3 minutes, the next prompt comes 5 minutes later, its turn lasts 2 minutes, and the third prompt comes 109 minutes after that
+- **THEN** `humanSteeringMs` is 35 minutes, and `assistantExecMs` counts only the turns
+
+#### Scenario: Tool results are not prompts
+- **WHEN** a user row carries a `tool_result` block or `isMeta` true
+- **THEN** it opens no turn
+
+### Requirement: Sessions record their startup tokens
+A `sessions.jsonl` row SHALL carry `startupTokens` with `input`, `cacheCreate`, `cacheRead` and `total`, read from the earliest timestamped main-thread assistant turn. `total` MUST be the sum of the other three. A sidechain turn MUST NOT count. With no such turn the key MUST be absent.
+
+#### Scenario: A cold start
+- **WHEN** turn 1 used 3 input, 40000 cache-create and 0 cache-read tokens
+- **THEN** the row has `startupTokens` `{"input":3,"cacheCreate":40000,"cacheRead":0,"total":40003}`
+
+#### Scenario: No assistant turn
+- **WHEN** the transcript has no timestamped assistant turn
+- **THEN** the row has no `startupTokens`
