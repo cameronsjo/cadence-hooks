@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed
-
-- **The identity tier of `redact-external-content` and `redact-scan` catches a term written right after a colour code or a JSON escape.** It now also scans the rendered text, with CSI colour codes removed and `\n \r \t \" \\ \/` decoded, so `ESC[31m` + term or a literal `\n` + term blocks. A multi-word term now matches across any run of whitespace, hyphens and underscores, so a term wrapped onto a new line still blocks. Word boundaries are unchanged. The credential tier is not changed here (cameronsjo/cadence-hooks#1637).
-
 ### Added
 
 - **`log-session` records what a session produced.** Each `sessions.jsonl` row gains `outcomes`: `pushes`, `prsOpened`, `prsMerged`, `issuesFiled` and `filesWritten`, counted from the transcript it already scans. They count tool calls that tried the action (`git push`, `gh pr create`/`merge`, `gh issue create`, the GitHub MCP tools, and distinct `Write`/`Edit` paths), so the numbers outlive transcript cleanup. Counts only, no names. Code Mode's inner calls are not in the transcript, so a Code Mode session reads low. (#1736)
@@ -30,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **The identity tier of `redact-external-content` and `redact-scan` catches a term written right after a colour code or a JSON escape.** It now also scans the rendered text, with CSI colour codes removed and `\n \r \t \" \\ \/` decoded, so `ESC[31m` + term or a literal `\n` + term blocks. A multi-word term now matches across any run of whitespace, hyphens and underscores, so a term wrapped onto a new line still blocks. Word boundaries are unchanged. The credential tier is not changed here (cameronsjo/cadence-hooks#1637).
 - **`obsidian trash-guard` says why it blocks a variable target.** From a directory inside a vault, `rm -rf "$B"` is blocked whatever `$B` holds, but the message said only that the command deletes vault files, so a `mktemp -d` dir under `/tmp` read as a vault-path false positive. The block now names the variable it could not resolve and says to use the literal path when it is outside the vault. The verdict is unchanged (cameronsjo/cadence-hooks#1654).
 - **The token scan closes three gaps left by the count-once change.** A scan from the start of a transcript with lines `m1, m2, m1` and marker `m1` no longer bills `m2` again, since the previous range already did: the late marker line now starts the range over, as the resume path does. Messages with an empty id no longer merge into one, and token sums saturate instead of wrapping (cameronsjo/cadence-hooks#1711).
 - **The SessionStart rules check no longer reports `cadence-rules.md is NOT installed` when the file sits at the old flat path.** A `<config dir>/rules/cadence-rules.md` still loads, so the once-a-day line now says the file is at the old path and that re-running `initializing-cadence` moves it to `rules/cadence/` (cameronsjo/cadence-hooks#1582).
