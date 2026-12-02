@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`sessions.jsonl` rows record the startup tax.** Each gains `startupTokens` (`input`, `cacheCreate`, `cacheRead`, `total`) from the first main-thread assistant turn, so a hook, skill or MCP server that grows the fixed turn-1 context shows up. (#1743, sessions part)
 - **`sessions.jsonl` rows split the session's time.** Each gains `assistantExecMs` (each prompt to the last record of its turn) and `humanSteeringMs` (each turn's end to the next prompt, a wait capped at 30 minutes), so a long session can be told apart from a slow operator after the transcript is gone. (#1738, part 3 of 3)
 - **`sessions.jsonl` and `commits.jsonl` rows name their machine.** Each gains `machineId`, so ledgers from several machines can be merged and told apart. Set `CADENCE_MACHINE_ID` to a short label (1 to 32 of `A-Za-z0-9._-`); otherwise it is the salted 12-hex machine digest that committed plans and `plan-links.jsonl` already carry, so rows join across them and the host name is never written. (#1738, part 2 of 3)
 - **`log-session` keeps a session's PR links and interrupt count.** Each `sessions.jsonl` row gains `prLinks` (the distinct PR URLs from the transcript's `pr-link` rows) and `interrupts` (how many times the operator stopped a turn), so both outlive transcript cleanup. (#1738, part 1 of 3)
