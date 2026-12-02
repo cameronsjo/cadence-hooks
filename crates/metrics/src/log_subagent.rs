@@ -65,7 +65,9 @@ impl Logger for LogSubagent {
                 record["durationMs"] = json!(elapsed);
             }
             let prices = Prices::load(None);
-            let usage = agent_transcript_path(input).and_then(|p| scan_agent_transcript(&p));
+            let usage = agent_transcript_path(input)
+                .map(|p| in_workflow_run(&p).unwrap_or(p))
+                .and_then(|p| scan_agent_transcript(&p));
             add_cost_fields(&mut record, usage.as_ref(), &prices);
         }
 
@@ -187,6 +189,25 @@ fn agent_transcript_path(input: &MetricsInput) -> Option<PathBuf> {
             .join("subagents")
             .join(format!("agent-{agent_id}.jsonl")),
     )
+}
+
+/// A workflow's agents write their transcripts one level deeper, under the
+/// run: `<parent>/subagents/workflows/<run>/agent-<id>.jsonl`. When the plain
+/// path is not a file, return the first run directory that holds one; `None`
+/// keeps the plain path (cameronsjo/cadence#2423: those Stop rows logged a
+/// null `model` and cost).
+fn in_workflow_run(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return None;
+    }
+    let name = path.file_name()?;
+    let mut runs: Vec<PathBuf> = std::fs::read_dir(path.parent()?.join("workflows"))
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path().join(name)))
+        .filter(|candidate| candidate.is_file())
+        .collect();
+    runs.sort();
+    runs.into_iter().next()
 }
 
 /// Upper bound on how much of an agent transcript is read. The path is built
@@ -440,6 +461,28 @@ mod tests {
         r#"{"message":{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":50}}}"#,
         "\n",
     );
+
+    #[test]
+    fn a_workflow_agents_transcript_is_found_under_its_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let subagents = tmp.path().join("sess-1").join("subagents");
+        let plain = subagents.join("agent-a1.jsonl");
+        assert_eq!(
+            in_workflow_run(&plain),
+            None,
+            "no workflows dir: keep the plain path"
+        );
+        let run = subagents.join("workflows").join("run-1");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("agent-a1.jsonl"), "{}\n").unwrap();
+        assert_eq!(in_workflow_run(&plain), Some(run.join("agent-a1.jsonl")));
+        std::fs::write(&plain, "{}\n").unwrap();
+        assert_eq!(
+            in_workflow_run(&plain),
+            None,
+            "the plain path wins when it exists"
+        );
+    }
 
     #[test]
     fn agent_transcript_path_derives_from_parent_and_agent_id() {

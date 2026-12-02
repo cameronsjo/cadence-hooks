@@ -649,4 +649,6 @@ fn session_end_records_outcomes_links_and_interrupts() {
         serde_json::json!(["https://github.com/o/r/pull/7"])
     );
     assert_eq!(row["interrupts"], 1);
+    assert!(row["assistantExecMs"].is_i64(), "{row}");
+    assert!(row["humanSteeringMs"].is_i64(), "{row}");
 }
