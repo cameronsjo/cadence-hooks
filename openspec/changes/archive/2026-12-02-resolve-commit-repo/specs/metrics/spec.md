@@ -1,19 +1,7 @@
-## MODIFIED Requirements
+## ADDED Requirements
 
-### Requirement: Commit detection and snapshot
-`snapshot` SHALL, on a PreToolUse Bash command that runs `git commit` (or `git -C <dir> commit`, but not `git commit-tree`), write HEAD's SHA to `state/<session_id>.before`. When the command's unconditional leading `cd` chain lands in a repo inside the session's tree, `snapshot` SHALL read HEAD in that repo and record its directory on the marker's second line. `log-commit` SHALL, after such a command, read and delete that marker, read HEAD, `branch` and `repo` from the recorded directory (or its own `cwd` when the marker records none), and append a `commits.jsonl` row only when HEAD moved. Both MUST no-op when the session id is empty or holds anything but ASCII letters, digits, `-`, and `_`.
-
-#### Scenario: Nothing to commit
-- **WHEN** `git commit` runs and HEAD does not move
-- **THEN** no row is written and the `.before` marker is removed
-
-#### Scenario: Ordinary command is ignored
-- **WHEN** the Bash command is `git status`
-- **THEN** neither logger writes anything
-
-#### Scenario: Path-like session id
-- **WHEN** the session id is `../../etc/passwd`
-- **THEN** no marker or row is written
+### Requirement: Commit repo follows a leading cd
+When a commit command's unconditional leading `cd` chain lands in a repo inside the session's tree, `snapshot` SHALL read HEAD in that repo and record its directory on the `.before` marker's second line. `log-commit` SHALL read HEAD, `branch` and `repo` from the recorded directory, or from its own `cwd` when the marker records none.
 
 #### Scenario: A persisted cd into a nested repo
 - **WHEN** `cd inner && git commit -m two` runs from repo `R`, the commit lands in `R/inner`, and the PostToolUse `cwd` is `R/inner`
