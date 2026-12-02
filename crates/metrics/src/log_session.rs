@@ -13,7 +13,7 @@ use crate::common;
 use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
 use crate::session_grade;
-use crate::session_outcomes::OutcomeScanner;
+use crate::session_outcomes::{LinkScanner, OutcomeScanner};
 use crate::transcript::{TranscriptScan, UsageScan};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
@@ -75,12 +75,14 @@ impl Logger for LogSession {
         // without reading the whole file into memory or deserializing twice.
         let mut code_mode_scanner = CodeModeScanner::default();
         let mut outcome_scanner = OutcomeScanner::default();
+        let mut link_scanner = LinkScanner::default();
         let Ok((scan, grade)) = session_grade::scan_and_grade_reader_with_line_hook(
             BufReader::new(file),
             &prices,
             |line| {
                 code_mode_scanner.feed_line(line);
                 outcome_scanner.feed_line(line);
+                link_scanner.feed_line(line);
             },
         ) else {
             return;
@@ -119,8 +121,9 @@ impl Logger for LogSession {
         let grading = grade.to_json();
         let code_mode = code_mode_scanner.finish();
         let outcomes = outcome_scanner.finish();
+        let (pr_links, interrupts) = link_scanner.finish();
 
-        let record = build_session_record(
+        let mut record = build_session_record(
             &ts,
             input,
             session_id,
@@ -135,6 +138,10 @@ impl Logger for LogSession {
             code_mode,
             outcomes,
         );
+        // Additive: the PRs the transcript linked and how often the operator
+        // stopped a turn, so they outlive transcript cleanup (#1738).
+        record["prLinks"] = pr_links;
+        record["interrupts"] = json!(interrupts);
 
         let sessions_path = dir.join("sessions.jsonl");
 
@@ -196,11 +203,10 @@ fn count_commits(commits_jsonl: &str, session_id: &str) -> u64 {
 /// Session wall-clock duration in milliseconds, from the `log-session-start`
 /// marker (`start_ts`) to this record's own `ts`. Both are second-precision
 /// ISO 8601 timestamps from the same [`common::utc_timestamp`] source, so this
-/// is second-granular — a coarser fallback than `durationApproxMs` (which
-/// carries Claude Code's own millisecond-precision session timer, when the
-/// payload provides one). `None` when there's no start marker (e.g. a session
-/// that started before this feature shipped) or either timestamp fails to
-/// parse.
+/// is second-granular. It is the row's only duration: the `SessionEnd` payload
+/// carries no timer of its own. `None` when there's no start marker (e.g. a
+/// session that started before this feature shipped) or either timestamp fails
+/// to parse.
 fn session_duration_ms(start_ts: Option<&str>, ts: &str) -> Option<i64> {
     let start: jiff::Timestamp = start_ts?.parse().ok()?;
     let end: jiff::Timestamp = ts.parse().ok()?;
@@ -225,8 +231,9 @@ fn session_duration_ms(start_ts: Option<&str>, ts: &str) -> Option<i64> {
 /// written by 2.1.331; spaced JSON would read `false` where `None` is meant.
 ///
 /// The value describes this transcript only. A subagent's own transcript has
-/// no `repl-mode` row, so a subagent row reads `false` or `None`; join it to
-/// its parent's row through `parentSessionId` for the session's mode.
+/// no `repl-mode` row, so it would read `false` or `None`. `log-session`
+/// runs on `SessionEnd`, which fires only for main sessions, so its rows
+/// describe main-session transcripts.
 // debt: reads one compact transcript row shape (CC 2.1.331) because the payload has no Code Mode flag; read a payload field once one exists (cameronsjo/cadence-hooks#1682)
 #[derive(Default)]
 struct CodeModeScanner {
@@ -304,7 +311,6 @@ fn build_session_record(
         "repo": repo,
         "branch": branch,
         "reason": input.reason,
-        "durationApproxMs": input.duration_ms,
         "startTs": start_ts,
         "endTs": ts,
         "durationMs": duration_ms,
@@ -315,8 +321,6 @@ fn build_session_record(
         "unpricedModels": unpriced,
         "messagesScanned": scan.messages_scanned,
         "lastMessageId": scan.last_message_id,
-        "agentId": input.agent_id,
-        "parentSessionId": input.parent_session_id,
         // Additive: no existing key changes meaning, so
         // TOKEN_RECORD_SCHEMA_VERSION needs no bump per the policy in `common`.
         // Always an object, never null — grading is total over any transcript
@@ -483,7 +487,7 @@ mod tests {
         assert_eq!(record["repo"], "myrepo");
         assert_eq!(record["branch"], "feat/x");
         assert_eq!(record["reason"], "prompt_input_exit");
-        assert_eq!(record["durationApproxMs"], 4567);
+        assert!(record.get("durationApproxMs").is_none());
         assert_eq!(record["commits"], 2);
         assert_eq!(record["outcomes"], json!({"pushes": 1}));
         assert_eq!(record["model"], "claude-opus-4-7");
@@ -498,8 +502,8 @@ mod tests {
         assert_eq!(record["tokens"]["total"], 380);
         assert_eq!(record["messagesScanned"], 3);
         assert_eq!(record["lastMessageId"], "m9");
-        assert_eq!(record["agentId"], "a1");
-        assert_eq!(record["parentSessionId"], "ps1");
+        assert!(record.get("agentId").is_none());
+        assert!(record.get("parentSessionId").is_none());
         // byModel is always present and non-empty for a scanned range.
         assert!(record["byModel"].is_array());
         assert_eq!(record["byModel"].as_array().unwrap().len(), 1);
@@ -534,9 +538,6 @@ mod tests {
         );
         // Absent → null, not omitted.
         assert!(record["reason"].is_null());
-        assert!(record["durationApproxMs"].is_null());
-        assert!(record["agentId"].is_null());
-        assert!(record["parentSessionId"].is_null());
         assert_eq!(record["branch"], "");
         // No start marker → startTs/durationMs null, endTs still stamped, commits 0.
         assert!(record["startTs"].is_null());
@@ -706,5 +707,38 @@ mod tests {
         assert!(record.get("estimatedCostUsd").is_none());
         assert!(record.get("pricingSource").is_none());
         assert!(record.get("pricingVerifiedAt").is_none());
+    }
+
+    /// cameronsjo/cadence-hooks#1591: `SessionEnd` fires only for main sessions
+    /// and its payload carries no timer, so these keys were null on every row.
+    /// `sample_input` sets `duration_ms`, `agent_id` and `parent_session_id`,
+    /// so a key that came back would carry a value and fail here.
+    #[test]
+    fn session_record_omits_payload_fields_session_end_never_carries() {
+        let record = build_session_record(
+            "2026-07-02T00:00:00Z",
+            &sample_input(),
+            "s1",
+            "main",
+            "r",
+            &sample_usage(),
+            0.0,
+            &Prices::embedded(),
+            None,
+            0,
+            Value::Null,
+            Some(false),
+            Value::Null,
+        );
+        for key in [
+            "durationApproxMs",
+            "agentId",
+            "parentSessionId",
+            "estimatedCostUsd",
+            "pricingSource",
+            "pricingVerifiedAt",
+        ] {
+            assert!(record.get(key).is_none(), "{key} must not be written");
+        }
     }
 }

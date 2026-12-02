@@ -2037,6 +2037,98 @@ fn a_kill_inside_recovery_never_wedges_an_archive_move() {
     }
 }
 
+/// Recovery of an archive move with nothing appended, killed after the
+/// segment is deleted: `remaining` is empty, so no final is recorded and the
+/// segment goes. `cat` still prints both rows from the archive, and the next
+/// run reads the missing segment as finished and clears the manifest.
+#[test]
+fn a_kill_inside_recovery_with_no_late_append_removes_the_segment() {
+    let both = sorted(vec![denial(1, Some(UUID)), denial(2, Some(UUID))]);
+    let setup = |dir: &Path| {
+        quarantined(dir);
+        let seg = write_segment(
+            dir,
+            "denials",
+            &days_ago(100),
+            0,
+            &[denial(1, Some(UUID)), denial(2, Some(UUID))],
+        );
+        assert!(rotate(dir, &opts(&fail_at(Step::AfterArchiveRename))).is_err());
+        seg
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let seg = setup(dir);
+    assert!(
+        rotate(dir, &opts(&fail_at(Step::AfterSourceDone))).is_err(),
+        "recovery killed"
+    );
+    assert!(dir.join(&seg).metadata().is_err(), "segment removed");
+    assert!(
+        dir.join("state").join(MANIFEST_FILE).metadata().is_ok(),
+        "manifest kept"
+    );
+    assert_eq!(
+        sorted(cat_rows(dir, "denials", None, false)),
+        both,
+        "cat mid-recovery"
+    );
+
+    run_ok(dir);
+    assert!(
+        dir.join("state").join(MANIFEST_FILE).metadata().is_err(),
+        "cleared"
+    );
+    assert_eq!(
+        sorted(cat_rows(dir, "denials", None, false)),
+        both,
+        "cat after"
+    );
+    assert_eq!(raw_rows(dir, &["denials"]), both, "stored once");
+
+    // An empty `remaining` records no final and writes no temp file, so a
+    // fault at either step never fires.
+    for step in [Step::AfterFinalRecorded, Step::AfterKeptTemp] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        setup(dir);
+        assert!(
+            rotate(dir, &opts(&fail_at(step))).is_ok(),
+            "{step:?}: reached with nothing to keep"
+        );
+    }
+}
+
+/// A quarantine killed after its segment was rewritten, then a row appended:
+/// recovery cannot prove the segment, and the refusal names the archive to
+/// compare it with by hand and the manifest to remove.
+#[test]
+fn a_quarantine_recovery_after_a_late_append_names_the_manual_step() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let rows = [denial(1, Some(UUID)), denial(2, Some("t")), denial(3, None)];
+    let seg = write_segment(dir, "denials", &days_ago(5), 0, &rows);
+    assert!(quarantine(dir, &qopts(false, &fail_at(Step::AfterSourceDone))).is_err());
+    let manifest = read_manifest(&dir.join("state")).unwrap().unwrap();
+    append_row(&dir.join(&seg), &format!("{}\n", denial(4, Some(UUID))));
+
+    let err = quarantine(dir, &qopts(false, &no_fault)).unwrap_err();
+    assert!(err.contains("quarantined original"), "{err}");
+    assert!(
+        err.contains(&format!("compare it with {} by hand", manifest.archive)),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("then remove {MANIFEST_FILE}")),
+        "{err}"
+    );
+    assert!(
+        dir.join("state").join(MANIFEST_FILE).metadata().is_ok(),
+        "manifest left for the operator"
+    );
+}
+
 /// The same for a quarantine, read through `cat` both with and without
 /// `--include-test-rows` while the move is pending.
 #[test]

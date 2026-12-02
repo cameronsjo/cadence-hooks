@@ -149,7 +149,7 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 - **THEN** the row's `markerTarget` is `cannot_check` and `markerPresent` is false
 
 ### Requirement: AskUserQuestion stance and answers
-`log-ask-user-question` SHALL append to `askuserquestion.jsonl` an `asked` row on PreToolUse with `stance` (`recommended`, `declared_no_rec`, or `silent`, classified as `warn-recommended-option` classifies it), `multiSelect`, `nQuestions`, `nOptions`, `sessionId`, and `model`, and an `answered` row on PostToolUse holding each answer verbatim with its `header` and `matchedRecommended`. A call with no questions, or no answers, MUST write nothing.
+`log-ask-user-question` SHALL append to `askuserquestion.jsonl` an `asked` row on PreToolUse with `stance` (`recommended`, `declared_no_rec`, or `silent`, classified as `warn-recommended-option` classifies it), `multiSelect`, `nQuestions`, `nOptions`, and `sessionId`, and an `answered` row on PostToolUse holding each answer verbatim with its `header` and `matchedRecommended`. A call with no questions, or no answers, MUST write nothing.
 
 #### Scenario: Silent question asked
 - **WHEN** an AskUserQuestion with two unlabeled options is about to run
@@ -478,7 +478,7 @@ Before a move replaces or empties a segment that keeps bytes, the manifest SHALL
 - **THEN** `metrics cat` prints every row once, and the next run finishes and clears the manifest
 
 ### Requirement: Only whole rows move
-A move SHALL hold back a last row with no newline only while its segment changed within the last minute (or over a day in the future); an older segment's last row SHALL move with the rest, closed with a newline, and bytes appended after that read SHALL stay as their own fragment. A quarantine whose moved prefix ends mid-row and has bytes after it MUST be unproven. A writer still holding the file open after the move re-reads it loses its later writes.
+A move SHALL hold back a last row with no newline only while its segment changed within the last minute or up to a day in the future; an older segment's last row SHALL move with the rest, closed with a newline, and bytes appended after that read SHALL stay as their own fragment. A quarantine whose moved prefix ends mid-row and has bytes after it MUST be unproven. A writer still holding the file open after the move re-reads it loses its later writes.
 
 #### Scenario: Last row half written
 - **WHEN** a fresh segment is read while its last row is half written, and the writer appends the rest by path before the move re-reads it
@@ -491,6 +491,10 @@ A move SHALL hold back a last row with no newline only while its segment changed
 #### Scenario: Old fragment finished after the read
 - **WHEN** the writer of an old segment's fragment appends its end after the move read the segment
 - **THEN** the run completes, the archive holds the fragment as read, the end stays in the segment as its own fragment, and `metrics cat` prints each once
+
+#### Scenario: A segment dated over a day ahead
+- **WHEN** a segment past retention ends in a fragment and its mtime is a year in the future
+- **THEN** one run archives it whole and the segment is gone
 
 ### Requirement: Sessions record Code Mode
 A `sessions.jsonl` row SHALL carry `codeMode`. It MUST be `true` when the transcript has a row with `type` `repl-mode` and `replMode` `true`, `null` when it has no such row but contains a `REPL` tool call, and `false` otherwise. It MUST be read from the transcript `log-session` already scanned, with no second read.
@@ -598,3 +602,21 @@ A `sessions.jsonl` row SHALL carry `outcomes`, an object of counts read from the
 #### Scenario: A repeated call id
 - **WHEN** a resumed transcript holds the same `tool_use` id twice
 - **THEN** that call counts once
+
+### Requirement: Sessions keep their PR links
+A `sessions.jsonl` row SHALL carry `prLinks`: the distinct `prUrl` values of the transcript's `pr-link` rows, sorted. A value that is not a plain `https://<host>/<owner>/<repo>/pull/<number>` URL MUST be left out.
+
+#### Scenario: A session that linked a PR twice
+- **WHEN** a transcript holds two `pr-link` rows for `https://github.com/o/r/pull/7`
+- **THEN** its row has `prLinks` `["https://github.com/o/r/pull/7"]`
+
+#### Scenario: A link that is not a PR
+- **WHEN** a `pr-link` row's `prUrl` names an issue
+- **THEN** `prLinks` leaves it out
+
+### Requirement: Sessions count interrupts
+A `sessions.jsonl` row SHALL carry `interrupts`: the number of user rows whose content, or one of whose text blocks, starts with `[Request interrupted by user`. Text that only contains the phrase MUST NOT count.
+
+#### Scenario: Two interrupts
+- **WHEN** a transcript has one interrupt notice as plain content and one as a text block
+- **THEN** its row has `interrupts` 2
