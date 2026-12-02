@@ -296,7 +296,19 @@ const PENDING_PLUGIN_GROUPS: &[(&str, &str)] = &[];
 /// binary so the wiring PR has something to point at, and reaching no event
 /// until that PR lands.
 /// (`<plugin> <subcommand>`, tracking_reference)
-const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[];
+const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
+    // The cadence-guardrails hooks.json entries land in the cadence monorepo
+    // PR that ships the c3 event pump (deterministic-cadence plan, 2026-11-27);
+    // the fixture refresh and these entries' removal follow it.
+    (
+        "guardrails guard-gh-merge",
+        "deterministic-cadence plan: cadence wiring PR",
+    ),
+    (
+        "guardrails watch-created-pr",
+        "deterministic-cadence plan: cadence wiring PR",
+    ),
+];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
 /// These run broad pattern matching internally and can't be narrowed to a single glob.
