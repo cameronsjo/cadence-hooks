@@ -1676,18 +1676,9 @@ impl ArgRun {
     /// Start of the last placeholder mark in the run (see `mark`).
     fn mark(&mut self, text: &str) -> Option<usize> {
         let (from, at) = (self.from, self.at);
-        *self.mark.get_or_insert_with(|| {
-            let hay = &text.as_bytes()[from..at];
-            let last = |needle: &[u8]| {
-                hay.windows(needle.len())
-                    .rposition(|w| w.eq_ignore_ascii_case(needle))
-            };
-            PLACEHOLDER_MARKS
-                .iter()
-                .filter_map(|needle| last(needle.as_bytes()))
-                .max()
-                .map(|p| from + p)
-        })
+        *self
+            .mark
+            .get_or_insert_with(|| last_mark(&text.as_bytes()[from..at]).map(|p| from + p))
     }
 
     /// Is the value from `start` to the run's delimiter a variable passed
@@ -1696,7 +1687,8 @@ impl ArgRun {
     /// tail again. Past the trimmed end there are only blanks and at most one
     /// quote, so a mark that starts at or after a piece's start lies inside
     /// that piece. Keeping the mark's position is more than this caller
-    /// needs: a run that holds a mark is skipped whole at its first value.
+    /// needs: `inline_spans` uses it to tell a skip caused by a mark in
+    /// this value's stretch from one caused by a variable passed along.
     fn skips(&mut self, text: &str, start: usize, name: &str) -> bool {
         let end = self.trimmed_end(text, self.at).max(start);
         if is_arg_reference(&text[start..end], name) {
@@ -1714,6 +1706,26 @@ impl ArgRun {
     }
 }
 
+/// Start of the last [`PLACEHOLDER_MARKS`] entry in `hay`, in any case.
+fn last_mark(hay: &[u8]) -> Option<usize> {
+    PLACEHOLDER_MARKS
+        .iter()
+        .filter_map(|needle| {
+            hay.windows(needle.len())
+                .rposition(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        })
+        .max()
+}
+
+/// The last placeholder mark on the line ending at `eol`, found once per line.
+fn line_mark(text: &str, eol: usize, cache: &mut (usize, Option<usize>)) -> Option<usize> {
+    if cache.0 != eol {
+        let ls = text[..eol].rfind('\n').map_or(0, |i| i + 1);
+        *cache = (eol, last_mark(&text.as_bytes()[ls..eol]).map(|p| ls + p));
+    }
+    cache.1
+}
+
 fn at_line_start(text: &str, at: usize) -> bool {
     at == 0 || text.as_bytes()[at - 1] == b'\n'
 }
@@ -1728,7 +1740,9 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         let mut eol_cache = (usize::MAX, 0);
         let mut arg_run = ArgRun::new();
         let mut parens = Parens::default();
-        for m in INLINE_EQ.find_iter(text) {
+        let mut mark_cache = (usize::MAX, None);
+        let mut it = INLINE_EQ.find_iter(text).peekable();
+        while let Some(m) = it.next() {
             let head = m.as_str();
             let start = m.end();
             // The name starts after the lead separator, which may be the `\n`
@@ -1754,6 +1768,19 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 && arg_run.skips(text, start, tail_name(&head[..head.len() - 1]))
             {
                 done = start + len;
+                if arg_run.mark(text).is_some_and(|mk| mk >= start)
+                    && let Some(next) = it.peek().map(|n| n.start()).filter(|&c| c < start + len)
+                {
+                    let end = start + text[start..next].trim_end().len();
+                    let v = &text[start..end];
+                    if !v.is_empty()
+                        && !is_arg_reference(v, tail_name(&head[..head.len() - 1]))
+                        && value_masks(strength, v, false)
+                    {
+                        spans.push(named(start, end));
+                    }
+                    done = next;
+                }
                 continue;
             }
             let (vs, ve) = match text[start..eol].chars().next() {
@@ -1795,12 +1822,34 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                         && !matches!(lead, Some('"' | '\'' | '?' | '&')))
                     .then(|| tally_len(&text[start..eol]))
                     .flatten();
-                    let len =
-                        tally.unwrap_or_else(|| text[start..eol].find(stop).unwrap_or(eol - start));
+                    let to_eol = matches!(
+                        strength,
+                        Strength::Strong | Strength::Counter | Strength::Tally
+                    ) && !matches!(lead, Some('"' | '\'' | '?' | '&'));
+                    let len = tally.unwrap_or_else(|| {
+                        if to_eol {
+                            eol - start
+                        } else {
+                            text[start..eol].find(stop).unwrap_or(eol - start)
+                        }
+                    });
                     (start, start + len)
                 }
             };
             done = ve.max(start);
+            if ve == eol
+                && vs == start
+                && line_mark(text, eol, &mut mark_cache).is_some_and(|mk| mk >= vs)
+            {
+                if let Some(next) = it.peek().map(|n| n.start()).filter(|&c| c < ve) {
+                    let end = vs + text[vs..next].trim_end().len();
+                    if end > vs && value_masks(strength, &text[vs..end], false) {
+                        spans.push(named(vs, end));
+                    }
+                    done = next;
+                }
+                continue;
+            }
             if value_masks(strength, &text[vs..ve], false) {
                 spans.push(named(vs, ve));
             }
@@ -1809,7 +1858,9 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
     if text.contains(':') {
         let mut done = 0;
         let mut eol_cache = (usize::MAX, 0);
-        for m in INLINE_COLON.find_iter(text) {
+        let mut mark_cache = (usize::MAX, None);
+        let mut it = INLINE_COLON.find_iter(text).peekable();
+        while let Some(m) = it.next() {
             let head = m.as_str();
             // The blanks after `:` are skipped here, not matched, so the next
             // `name:` on the line can still use one as its leading separator
@@ -1893,6 +1944,18 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 }
             };
             done = start + ve;
+            let mut ve = ve;
+            if !quoted && line_mark(text, eol, &mut mark_cache).is_some_and(|mk| mk >= start + vs) {
+                let Some(next) = it.peek().map(|n| n.start()).filter(|&c| c < start + ve) else {
+                    continue;
+                };
+                done = next;
+                ve = (next - start).max(vs);
+                ve = vs + rest[vs..ve].trim_end().len();
+                if ve == vs {
+                    continue;
+                }
+            }
             let value = &rest[vs..ve];
             let masks = if quoted {
                 value_masks(strength, value, false)
@@ -4299,9 +4362,10 @@ mod tests {
     /// to it. The run keeps their trimmed end (also inside a closing quote)
     /// and its last `redacted` or `****`, and each value is judged as a read
     /// of it up to that delimiter would judge it. Every expected output here
-    /// is what the code before #1532 gave, a known gap included (#1552).
+    /// is what the code before #1532 gave, except the rows #1552 changed: a
+    /// placeholder in one value no longer hides a later value in the run.
     #[test]
-    fn values_sharing_a_far_paren_delimiter_are_judged_as_before() {
+    fn values_sharing_a_far_paren_delimiter_are_judged_one_by_one() {
         let tail = " ".repeat(64);
         let m = "[redacted: secret-named value]";
         let cases = [
@@ -4325,39 +4389,37 @@ mod tests {
             // A placeholder or a variable after an auth scheme is no secret.
             (format!("f(x token=Bearer [REDACTED]{tail},\n"), None),
             (format!("f(x token=Bearer ${{TOKEN}}{tail})\n"), None),
-            // A placeholder anywhere in the value skips the rest of the run.
-            // These rows keep a value that masks on its own, so they pin a
-            // known gap, not intended behavior: one placeholder hides every
-            // value in the stretch up to the delimiter (#1552). The fix for
-            // that rewrites them.
+            // A placeholder hides only its own value (#1552): the value
+            // after it is judged on its own and masks to the end of the line.
             (
                 format!("f(x auth=redacted token=Zq9vKh7wR3xPq{tail})\n"),
-                None,
+                Some(format!("f(x auth=redacted token={m}\n")),
             ),
             (
                 format!("f(x token=**** password=Zq9vKh7wR3xPq{tail})\n"),
-                None,
+                Some(format!("f(x token=**** password={m}\n")),
             ),
-            (
-                format!("f(x auth=a token=Zq9vKh7wR3xPq <REDACTED>{tail})\n"),
-                None,
-            ),
-            // `****` marks the run as `redacted` does, and a mark flush
-            // against the delimiter is inside the run. These rows keep a
-            // value that masks on its own without the parenthesis, so they
-            // keep a secret too, for #1552's reason; the fix for #1552
-            // changes their expected output.
             (
                 "f(x auth=**** token=Zq9vKh7wR3xPq     )\n".to_string(),
+                Some(format!("f(x auth=**** token={m}\n")),
+            ),
+            // A placeholder inside the same value as the secret, after it,
+            // still makes the whole value a placeholder. These rows keep a
+            // value that masks on its own, so they pin a known gap, not
+            // intended behavior: a trailing placeholder hides the secret
+            // before it (tracked apart from #1552). `****` marks the value
+            // as `redacted` does, and a mark flush against the delimiter is
+            // inside the value.
+            (
+                format!("f(x auth=a token=Zq9vKh7wR3xPq <REDACTED>{tail})\n"),
                 None,
             ),
             ("f(x auth=Zq9vKh7wR3xPq ****)\n".to_string(), None),
             ("f(x auth=a auth=****)\n".to_string(), None),
             // A new run, at another parenthesis or on the next line, looks
             // for its own mark: the first run holds none, so its value masks.
-            // The second run's value would mask without the parenthesis, so
-            // it is kept for #1552's reason too; the fix for #1552 changes
-            // these expected outputs.
+            // The second run's value holds a trailing placeholder, so it is
+            // kept for the same known gap as the rows above.
             (
                 "f(x auth=Zq9vKh7wR3xPq) g(y auth=Zq9vKh7wR3xPq ****)\n".to_string(),
                 Some(format!("f(x auth={m} g(y auth=Zq9vKh7wR3xPq ****)\n")),
@@ -4397,6 +4459,63 @@ mod tests {
                 format!("f(x auth=a token= \"\"{tail})\n"),
                 Some(format!("f(x auth={m} token= \"\"{tail})\n")),
             ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact(&input), want, "{input:?}");
+        }
+    }
+
+    /// #1552: a placeholder (`redacted`, `****`) makes its own value no
+    /// secret, and only that value. A later or earlier secret-named value on
+    /// the same line, in or out of a parenthesis, is still judged on its own.
+    #[test]
+    fn a_placeholder_hides_only_its_own_value() {
+        let m = "[redacted: secret-named value]";
+        let v = "Zq9vKh7wR3xPq";
+        let cases = [
+            (
+                format!("INFO (user=bob auth=redacted token={v})"),
+                Some(format!("INFO (user=bob auth=redacted token={m}")),
+            ),
+            (
+                format!("ERROR req=1 password=**** api_key={v}"),
+                Some(format!("ERROR req=1 password=**** api_key={m}")),
+            ),
+            (
+                format!("x password=<redacted> token={v}"),
+                Some(format!("x password=<redacted> token={m}")),
+            ),
+            (
+                format!("x password=redacted, token={v}"),
+                Some(format!("x password=redacted, token={m}")),
+            ),
+            (
+                format!("x password: **** token: {v}"),
+                Some(format!("x password: **** token: {m}")),
+            ),
+            (
+                format!("Error: password: **** token: {v}"),
+                Some(format!("Error: password: **** token: {m}")),
+            ),
+            (
+                format!("x api_key={v} password=****"),
+                Some(format!("x api_key={m} password=****")),
+            ),
+            (
+                format!("f(x auth={v} token=redacted)"),
+                Some(format!("f(x auth={m} token=redacted)")),
+            ),
+            (
+                format!("x token={v} user=bob note=redacted"),
+                Some(format!("x token={m} user=bob note=redacted")),
+            ),
+            // A placeholder or a variable stays unmasked.
+            ("x secret=foo redacted bar token=$TOKEN".to_string(), None),
+            (
+                "ERROR req=1 password=**** api_key=$API_KEY".to_string(),
+                None,
+            ),
+            ("f(x token=self.token note=redacted)".to_string(), None),
         ];
         for (input, want) in cases {
             assert_eq!(redact(&input), want, "{input:?}");
@@ -4497,6 +4616,15 @@ mod tests {
             format!("f(x{}{})", " auth=a".repeat(1_000), " ".repeat(4 * MB)),
             format!("f(x{}{},", " auth=a".repeat(1_000), " ".repeat(4 * MB)),
             format!("f(x{})", " auth=a".repeat(140_000)),
+            // #1552: a placeholder no longer skips the rest of the line or
+            // run, and finding the next field must not walk the line again.
+            format!("x{}", " password=**** token=x".repeat(5 * MB / 22)),
+            format!("x{}", " token=x password=****".repeat(5 * MB / 22)),
+            format!("x{}", " password: **** token: x".repeat(5 * MB / 24)),
+            format!("f(x{})", " auth=redacted token=x".repeat(5 * MB / 22)),
+            format!("x{}{} ****", " token=a".repeat(1_000), " ".repeat(4 * MB)),
+            format!("x{}{} ****", " token: a".repeat(1_000), " ".repeat(4 * MB)),
+            format!("f(x{}{} ****)", " auth=a".repeat(1_000), " ".repeat(4 * MB)),
             // A quoted value ends before the blanks ahead of its closing
             // quote, and that end is also found once per run.
             format!(
