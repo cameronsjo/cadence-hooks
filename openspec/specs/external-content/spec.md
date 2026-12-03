@@ -21,11 +21,15 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **THEN** those body lines are scanned as the commit message
 
 ### Requirement: Credential tokens in a post block
-`redact-external-content` SHALL block (exit 2) a post whose text, as written or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
+`redact-external-content` SHALL block (exit 2) a post whose text, as written, as rendered, or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
 
 #### Scenario: Token in a PR body
 - **WHEN** `gh pr create --body` carries a live-looking access token
 - **THEN** the hook exits 2 even with `CADENCE_ALLOW_SENSITIVE_TERMS=1` set
+
+#### Scenario: Token written right after a colour code or a JSON escape
+- **WHEN** a posted text carries a credential token right after `ESC[31m` or a literal `\n`
+- **THEN** the hook exits 2 and stderr names the token's kind without the token
 
 ### Requirement: Identity tier blocks work-identifiable terms
 `redact-external-content` SHALL load work-identifiable terms from `<account home>/.config/cadence/redaction.toml` only (the account database home, never `HOME` or `USERPROFILE`) and block (exit 2) a post carrying one, with stderr headed `redact-external-content: BLOCKED` and each term named verbatim as `[<id>] <snippet>`. No repo file MUST be able to add, remove or soften a term; only an `allow` entry in the term source (by `path`, `pattern` or `destinations`) MAY excuse a match.
@@ -53,6 +57,17 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 #### Scenario: Allow pattern is written against the text as posted
 - **WHEN** a term-source allow `pattern` matches the posted text as written but not its rendered form (`temp.acme` over `C:\temp\acme`, where `\t` renders as a tab)
 - **THEN** the match stays excused and the hook allows it
+
+### Requirement: Identity allow entries scope to what they name
+A `pattern` allow entry SHALL excuse only term occurrences whose byte span falls inside a match of that pattern, never unrelated occurrences of the same term elsewhere in the text. A `path` allow entry SHALL match on normalized path-segment boundaries (splitting on `/` and `\`, collapsing `.` and `..`, and requiring a following segment when `path` ends with a separator), never as an arbitrary substring.
+
+#### Scenario: Benign mention does not excuse a second occurrence
+- **WHEN** the term source lists `acme` with allow `pattern = "Acme the English word"` and a post reads `Acme the English word. Internal: acme payroll`
+- **THEN** the hook exits 2 and reports the second occurrence
+
+#### Scenario: Path allow requires a path-segment boundary
+- **WHEN** the term source lists a term with allow `path = "docs"` and a Write targets `mydocsrepo/out.md` or `docs2/out.md`
+- **THEN** the hook exits 2, while a Write to `foo/docs/out.md` is allowed
 
 ### Requirement: Identity tier softening switches
 A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
