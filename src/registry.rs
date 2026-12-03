@@ -218,7 +218,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "redact-external-content",
-        description: "Nudge when an external post mentions internal harness vocabulary",
+        description: "Block a work-identifiable term or credential token in an external post; nudge on internal harness vocabulary",
         namespace: "cadence",
         events: &[HookEvent::PreToolUse],
         // Remote: security guard; the cloud VM still needs it.

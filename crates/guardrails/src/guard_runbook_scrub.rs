@@ -1,7 +1,7 @@
 //! Block an unscrubbed write into the runbooks directory
 //! (cameronsjo/cadence-hooks#755).
 //!
-//! `cadence:mining-runbooks` drafts runbooks from transcript-derived text and
+//! `cadence-forge:mining-runbooks` drafts runbooks from transcript-derived text and
 //! promotes them into the vault directory named by `$CADENCE_RUNBOOKS_DIR`,
 //! which is backed up off-machine. Its secret-scrub gate (`scrub.py --apply`,
 //! then check mode to exit 0) used to be skill prose only. This guard makes it
@@ -498,7 +498,7 @@ fn echo(text: &str) -> String {
 const FIX_AND_ESCAPE: &str = "Fix: scrub the draft OUTSIDE the runbooks directory, then promote it \
      with the Write tool:\n     \
      1. `python3 scrub.py --apply <draft>`, then `python3 scrub.py <draft>` (check mode) \
-     until it exits 0 — scrub.py ships with the cadence:mining-runbooks skill\n     \
+     until it exits 0 — scrub.py ships with the cadence-forge:mining-runbooks skill\n     \
      2. `cadence-hooks cadence record-scrub --file <draft>` — records the scrubbed \
      content's SHA-256\n     \
      3. Write that exact content into the runbooks directory; any later change to it \
