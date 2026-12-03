@@ -64,6 +64,9 @@ CONFIRM_HOOKS = {
 TESTDATA = Path(__file__).resolve().parent / "testdata"
 COMMANDS = TESTDATA / "confirm-tier-commands.txt"
 # Guards newer than some base binaries: hook name -> the commands it must block.
+# Once the base release binary includes `guard-container-rm` (0.136.0+), this
+# entry is silently unused — delete both the entry and
+# `scripts/testdata/container-rm-expected-blocks.txt` then (cameronsjo/cadence-hooks#1668).
 NEW_ON_HEAD = {"guard-container-rm": TESTDATA / "container-rm-expected-blocks.txt"}
 HELD_LEDGER = "cameronsjo/cadence-ecosystem#354 cameronsjo/cadence#107\n"
 ORIGIN = "https://github.com/cameronsjo/cadence-ecosystem.git"
