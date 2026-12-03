@@ -21,11 +21,15 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **THEN** those body lines are scanned as the commit message
 
 ### Requirement: Credential tokens in a post block
-`redact-external-content` SHALL block (exit 2) a post whose text, as written or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
+`redact-external-content` SHALL block (exit 2) a post whose text, as written, as rendered, or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
 
 #### Scenario: Token in a PR body
 - **WHEN** `gh pr create --body` carries a live-looking access token
 - **THEN** the hook exits 2 even with `CADENCE_ALLOW_SENSITIVE_TERMS=1` set
+
+#### Scenario: Token written right after a colour code or a JSON escape
+- **WHEN** a posted text carries a credential token right after `ESC[31m` or a literal `\n`
+- **THEN** the hook exits 2 and stderr names the token's kind without the token
 
 ### Requirement: Identity tier blocks work-identifiable terms
 `redact-external-content` SHALL load work-identifiable terms from `<account home>/.config/cadence/redaction.toml` only (the account database home, never `HOME` or `USERPROFILE`) and block (exit 2) a post carrying one, with stderr headed `redact-external-content: BLOCKED` and each term named verbatim as `[<id>] <snippet>`. No repo file MUST be able to add, remove or soften a term; only an `allow` entry in the term source (by `path`, `pattern` or `destinations`) MAY excuse a match.
@@ -57,6 +61,17 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 #### Scenario: PR or issue URL selector overrides `-R` for destination allows
 - **WHEN** a term-source allow has `destinations = ["me/*"]` and the command is `gh pr review https://github.com/them/other/pull/1 --body <term> -R me/tool --comment`
 - **THEN** `redact-external-content` resolves the destination from the URL (`them/other`) rather than `-R` and exits 2
+
+### Requirement: Identity allow entries scope to what they name
+A `pattern` allow entry SHALL excuse only term occurrences whose byte span falls inside a match of that pattern, never unrelated occurrences of the same term elsewhere in the text. A `path` allow entry SHALL match on normalized path-segment boundaries (splitting on `/` and `\`, collapsing `.` and `..`, and requiring a following segment when `path` ends with a separator), never as an arbitrary substring.
+
+#### Scenario: Benign mention does not excuse a second occurrence
+- **WHEN** the term source lists `acme` with allow `pattern = "Acme the English word"` and a post reads `Acme the English word. Internal: acme payroll`
+- **THEN** the hook exits 2 and reports the second occurrence
+
+#### Scenario: Path allow requires a path-segment boundary
+- **WHEN** the term source lists a term with allow `path = "docs"` and a Write targets `mydocsrepo/out.md` or `docs2/out.md`
+- **THEN** the hook exits 2, while a Write to `foo/docs/out.md` is allowed
 
 ### Requirement: Identity tier softening switches
 A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
@@ -205,7 +220,11 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 
 #### Scenario: Push or post after a silenced commit
 - **WHEN** a commit-only command has run silently in the session, and a later Bash call runs `git push`, `gh pr create`, `gh pr comment`, `gh issue create`, `gh release create`, a `gh api` write or `gh repo edit`, or a Write targets `/docs/field-reports/x.md`
-- **THEN** the first such call in that session and repo exits 0 with a nudge, and subsequent triggers in the same session and repo stay silent
+- **THEN** each of those calls exits 0 with a nudge, every time
+
+#### Scenario: Post to another repo after a reminder
+- **WHEN** a Bash call has run `git push origin feat` and printed the reminder, and later in the same session a call runs `gh pr comment 5 -R someone/other-repo --body hi` or `git -C ../elsewhere push origin main`
+- **THEN** that call exits 0 with a nudge containing `overshare`
 
 ### Requirement: Overshare audit escapes
 `warn-overshare` SHALL allow a write whose path starts with a non-empty `OBSIDIAN_VAULT`. With `CADENCE_SKIP_OVERSHARE_AUDIT=1` exactly, it SHALL allow every call and record a bypass row only for a call that would have nudged; any other value MUST NOT silence it. It MAY also be silenced through the `nudges` map of `.claude/cadence.json`.

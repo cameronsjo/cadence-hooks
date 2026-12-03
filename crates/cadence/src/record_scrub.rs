@@ -1,7 +1,7 @@
 //! Record that a runbook's content passed the secret scrub
 //! (cameronsjo/cadence-hooks#755).
 //!
-//! A **CLI action**, not a hook: the `cadence:mining-runbooks` promotion step
+//! A **CLI action**, not a hook: the `cadence-forge:mining-runbooks` promotion step
 //! runs `scrub.py --apply`, then `scrub.py` in check mode, and only on a
 //! check-mode exit 0 runs `cadence-hooks cadence record-scrub --file <draft>`.
 //! That writes a marker keyed on the SHA-256 of the file's bytes, with
