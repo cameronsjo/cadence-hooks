@@ -51,7 +51,9 @@ impl Check for WarnGhMergePreflight {
             "gh pr merge preflight: (1) drafts report MERGEABLE but fail with a GraphQL error — \
              check `gh pr view <n> --json isDraft`, run `gh pr ready <n>` first; (2) a branch \
              checked out in any worktree makes `--delete-branch` fail locally after the \
-             server-side merge — delete remotely instead: `git push origin --delete <branch>`; \
+             server-side merge — delete remotely (`git push origin --delete <branch>`) and tear \
+             down the clean worktree from the primary checkout (`git worktree remove <path>` + \
+             delete the local branch); \
              (3) on any merge error, verify `gh pr view <n> --json mergedAt,mergeCommit` before \
              retrying — the merge may have landed.",
         )
@@ -109,6 +111,11 @@ mod tests {
     fn gh_pr_merge_nudges() {
         let result = WarnGhMergePreflight.run(&make_bash("gh pr merge 5 --squash"));
         assert_eq!(result.outcome, Outcome::Nudge);
+        let msg = result.message.unwrap_or_default();
+        assert!(
+            msg.contains("git worktree remove"),
+            "merge preflight should remind about worktree teardown: {msg}"
+        );
     }
 
     #[test]

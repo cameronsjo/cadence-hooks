@@ -171,7 +171,9 @@ pub fn run_start(
     // Independent of session registration, same reasoning as `posture` and
     // `plan_disclosure`: checkout staleness is repo state, cached-refs-only,
     // so it must surface regardless of session id or registry-write outcome.
-    let staleness = input.cwd.as_deref().and_then(checkout_staleness_line);
+    let staleness = input.cwd.as_deref().and_then(|cwd| {
+        join_machine_lines(checkout_staleness_line(cwd), stale_worktrees_line(cwd))
+    });
 
     let Some(sid) = input
         .session_id()
@@ -464,6 +466,140 @@ fn checkout_staleness_line(cwd: &str) -> Option<String> {
         }
         None => format!("Checkout: {behind} commits behind origin/{display_default}"),
     })
+}
+
+/// Minimum number of linked worktrees that surfaces a quiet heads-up even when
+/// none are prunable or true-merge ancestors (covers squash-merge accumulation
+/// without any network call).
+const LINKED_WORKTREE_SURFACING_THRESHOLD: usize = 5;
+
+/// Cap the per-worktree `merge-base --is-ancestor` probes so a repo with many
+/// worktrees stays well inside the SessionStart deadline budget.
+const MAX_WORKTREE_ANCESTOR_PROBES: usize = 16;
+
+/// Zero-network stale-worktree visibility line for `cwd`'s repo, or `None`
+/// when there are no prunable/merged linked worktrees and total linked
+/// worktrees stay below [`LINKED_WORKTREE_SURFACING_THRESHOLD`]. Fail-open on
+/// any git error or timeout.
+fn stale_worktrees_line(cwd: &str) -> Option<String> {
+    let state = cadence_hooks_core::gitstate::GitState::resolve(Path::new(cwd))?;
+    let common_dir = state.git_common_dir;
+    let default_ref = state
+        .default_branch
+        .as_deref()
+        .map(|d| format!("refs/remotes/origin/{d}"));
+
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(&common_dir)
+        .args(["worktree", "list", "--porcelain", "-z"]);
+    let raw = match cadence_hooks_core::shell::run_git_bounded(&mut cmd) {
+        cadence_hooks_core::shell::GitSpawn::Completed(output) if output.status.success() => {
+            output.stdout
+        }
+        cadence_hooks_core::shell::GitSpawn::Completed(_)
+        | cadence_hooks_core::shell::GitSpawn::Truncated(_)
+        | cadence_hooks_core::shell::GitSpawn::SpawnFailed
+        | cadence_hooks_core::shell::GitSpawn::TimedOut => return None,
+    };
+
+    let mut total_linked: usize = 0;
+    let mut prunable: usize = 0;
+    let mut merged: usize = 0;
+    let mut ancestor_probes: usize = 0;
+    let mut probes_aborted = false;
+    // Git guarantees the first record of `git worktree list --porcelain` is the
+    // main worktree (primary checkout); relying on position avoids Windows
+    // `\\?\` / POSIX symlink path mismatches and works for `--separate-git-dir`.
+    let mut is_first_worktree = true;
+
+    let mut cur_path: Option<String> = None;
+    let mut cur_branch: Option<String> = None;
+    let mut cur_bare = false;
+    let mut cur_locked = false;
+    let mut cur_prunable = false;
+
+    for token in raw.split(|&b| b == 0) {
+        if token.is_empty() {
+            if cur_path.is_some() {
+                let is_primary = is_first_worktree;
+                is_first_worktree = false;
+                if !is_primary && !cur_bare {
+                    total_linked += 1;
+                    if cur_prunable {
+                        prunable += 1;
+                    } else if !cur_locked
+                        && !probes_aborted
+                        && ancestor_probes < MAX_WORKTREE_ANCESTOR_PROBES
+                        && let (Some(br), Some(def_ref)) = (&cur_branch, &default_ref)
+                        && state.default_branch.as_deref() != Some(br.as_str())
+                    {
+                        ancestor_probes += 1;
+                        let mut mb = std::process::Command::new("git");
+                        mb.arg("-C").arg(&common_dir).args([
+                            "merge-base",
+                            "--is-ancestor",
+                            &format!("refs/heads/{br}"),
+                            def_ref,
+                        ]);
+                        match cadence_hooks_core::shell::run_git_bounded(&mut mb) {
+                            cadence_hooks_core::shell::GitSpawn::Completed(out)
+                                if out.status.success() =>
+                            {
+                                merged += 1;
+                            }
+                            cadence_hooks_core::shell::GitSpawn::TimedOut
+                            | cadence_hooks_core::shell::GitSpawn::SpawnFailed => {
+                                probes_aborted = true;
+                            }
+                            cadence_hooks_core::shell::GitSpawn::Completed(_)
+                            | cadence_hooks_core::shell::GitSpawn::Truncated(_) => {}
+                        }
+                    }
+                }
+            }
+            cur_path = None;
+            cur_branch = None;
+            cur_bare = false;
+            cur_locked = false;
+            cur_prunable = false;
+            continue;
+        }
+        let field = String::from_utf8_lossy(token);
+        if let Some(p) = field.strip_prefix("worktree ") {
+            cur_path = Some(p.to_string());
+        } else if field == "bare" {
+            cur_bare = true;
+        } else if let Some(b) = field.strip_prefix("branch refs/heads/") {
+            cur_branch = Some(b.to_string());
+        } else if field == "locked" || field.starts_with("locked ") {
+            cur_locked = true;
+        } else if field == "prunable" || field.starts_with("prunable ") {
+            cur_prunable = true;
+        }
+    }
+
+    if prunable > 0 || merged > 0 {
+        let mut details = Vec::new();
+        if merged > 0 {
+            details.push(format!("{merged} merged"));
+        }
+        if prunable > 0 {
+            details.push(format!("{prunable} prunable"));
+        }
+        return Some(format!(
+            "Worktrees: {} ({total_linked} linked total) — run /outro or /tend to clean up",
+            details.join(", ")
+        ));
+    }
+
+    if total_linked >= LINKED_WORKTREE_SURFACING_THRESHOLD {
+        return Some(format!(
+            "Worktrees: {total_linked} linked worktrees (squash-merged trees do not show as git ancestors) — run /outro or /tend to clean up merged ones"
+        ));
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1274,6 +1410,92 @@ mod tests {
             checkout_staleness_line(&primary.to_string_lossy()),
             None,
             "unresolvable range fails open, not panics"
+        );
+    }
+
+    #[test]
+    fn stale_worktrees_line_silent_with_no_linked_worktrees() {
+        let dir = scratch("stale-wt-none");
+        let (primary, _bare) = repo_with_origin(dir.path());
+        assert_eq!(stale_worktrees_line(&primary.to_string_lossy()), None);
+    }
+
+    #[test]
+    fn stale_worktrees_line_reports_merged_and_prunable_worktrees() {
+        let dir = scratch("stale-wt-merged-prunable");
+        let (primary, _bare) = repo_with_origin(dir.path());
+        // A worktree whose branch is already an ancestor of origin/main.
+        let wt_merged = dir.path().join("wt-merged");
+        git_in(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/merged",
+                &wt_merged.to_string_lossy(),
+                "origin/main",
+            ],
+        );
+        // A second worktree whose directory is purged (prunable).
+        let wt_prunable = dir.path().join("wt-prunable");
+        git_in(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/prunable",
+                &wt_prunable.to_string_lossy(),
+                "origin/main",
+            ],
+        );
+        std::fs::remove_dir_all(&wt_prunable).unwrap();
+
+        let line = stale_worktrees_line(&primary.to_string_lossy())
+            .expect("merged + prunable worktrees should emit a Worktrees line");
+        assert!(line.contains("1 merged"), "expected 1 merged in: {line}");
+        assert!(
+            line.contains("1 prunable"),
+            "expected 1 prunable in: {line}"
+        );
+        assert!(
+            line.contains("2 linked total"),
+            "expected 2 linked total in: {line}"
+        );
+    }
+
+    #[test]
+    fn stale_worktrees_line_surfaces_many_unmerged_linked_worktrees() {
+        let dir = scratch("stale-wt-many");
+        let (primary, _bare) = repo_with_origin(dir.path());
+        for i in 0..LINKED_WORKTREE_SURFACING_THRESHOLD {
+            let wt = dir.path().join(format!("wt-{i}"));
+            let br = format!("feat/unmerged-{i}");
+            git_in(
+                &primary,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &br,
+                    &wt.to_string_lossy(),
+                    "origin/main",
+                ],
+            );
+            std::fs::write(wt.join("f.txt"), format!("{i}\n")).unwrap();
+            git_in(&wt, &["add", "f.txt"]);
+            git_in(&wt, &["commit", "-q", "-m", "unmerged"]);
+        }
+
+        let line = stale_worktrees_line(&primary.to_string_lossy())
+            .expect("5+ linked worktrees should surface a heads-up");
+        assert!(
+            line.contains("5 linked worktrees"),
+            "expected threshold count in: {line}"
         );
     }
 

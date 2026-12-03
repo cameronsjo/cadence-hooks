@@ -672,3 +672,61 @@ A `sessions.jsonl` row SHALL carry `assistantExecMs` and `humanSteeringMs`. A pr
 #### Scenario: Tool results are not prompts
 - **WHEN** a user row carries a `tool_result` block or `isMeta` true
 - **THEN** it opens no turn
+
+### Requirement: Sessions record their startup tokens
+A `sessions.jsonl` row SHALL carry `startupTokens` with `input`, `cacheCreate`, `cacheRead` and `total`, read from the earliest timestamped main-thread assistant turn. `total` MUST be the sum of the other three. A sidechain turn MUST NOT count. With no such turn the key MUST be absent.
+
+#### Scenario: A cold start
+- **WHEN** turn 1 used 3 input, 40000 cache-create and 0 cache-read tokens
+- **THEN** the row has `startupTokens` `{"input":3,"cacheCreate":40000,"cacheRead":0,"total":40003}`
+
+#### Scenario: No assistant turn
+- **WHEN** the transcript has no timestamped assistant turn
+- **THEN** the row has no `startupTokens`
+
+### Requirement: Subagent rows record their startup tokens
+A `SubagentStop` row in `subagents.jsonl` SHALL carry `startupTokens` with `input`, `cacheCreate`, `cacheRead` and `total`, read from the earliest timestamped assistant turn in the agent's own transcript, sidechain rows included. `total` MUST be the sum of the other three. With no such turn, or no readable transcript, the key MUST be absent.
+
+#### Scenario: An agent's first turn
+- **WHEN** an agent transcript's first assistant turn used 3 input, 12000 cache-create and 20000 cache-read tokens
+- **THEN** its `SubagentStop` row has `startupTokens` `{"input":3,"cacheCreate":12000,"cacheRead":20000,"total":32003}`
+
+### Requirement: Sessions roll up hook time
+Every hook run with a safe session id SHALL record its hook name, event and milliseconds in that session's state, unless `CADENCE_HOOK_TIMING_ROLLUP` is `0`. At `SessionEnd`, `log-session` SHALL write them to the row as `hookTime` (`calls`, `totalMs`, and per hook `event`, `calls`, `totalMs`, `p50Ms`, `p95Ms`, `maxMs`) and remove the state. No command or path MAY be recorded, and a failed write MUST NOT change a verdict.
+
+#### Scenario: No recorded run
+- **WHEN** a session ends with no hook-time state
+- **THEN** its row has no `hookTime`
+
+#### Scenario: Two logger runs
+- **WHEN** `log-subagent` runs twice in session `s` and the session then ends
+- **THEN** its row has `hookTime.byHook["log-subagent"].calls` 2 with event `logger`, and the session's hook-time state is gone
+
+#### Scenario: Opted out
+- **WHEN** `CADENCE_HOOK_TIMING_ROLLUP` is `0`
+- **THEN** no hook-time state is written and the row has no `hookTime`
+
+### Requirement: The hook-time rollup has stated limits
+`log-session` itself SHALL NOT be recorded, and a hook that finishes after the `SessionEnd` fold is not in that row. With `CADENCE_HOOK_TIMING_ROLLUP` at `0` at `SessionEnd`, the row MUST have no `hookTime` even when earlier runs were recorded. The state SHALL be readable only by its owner.
+
+#### Scenario: Turned off mid-session
+- **WHEN** runs were recorded and `CADENCE_HOOK_TIMING_ROLLUP` is `0` at `SessionEnd`
+- **THEN** the row has no `hookTime`
+
+#### Scenario: Private state
+- **WHEN** a run is recorded on Unix
+- **THEN** its session directory is mode `0700` and its `times` file is mode `0600`
+
+### Requirement: Blocks get a verdict
+After a hook blocks or asks in a session, its next allowed or nudged run in that session SHALL append one row to `block-verdicts.jsonl` with `hook`, `verdict`, `sessionId` and `afterMs`. The verdict MUST be `changed` when the tool input differs from the blocked one, `false-alarm` when it is the same and a bypass was ridden, and `unclear` when it is the same with no bypass. A repeat block MUST NOT write a row.
+
+#### Scenario: The session reworks a blocked call
+- **WHEN** `prevent-secret-writes` blocks an edit to `.env` and the session's next call to it edits another file
+- **THEN** `block-verdicts.jsonl` gains one row with verdict `changed`
+
+### Requirement: Verdicts carry no content
+A verdict row MUST NOT hold the command, path, content or any digest of them. The pending digest MUST stay in local state and be removed when its verdict is written or the session ends.
+
+#### Scenario: A blocked secret path
+- **WHEN** a block on `.env` is settled
+- **THEN** neither the verdict row nor any ledger names `.env`, and the pending marker is gone

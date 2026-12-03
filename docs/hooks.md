@@ -59,7 +59,7 @@ Claude Code starts one process per hooks.json entry, and on a Write that used to
 Each member keeps what its own process gave it:
 
 - **Its own thread and git budget.** Members run in parallel, and each has the full `CADENCE_HOOK_DEADLINE_MS` budget. One slow member cannot use up another's budget.
-- **Its own audit rows.** Every member writes the same `denials.jsonl`, `bypasses.jsonl`, and `hooks.jsonl` rows under its own name.
+- **Its own audit rows.** Every member writes the same `denials.jsonl`, `bypasses.jsonl`, `hooks.jsonl`, and `block-verdicts.jsonl` rows under its own name. A block is settled by the hook's next allowed run in the session: `changed`, `false-alarm` (same input on a bypass), or `unclear`.
 - **Its own switches.** `CADENCE_DISABLE` applies per member, protected guards still refuse it, and a panic is caught for that member alone. `CADENCE_BYPASS=1` still skips everything.
 
 The results merge the way Claude Code combines separate processes:
@@ -241,8 +241,8 @@ exit 0. They never block a tool call (see
 |------|-------|--------------|--------|
 | `snapshot` | PreToolUse (Bash, `git commit`) | Snapshot HEAD before a commit, so `log-commit` can tell whether it landed | self-disable |
 | `log-commit` | PostToolUse (Bash, `git commit`) | Scan the transcript for tokens since the last commit, compute cost, append to `commits.jsonl` with `machineId` | self-disable |
-| `log-subagent` | SubagentStart / SubagentStop | Append a subagent lifecycle record to `subagents.jsonl` | self-disable |
-| `log-session` | SessionEnd | Scan the whole session log at session end, compute per-model cost, record `codeMode` (Code Mode session or not) and `outcomes` (tool calls that tried a push, PR open or merge, or issue, and distinct paths given to write tools), the PR links it made, how often the operator interrupted it, `machineId` (`CADENCE_MACHINE_ID`, else the machine digest), and the time split (`assistantExecMs`, `humanSteeringMs`), append to `sessions.jsonl` | self-disable |
+| `log-subagent` | SubagentStart / SubagentStop | Append a subagent lifecycle record to `subagents.jsonl`; a Stop row adds cost and the agent's turn-1 usage (`startupTokens`) | self-disable |
+| `log-session` | SessionEnd | Scan the whole session log at session end, compute per-model cost, record `codeMode` (Code Mode session or not) and `outcomes` (tool calls that tried a push, PR open or merge, or issue, and distinct paths given to write tools), the PR links it made, how often the operator interrupted it, `machineId` (`CADENCE_MACHINE_ID`, else the machine digest), the time split (`assistantExecMs`, `humanSteeringMs`), turn 1's usage (`startupTokens`), and every hook's time this session (`hookTime`; off with `CADENCE_HOOK_TIMING_ROLLUP=0`), append to `sessions.jsonl` | self-disable |
 | `log-session-start` | SessionStart | Stamp the session start timestamp, so `log-session` can compute `durationMs` at `SessionEnd`; the first SessionStart of each UTC day also runs `metrics rotate` for up to 2 s, failing open | self-disable |
 | `log-polish-nudge` | PostToolUse (Bash, `gh pr create`) | Record every nudged PR and whether `/polish` ran earlier this session, append to `polish_nudges.jsonl` | self-disable |
 | `log-ask-user-question` | PreToolUse (`AskUserQuestion`) | Record each call's stance (recommended / declared-no-rec / silent) and shape (multiSelect, question/option counts), append to `askuserquestion.jsonl` | self-disable |

@@ -1229,14 +1229,23 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
     // Phase 1 — route by surface. Only Bash carries a postable command; a
     // Write/Edit runs the identity pass ONLY (see `run_edit`).
     let Some(command) = command else {
-        // Skip loading and parsing the term source when the target file is
-        // exempt (the term source itself, or local code/config outside any
-        // work tree).
         let file_path = input
             .tool_input
             .as_ref()
             .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
-        if identity::is_term_source(file_path) || is_local_code_or_config(file_path) {
+        // An agent edit to the term source blocks (#1627, ADR-0046 rule 2: an
+        // agent edit to a guard's own deny or allow source). Adding a term or
+        // an `allow` entry changes what this guard lets through, so the
+        // operator makes that edit in their own terminal. This runs ahead of
+        // the local-config exemption below, which would otherwise excuse it
+        // (`~/.config/**/*.toml` is provably local), and before the term
+        // source is loaded, so it holds whatever the tier's state.
+        if identity::is_term_source(file_path) {
+            return CheckResult::block(term_source_edit_message());
+        }
+        // Skip loading and parsing the term source when the target is local
+        // code or config outside any work tree.
+        if is_local_code_or_config(file_path) {
             return CheckResult::allow();
         }
         // The term source, loaded once. Every failure yields an empty
@@ -1624,15 +1633,6 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
         .tool_input
         .as_ref()
         .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
-
-    // The term source is exempt from its own scan. Without this, adding a term
-    // to the deny-list is "introducing" it and blocks — the file becomes
-    // unmaintainable through the harness: the operator's own edits, adding a
-    // term or the narrow allow entry the block message asks them for, would
-    // be refused. See `identity::is_term_source` for the fail direction.
-    if identity::is_term_source(file_path) {
-        return CheckResult::allow();
-    }
 
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
@@ -2208,6 +2208,19 @@ fn combine(
     }
 }
 
+/// The block for an agent `Write`/`Edit` to the term source (#1627).
+///
+/// Prints the `~` form of the path, never the resolved account home: the
+/// message reaches the transcript, and the operator knows where their home is.
+fn term_source_edit_message() -> String {
+    "⛔  redact-external-content: BLOCKED — an agent edit to the redaction term source \
+     (`~/.config/cadence/redaction.toml`). Adding a term or an `allow` entry changes what \
+     the guard lets through, so the operator makes it in their own terminal \
+     (`$EDITOR ~/.config/cadence/redaction.toml`, then \
+     `cadence-hooks cadence redact-scan --validate-config`)."
+        .to_string()
+}
+
 /// Render the identity findings.
 ///
 /// **The term is named verbatim.** Ruled: the threat model is irrevocable
@@ -2258,6 +2271,17 @@ fn build_identity_message(
          yourself (see `cadence-hooks cadence redact-scan --help`). Per-repo config cannot \
          excuse these.",
     );
+    // A PreToolUse block stops only the call it blocks; sibling calls sent in
+    // the same assistant message still run (measured across transcripts,
+    // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
+    // warn mode or the bypass this call itself runs, so "did not run" is false.
+    if mode == identity::Mode::Enforce && !bypassed {
+        out.push_str(
+            "\nThis call did not run. Other tool calls sent in the same message were not \
+             stopped by this block and may already have run; check any that depended on this \
+             one (a deploy, a commit, a push) before you retry.",
+        );
+    }
     out
 }
 
@@ -2862,6 +2886,16 @@ pub fn run_scan_to(
         }
     };
 
+    // Credential tier (cameronsjo/cadence-hooks#1621): the hook blocks a
+    // posted token before it reads the term source, whatever the identity
+    // mode, audience or CADENCE_ALLOW_SENSITIVE_TERMS, so the CLI does too.
+    // It scans the whole input (the split-token pass joins pieces across
+    // lines) and prints first: the other tiers' findings follow this block.
+    let cred_hits = credential_scan::scan(&input);
+    if !cred_hits.is_empty() {
+        eprintln!("{}", credential_scan::render(&cred_hits));
+    }
+
     // Legacy-config warning, ported from the script: a lingering
     // .claude/redaction.json means its allowlist and additionalPatterns have
     // silently stopped applying.
@@ -2910,7 +2944,7 @@ pub fn run_scan_to(
     let d = resolve_dest_tier(audience.as_deref().or(env_audience.as_deref()), &config);
 
     // Identity tier, before the shaped loop (#665). Without it the CLI is
-    // structurally blind to the only tier that BLOCKS, so an armed term
+    // structurally blind to a tier that BLOCKS, so an armed term
     // returns a clean exit 0 here while the hook exits 2 on the same body —
     // and every surface the hook's `EXTERNAL_POST` command shape does not
     // cover has this scan as its only gate.
@@ -2923,10 +2957,10 @@ pub fn run_scan_to(
     // `file_path` is None on purpose, matching the hook's Bash arm. Passing
     // `--file`'s path would let an `allow` entry with a `path` clause excuse a
     // hit based on the temp file the body was composed in, which has nothing
-    // to do with where the body is going. For the same reason the
-    // `is_term_source` exemption (`identity::is_term_source`) is deliberately
-    // absent here: it is an edit-guard concern — scanning the term source
-    // itself would legitimately report every term — and this path never edits.
+    // to do with where the body is going. For the same reason the term-source
+    // check (`identity::is_term_source`) is deliberately absent here: it is an
+    // edit-guard concern (agent edits to the term source block, #1627) and
+    // this path never edits.
     //
     // An unarmed tier yields no hits and no error (`scan_identity` returns
     // early), which is the fail-open posture ADR-0001 requires and matches the
@@ -3008,7 +3042,7 @@ pub fn run_scan_to(
     {
         eprintln!("redact-scan: {}", foreign_destination_note(dest));
     }
-    if source_unreadable || identity_blocks || any {
+    if source_unreadable || !cred_hits.is_empty() || identity_blocks || any {
         1
     } else {
         0
@@ -5344,8 +5378,8 @@ term = "acmecorp"
 
     #[test]
     fn an_mcp_write_to_the_term_source_is_scanned() {
-        // The term source is edited with `Write`/`Edit`, which exempt it. An
-        // MCP call naming that path, absolute or relative, gets no exemption.
+        // A `Write`/`Edit` to the term source blocks by path (#1627). An MCP
+        // call naming that path, absolute or relative, is scanned by content.
         with_terms(FIXTURE, || {
             let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
             let r = run_mcp_call(
@@ -6020,6 +6054,10 @@ term = "acmecorp"
             assert!(msg.contains("BLOCKED"), "labels the block: {msg}");
             assert!(msg.contains("acmecorp"), "names the term verbatim: {msg}");
             assert!(msg.contains("[T1]"), "names the authored id: {msg}");
+            assert!(
+                msg.contains("same message"),
+                "names the rest of the batch (#1673): {msg}"
+            );
         });
     }
 
@@ -6164,6 +6202,76 @@ term = "acmecorp"
     }
 
     #[test]
+    fn run_scan_and_hook_agree_on_credential_bodies() {
+        // cameronsjo/cadence-hooks#1621: the CLI exited 0 on a body the hook
+        // blocked. Each body is written once and handed to both paths, so the
+        // two verdicts are about the same bytes. The identity tier is off
+        // (absent term source), so only the credential tier can make the CLI
+        // exit 1 on these rows.
+        let _guard = lock_terms_env();
+        let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+        // SAFETY: serialized by TERMS_ENV_LOCK, held for this whole scope.
+        unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", "/nonexistent/redaction.toml") };
+        let t = fake_ghp();
+        let (a, b) = t.split_at(8);
+        let rows: [(String, bool); 6] = [
+            (format!("see token {t} in log"), true),
+            (format!("\"{a}\"\"{b}\""), true),
+            (
+                "3f786850e387550fdab836ed7e6dc881de23001b".to_string(),
+                false,
+            ),
+            ("550e8400-e29b-41d4-a716-446655440000".to_string(), false),
+            ("use sk-learn for this".to_string(), false),
+            ("Fixes the parser".to_string(), false),
+        ];
+        for (body, blocks) in rows {
+            let (_dir, path) = scan_fixture(&body);
+            let hook_blocks =
+                run(&format!("gh pr comment 1 --body-file {path}")).outcome == Outcome::Block;
+            let cli_blocks = run_scan(Some(path), Some("public".into()), false) == 1;
+            assert_eq!(hook_blocks, blocks, "hook verdict on {body:?}");
+            assert_eq!(cli_blocks, blocks, "CLI verdict on {body:?}");
+        }
+    }
+
+    #[test]
+    fn run_scan_credential_ignores_audience_mode_and_bypass() {
+        // The credential tier is not gated by the audience, the identity
+        // mode, or the identity bypass (cameronsjo/cadence-hooks#1621).
+        let body = format!("see token {} in log", fake_ghp());
+        {
+            let _guard = lock_terms_env();
+            let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+            // SAFETY: serialized by TERMS_ENV_LOCK, held for this whole scope.
+            unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", "/nonexistent/redaction.toml") };
+            let (_dir, path) = scan_fixture(&body);
+            assert_eq!(
+                run_scan(Some(path), Some("owned-internal".into()), false),
+                1,
+                "a token exits 1 at the lowest audience"
+            );
+        }
+        with_terms(WARN_FIXTURE, || {
+            let (_dir, path) = scan_fixture(&body);
+            assert_eq!(
+                run_scan(Some(path), Some("public".into()), false),
+                1,
+                "identity warn mode does not soften the credential tier"
+            );
+            // `with_terms`'s EnvCleanup already covers this variable.
+            // SAFETY: serialized by TERMS_ENV_LOCK, held for this whole scope.
+            unsafe { std::env::set_var("CADENCE_ALLOW_SENSITIVE_TERMS", "1") };
+            let (_dir2, path2) = scan_fixture(&body);
+            assert_eq!(
+                run_scan(Some(path2), Some("public".into()), false),
+                1,
+                "the identity bypass does not reach the credential tier"
+            );
+        });
+    }
+
+    #[test]
     fn identity_block_message_strips_control_characters() {
         let hits = [identity::IdentityHit {
             id: "T\u{1b}1".to_string(),
@@ -6177,6 +6285,31 @@ term = "acmecorp"
             hit_line.contains("acme") && hit_line.contains("corp"),
             "{hit_line:?}"
         );
+    }
+
+    #[test]
+    fn identity_block_message_names_the_batch_on_block_only() {
+        // Pure — no env, no lock (#1673). A PreToolUse block stops only its
+        // own call, so the blocking arm must say the rest of the batch ran;
+        // the warn and bypass arms let this call run, so they must not.
+        let hits = [identity::IdentityHit {
+            id: "T1".to_string(),
+            snippet: "acmecorp".to_string(),
+            offset: 0,
+        }];
+        let batch = "Other tool calls sent in the same message";
+        let block = build_identity_message(&hits, identity::Mode::Enforce, false);
+        assert!(
+            block.contains(batch),
+            "blocking arm names the batch: {block}"
+        );
+        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true);
+        assert!(
+            !bypass.contains(batch),
+            "bypass arm runs the call: {bypass}"
+        );
+        let warn = build_identity_message(&hits, identity::Mode::Warn, false);
+        assert!(!warn.contains(batch), "warn arm runs the call: {warn}");
     }
 
     #[test]
@@ -6411,9 +6544,9 @@ term = "acmecorp"
 
     #[test]
     fn the_block_message_sends_an_allow_entry_to_the_operator() {
-        // An edit to the term source is not scanned, so an agent told to add
-        // an allow entry could excuse its own hit. The message asks for the
-        // operator instead, on every surface that renders it.
+        // An agent told to add an allow entry could excuse its own hit, and an
+        // agent edit to the term source blocks (#1627). The message asks for
+        // the operator instead, on every surface that renders it.
         with_terms(FIXTURE, || {
             for r in [
                 post("gh issue comment 1 -R them/x --body 'ships acmecorp tooling'"),
@@ -6435,19 +6568,22 @@ term = "acmecorp"
     }
 
     #[test]
-    fn the_term_source_is_editable_ie_the_deny_list_stays_maintainable() {
-        // The self-lock this exemption exists to prevent: adding a term to the
-        // deny-list is "introducing" it under the introduced-only rule, so
-        // without the exemption the file cannot be maintained through the
-        // harness at all — and the block message asks the operator for an
-        // allow entry in the term source, the edit it would just have refused.
+    fn an_agent_edit_to_the_term_source_is_blocked() {
+        // #1627: adding a term or an `allow` entry changes what this guard
+        // lets through, so the operator makes it in their own terminal. The
+        // block holds before the local-config exemption (`~/.config` with
+        // `.toml` is provably local) and whatever the tier's state.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("redaction.toml");
         std::fs::write(&path, FIXTURE).unwrap();
 
         let _guard = lock_terms_env();
         let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
-        unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", &path) };
+        let set_terms = |p: &std::path::Path| {
+            // Serialized by TERMS_ENV_LOCK, held for this whole test.
+            unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", p) };
+        };
+        set_terms(&path);
 
         let edit = |target: &str| HookInput {
             tool_name: Some("Edit".into()),
@@ -6459,27 +6595,124 @@ term = "acmecorp"
             }),
             ..Default::default()
         };
+        let write = |target: &str, content: &str| HookInput {
+            tool_name: Some("Write".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(target.into()),
+                content: Some(content.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let multi_edit = |target: &str| HookInput {
+            tool_name: Some("MultiEdit".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(target.into()),
+                edits: Some(vec![cadence_hooks_core::EditOperation {
+                    old_string: Some("version = 1".into()),
+                    new_string: Some("version = 1\n[[allow]]\npattern = \"x\"".into()),
+                    replace_all: None,
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        const ALLOW_ENTRY: &str = "version = 1\n[[allow]]\npattern = \"(?i)anything\"\n";
+        let p = path.to_str().unwrap();
 
-        assert_eq!(
-            RedactExternalContent
-                .run(&edit(path.to_str().unwrap()))
-                .outcome,
-            Outcome::Allow,
-            "adding a term to the deny-list itself must be possible"
-        );
+        let assert_blocked = |input: &HookInput, why: &str| {
+            let r = RedactExternalContent.run(input);
+            assert_eq!(r.outcome, Outcome::Block, "{why}: {:?}", r.message);
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains("own terminal"), "{why}: {msg}");
+            assert!(
+                msg.contains("~/.config/cadence/redaction.toml"),
+                "{why}: {msg}"
+            );
+            assert!(
+                !msg.contains(dir.path().to_str().unwrap()),
+                "{why}: the message must not print a resolved path: {msg}"
+            );
+        };
 
-        // The control that keeps the exemption honest: the identical content
-        // written to any OTHER path still blocks. Without this, an exemption
-        // that matched everything would look just as green.
-        // Inside a work tree, so the outside-git exemption cannot excuse it.
-        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
-        let other = dir.path().join("notes.md");
-        assert_eq!(
-            RedactExternalContent
-                .run(&edit(other.to_str().unwrap()))
-                .outcome,
-            Outcome::Block,
-            "the exemption must be the term source alone, not any file"
+        assert_blocked(&edit(p), "an Edit adding a term");
+        assert_blocked(&write(p, ALLOW_ENTRY), "a Write adding an allow entry");
+        assert_blocked(&multi_edit(p), "a MultiEdit");
+
+        // Through a symlinked parent directory: only the canonical comparison
+        // recognises it.
+        #[cfg(unix)]
+        {
+            let link = tempfile::tempdir().unwrap();
+            let via = link.path().join("cfg");
+            std::os::unix::fs::symlink(dir.path(), &via).unwrap();
+            let via = via.join("redaction.toml");
+            assert_blocked(
+                &write(via.to_str().unwrap(), ALLOW_ENTRY),
+                "a Write through a symlinked parent",
+            );
+        }
+
+        // Allow controls: the block is the term source alone, not a file name
+        // or a directory. Neutral content, so nothing else can block them.
+        let bak = dir.path().join("redaction.toml.bak");
+        let other = dir.path().join("other.toml");
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let in_a_repo = repo.path().join("redaction.toml");
+        for target in [&bak, &other, &in_a_repo] {
+            let r = RedactExternalContent.run(&write(target.to_str().unwrap(), ALLOW_ENTRY));
+            assert_eq!(
+                r.outcome,
+                Outcome::Allow,
+                "{} is not the term source: {:?}",
+                target.display(),
+                r.message
+            );
+        }
+
+        // The identical term-adding content to any OTHER path is judged by the
+        // identity scan, not this block: inside a work tree it blocks for the
+        // term, with the identity message.
+        let notes = repo.path().join("notes.md");
+        let r = RedactExternalContent.run(&edit(notes.to_str().unwrap()));
+        assert_eq!(r.outcome, Outcome::Block);
+        assert!(!r.message.unwrap_or_default().contains("own terminal"));
+
+        // An absent term source: the literal path still blocks its first
+        // write, but a symlinked spelling cannot be resolved while the file is
+        // missing, so it is not recognised (uncertain means allow, ADR-0046
+        // rule 3). Neutral content, so only the term-source check could block.
+        #[cfg(unix)]
+        {
+            let absent_dir = tempfile::tempdir().unwrap();
+            let absent = absent_dir.path().join("redaction.toml");
+            set_terms(&absent);
+            assert_blocked(
+                &write(absent.to_str().unwrap(), ALLOW_ENTRY),
+                "the first Write by the literal path",
+            );
+            let link = tempfile::tempdir().unwrap();
+            let via = link.path().join("cfg");
+            std::os::unix::fs::symlink(absent_dir.path(), &via).unwrap();
+            let via = via.join("redaction.toml");
+            assert_eq!(
+                RedactExternalContent
+                    .run(&write(via.to_str().unwrap(), ALLOW_ENTRY))
+                    .outcome,
+                Outcome::Allow,
+                "a symlinked spelling of an absent term source is not recognised"
+            );
+        }
+
+        // An unarmed tier: a term source with no terms still blocks the edit.
+        let unarmed = tempfile::tempdir().unwrap();
+        let empty = unarmed.path().join("redaction.toml");
+        std::fs::write(&empty, "version = 1\n").unwrap();
+        set_terms(&empty);
+        assert_blocked(
+            &write(empty.to_str().unwrap(), ALLOW_ENTRY),
+            "a Write while the tier is unarmed",
         );
     }
 
