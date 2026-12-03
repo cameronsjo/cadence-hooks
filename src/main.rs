@@ -278,7 +278,7 @@ enum CadenceCommands {
         #[arg(long, value_name = "PATH")]
         ledger: Option<String>,
     },
-    /// Nudge when an external post mentions internal harness vocabulary
+    /// Block a work-identifiable term or credential token in an external post; nudge on internal harness vocabulary
     RedactExternalContent,
     /// Mask secret values in Bash output before they reach the transcript
     RedactSecretOutput,
