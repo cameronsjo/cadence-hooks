@@ -21,11 +21,15 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **THEN** those body lines are scanned as the commit message
 
 ### Requirement: Credential tokens in a post block
-`redact-external-content` SHALL block (exit 2) a post whose text, as written or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
+`redact-external-content` SHALL block (exit 2) a post whose text, as written, as rendered, or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
 
 #### Scenario: Token in a PR body
 - **WHEN** `gh pr create --body` carries a live-looking access token
 - **THEN** the hook exits 2 even with `CADENCE_ALLOW_SENSITIVE_TERMS=1` set
+
+#### Scenario: Token written right after a colour code or a JSON escape
+- **WHEN** a posted text carries a credential token right after `ESC[31m` or a literal `\n`
+- **THEN** the hook exits 2 and stderr names the token's kind without the token
 
 ### Requirement: Identity tier blocks work-identifiable terms
 `redact-external-content` SHALL load work-identifiable terms from `<account home>/.config/cadence/redaction.toml` only (the account database home, never `HOME` or `USERPROFILE`) and block (exit 2) a post carrying one, with stderr headed `redact-external-content: BLOCKED` and each term named verbatim as `[<id>] <snippet>`. No repo file MUST be able to add, remove or soften a term; only an `allow` entry in the term source (by `path`, `pattern` or `destinations`) MAY excuse a match.
