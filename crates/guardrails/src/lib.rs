@@ -246,6 +246,8 @@ pub mod warn_issue_tracker;
 pub mod warn_main_branch;
 /// Remind on `gh pr create` when the PR body has no closing keyword linking to an issue.
 pub mod warn_pr_issue_link;
+/// Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS.
+pub mod warn_shell_gate_traps;
 /// Warn on `gh pr ready`/`gh pr merge` when the PR body was never edited after the branch gained commits.
 pub mod warn_stale_pr_body;
 pub mod warn_subagent_worktree;

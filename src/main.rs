@@ -413,6 +413,8 @@ enum GuardrailsCommands {
     WarnBranchBase,
     /// Remind to check datetime before scheduling cron jobs
     WarnCronDatetime,
+    /// Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS
+    WarnShellGateTraps,
     /// Warn about untracked files during git commit operations
     WarnUntracked,
     /// Block direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
@@ -705,6 +707,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-agent-dispatch" => GuardrailsCommands::WarnAgentDispatch,
             "warn-branch-base" => GuardrailsCommands::WarnBranchBase,
             "warn-cron-datetime" => GuardrailsCommands::WarnCronDatetime,
+            "warn-shell-gate-traps" => GuardrailsCommands::WarnShellGateTraps,
             "warn-untracked" => GuardrailsCommands::WarnUntracked,
             "guard-dotfiles" => GuardrailsCommands::GuardDotfiles,
             "enforcement-status" => GuardrailsCommands::EnforcementStatus,
@@ -853,6 +856,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WarnAgentDispatch => "warn-agent-dispatch",
             GuardrailsCommands::WarnBranchBase => "warn-branch-base",
             GuardrailsCommands::WarnCronDatetime => "warn-cron-datetime",
+            GuardrailsCommands::WarnShellGateTraps => "warn-shell-gate-traps",
             GuardrailsCommands::WarnUntracked => "warn-untracked",
             GuardrailsCommands::GuardDotfiles => "guard-dotfiles",
             GuardrailsCommands::EnforcementStatus => "enforcement-status",
@@ -1072,6 +1076,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnCronDatetime => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_cron_datetime::WarnCronDatetime),
+                pre,
+            ),
+            GuardrailsCommands::WarnShellGateTraps => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_shell_gate_traps::WarnShellGateTraps),
                 pre,
             ),
             GuardrailsCommands::WarnUntracked => CheckPlan::new(
