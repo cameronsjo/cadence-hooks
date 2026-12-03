@@ -2,11 +2,23 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|Write",
+        "matcher": "Edit",
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules validate-frontmatter",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules validate-frontmatter || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules validate-frontmatter",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules validate-frontmatter || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules validate-frontmatter",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
             "timeout": 5
           }
         ]
@@ -16,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules warn-recommended-option",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules warn-recommended-option || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules warn-recommended-option",
             "timeout": 5
           }
         ]
@@ -28,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules security-patterns",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules security-patterns || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules security-patterns",
             "timeout": 5
           }
         ]
@@ -38,7 +50,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules warn-empty-answers",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules warn-empty-answers || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules warn-empty-answers",
             "timeout": 5
           }
         ]
