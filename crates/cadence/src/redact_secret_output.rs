@@ -1888,6 +1888,12 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         let mut it = INLINE_COLON.find_iter(text).peekable();
         while let Some(m) = it.next() {
             let head = m.as_str();
+            // `name::` is a path separator (`redact_secret_output::tests::x`
+            // in a cargo test line, `std::env`), not a `name: value` field
+            // (#1789).
+            if text[m.end()..].starts_with(':') {
+                continue;
+            }
             // The blanks after `:` are skipped here, not matched, so the next
             // `name:` on the line can still use one as its leading separator
             // (`=> Send header: Authorization: Bearer …`).
@@ -4493,6 +4499,25 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(redact(&input), want, "{input:?}");
         }
+    }
+
+    /// #1789: a `name::` path is not a field, so a cargo test line whose
+    /// module path holds a secret-shaped word prints as is. A real field
+    /// after it on the line is still read.
+    #[test]
+    fn a_double_colon_path_is_not_a_field() {
+        for line in [
+            "test redact_secret_output::tests::masks_rows ... ok",
+            "test core::secret::tests::reads_env ... ok",
+            "error[E0425]: cannot find `token` in module `auth::token::store`",
+        ] {
+            assert_eq!(redact(line), None, "{line}");
+        }
+        let v = "Zq9vKh7wR3xPq";
+        assert_eq!(
+            redact(&format!("at auth_token::load token: {v}")),
+            Some("at auth_token::load token: [redacted: secret-named value]".to_string())
+        );
     }
 
     /// #1552: a placeholder (`redacted`, `****`) makes its own value no
