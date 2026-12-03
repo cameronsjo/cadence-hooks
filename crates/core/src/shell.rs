@@ -13076,6 +13076,7 @@ pub const COMMAND_RUNNERS: &[&str] = &[
     "nice",
     "stdbuf",
     "timeout",
+    "gtimeout",
     "env",
     "setsid",
     "ionice",
@@ -13405,7 +13406,7 @@ fn runner_grammar(verb: &str) -> Option<RunnerGrammar> {
             &[] as &[&str],
             STDBUF_VALUE_LONG_FLAGS,
         ),
-        "timeout" => (
+        "timeout" | "gtimeout" => (
             TIMEOUT_NO_ARGUMENT_SHORT_FLAGS,
             TIMEOUT_VALUE_SHORT_FLAGS,
             TIMEOUT_NO_ARGUMENT_LONG_FLAGS,
@@ -13455,7 +13456,7 @@ fn runner_grammar(verb: &str) -> Option<RunnerGrammar> {
         no_arg_long,
         value_long,
         numeric_short_cluster: verb == "nice",
-        operands_before_command: usize::from(verb == "timeout"),
+        operands_before_command: usize::from(matches!(verb, "timeout" | "gtimeout")),
         bare_dash_is_flag: verb == "env",
     })
 }
@@ -14106,13 +14107,25 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
     let mut script_file = false;
     // The previous option takes this word as its value (`-o pipefail`).
     let mut option_value = false;
+    let mut option_o_sign: Option<char> = None;
+    // `-n` / `--noexec` / `-o noexec`: syntax-check only, never executes the
+    // script; `+n` / `+o noexec` turns it back off (cadence-hooks#1668).
+    let mut noexec = false;
     for (i, raw) in tokens.iter().enumerate().skip(1) {
         // A redirection is not an operand: `bash <<< 'x' -c y` still runs
         // `y`, and `bash 2>/dev/null script.sh` still names a file.
         if is_redirect_token(raw) || i > 1 && is_redirect_operator_alone(&tokens[i - 1]) {
             continue;
         }
-        if script_file || std::mem::take(&mut option_value) {
+        if script_file {
+            continue;
+        }
+        if std::mem::take(&mut option_value) {
+            if let Some(sign) = option_o_sign.take()
+                && unescape_word(raw).as_ref() == "noexec"
+            {
+                noexec = sign == '-';
+            }
             continue;
         }
         // **The `-c` test reads the word the SHELL hands the wrapper.** Compared
@@ -14124,9 +14137,21 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
         // (cadence-hooks#237 security review, F17).
         let tok = unescape_word(raw);
         let tok = tok.as_ref();
+        if tok == "--noexec" {
+            noexec = true;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.contains('n') {
+            noexec = true;
+        } else if tok.starts_with('+') && !tok.starts_with("++") && tok.contains('n') {
+            noexec = false;
+        }
         let carries_c =
             tok == "-c" || (tok.starts_with('-') && !tok.starts_with("--") && tok.contains('c'));
         if carries_c {
+            if noexec {
+                return None;
+            }
             // `bash -co pipefail 'x'` takes the option's value first, then
             // the script.
             let i = i + usize::from(shell_option_takes_value(&verb, tok));
@@ -14151,6 +14176,12 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
         }
         if shell_option_takes_value(&verb, tok) {
             option_value = true;
+            if tok == "-o" || (tok.starts_with('-') && !tok.starts_with("--") && tok.ends_with('o'))
+            {
+                option_o_sign = Some('-');
+            } else if tok == "+o" || (tok.starts_with('+') && tok.ends_with('o')) {
+                option_o_sign = Some('+');
+            }
             continue;
         }
         // First non-flag token without a `-c` means this isn't the `-c` form
@@ -14163,6 +14194,9 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
             }
             script_file = true;
         }
+    }
+    if noexec {
+        return None;
     }
     shell_here_string(&tokens[1..])
 }
