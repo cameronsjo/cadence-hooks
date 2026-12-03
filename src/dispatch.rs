@@ -207,6 +207,7 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
         Ok(input) => input,
         Err(e) => {
             let unenumerable_patch = e.patch_targets_unenumerable;
+            let nesting_depth_exceeded = e.nesting_depth_exceeded;
             let e = e.message;
             eprintln!("cadence-hooks: {e}");
             // `e` is this binary's own message: the error kind, line, column,
@@ -223,24 +224,26 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                     Some(&e),
                 );
             }
-            // Fail CLOSED only for an `apply_patch` body whose targets could not
-            // be enumerated, on a security-critical hook — the same pair of
-            // conditions the pre-#1040 code fired on. That path LOOKED
-            // harness-gated and was not: `tool_name: "apply_patch"` armed the
-            // harness sniff on the raw value before the patch rewrite errored,
-            // so it blocked with no env var set. Ordinary malformed JSON still
-            // fails open (ADR-0001), exactly as before. So does a payload
-            // nested past serde_json's recursion limit, for every guard and an
-            // MCP call's fields included: cameronsjo/cadence-hooks#1624.
-            //
-            // Verified against a binary built from the pre-change `main`:
-            //   conflicting apply_patch bodies, no env -> exit 2
-            //   plain unparseable JSON, no env         -> exit 0
+            // Fail CLOSED on a security-critical hook for two specific parse
+            // failures where the guard cannot inspect the operation:
+            // 1. An `apply_patch` body whose targets could not be enumerated.
+            // 2. A payload whose JSON nesting exceeded the parser's depth limit
+            //    (cameronsjo/cadence-hooks#1624).
+            // Ordinary malformed JSON still fails open (ADR-0001), and
+            // non-critical hooks fail open on all parse failures.
             if unenumerable_patch && any_security_critical(hook_names) {
                 eprintln!(
                     "cadence-hooks: blocked because security-critical patch targets \
                      could not be enumerated. Review the patch and retry with a \
                      parseable operation, or apply it yourself."
+                );
+                process::exit(2);
+            }
+            if nesting_depth_exceeded && any_security_critical(hook_names) {
+                eprintln!(
+                    "cadence-hooks: blocked because hook input JSON exceeded the \
+                     nesting depth limit and could not be inspected by a \
+                     security-critical guard. Retry with a shallower payload."
                 );
                 process::exit(2);
             }

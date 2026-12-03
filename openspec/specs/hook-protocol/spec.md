@@ -61,6 +61,17 @@ When the payload parses but a field a guard judges is present with the wrong typ
 - **WHEN** `tool_input.command` is `["ls"]` for `guardrails warn-main-branch`
 - **THEN** it exits 0
 
+### Requirement: Deeply nested JSON blocks on security-critical guards
+When a payload fails to parse because its JSON nesting exceeds the parser's depth limit, the failure SHALL be reported as a nesting-depth error without echoing payload text and logged as a `parse` row in `failopen.jsonl`. A security-critical guard, or a `group` containing one, MUST block (exit 2) naming the depth limit; a non-critical hook MUST fail open (exit 0). Ordinary malformed JSON MUST still fail open.
+
+#### Scenario: Deeply nested payload on a security-critical guard
+- **WHEN** a Bash payload for `guardrails guard-gh-dangerous` carries an extra field nested 130 levels deep
+- **THEN** it exits 2, stderr names the nesting depth limit without payload text, and `failopen.jsonl` gains a `parse` row
+
+#### Scenario: Deeply nested payload on a non-critical hook
+- **WHEN** a Bash payload for `guardrails warn-main-branch` carries an extra field nested 130 levels deep
+- **THEN** it exits 0 and `failopen.jsonl` gains a `parse` row
+
 ### Requirement: Git probe deadline
 A hook SHALL bound the subprocess probes it spawns by an internal budget so it decides before Claude Code's external timeout. The budget MUST default to 3000 ms. `CADENCE_HOOK_DEADLINE_MS` SHALL clamp a positive value into 1000 to 4500 ms, fall back to the default when unparseable, and disable the budget at `0`. A probe that runs out of budget MUST degrade to the check's fail-open arm.
 
