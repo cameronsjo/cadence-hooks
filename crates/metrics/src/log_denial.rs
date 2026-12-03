@@ -131,6 +131,8 @@ fn build_denial_record(
         "repo": common::repo_basename(input.cwd.as_deref()),
         "sessionId": input.session_id(),
         "agentId": input.agent_id(),
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
         // How many normalized targets one invocation judged. A path count, never
         // a path: it says how wide the operation was, not what it touched.
         "targets": outcomes.len(),

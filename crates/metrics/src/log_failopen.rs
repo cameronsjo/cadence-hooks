@@ -62,6 +62,8 @@ fn build_failopen_record_with(
         "subcommand": subcommand,
         "binaryVersion": binary_version,
         "error": error.map(sanitize_error),
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
         "ts": common::utc_timestamp(),
     });
     if let Some(obj) = record.as_object_mut() {

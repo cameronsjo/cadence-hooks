@@ -652,7 +652,7 @@ When the agent transcript at `<parent>/subagents/agent-<id>.jsonl` is not a file
 - **THEN** that file is priced, whatever a workflow run holds
 
 ### Requirement: Rows name their machine
-`sessions.jsonl` and `commits.jsonl` rows SHALL carry `machineId`. It MUST be `CADENCE_MACHINE_ID`, trimmed, when that is 1 to 32 characters of `A-Za-z0-9._-`; otherwise the salted 12-hex machine digest of the host name that committed plans and `plan-links.jsonl` already carry; otherwise null. The host name itself MUST NOT be written.
+Ledger rows written by `cadence-hooks-metrics` (sessions, commits, denials, bypasses, failopen, hooks, block verdicts, subagents, polish nudges, ask-user-question, guard nudges, sweeps, parse skips, diagnostics) SHALL carry `machineId` and `harness`. `machineId` MUST be `CADENCE_MACHINE_ID` (1–32 of `A-Za-z0-9._-`), else the salted 12-hex machine digest, else null; never the raw host name. `harness` SHALL normalize `AI_AGENT` (`claude-code_*` → `claude`), defaulting to `claude`.
 
 #### Scenario: A label is set
 - **WHEN** `CADENCE_MACHINE_ID` is `laptop-1` and a session ends
@@ -661,6 +661,10 @@ When the agent transcript at `<parent>/subagents/agent-<id>.jsonl` is not a file
 #### Scenario: No label
 - **WHEN** `CADENCE_MACHINE_ID` is unset or holds a space
 - **THEN** `machineId` is the 12-hex machine digest, and the row does not contain the host name
+
+#### Scenario: Denial rows carry harness and machineId
+- **WHEN** a guard blocks with `AI_AGENT=codex_0-2-0_agent` and `CADENCE_MACHINE_ID=box-1`
+- **THEN** `metrics cat denials` prints a row with `harness` `codex` and `machineId` `box-1`
 
 ### Requirement: Sessions split their time
 A `sessions.jsonl` row SHALL carry `assistantExecMs` and `humanSteeringMs`. A prompt is a main-thread user row with string content that is not `isMeta`. Each prompt's turn MUST run to the last timestamped record before the next prompt, and `assistantExecMs` is the sum of those spans. `humanSteeringMs` MUST be the sum of the waits from each turn's last record to the next prompt, each wait capped at 30 minutes. Records before the first prompt MUST count toward neither.
