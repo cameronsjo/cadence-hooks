@@ -484,7 +484,6 @@ const MAX_WORKTREE_ANCESTOR_PROBES: usize = 16;
 fn stale_worktrees_line(cwd: &str) -> Option<String> {
     let state = cadence_hooks_core::gitstate::GitState::resolve(Path::new(cwd))?;
     let common_dir = state.git_common_dir;
-    let primary_root = common_dir.parent().map(Path::to_path_buf);
     let default_ref = state
         .default_branch
         .as_deref()
@@ -508,6 +507,11 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
     let mut prunable: usize = 0;
     let mut merged: usize = 0;
     let mut ancestor_probes: usize = 0;
+    let mut probes_aborted = false;
+    // Git guarantees the first record of `git worktree list --porcelain` is the
+    // main worktree (primary checkout); relying on position avoids Windows
+    // `\\?\` / POSIX symlink path mismatches and works for `--separate-git-dir`.
+    let mut is_first_worktree = true;
 
     let mut cur_path: Option<String> = None;
     let mut cur_branch: Option<String> = None;
@@ -517,17 +521,15 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
 
     for token in raw.split(|&b| b == 0) {
         if token.is_empty() {
-            if let Some(ref p) = cur_path
-                && !cur_bare
-            {
-                let is_primary = primary_root
-                    .as_ref()
-                    .is_some_and(|root| Path::new(p) == root.as_path());
-                if !is_primary {
+            if cur_path.is_some() {
+                let is_primary = is_first_worktree;
+                is_first_worktree = false;
+                if !is_primary && !cur_bare {
                     total_linked += 1;
                     if cur_prunable {
                         prunable += 1;
                     } else if !cur_locked
+                        && !probes_aborted
                         && ancestor_probes < MAX_WORKTREE_ANCESTOR_PROBES
                         && let (Some(br), Some(def_ref)) = (&cur_branch, &default_ref)
                         && state.default_branch.as_deref() != Some(br.as_str())
@@ -540,11 +542,18 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
                             &format!("refs/heads/{br}"),
                             def_ref,
                         ]);
-                        if let cadence_hooks_core::shell::GitSpawn::Completed(out) =
-                            cadence_hooks_core::shell::run_git_bounded(&mut mb)
-                            && out.status.success()
-                        {
-                            merged += 1;
+                        match cadence_hooks_core::shell::run_git_bounded(&mut mb) {
+                            cadence_hooks_core::shell::GitSpawn::Completed(out)
+                                if out.status.success() =>
+                            {
+                                merged += 1;
+                            }
+                            cadence_hooks_core::shell::GitSpawn::TimedOut
+                            | cadence_hooks_core::shell::GitSpawn::SpawnFailed => {
+                                probes_aborted = true;
+                            }
+                            cadence_hooks_core::shell::GitSpawn::Completed(_)
+                            | cadence_hooks_core::shell::GitSpawn::Truncated(_) => {}
                         }
                     }
                 }
