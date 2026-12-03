@@ -86,11 +86,15 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 - **THEN** `warn-docs-update` nudges with `code file(s) changed but no documentation updated`
 
 ### Requirement: Changelog nudge
-`warn-changelog-entry` (PreToolUse, Bash) SHALL nudge on the polish ship anchors when the branch's diff leaves an owed changelog untouched. When any `plugins/*/CHANGELOG.md` is tracked at the merge base, each plugin with a changed file owes its own one and a root edit MUST NOT satisfy it; changes directly under `plugins/<name>/docs/` or `scripts/` MUST NOT count. Otherwise a tracked root `CHANGELOG.md` is owed for any change. No tracked changelog, or an empty diff, SHALL be silent.
+`warn-changelog-entry` (PreToolUse, Bash) SHALL nudge on polish ship anchors when the diff against the PR's base (`--base`, `gh pr view`, or tracked upstream, else `origin/main`/`origin/master`) omits an owed changelog. If any `plugins/*/CHANGELOG.md` is tracked at that base, each changed plugin owes its own (excluding `plugins/<name>/{docs,scripts}/`) and root edits MUST NOT satisfy it; else a tracked root `CHANGELOG.md` is owed. No tracked changelog or an empty diff SHALL be silent.
 
 #### Scenario: Monorepo plugin change
 - **WHEN** `gh pr ready` runs, the repo tracks `plugins/a/CHANGELOG.md`, and the branch changed `plugins/a/skills/s/SKILL.md` and the root `CHANGELOG.md` only
 - **THEN** `warn-changelog-entry` nudges naming `plugins/a/CHANGELOG.md`
+
+#### Scenario: Stacked PR
+- **WHEN** `gh pr ready 1` runs on `stack-top` based on `stack-base`, `stack-base` changed `plugins/lower/` without a changelog, and `stack-top` changed `plugins/upper/` and `plugins/upper/CHANGELOG.md`
+- **THEN** `warn-changelog-entry` diffs against `stack-base` and exits 0 with no output
 
 #### Scenario: Repository with no changelog
 - **WHEN** `gh pr ready` runs in a repository that tracks no `CHANGELOG.md` anywhere

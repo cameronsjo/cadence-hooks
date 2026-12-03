@@ -22,6 +22,27 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+/// True when `branch` is a safe git branch name to splice into a fully
+/// qualified ref (`refs/remotes/origin/<branch>` or `refs/heads/<branch>`).
+///
+/// Rejects empty strings, leading `-` (option injection), `..`, `@{`,
+/// leading/trailing `/`, trailing `.` or `.lock`, control/whitespace bytes,
+/// and git rev-parse metacharacters.
+fn is_safe_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.ends_with('.')
+        && !branch.ends_with(".lock")
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && !branch.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+}
+
 /// The merge base with `origin/main` (falling back to `origin/master`) for the
 /// branch checked out at `dir`. The base refs are spelled fully qualified
 /// (`refs/remotes/origin/main`) so a hostile local branch literally named
@@ -36,6 +57,72 @@ pub fn merge_base_with_origin(dir: &str) -> Option<String> {
         .or_else(|| git_command(dir, &["merge-base", "HEAD", "refs/remotes/origin/master"]))
 }
 
+/// The merge base for the branch checked out at `dir` against `base_branch`
+/// when given, or [`merge_base_with_origin`] when `base_branch` is `None`.
+///
+/// When `base_branch` is `Some(branch)`, resolves `refs/remotes/origin/<branch>`
+/// first and falls back to `refs/heads/<branch>`. If the requested base branch
+/// is invalid or cannot be resolved locally, returns `None` (fail-open,
+/// ADR-0001) rather than silently falling back to `origin/main` and counting
+/// lower-stack changes as this branch's own (cadence-hooks#1706).
+pub fn merge_base_for(dir: &str, base_branch: Option<&str>) -> Option<String> {
+    let Some(raw) = base_branch else {
+        return merge_base_with_origin(dir);
+    };
+    let branch = raw.strip_prefix("refs/heads/").unwrap_or(raw);
+    if !is_safe_branch_name(branch) {
+        return None;
+    }
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    let local_ref = format!("refs/heads/{branch}");
+    git_command(dir, &["merge-base", "HEAD", &remote_ref])
+        .or_else(|| git_command(dir, &["merge-base", "HEAD", &local_ref]))
+}
+
+/// The branch name that `HEAD`'s git upstream tracks when it names a *different*
+/// branch than `HEAD` itself (e.g. `git checkout -b stack-top origin/stack-base`
+/// or `git checkout -b stack-top --track stack-base` before `stack-top` is
+/// pushed with `-u`).
+///
+/// Returns `None` when `HEAD` is detached, has no upstream, or tracks a remote
+/// branch of the same name (`origin/stack-top` after `git push -u`).
+pub fn tracked_upstream_base(dir: &str) -> Option<String> {
+    let current = git_command(dir, &["symbolic-ref", "--short", "HEAD"])?;
+    let upstream = git_command(dir, &["rev-parse", "--symbolic-full-name", "@{upstream}"])?;
+    let base = upstream
+        .strip_prefix("refs/remotes/origin/")
+        .or_else(|| upstream.strip_prefix("refs/heads/"))?;
+    if base == current || !is_safe_branch_name(base) {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+/// Files changed on the branch at `dir` from an already-resolved `base` commit
+/// (e.g. from [`merge_base_for`]) to `HEAD`.
+///
+/// Preserves [`changed_files`]'s evidence contract: a genuinely empty diff
+/// resolves to `Some(vec![])`, never `None`.
+pub fn changed_files_from_base(dir: &str, base: &str) -> Option<Vec<String>> {
+    if base.is_empty() || base.starts_with('-') {
+        return None;
+    }
+    // NUL-split via [`git_nul_list`] rather than `.lines()`: a newline-bearing
+    // filename would otherwise split into two phantom paths, one of which could
+    // manufacture a spurious `*.rs` and flip `branch_touches_code`. The
+    // `Some(vec![])`-is-evidence property is preserved — `git_nul_list` maps an
+    // empty *successful* listing to `Some(empty)`, never `None`.
+    git_nul_list(dir, &["diff", "--name-only", "-z", base, "HEAD"])
+        .map(|paths| paths.into_iter().collect())
+}
+
+/// Files changed on the branch at `dir`, from the merge base with `base_branch`
+/// (or `origin/main` / `origin/master` when `None`) to `HEAD`.
+pub fn changed_files_against(dir: &str, base_branch: Option<&str>) -> Option<Vec<String>> {
+    let base = merge_base_for(dir, base_branch)?;
+    changed_files_from_base(dir, &base)
+}
+
 /// Files changed on the branch at `dir`, from the merge base with
 /// `origin/main` (falling back to `origin/master`) to `HEAD`.
 ///
@@ -46,14 +133,7 @@ pub fn merge_base_with_origin(dir: &str) -> Option<String> {
 /// [`run_git_bounded`] rather than [`git_command`], whose empty-stdout-is-
 /// failure mapping would collapse "confirmed no changes" into "no evidence".
 pub fn changed_files(dir: &str) -> Option<Vec<String>> {
-    let base = merge_base_with_origin(dir)?;
-    // NUL-split via [`git_nul_list`] rather than `.lines()`: a newline-bearing
-    // filename would otherwise split into two phantom paths, one of which could
-    // manufacture a spurious `*.rs` and flip `branch_touches_code`. The
-    // `Some(vec![])`-is-evidence property is preserved — `git_nul_list` maps an
-    // empty *successful* listing to `Some(empty)`, never `None`.
-    git_nul_list(dir, &["diff", "--name-only", "-z", &base, "HEAD"])
-        .map(|paths| paths.into_iter().collect())
+    changed_files_against(dir, None)
 }
 
 /// A content digest over what the branch changed **in the working tree**, with
@@ -855,5 +935,140 @@ mod tests {
         git_in(tmp.path(), &["config", "user.name", "t"]);
         git_in(tmp.path(), &["commit", "-q", "--allow-empty", "-m", "init"]);
         assert!(changed_files(tmp.path().to_str().unwrap()).is_none());
+    }
+
+    // --- stacked PR base resolution (cadence-hooks#1706) ---
+
+    #[test]
+    fn changed_files_against_stacked_base_excludes_lower_branch_changes() {
+        let tmp = init_repo_with_origin_main(&[]);
+        let dir = tmp.path();
+
+        // Lower branch `stack-base` changes plugins/lower/ without a changelog.
+        git_in(dir, &["checkout", "-q", "-b", "stack-base", "main"]);
+        write_file(dir, "plugins/lower/src.rs", "fn lower() {}\n");
+        git_in(dir, &["add", "plugins/lower/src.rs"]);
+        git_in(dir, &["commit", "-q", "-m", "lower change"]);
+        git_in(
+            dir,
+            &["update-ref", "refs/remotes/origin/stack-base", "HEAD"],
+        );
+
+        // Upper branch `stack-top` (from stack-base) changes plugins/upper/ only.
+        git_in(dir, &["checkout", "-q", "-b", "stack-top"]);
+        write_file(dir, "plugins/upper/src.rs", "fn upper() {}\n");
+        write_file(dir, "plugins/upper/CHANGELOG.md", "## [Unreleased]\n");
+        git_in(
+            dir,
+            &["add", "plugins/upper/src.rs", "plugins/upper/CHANGELOG.md"],
+        );
+        git_in(dir, &["commit", "-q", "-m", "upper change"]);
+
+        let d = dir.to_str().unwrap();
+        // Default diff against origin/main includes lower + upper.
+        let vs_main = changed_files(d).expect("diff vs origin/main resolves");
+        assert!(vs_main.contains(&"plugins/lower/src.rs".to_string()));
+        assert!(vs_main.contains(&"plugins/upper/src.rs".to_string()));
+
+        // Diff against stack-base includes ONLY upper.
+        let vs_base =
+            changed_files_against(d, Some("stack-base")).expect("diff vs stack-base resolves");
+        assert_eq!(
+            vs_base,
+            s(&["plugins/upper/CHANGELOG.md", "plugins/upper/src.rs"])
+        );
+    }
+
+    #[test]
+    fn merge_base_for_falls_back_to_local_branch_when_remote_ref_absent() {
+        let tmp = init_repo_with_origin_main(&[]);
+        let dir = tmp.path();
+
+        git_in(dir, &["checkout", "-q", "-b", "local-base", "main"]);
+        write_file(dir, "plugins/lower/src.rs", "fn lower() {}\n");
+        git_in(dir, &["add", "plugins/lower/src.rs"]);
+        git_in(dir, &["commit", "-q", "-m", "lower"]);
+
+        git_in(dir, &["checkout", "-q", "-b", "stack-top"]);
+        write_file(dir, "plugins/upper/src.rs", "fn upper() {}\n");
+        git_in(dir, &["add", "plugins/upper/src.rs"]);
+        git_in(dir, &["commit", "-q", "-m", "upper"]);
+
+        let files = changed_files_against(dir.to_str().unwrap(), Some("local-base"))
+            .expect("local base resolves");
+        assert_eq!(files, s(&["plugins/upper/src.rs"]));
+    }
+
+    #[test]
+    fn merge_base_for_fails_open_when_explicit_base_missing_or_unsafe() {
+        let tmp = init_repo_with_origin_main(&["src/a.rs"]);
+        let d = tmp.path().to_str().unwrap();
+
+        assert!(
+            merge_base_for(d, Some("nonexistent-base")).is_none(),
+            "missing stacked base must fail open rather than diffing against origin/main"
+        );
+        for bad in ["", "-main", "a..b", "a b", "a~1", "a^1", "a.lock"] {
+            assert!(
+                merge_base_for(d, Some(bad)).is_none(),
+                "unsafe branch name `{bad}` must return None"
+            );
+        }
+    }
+
+    #[test]
+    fn tracked_upstream_base_detects_different_branch_and_ignores_self() {
+        let tmp = init_repo_with_origin_main(&[]);
+        let dir = tmp.path();
+        let d = dir.to_str().unwrap();
+
+        // Set up a bare origin remote with stack-base and stack-top.
+        let bare = tempfile::tempdir().unwrap();
+        git_in(bare.path(), &["init", "-q", "--bare"]);
+        git_in(
+            dir,
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+        );
+        git_in(dir, &["push", "-q", "origin", "main"]);
+
+        git_in(dir, &["checkout", "-q", "-b", "stack-base", "main"]);
+        git_in(dir, &["commit", "-q", "--allow-empty", "-m", "lower"]);
+        git_in(dir, &["push", "-q", "-u", "origin", "stack-base"]);
+
+        // Branch tracking origin/stack-base (different from its own name).
+        git_in(
+            dir,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                "stack-top",
+                "--track",
+                "origin/stack-base",
+            ],
+        );
+        assert_eq!(tracked_upstream_base(d).as_deref(), Some("stack-base"));
+
+        // Once pushed with `-u origin stack-top`, upstream is itself -> None.
+        git_in(dir, &["push", "-q", "-u", "origin", "stack-top"]);
+        assert_eq!(tracked_upstream_base(d), None);
+
+        // Local branch tracking a different local branch -> returns it.
+        git_in(
+            dir,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                "stack-local",
+                "--track",
+                "stack-base",
+            ],
+        );
+        assert_eq!(tracked_upstream_base(d).as_deref(), Some("stack-base"));
+
+        // Branch with no upstream -> None.
+        git_in(dir, &["checkout", "-q", "-b", "untracked", "main"]);
+        assert_eq!(tracked_upstream_base(d), None);
     }
 }

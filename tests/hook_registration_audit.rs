@@ -335,15 +335,14 @@ const INTENTIONAL_UNFILTERED_BASH_HOOKS: &[&str] = &[
     // (`git-push`, `exec -a`) pushes reach it: an `if: Bash(git push*)` glob
     // would drop exactly the forms the guard resolves (cadence-hooks#890).
     "cadence prevent-secret-push",
-    "cadence warn-docs-update", // catches gh pr create
     // Wired on a PostToolUse `*` matcher: it reacts to plan approval, which it
     // recognizes from the payload rather than the tool name, and a PostToolUse
     // `if:` cannot carry the alternation that would narrow it.
     "session persist-plan-approval",
-    // Wired on `^Bash$|^Edit$|^mcp__.*(delete|remove|move|rename).*`: it blocks
-    // destructive operations inside an Obsidian vault, which means inspecting
-    // the command itself — no single glob expresses "an rm whose target is
-    // under a vault".
+    // Wired on `^Bash$|^mcp__.*(delete|remove|move|rename).*` (case-insensitive):
+    // it blocks destructive operations inside an Obsidian vault, which means
+    // inspecting the command itself — no single glob expresses "an rm whose
+    // target is under a vault".
     "obsidian trash-guard",
     // Wired on a PostToolUse `Bash` matcher with no `if:`: it masks secret
     // values in the command's *output*, which no command-side glob can predict
@@ -3204,7 +3203,7 @@ type MatcherEntry = (&'static str, Option<&'static str>);
 ///
 /// Each requirement is `(event, probe)`. `Some(tool)` means some entry for this
 /// command under `event` must have a matcher that fires on `tool` (as
-/// [`matcher_covers`] reads it); `None` means any entry under `event` will do,
+/// [`matcher_fires`] reads it); `None` means any entry under `event` will do,
 /// for events whose matcher is not a tool name.
 ///
 /// [`every_multi_matcher_hook_is_pinned`] keeps the table complete: a command
@@ -3213,6 +3212,14 @@ type MatcherEntry = (&'static str, Option<&'static str>);
 /// that test: add the new entry to its row by hand, or losing it later
 /// passes every assertion.
 const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
+    (
+        "cadence memory-guard",
+        &[
+            ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
+        ],
+    ),
     (
         "cadence prevent-secret-leaks",
         &[
@@ -3227,6 +3234,7 @@ const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
             ("PreToolUse", Some("Bash")),
             ("PreToolUse", Some("Write")),
             ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
         ],
     ),
     (
@@ -3238,11 +3246,20 @@ const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
         ],
     ),
     (
+        "cadence terminology",
+        &[
+            ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
+        ],
+    ),
+    (
         "cadence warn-overshare",
         &[
             ("PreToolUse", Some("Bash")),
             ("PreToolUse", Some("Write")),
             ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
         ],
     ),
     (
@@ -3251,6 +3268,32 @@ const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
             ("PreToolUse", Some("Bash")),
             ("PreToolUse", Some("Edit")),
             ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
+        ],
+    ),
+    (
+        "guardrails guard-dotfiles",
+        &[
+            ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
+        ],
+    ),
+    (
+        "guardrails guard-runbook-scrub",
+        &[
+            ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("MultiEdit")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
+        ],
+    ),
+    (
+        "guardrails warn-main-branch",
+        &[
+            ("PreToolUse", Some("Edit")),
+            ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("mcp__fs__write_file")),
         ],
     ),
     (
@@ -3269,9 +3312,13 @@ const MULTI_MATCHER_HOOKS: &[(&str, &[MatcherEntry])] = &[
         "obsidian trash-guard",
         &[
             ("PreToolUse", Some("Bash")),
-            ("PreToolUse", Some("Edit")),
             ("PreToolUse", Some("Write")),
+            ("PreToolUse", Some("mcp__obsidian__delete_note")),
         ],
+    ),
+    (
+        "rules validate-frontmatter",
+        &[("PreToolUse", Some("Edit")), ("PreToolUse", Some("Write"))],
     ),
     (
         "metrics log-ask-user-question",
@@ -3465,7 +3512,7 @@ fn multi_matcher_hooks_keep_every_entry() {
                 let wired = refs.iter().any(|r| {
                     r.command == *command
                         && r.event_type == *event
-                        && probe.is_none_or(|tool| matcher_covers(&r.matcher, tool))
+                        && probe.is_none_or(|tool| matcher_fires(&r.matcher, tool))
                 });
                 if !wired {
                     missing.push(format!(

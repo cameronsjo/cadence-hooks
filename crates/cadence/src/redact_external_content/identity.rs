@@ -56,12 +56,13 @@ pub(crate) enum Mode {
 
 /// One allow entry — a context in which a term is benign.
 ///
-/// `path` matches when the scanned content's file path contains it (the
-/// Write/Edit surface only, read from the call's `file_path` — a commit
-/// message has no path, and an MCP call's path is not passed, since it may
-/// name a file on a remote server). `pattern` matches against the
-/// surrounding text. Either alone is sufficient; both empty is inert — unless
-/// `destinations` is set (below).
+/// `path` matches on normalized path-segment boundaries against the scanned
+/// content's file path (the Write/Edit surface only, read from the call's
+/// `file_path` — a commit message has no path, and an MCP call's path is not
+/// passed, since it may name a file on a remote server). `pattern` excuses
+/// only term occurrences whose byte span falls inside a match of the pattern
+/// in the scanned text. Either alone is sufficient; both empty is inert —
+/// unless `destinations` is set (below).
 ///
 /// `destinations` (cameronsjo/cadence-hooks#630) scopes the entry along the axis
 /// `path` cannot express: WHERE the content is going. Each element is an
@@ -620,17 +621,61 @@ fn destination_admits(scope: &[String], destination: Option<&str>) -> bool {
     })
 }
 
-/// Does an allow entry excuse this match?
+/// Split a path on `/` and `\` and collapse `.` and `..` segments lexically.
+fn normalize_segments(p: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for seg in p.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if matches!(out.last(), Some(&prev) if prev != "..") {
+                    out.pop();
+                } else {
+                    out.push("..");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    out
+}
+
+/// Does `file_path` match `allow_path` on normalized path-segment boundaries?
 ///
-/// `path` is a containment test against the scanned surface's file path (absent
-/// for a commit message, so a path-only allow never fires there). `pattern` is
-/// a regex against the full scanned text — the form that expresses "this term,
-/// in this sentence, is the English word." `destinations` limits either (or
-/// stands alone) to posts targeting the named repos; see [`AllowEntry`].
-fn is_allowed(
+/// Both paths are split on `/` and `\` with `.` and `..` collapsed so `docs`
+/// matches `docs/a.md` and `foo/docs/a.md` (and `docs/guide` matches
+/// `foo/docs/guide/a.md`), while neither matches `mydocsrepo/a.md`,
+/// `docs2/a.md`, or `docs/../secret/a.md`. A trailing separator on `allow_path`
+/// (`docs/`) requires at least one following segment in `file_path` (unless
+/// `file_path` itself ends with a separator) so a directory allow does not
+/// match a file literally named `docs`.
+fn path_matches(file_path: &str, allow_path: &str) -> bool {
+    let needle = normalize_segments(allow_path);
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = normalize_segments(file_path);
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let requires_dir = allow_path.ends_with('/') || allow_path.ends_with('\\');
+    let file_is_dir = file_path.ends_with('/') || file_path.ends_with('\\');
+    haystack.windows(needle.len()).enumerate().any(|(i, win)| {
+        win == needle.as_slice()
+            && (!requires_dir || file_is_dir || i + needle.len() < haystack.len())
+    })
+}
+
+/// Does an allow entry excuse every occurrence of the term in this text
+/// (without needing a `pattern` span check)?
+///
+/// `destinations` gates the whole entry: when non-empty, a non-matching or
+/// unknown destination makes the entry inert. When `path` and `pattern` are
+/// both absent/empty, a matching `destinations` scope alone excuses the term.
+/// When `path` matches `file_path` on segment boundaries, the entry excuses
+/// the whole file. Otherwise, any `pattern` clause is checked per match span.
+fn excuses_whole_text(
     entry: &AllowEntry,
-    pattern: Option<&Regex>,
-    text: &str,
     file_path: Option<&str>,
     destination: Option<&str>,
 ) -> bool {
@@ -643,12 +688,22 @@ fn is_allowed(
         // Only a destination scope can make a clause-less entry live.
         return !entry.destinations.is_empty();
     }
-    if let Some(p) = path
-        && file_path.is_some_and(|fp| fp.contains(p))
-    {
-        return true;
+    path.is_some_and(|p| file_path.is_some_and(|fp| path_matches(fp, p)))
+}
+
+fn span_in_raw(m: regex::Match<'_>, map: &[usize]) -> Option<(usize, usize)> {
+    if m.is_empty() {
+        return None;
     }
-    pattern.is_some_and(|re| re.is_match(text))
+    let start = *map.get(m.start())?;
+    let end = map.get(m.end() - 1)?.checked_add(1)?;
+    Some((start, end))
+}
+
+fn is_covered(span: (usize, usize), allow_spans: &[(usize, usize)]) -> bool {
+    allow_spans
+        .iter()
+        .any(|&(a_start, a_end)| a_start <= span.0 && span.1 <= a_end)
 }
 
 /// Scan `text` for identity terms, as written and as rendered.
@@ -693,10 +748,11 @@ pub(crate) fn scan_identity(
 
 /// One scan pass. Without `view`, terms match `raw`. With `view` (the rendered
 /// text and its byte map), terms match the view and each hit's offset is mapped
-/// back to `raw` through the map. A `pattern` allow is a whole-text test, so in
-/// the view pass a term is excused when an allow matches `raw` or the view: an
-/// allow that covers the text as written keeps covering it, and the view pass
-/// can never excuse less than the raw pass.
+/// back to `raw` through the map. A `pattern` allow excuses only term matches
+/// whose byte span falls inside a match of that allow pattern; in the view pass
+/// a match is excused when covered in the view or (mapped back to `raw`) in
+/// `raw`, so an allow written against the text as posted keeps covering that
+/// occurrence without excusing unrelated occurrences elsewhere in the body.
 fn scan_terms(
     raw: &str,
     view: Option<(&str, &[usize])>,
@@ -713,20 +769,44 @@ fn scan_terms(
         let Some(re) = compiled.terms[i].as_ref() else {
             return;
         };
-        // A term-level or global allow excusing this context skips the term.
-        let excused = term
+        let allows = term
             .allow
             .iter()
             .zip(&compiled.term_allows[i])
-            .chain(list.allow.iter().zip(&compiled.global_allows))
-            .any(|(a, pat)| {
-                is_allowed(a, pat.as_ref(), raw, file_path, destination)
-                    || (view.is_some() && is_allowed(a, pat.as_ref(), text, file_path, destination))
-            });
-        if excused {
+            .chain(list.allow.iter().zip(&compiled.global_allows));
+        // A whole-text allow (matching `path` or destination-only) skips the term.
+        if allows
+            .clone()
+            .any(|(a, _)| excuses_whole_text(a, file_path, destination))
+        {
             return;
         }
+        let mut raw_allow_spans: Vec<(usize, usize)> = Vec::new();
+        let mut view_allow_spans: Vec<(usize, usize)> = Vec::new();
+        for (a, pat) in allows {
+            if !destination_admits(&a.destinations, destination) {
+                continue;
+            }
+            let Some(allow_re) = pat.as_ref() else {
+                continue;
+            };
+            raw_allow_spans.extend(allow_re.find_iter(raw).map(|m| (m.start(), m.end())));
+            if view.is_some() {
+                view_allow_spans.extend(allow_re.find_iter(text).map(|m| (m.start(), m.end())));
+            }
+        }
         for m in re.find_iter(text) {
+            let excused = match map {
+                Some(map) => {
+                    is_covered((m.start(), m.end()), &view_allow_spans)
+                        || span_in_raw(m, map)
+                            .is_some_and(|raw_span| is_covered(raw_span, &raw_allow_spans))
+                }
+                None => is_covered((m.start(), m.end()), &raw_allow_spans),
+            };
+            if excused {
+                continue;
+            }
             let offset = match map {
                 Some(map) => map.get(m.start()).copied().unwrap_or(m.start()),
                 None => m.start(),
@@ -1098,11 +1178,11 @@ mod tests {
     #[test]
     fn destination_scope_is_anded_with_path_and_pattern() {
         let l = with_allow(AllowEntry {
-            pattern: Some("acme".into()),
+            pattern: Some("acmecorp".into()),
             destinations: vec!["me/*".into()],
             ..Default::default()
         });
-        // Both must hold: pattern matches, destination in scope.
+        // Both must hold: pattern covers the term, destination in scope.
         assert!(scan_identity("acmecorp", &l, None, Some("me/x")).is_empty());
         assert_eq!(scan_identity("acmecorp", &l, None, Some("out/x")).len(), 1);
         assert_eq!(scan_identity("acmecorp", &l, None, None).len(), 1);
@@ -1196,5 +1276,160 @@ mod tests {
         let errs = validate(&l);
         assert_eq!(errs.len(), 4, "{errs:?}");
         assert!(validate(&list_of(&[("T1", "x")])).is_empty());
+    }
+
+    #[test]
+    fn pattern_allow_excuses_only_covered_occurrence() {
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            pattern: Some("Acme the English word".into()),
+            ..Default::default()
+        });
+        let text = "Acme the English word. Internal: acme payroll host acme-db01";
+        let hits = scan_identity(text, &l, None, None);
+        assert_eq!(hits.len(), 2, "only the covered occurrence may be excused");
+        assert_eq!(hits[0].offset, text.find("acme payroll").unwrap());
+        assert_eq!(hits[1].offset, text.find("acme-db01").unwrap());
+    }
+
+    #[test]
+    fn pattern_allow_does_not_excuse_partial_overlap() {
+        let l = with_allow(AllowEntry {
+            pattern: Some("acme".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            scan_identity("acmecorp", &l, None, None).len(),
+            1,
+            "allow span 0..4 does not cover term span 0..8"
+        );
+        let mut mw = list_of(&[("T2", "acme widget")]);
+        mw.terms[0].allow.push(AllowEntry {
+            pattern: Some("acme".into()),
+            ..Default::default()
+        });
+        assert_eq!(scan_identity("acme widget", &mw, None, None).len(), 1);
+    }
+
+    #[test]
+    fn pattern_allow_multiple_benign_spans_and_one_uncovered() {
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            pattern: Some("Acme the English word".into()),
+            ..Default::default()
+        });
+        assert!(
+            scan_identity(
+                "Acme the English word. Again: Acme the English word.",
+                &l,
+                None,
+                None
+            )
+            .is_empty()
+        );
+        let text = "Acme the English word. Again: Acme the English word. Leak: acme.";
+        let hits = scan_identity(text, &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, text.rfind("acme").unwrap());
+    }
+
+    #[test]
+    fn pattern_allow_view_pass_excuses_only_covered_occurrence() {
+        // Raw-only allow (`\t` decodes to TAB in view): excuses the path hit
+        // via mapped raw span, still blocks an unrelated occurrence later.
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            pattern: Some("temp.acme".into()),
+            ..Default::default()
+        });
+        let win_text = r"C:\temp\acme and acme";
+        let hits = scan_identity(win_text, &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, win_text.rfind("acme").unwrap());
+
+        // Second occurrence glued to a literal `\n` (found only in view pass)
+        // is not excused by an earlier benign mention.
+        let mut l2 = list_of(&[("T1", "acme")]);
+        l2.terms[0].allow.push(AllowEntry {
+            pattern: Some("Acme the English word".into()),
+            ..Default::default()
+        });
+        let esc_text = r"Acme the English word\nacme";
+        let hits2 = scan_identity(esc_text, &l2, None, None);
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].offset, esc_text.rfind("acme").unwrap());
+
+        // ANSI-wrapped benign mention excuses only itself, not a later mention.
+        let ansi_text = "\x1b[31mAcme the English word\x1b[0m and acme";
+        let hits3 = scan_identity(ansi_text, &l2, None, None);
+        assert_eq!(hits3.len(), 1);
+        assert_eq!(hits3[0].offset, ansi_text.rfind("acme").unwrap());
+    }
+
+    #[test]
+    fn global_pattern_allow_is_span_scoped() {
+        let mut l = list_of(&[("T1", "acme")]);
+        l.allow.push(AllowEntry {
+            pattern: Some("Acme the English word".into()),
+            ..Default::default()
+        });
+        let text = "Acme the English word. Internal: acme";
+        let hits = scan_identity(text, &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].offset, text.rfind("acme").unwrap());
+    }
+
+    #[test]
+    fn pattern_and_path_allow_entry_semantics() {
+        let mut l = list_of(&[("T1", "acme")]);
+        l.terms[0].allow.push(AllowEntry {
+            path: Some("docs".into()),
+            pattern: Some("Acme the English word".into()),
+            ..Default::default()
+        });
+        let text = "Acme the English word. Internal: acme";
+        // Matching path excuses the whole file.
+        assert!(scan_identity(text, &l, Some("docs/a.md"), None).is_empty());
+        // Non-matching path falls back to span-scoped pattern matching.
+        assert_eq!(scan_identity(text, &l, Some("src/a.rs"), None).len(), 1);
+        assert_eq!(scan_identity(text, &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn path_allow_matches_on_segment_boundaries() {
+        let table: &[(&str, &str, bool)] = &[
+            ("docs", "docs/a.md", true),
+            ("docs", "foo/docs/a.md", true),
+            ("docs", "/Users/me/repo/docs/a.md", true),
+            ("docs", r"C:\repo\docs\a.md", true),
+            ("docs", "mydocsrepo/out.md", false),
+            ("docs", "docs2/out.md", false),
+            ("docs", "foo/mydocs/out.md", false),
+            ("docs", "foo/docs/../secret/out.md", false),
+            ("docs", "foo/./docs/out.md", true),
+            ("docs/guide", "foo/docs/guide/a.md", true),
+            (r"docs\guide", "foo/docs/guide/a.md", true),
+            ("docs/guide", "foo/docs/guide2/a.md", false),
+            ("docs/guide", "foo/mydocs/guide/a.md", false),
+            ("docs/", "foo/docs/a.md", true),
+            ("docs/", "foo/docs", false),
+            ("test_fixtures.py", "a/test_fixtures.py", true),
+            ("test_fixtures.py", "a/my_test_fixtures.py", false),
+            ("test_fixtures.py", "a/test_fixtures.py.bak", false),
+            ("/", "foo/bar.md", false),
+            (".", "foo/bar.md", false),
+        ];
+        for (allow_path, file_path, want) in table {
+            let l = with_allow(AllowEntry {
+                path: Some((*allow_path).to_string()),
+                ..Default::default()
+            });
+            let hits = scan_identity("acmecorp", &l, Some(file_path), None);
+            assert_eq!(
+                hits.is_empty(),
+                *want,
+                "allow_path={allow_path:?} file_path={file_path:?}"
+            );
+        }
     }
 }
