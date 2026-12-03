@@ -9,10 +9,11 @@
 use cadence_hooks_core::shell::{
     COMMAND_RUNNERS, UNRESOLVABLE_DIR, carries_substitution, child_scripts,
     clobber_redirect_targets, command_segments, command_word, executable_tokens,
-    executable_tokens_marked, git_rm_exemption_is_trusted, git_rm_keeps_the_tree,
-    installs_trap_action, is_assignment_word, looks_absolute, peel_command_runners,
-    redirect_operator_span, redirect_targets, segment_scripts, segment_work_dirs,
-    skip_git_global_options, strip_verbatim_prefix, substitution_bodies, tokenize,
+    executable_tokens_marked, git_rm_exemption_is_trusted, git_rm_is_dry_run,
+    git_rm_keeps_the_tree, installs_trap_action, is_assignment_word, looks_absolute,
+    peel_command_runners, redirect_operator_span, redirect_targets, segment_scripts,
+    segment_work_dirs, skip_git_global_options, strip_verbatim_prefix, substitution_bodies,
+    tokenize,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
 
@@ -184,12 +185,13 @@ fn word_offsets(text: &str) -> impl Iterator<Item = (usize, &str)> {
 /// `prevent_secret_writes::writer_targets`. `git`'s global options sit between
 /// the verb and the subcommand, so `git -C . rm note.md` is read past them
 /// rather than resolving its subcommand to `-C` (#528 review I2). A `git rm`
-/// that is told `--cached` ([`git_rm_keeps_the_tree`]) deletes nothing from disk;
-/// `writer_targets` reads it through the same core test (#1535). That reading
-/// counts only when `cached_is_trusted`, which callers take from
-/// [`git_rm_exemption_is_trusted`]: a plain command with no `xargs` in front.
-/// Anything else is read as a deletion (cadence-hooks#1583 review).
-fn head_deletes(argv: &[String], cached_is_trusted: bool) -> bool {
+/// A `git rm` that is told `--cached` ([`git_rm_keeps_the_tree`]) or is a dry
+/// run (`-n` / `--dry-run`, [`git_rm_is_dry_run`]) deletes nothing from disk;
+/// `writer_targets` reads both through the same core tests (#1535, #1556,
+/// #1557). That reading counts only when `exemption_is_trusted`, which callers
+/// take from [`git_rm_exemption_is_trusted`]: a plain command with no `xargs`
+/// in front. Anything else is read as a deletion (cadence-hooks#1583 review).
+fn head_deletes(argv: &[String], exemption_is_trusted: bool) -> bool {
     let Some(first) = argv.first() else {
         return false;
     };
@@ -199,7 +201,9 @@ fn head_deletes(argv: &[String], cached_is_trusted: bool) -> bool {
             && skip_git_global_options(&argv[1..])
                 .split_first()
                 .is_some_and(|(sub, rest)| {
-                    sub == "rm" && !(cached_is_trusted && git_rm_keeps_the_tree(rest))
+                    sub == "rm"
+                        && !(exemption_is_trusted
+                            && (git_rm_keeps_the_tree(rest) || git_rm_is_dry_run(rest)))
                 }))
 }
 
@@ -2632,11 +2636,19 @@ mod tests {
             ("/home/me/Documents", "rm Vault2/x", Allow),
             ("/home/me/project", "rm -rf ~/.cache/x", Allow),
             ("/home/me", "rm -rf ~other/Documents", Allow),
-            // `--cached` leaves the file on disk, so no operand is deleted.
+            // `--cached` and dry-run (`-n`/`--dry-run`) leave the file on disk,
+            // so no operand is deleted.
             ("/home/me", "git rm -r --cached ~/Documents", Allow),
             (
                 "/home/me",
                 "git rm -r --cached --no-cached ~/Documents",
+                Block,
+            ),
+            ("/home/me", "git rm -rn ~/Documents", Allow),
+            ("/home/me", "git rm -r --dry-run ~/Documents", Allow),
+            (
+                "/home/me",
+                "git rm -r --dry-run --no-dry-run ~/Documents",
                 Block,
             ),
             // Words that are not deletion operands are not judged.
@@ -3756,6 +3768,70 @@ mod tests {
             ("git rm note.md >> --cached", Block),
             ("git rm note.md 2> --cached", Block),
             ("git rm --cached note.md > log.txt", Block),
+        ];
+        for &(command, expected) in cases {
+            assert_eq!(
+                outcome_in_vault(command),
+                expected,
+                "cwd=/vault/notes: {command}"
+            );
+        }
+    }
+
+    /// `git rm -n` / `git rm --dry-run` prints what git would remove without
+    /// modifying the working tree or index, so it deletes no vault file
+    /// (cadence-hooks#1557). Keeps the same limits as `--cached` and #1556:
+    /// `-n` past `--`, a later `--no-dry-run`, an unknown clustered flag, a
+    /// non-plain command, `xargs`, `find -exec`, or a real delete beside the
+    /// dry run still block.
+    #[test]
+    fn git_rm_dry_run_leaves_the_working_tree_file_and_is_allowed() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        let cases: &[(&str, cadence_hooks_core::Outcome)] = &[
+            ("git rm -n note.md", Allow),
+            ("git rm --dry-run note.md", Allow),
+            ("git rm --dry note.md", Allow),
+            ("git rm --d note.md", Allow),
+            ("git rm -rn sub/", Allow),
+            ("git rm -rfqn .", Allow),
+            ("git rm -r -n sub/", Allow),
+            ("git -C . rm -n note.md", Allow),
+            ("git rm note.md -n", Allow),
+            ("git rm -n -- note.md", Allow),
+            ("git rm --no-dry-run --dry-run note.md", Allow),
+            ("git rm --no-dry-run -n note.md", Allow),
+            ("sudo git rm -n note.md", Allow),
+            ("sh -c 'git rm --dry-run note.md'", Allow),
+            ("flock /tmp/l git rm -n note.md", Allow),
+            ("cd sub && git rm -n note.md", Allow),
+            ("git rm '-n' note.md", Allow),
+            (r"git rm \--dry-run note.md", Allow),
+            ("(git rm -n note.md)", Allow),
+            // Past `--` or `--end-of-options`, `-n`/`--dry-run` is a pathspec.
+            ("git rm -- -n note.md", Block),
+            ("git rm -- --dry-run note.md", Block),
+            ("git rm --end-of-options -n note.md", Block),
+            ("git rm --end-of-options --dry-run note.md", Block),
+            // A later `--no-dry-run` (or unambiguous prefix) undoes an earlier dry run.
+            ("git rm -n --no-dry-run note.md", Block),
+            ("git rm --dry-run --no-dry-run note.md", Block),
+            ("git rm -n --no-d note.md", Block),
+            (r"git rm --dry-run note.md \--no-dry-run", Block),
+            // Unknown clustered short option (git refuses it) stays blocked.
+            ("git rm -nx note.md", Block),
+            // A real delete beside the dry run still blocks.
+            ("git rm -n note.md; rm note.md", Block),
+            ("git rm --dry-run note.md && git rm note.md", Block),
+            ("sh -c 'git rm -n note.md; rm note.md'", Block),
+            // Non-plain commands, xargs, find -exec, substitutions, redirects block.
+            ("git ls-files -z | xargs -0 git rm -n", Block),
+            ("echo --no-dry-run | xargs git rm -n note.md", Block),
+            (r"find . -name '*.md' -exec git rm -n {} \;", Block),
+            ("git rm -f note.md $(git diff --name-only -n)", Block),
+            ("git rm -n note.md $(git ls-files -d)", Block),
+            ("git rm note.md > --dry-run", Block),
+            ("git rm -n note.md > log.txt", Block),
+            ("HOME=--no-dry-run; git rm -n note.md ~", Block),
         ];
         for &(command, expected) in cases {
             assert_eq!(
