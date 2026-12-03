@@ -607,6 +607,15 @@ pub const HOOKS: &[HookEntry] = &[
         remote: RemotePolicy::SelfDisable,
         suppressible: false,
     },
+    HookEntry {
+        name: "vault-git-guard",
+        description: "Block git write operations inside an Obsidian vault unless scoped to .claude/",
+        namespace: "obsidian",
+        events: &[HookEvent::PreToolUse],
+        // Remote: guard over the tool call; inert without OBSIDIAN_VAULT.
+        remote: RemotePolicy::Run,
+        suppressible: false,
+    },
     // metrics
     HookEntry {
         name: "snapshot",
@@ -866,6 +875,7 @@ pub(crate) const SECURITY_CRITICAL_HOOKS: &[&str] = &[
     "enforce-worktree",
     "guard-read-model",
     "trash-guard",
+    "vault-git-guard",
 ];
 
 /// True for guards whose inability to parse a relevant operation must block.

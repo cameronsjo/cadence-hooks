@@ -15,7 +15,7 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 | `cadence` | cadence | 15 | Terminology, secret guards, git safety, memory limits, docs nudges |
 | `guardrails` | git-guardrails | 32 | Push & gh-write allowlists, branch/PR/issue nudges, the forgectl-fed merge gate, dotfile & vault guards, container-removal confirm |
 | `rules` | cadence-rules | 4 | Frontmatter validation + a security anti-pattern scan |
-| `obsidian` | cadence-obsidian | 2 | Block `rm` and empty `Write`s inside the Obsidian vault; SessionStart liveness check |
+| `obsidian` | cadence-obsidian | 3 | Block `rm`, empty `Write`s, and non-`.claude/` git writes inside the Obsidian vault; SessionStart liveness check |
 | `metrics` | cadence-metrics | 9 | Cost-per-commit and subagent JSONL loggers (never block) |
 | `session` | cadence | 15 | Multi-session identity, peer disclosure, lane warnings, living-plan guards |
 

@@ -182,6 +182,7 @@ pub const PROTECTED_GUARDS: &[&str] = &[
     "guard-dotfiles",
     "guard-read-model",
     "trash-guard",
+    "vault-git-guard",
     // The detector of the switches themselves: `enforcement-status` reports at
     // SessionStart when CADENCE_BYPASS=1 is set or CADENCE_DISABLE names a
     // protected guard. Disabling it would hide the report of an attempt to

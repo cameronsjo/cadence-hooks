@@ -308,6 +308,10 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails watch-created-pr",
         "deterministic-cadence plan: cadence wiring PR",
     ),
+    (
+        "obsidian vault-git-guard",
+        "CAM-1949: dotfiles settings.json wiring PR",
+    ),
     // UserPromptSubmit wiring on the cadence plugin follows in a cadence PR.
     (
         "session nudge-context",
