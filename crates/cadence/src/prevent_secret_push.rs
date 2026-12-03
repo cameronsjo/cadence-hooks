@@ -3076,21 +3076,31 @@ mod tests {
                 parents.push(sha);
             }
 
-            // Build a tree that edits PINS while keeping EXCEPTIONS_FILE intact.
-            let edited = fx.work.join(PINS);
-            std::fs::write(&edited, "CHART_VERSION=1.2.4\n").unwrap();
-            fx.git(&["add", PINS]);
-            let next_tree = git_out(&fx.work, &["write-tree"]);
-
-            // Octopus merge of all `count` published commits -> `count` boundary commits.
-            let mut args = vec!["commit-tree", &next_tree];
-            for p in &parents {
-                args.push("-p");
-                args.push(p);
+            // Chain 2-parent merges (avoiding octopus merges, whose combined-diff
+            // parent bitmask overflows 32-bit `unsigned long` on Windows) so the
+            // outbound range has `count` distinct boundary commits, then add a
+            // normal 1-parent commit that edits PINS.
+            let mut tip = git_out(
+                &fx.work,
+                &["commit-tree", &base_tree, "-p", &parents[0], "-m", "m0"],
+            );
+            for (i, p) in parents.iter().enumerate().skip(1) {
+                tip = git_out(
+                    &fx.work,
+                    &[
+                        "commit-tree",
+                        &base_tree,
+                        "-p",
+                        &tip,
+                        "-p",
+                        p,
+                        "-m",
+                        &format!("m{i}"),
+                    ],
+                );
             }
-            args.extend(["-m", "bump"]);
-            let merge_sha = git_out(&fx.work, &args);
-            fx.git(&["update-ref", "refs/heads/main", &merge_sha]);
+            fx.git(&["reset", "-q", "--hard", &tip]);
+            fx.commit(PINS, "CHART_VERSION=1.2.4\n", "bump");
             fx.run("git push origin main")
         };
 
