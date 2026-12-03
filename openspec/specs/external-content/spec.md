@@ -54,6 +54,10 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** a term-source allow `pattern` matches the posted text as written but not its rendered form (`temp.acme` over `C:\temp\acme`, where `\t` renders as a tab)
 - **THEN** the match stays excused and the hook allows it
 
+#### Scenario: PR or issue URL selector overrides `-R` for destination allows
+- **WHEN** a term-source allow has `destinations = ["me/*"]` and the command is `gh pr review https://github.com/them/other/pull/1 --body <term> -R me/tool --comment`
+- **THEN** `redact-external-content` resolves the destination from the URL (`them/other`) rather than `-R` and exits 2
+
 ### Requirement: Identity tier softening switches
 A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
 
