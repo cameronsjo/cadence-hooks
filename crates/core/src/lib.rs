@@ -1838,6 +1838,10 @@ pub enum BypassKind {
     /// at the same action in the same session and agent passed
     /// (cameronsjo/cadence-hooks#1658, [`confirm`]).
     Confirmed,
+    /// A committed exceptions list (e.g. `.cadence/secret-name-exceptions`)
+    /// spared a path that would otherwise have blocked
+    /// (cameronsjo/cadence-hooks#1803).
+    ExceptionList,
 }
 
 impl BypassKind {
@@ -1851,6 +1855,7 @@ impl BypassKind {
             BypassKind::GlobalDisable => "global_disable",
             BypassKind::ConfigDisagreement => "config_disagreement",
             BypassKind::Confirmed => "confirmed",
+            BypassKind::ExceptionList => "exception_list",
         }
     }
 }
@@ -1887,6 +1892,18 @@ impl BypassProvenance {
     pub fn env_switch(mechanism: impl Into<String>) -> Self {
         Self {
             kind: BypassKind::EnvSwitch,
+            mechanism: mechanism.into(),
+            reason: None,
+            expires_at: None,
+            armed_by_session: None,
+        }
+    }
+
+    /// Provenance for a committed exceptions list named `mechanism`
+    /// (e.g. `.cadence/secret-name-exceptions`).
+    pub fn exception_list(mechanism: impl Into<String>) -> Self {
+        Self {
+            kind: BypassKind::ExceptionList,
             mechanism: mechanism.into(),
             reason: None,
             expires_at: None,
@@ -3839,6 +3856,8 @@ mod tests {
             BypassKind::ConfigDisagreement.as_str(),
             "config_disagreement"
         );
+        assert_eq!(BypassKind::Confirmed.as_str(), "confirmed");
+        assert_eq!(BypassKind::ExceptionList.as_str(), "exception_list");
     }
 
     // --- JSON deserialization ---
