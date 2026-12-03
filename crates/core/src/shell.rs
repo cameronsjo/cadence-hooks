@@ -4289,6 +4289,74 @@ fn draft_setting(token: &str) -> Option<bool> {
     None
 }
 
+/// The `--base` / `-B` branch named on a `gh pr create` segment, if any
+/// (cadence-hooks#1706). Returns `None` for any other subcommand, when no
+/// `--base`/`-B` flag is given, or when the value is empty.
+///
+/// Uses the same `CREATE_FLAGS` pflag walk as [`create_is_draft`]: handles
+/// `--base <b`, `--base=<b>`, `-B <b>`, `-B<b>`, `-B=<b>`, and shorthand
+/// clusters (`-fB <b>`, `-fB<b>`), skips redirects and other flags' values
+/// (`-t -Bfake`), stops at `--` / `#` / an unknown flag, and applies last-wins.
+pub fn pr_create_base(segment_tokens: &[String]) -> Option<String> {
+    let invocation = gh_pr_invocation(segment_tokens)?;
+    if invocation.subcommand != "create" {
+        return None;
+    }
+    let operands = invocation.operands;
+    let mut base: Option<String> = None;
+    let mut i = 0;
+    while let Some(token) = operands.get(i) {
+        let token = token.as_str();
+        if token == "#" || token == "--" {
+            break;
+        }
+        if let Some(next) = skip_redirect(operands, i) {
+            i = next;
+            continue;
+        }
+        let next = operands.get(i + 1).map(String::as_str);
+        if let Some(val) = create_base_value(token, next) {
+            base = val.filter(|v| !v.is_empty());
+        }
+        let read = read_flag_token(&CREATE_FLAGS, token, next);
+        if read.taints_rest {
+            break;
+        }
+        i += read.consumed;
+    }
+    base
+}
+
+/// Extract the `--base` / `-B` value from a single `gh pr create` flag token,
+/// or `None` when the token does not set `--base`.
+///
+/// Returns `Some(Some(val))` when a value is present, `Some(None)` when a
+/// separate-form flag had no following token.
+fn create_base_value(token: &str, next: Option<&str>) -> Option<Option<String>> {
+    if let Some(long) = token.strip_prefix("--") {
+        return match long.split_once('=') {
+            Some(("base", value)) => Some(Some(value.to_string())),
+            None if long == "base" => Some(next.map(str::to_string)),
+            _ => None,
+        };
+    }
+    let cluster = token.strip_prefix('-').filter(|c| !c.is_empty())?;
+    for (idx, letter) in cluster.char_indices() {
+        if letter == 'B' {
+            let rest = &cluster[idx + 1..];
+            if rest.is_empty() {
+                return Some(next.map(str::to_string));
+            }
+            let val = rest.strip_prefix('=').unwrap_or(rest);
+            return Some(Some(val.to_string()));
+        }
+        if !CREATE_FLAGS.short_bools.contains(letter) {
+            return None;
+        }
+    }
+    None
+}
+
 /// True for the spellings Go's `strconv.ParseBool` reads as true, which is
 /// what pflag uses for a bool flag's `=value`.
 fn parse_bool_true(value: &str) -> bool {
@@ -18837,6 +18905,59 @@ mod tests {
     fn pr_selector_skips_redirects() {
         assert_eq!(selector_of("gh pr ready 12 > log"), PrSelector::Number(12));
         assert_eq!(selector_of("gh pr ready > log 12"), PrSelector::Number(12));
+    }
+
+    // --- pr_create_base (cadence-hooks#1706) ---
+
+    fn base_of(command: &str) -> Option<String> {
+        pr_create_base(&tokenize(command))
+    }
+
+    #[test]
+    fn pr_create_base_reads_every_pflag_spelling() {
+        assert_eq!(
+            base_of("gh pr create --base stack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create --base=feat/lower --title x").as_deref(),
+            Some("feat/lower")
+        );
+        assert_eq!(
+            base_of("gh pr create -B stack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -Bstack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -B=stack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -fB stack-base").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -fBstack-base").as_deref(),
+            Some("stack-base")
+        );
+        // Last wins.
+        assert_eq!(
+            base_of("gh pr create --base first --base second").as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn pr_create_base_ignores_non_flags_other_subcommands_and_unknown_flags() {
+        assert_eq!(base_of("gh pr create --title x"), None);
+        assert_eq!(base_of("gh pr create -t -Bfake"), None);
+        assert_eq!(base_of("gh pr create -- --base fake"), None);
+        assert_eq!(base_of("gh pr create --title x # --base fake"), None);
+        assert_eq!(base_of("gh pr ready --base fake"), None);
+        assert_eq!(base_of("gh pr create --unknown-flag x --base later"), None);
     }
 
     #[test]
