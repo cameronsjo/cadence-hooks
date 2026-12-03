@@ -1728,6 +1728,11 @@ pub struct MetricsInput {
     /// rather than failing the parse.
     #[serde(default, deserialize_with = "lenient_option")]
     pub source: Option<String>,
+    /// The submitted prompt text (`UserPromptSubmit` only). Mirrors
+    /// [`HookInput::prompt`]; a non-string value reads as `None` rather than
+    /// failing the parse.
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub prompt: Option<String>,
     /// Top-level keys present in the raw payload. Populated by [`Self::from_json`],
     /// not deserialized — powers the `CADENCE_METRICS_DEBUG` `_keys` field that
     /// surfaces schema additions across Claude Code releases.
