@@ -347,30 +347,41 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **WHEN** a Bash command prints `progress 10%`, a carriage return, and `progress 20%`
 - **THEN** the hook leaves the output unchanged
 
-### Requirement: Output masking covers URL signatures and webhook URLs
-`redact-secret-output` SHALL mask the value of a `sig`, `signature`, `X-Amz-Signature`, `X-Goog-Signature` or `x-oss-signature` query parameter (any case) after `?`, `&` or `;`, the secret segment of a Slack (`hooks.slack.com/services/T…/B…/<secret>`) or Discord (`discord.com` or `discordapp.com` `/api/webhooks/<id>/<secret>`) webhook URL, and the whole value of a name ending in `webhook` plus `url` or `uri`. Scheme, host, ids and other parameters SHALL stay readable.
+### Requirement: Output masking covers URL signatures
+`redact-secret-output` SHALL mask the value of a `sig`, `signature`, `X-Amz-Signature`, `X-Goog-Signature` or `x-oss-signature` query parameter (any case) after `?`, `&`, `;` or a JSON-escaped `\u0026` (any hex case). A boolean or null word, or a number of at most four digits, SHALL stay readable, since no signature is that short. Scheme, host, path and other parameters SHALL stay readable.
 
 #### Scenario: Presigned and SAS URLs
-- **WHEN** a Bash command prints `https://acct.blob.core.windows.net/c/f?sv=2022&sig=<value>`, or a URL with `X-Amz-Signature=<value>` or `X-Goog-Signature=<value>`
+- **WHEN** a Bash command prints `https://acct.blob.core.windows.net/c/f?sv=2022&sig=<value>`, a URL with `X-Amz-Signature=<value>` or `X-Goog-Signature=<value>`, or Go-style JSON `?sv=1\u0026sig=<value>`
 - **THEN** the hook masks `<value>` and keeps the rest of the URL
 
+#### Scenario: Ordinary URLs and prose
+- **WHEN** a Bash command prints `https://x/y?page=2&sort=asc`, `?q=signature&page=2`, `?signature=true`, `?q=rust&sig=1`, or `the signature is valid`
+- **THEN** the hook leaves the output unchanged
+
+### Requirement: Output masking covers webhook URLs
+`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`webhook.office.com/webhookb2/…/IncomingWebhook/`, the rest of the path) webhook URL, and the whole value of a name whose last segment is `webhook`, or `url`/`uri` after `webhook`. Scheme, host and ids SHALL stay readable.
+
 #### Scenario: Webhook URLs
-- **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, or `WEBHOOK_URL=https://example.com/hook/<value>`
+- **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://hooks.slack.com/triggers/T0001/123456/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, a Teams `…/IncomingWebhook/<value>` URL, `WEBHOOK_URL=https://example.com/hook/<value>`, or `SLACK_WEBHOOK=https://example.com/x/<value>`
 - **THEN** the hook masks `<value>`
 
-#### Scenario: Ordinary URLs and prose
-- **WHEN** a Bash command prints `https://x/y?page=2&sort=asc`, `?q=signature&page=2`, or `the signature is valid`
+#### Scenario: Webhook metadata
+- **WHEN** a Bash command prints `webhook_id: 12345` or `WEBHOOK_NAME=deploys`
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers XML-shaped secrets
-`redact-secret-output` SHALL mask the body of an XML element whose tag, namespace prefix dropped, is a secret name, and the `value` attribute of a tag whose `key` or `name` attribute is a secret name. Names SHALL be judged by the same secret-name classifier as the other forms, and values by its quoted-value rule, so placeholders, booleans, variable references and metadata-named elements stay readable.
+`redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
 
 #### Scenario: Element and attribute secrets
-- **WHEN** a Bash command prints `<password>V</password>`, Maven's `<server><id>x</id><password>V</password></server>`, NuGet's `<add key="ClearTextPassword" value="V" />`, or `<property name="password" value="V"/>`
+- **WHEN** a Bash command prints `<password>V</password>`, `<password><![CDATA[V]]></password>`, Maven's `<server><id>x</id><password>V</password></server>`, NuGet's `<add key="ClearTextPassword" value="V" />`, or `<property name="password" value="V"/>`
+- **THEN** the hook masks `V`
+
+#### Scenario: Name and value split across elements
+- **WHEN** a Bash command prints `<entry key="db.password">V</entry>`, `<setting name="ApiKey"><value>V</value></setting>`, Hadoop's `<name>fs.s3a.secret.key</name><value>V</value>`, or plist's `<key>password</key><string>V</string>`
 - **THEN** the hook masks `V`
 
 #### Scenario: Ordinary XML
-- **WHEN** a Bash command prints `<user>name</user>`, `<Key>photos/a.jpg</Key>`, `<passwordFile>/etc/secret</passwordFile>`, or `<property name="password" value="${db.password}"/>`
+- **WHEN** a Bash command prints `<user>name</user>`, `<Key>photos/a.jpg</Key>`, `<passwordFile>/etc/secret</passwordFile>`, `<property name="url">x</property>`, `<key>CFBundleName</key><string>App</string>`, or `<property name="password" value="${db.password}"/>`
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking escape and limits
