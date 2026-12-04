@@ -150,6 +150,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `enforce-worktree` | PreToolUse (Write, Edit, Bash) | Block mutations and `git commit` in a primary checkout of a branch-mode repo — work in a worktree instead (exempt: `CADENCE_ALLOW_MAIN` repos, temp/scratch repos, `.claude/` + `docs/plans/` paths). Confirm tier: a second attempt at the same edit, or the identical Bash command, in the same session passes and arms the 30-minute dismiss snooze ([confirm tier](configuration.md#confirming-a-blocked-action-the-confirm-tier)) | self-disable |
 | `warn-branch-base` | PreToolUse (Bash) | Warn when creating a branch from a non-main base | run |
 | `warn-cron-datetime` | PreToolUse (CronCreate) | Inject current datetime before scheduling cron jobs | run |
+| `warn-shell-gate-traps` | PreToolUse (Bash) | Nudge on Bash shell traps that mask failing gates or fail under zsh/macOS | run |
 | `warn-untracked` | PreToolUse (Bash) | Warn about untracked files during git commit | run |
 | `guard-dotfiles` | PreToolUse (Edit, Write) | Block direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
 | `warn-pr-issue-link` | PreToolUse (Bash) | Nudge when `gh pr create` has no closing issue keyword (`Closes #N`) in the body | run |
