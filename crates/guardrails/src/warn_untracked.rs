@@ -394,14 +394,7 @@ impl Check for WarnUntrackedFiles {
             if !msg.is_empty() {
                 msg.push('\n');
             }
-            let add_arg = if plan
-                .chars()
-                .any(|c| c.is_whitespace() || c == '\'' || c == '"')
-            {
-                format!("'{}'", plan.replace('\'', "'\\''"))
-            } else {
-                plan.clone()
-            };
+            let add_arg = single_quote_arg(&plan);
             msg.push_str(&format!(
                 "living plan edited but not staged: {plan} is modified in the working tree and \
                  this commit will not include it. `git add {add_arg}` first so the tick rides the \
@@ -414,6 +407,13 @@ impl Check for WarnUntrackedFiles {
         }
         CheckResult::nudge(msg)
     }
+}
+
+/// `arg` single-quoted for a POSIX shell, every embedded `'` written as
+/// `'\''`. Always quoting is simpler than deciding which characters need it,
+/// and a pasted `git add` hint then never expands `$` or trips on `(` (#1651).
+fn single_quote_arg(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -614,6 +614,21 @@ mod tests {
         let msg = result.message.unwrap_or_default();
         assert!(msg.contains("docs/plans/2026-09-29-p.md"), "{msg}");
         assert!(msg.contains("not staged"), "{msg}");
+        assert!(
+            msg.contains("`git add 'docs/plans/2026-09-29-p.md'`"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn single_quote_arg_keeps_shell_metacharacters_literal() {
+        // #1651 review: `$` and `( )` must not expand or break the pasted hint.
+        assert_eq!(
+            single_quote_arg("docs/plans/a$b(1).md"),
+            "'docs/plans/a$b(1).md'"
+        );
+        assert_eq!(single_quote_arg("it's.md"), "'it'\\''s.md'");
+        assert_eq!(single_quote_arg("plain.md"), "'plain.md'");
     }
 
     #[test]

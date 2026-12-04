@@ -547,13 +547,15 @@ fn plans_for_current_branch(repo_root: &Path) -> Vec<InFlightPlan> {
         .collect()
 }
 
-/// The subset of `rel_paths` git ignores, from one `git check-ignore -z --stdin`
-/// spawn (NUL-delimited on both sides so paths holding `"`, `\`, or control
-/// bytes are never C-quoted, #1651). No output (or a failed spawn) reads as
-/// "none ignored", so the guards keep their old behavior when git can't answer.
+/// The subset of `rel_paths` git ignores, from one
+/// `git check-ignore -z --stdin` spawn bounded by the shared hook deadline
+/// ([`cadence_hooks_core::shell::run_git_bounded_input`]). NUL-delimited on
+/// both sides (git accepts `-z` only with `--stdin`), so a path holding `"`,
+/// `\`, or a control byte is never C-quoted and still matches (#1651). No
+/// output, a failed spawn, or a timeout reads as "none ignored", so the
+/// guards keep their old behavior when git can't answer.
 fn git_ignored<'a>(repo_root: &str, rel_paths: impl Iterator<Item = &'a str>) -> Vec<String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use cadence_hooks_core::shell::{GitSpawn, run_git_bounded_input};
 
     let mut payload = Vec::new();
     for path in rel_paths {
@@ -563,29 +565,24 @@ fn git_ignored<'a>(repo_root: &str, rel_paths: impl Iterator<Item = &'a str>) ->
     if payload.is_empty() {
         return Vec::new();
     }
-    let Ok(mut child) = Command::new("git")
-        .args(["-C", repo_root, "check-ignore", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&payload);
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "-C",
+        repo_root,
+        "-c",
+        "core.quotePath=false",
+        "check-ignore",
+        "-z",
+        "--stdin",
+    ]);
+    match run_git_bounded_input(&mut cmd, Some(payload)) {
+        GitSpawn::Completed(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
     }
-    let Ok(output) = child.wait_with_output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&output.stdout)
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// The plans folders a commit-time check should pass to `git status`,
@@ -1862,6 +1859,25 @@ mod tests {
         let input = bash_input("s-1651", tmp.path(), "gh pr ready 42", "");
         let res = run_warn_plan_ready_flip(&input);
         assert_eq!(res.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn git_ignored_matches_paths_git_would_quote() {
+        // #1651 review: a path with `"` or a tab is C-quoted by plain
+        // check-ignore output and would never match. `-z` keeps it raw.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        fs::write(tmp.path().join(".gitignore"), ".claude/plans/\n").unwrap();
+        fs::create_dir_all(tmp.path().join(".claude/plans")).unwrap();
+        let quoted = ".claude/plans/a\"b\tc.md";
+        let plain = ".claude/plans/plain.md";
+        fs::write(tmp.path().join(quoted), "x").unwrap();
+        fs::write(tmp.path().join(plain), "x").unwrap();
+        fs::write(tmp.path().join("tracked.md"), "x").unwrap();
+        let root = tmp.path().to_string_lossy();
+        let got = git_ignored(&root, [quoted, plain, "tracked.md"].into_iter());
+        assert_eq!(got, vec![quoted.to_string(), plain.to_string()]);
+        assert!(git_ignored(&root, std::iter::empty()).is_empty());
     }
 
     #[test]

@@ -308,7 +308,7 @@ fn worktree_posture_line(cwd: &str) -> Option<String> {
 
 /// The in-flight/blocked plan disclosure for `cwd`'s repo, or `None` when
 /// `cwd` isn't inside a git repo, the repo's plans folder doesn't exist, or no plan
-/// there is `in-flight`/`blocked` — [`crate::plan_scan::scan_in_flight_plans`]
+/// there is `in-flight`/`blocked` — [`crate::plan_scan::scan_in_flight_plans_in_dirs`]
 /// carries the actual scan and fail-open behavior; this only resolves the
 /// repo root the same way [`crate::persist_plan`] does.
 fn plan_disclosure_line(cwd: &str) -> Option<String> {
