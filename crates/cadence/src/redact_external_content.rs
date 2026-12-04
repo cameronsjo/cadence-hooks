@@ -918,16 +918,18 @@ fn json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
 
 /// Category 1 — skill/plugin IDs (`<ns>:<name>`). Derived from [`NAMESPACES`],
 /// longest-first so the most specific namespace wins regardless of the regex
-/// engine's alternation-preference semantics. The `[a-z]` immediately after
-/// the colon is the prose firewall: `the cadence: of work` (space after colon)
-/// never matches; `cadence:attune` does. A skill name is kebab-case and starts
-/// with a letter, so a port (`mcp:3000`) is not one. [`skill_id_stands_alone`]
-/// adds the boundary checks this regex engine (no lookaround) cannot express.
+/// engine's alternation-preference semantics. Matched case-insensitively so
+/// uppercase spellings (`CADENCE:OUTRO`, `Cadence:Outro`) are caught too. The
+/// `[a-z]` immediately after the colon is the prose firewall: `the cadence: of
+/// work` (space after colon) never matches; `cadence:attune` does. A skill name
+/// is kebab-case and starts with a letter, so a port (`mcp:3000`) is not one.
+/// [`skill_id_stands_alone`] adds the boundary checks this regex engine (no
+/// lookaround) cannot express.
 static SKILL_ID: LazyLock<Regex> = LazyLock::new(|| {
     let mut ns: Vec<&str> = NAMESPACES.to_vec();
     ns.sort_by_key(|n| std::cmp::Reverse(n.len()));
     let alt = ns.join("|");
-    Regex::new(&format!(r"\b({alt}):([a-z][a-z0-9-]*)\b")).expect("skill-id pattern should compile")
+    Regex::new(&format!(r"(?i)({alt}):([a-z][a-z0-9-]*)")).expect("skill-id pattern should compile")
 });
 
 /// Characters that continue a host name, image name or path segment.
@@ -937,21 +939,40 @@ fn continues_name(c: char) -> bool {
 
 /// Does the [`SKILL_ID`] match at `start..end` stand alone as a skill ID?
 ///
-/// The namespace has to start the token: `media-mcp:3000`, `homelab-mcp:main`
-/// and `ghcr.io/owner/core:main` end in a namespace but are a host:port or an
-/// image:tag, so a match preceded by a name character, or by a `/` that is
-/// itself inside a path, is not a skill ID. A `/` at the start of a token
-/// (`/cadence:outro`, the slash-command form) still is. A match followed by
-/// `.` and a name character (`core:v1.2`) is a version or domain, not a skill.
+/// The namespace must not sit inside a larger word, hyphenated host/image name
+/// (`media-mcp:3000`, `homelab-mcp:main`), snake_case identifier
+/// (`my_core:main`), or path (`ghcr.io/owner/core:main`, `a/cadence:attune`).
+/// Those `-` and path-`/` exclusions are accepted misses for artificial forms
+/// like `x-cadence:polish` because they are structurally indistinguishable from
+/// image/service names (#1459). Markdown emphasis (`_cadence:outro_`,
+/// `__cadence:outro__`), a leading `/` (`/cadence:outro`), and a run-together
+/// sentence period (`Done.cadence:outro`) still stand alone.
+///
+/// On the trailing side, `.` followed by an ASCII digit (`core:v1.2`) is a
+/// version tag, not a skill, while `.md`, `.Next`, `.v2` and trailing markdown
+/// underscores (`_cadence:outro_`) still flag.
 fn skill_id_stands_alone(body: &str, start: usize, end: usize) -> bool {
     let mut before = body[..start].chars().rev();
     match before.next() {
-        Some(c) if continues_name(c) => return false,
+        Some(c) if c.is_alphanumeric() || c == '-' => return false,
+        Some('_') => {
+            if before
+                .find(|&c| c != '_')
+                .is_some_and(char::is_alphanumeric)
+            {
+                return false;
+            }
+        }
         Some('/') if before.next().is_some_and(continues_name) => return false,
         _ => {}
     }
     let mut after = body[end..].chars();
-    !(after.next() == Some('.') && after.next().is_some_and(char::is_alphanumeric))
+    match after.next() {
+        Some(c) if c.is_alphanumeric() => false,
+        Some('_') => !after.find(|&c| c != '_').is_some_and(char::is_alphanumeric),
+        Some('.') => !after.next().is_some_and(|c| c.is_ascii_digit()),
+        _ => true,
+    }
 }
 
 /// Category 3 — marketplace / plugin-cache locations. Scanned BEFORE the
@@ -2565,10 +2586,14 @@ fn is_allowlisted(hit: &Hit, allowlist: &[String]) -> bool {
         return false;
     }
     allowlist.iter().any(|entry| {
-        if entry.contains(':') {
-            entry == &hit.snippet
-        } else if hit.category == "skill-id" {
-            hit.snippet.starts_with(&format!("{entry}:"))
+        if hit.category == "skill-id" {
+            if entry.contains(':') {
+                entry.eq_ignore_ascii_case(&hit.snippet)
+            } else {
+                hit.snippet
+                    .split_once(':')
+                    .is_some_and(|(ns, _)| ns.eq_ignore_ascii_case(entry))
+            }
         } else {
             entry == &hit.snippet
         }
@@ -4562,16 +4587,22 @@ mod tests {
     }
 
     // A host:port or an image:tag whose host or image name merely ENDS in a
-    // namespace is not a skill ID: the namespace has to start the token, and
-    // the skill name is kebab-case starting with a letter.
+    // namespace is not a skill ID: the namespace cannot sit inside a hyphenated
+    // or snake_case name or a path segment, and a `.` followed by an ASCII digit
+    // is a version tag (`core:v1.2`). Hyphenated (`x-cadence:polish`) and
+    // path-segment (`a/cadence:attune`) prefixes are accepted misses because
+    // they are structurally identical to image/service names (#1459).
     #[test]
     fn skill_id_skips_host_port_and_image_tags() {
         for body in [
             "Service at media-mcp:3000 and obaass-mcp:3000.",
             "Bare port mcp:3000 is a port, not a skill.",
             "Pull homelab-mcp:main, then ghcr.io/cameronsjo/core:main.",
-            "Pinned to core:v1.2 and cadence:x.y today.",
+            "Pinned to core:v1.2 and CORE:V1.2 today.",
             "A path segment a/cadence:attune is part of a path.",
+            "Relative path ./cadence:attune is part of a path.",
+            "Hyphenated x-cadence:polish matches service-name shape (accepted).",
+            "Snake-case my_core:main and cadence:outro_extra are identifiers.",
             "Tags image:main and `:main` carry no namespace.",
         ] {
             assert!(
@@ -4582,7 +4613,9 @@ mod tests {
         }
     }
 
-    // The true positives the shape rule above must keep.
+    // The true positives the shape rule above must keep, including #1459 forms:
+    // after a period, before `.ext`/`.Next`/`.v2`, wrapped in markdown
+    // underscores, and uppercase spellings.
     #[test]
     fn skill_id_still_flags_real_skill_ids() {
         for (body, want) in [
@@ -4596,6 +4629,22 @@ mod tests {
                 "Two in one: cadence:arrange, cadence:tend",
                 "cadence:arrange",
             ),
+            // #1459: after a sentence period, before `.ext`/`.Next`/`.v2`
+            ("Done.cadence:outro", "cadence:outro"),
+            ("See cadence:outro.md for notes.", "cadence:outro"),
+            ("Run cadence:outro.Next step.", "cadence:outro"),
+            (
+                "Use cadence:writing-skills.v2 now.",
+                "cadence:writing-skills",
+            ),
+            // #1459: markdown emphasis underscores
+            ("Run _cadence:outro_ before closing.", "cadence:outro"),
+            ("Run __cadence:outro__ before closing.", "cadence:outro"),
+            ("(_cadence:outro_).", "cadence:outro"),
+            // #1459: uppercase / mixed-case IDs
+            ("Run CADENCE:OUTRO now.", "CADENCE:OUTRO"),
+            ("Run Cadence-Forge:Polish now.", "Cadence-Forge:Polish"),
+            ("See _CADENCE:ATTUNE_.", "CADENCE:ATTUNE"),
         ] {
             let got = skill_ids(body);
             assert!(
@@ -4603,6 +4652,33 @@ mod tests {
                 "expected {want:?} flagged in {body:?}, got {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn skill_id_allowlist_matches_uppercase_hits() {
+        let mut config = RedactionConfig::default();
+        config.allowlist.push("cadence".to_string());
+        let hits: Vec<String> = scan_body("Run CADENCE:OUTRO now.", &config, 3)
+            .into_iter()
+            .filter(|h| h.category == "skill-id")
+            .map(|h| h.snippet)
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "bare namespace allowlist should cover uppercase hit: {hits:?}"
+        );
+
+        let mut exact = RedactionConfig::default();
+        exact.allowlist.push("cadence:outro".to_string());
+        let hits: Vec<String> = scan_body("Run CADENCE:OUTRO now.", &exact, 3)
+            .into_iter()
+            .filter(|h| h.category == "skill-id")
+            .map(|h| h.snippet)
+            .collect();
+        assert!(
+            hits.is_empty(),
+            "full-token allowlist should cover uppercase hit: {hits:?}"
+        );
     }
 
     // --- The two fail-direction traps, asserted directly ---
@@ -7280,6 +7356,28 @@ destinations = ["me/*", "them/exact"]
             // Same owner as an exact entry, different repo.
             (
                 "gh issue comment 1 -R them/other --body acmecorp",
+                Outcome::Block,
+            ),
+            // PR/issue URL selector wins over -R (cadence-hooks#1529): an
+            // allowed -R cannot excuse a post whose URL targets another repo.
+            (
+                "gh pr review https://github.com/them/other/pull/1 --body acmecorp -R me/tool --comment",
+                Outcome::Block,
+            ),
+            (
+                "gh issue comment https://github.com/them/other/issues/1 --body acmecorp -R me/tool",
+                Outcome::Block,
+            ),
+            (
+                "gh pr review https://github.com/me/tool/pull/1 --body acmecorp -R them/other --comment",
+                Outcome::Allow,
+            ),
+            (
+                "gh issue edit https://github.com/me/tool/issues/1 https://github.com/them/other/issues/2 --body acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "gh pr comment https://ghe.example.com/me/tool/pull/1 --body acmecorp -R me/tool",
                 Outcome::Block,
             ),
             // Outside every scope.

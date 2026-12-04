@@ -53,7 +53,11 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Telemetry and environment checks
-In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; fail-open telemetry over its thresholds in the last 7 days; slow hooks found in session logs; a metrics ledger of 64 MiB or more; a last `metrics rotate` success over 3 days old (or none with segments); archives over 500 MiB; a working or Claude config directory inside a cloud-synced tree; and inert `Bash(...)` rows in `permissions.deny` or `permissions.ask` of the user and project settings files.
+In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-day fail-open rows over threshold; slow hooks in session logs; hooks whose 7-day `sessions.jsonl` `hookTime` p95 exceeds the configurable budget (default 500ms tool, 1500ms `SessionStart`); ledgers >= 64 MiB; stale `metrics rotate` (>3 days); archives > 500 MiB; cloud-synced cwd or config dirs; and inert `Bash(...)` rows in `permissions.deny`/`ask` settings.
+
+#### Scenario: Hook p95 exceeds latency budget
+- **WHEN** `sessions.jsonl` in the last 7 days records a `PreToolUse` hook with `p95Ms` of 750ms (above the 500ms default budget)
+- **THEN** `doctor` emits a non-blocking warning naming the hook, its event, p95, and budget, and stays silent when `sessions.jsonl` is absent or unreadable
 
 #### Scenario: Oversized ledger
 - **WHEN** a `*.jsonl` file in the metrics directory is 64 MiB
