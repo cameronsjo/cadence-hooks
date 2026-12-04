@@ -130,6 +130,8 @@ fn build_asked_record(
         "nQuestions": questions.len(),
         "nOptions": n_options,
         "sessionId": input.session_id,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
     });
     if include_keys && let Some(obj) = record.as_object_mut() {
         obj.insert("_keys".to_string(), json!(input.raw_keys));
@@ -216,6 +218,8 @@ fn build_answered_record(
         "phase": "answered",
         "sessionId": input.session_id,
         "answers": answered,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
     });
     if include_keys && let Some(obj) = record.as_object_mut() {
         obj.insert("_keys".to_string(), json!(input.raw_keys));

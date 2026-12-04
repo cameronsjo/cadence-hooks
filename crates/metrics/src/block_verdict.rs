@@ -157,6 +157,8 @@ fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
         "verdict": found.as_str(),
         "sessionId": session,
         "afterMs": after_ms,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
     });
     if let Ok(mut file) = common::open_ledger(dir.join("block-verdicts.jsonl")) {
         let mut line = row.to_string();

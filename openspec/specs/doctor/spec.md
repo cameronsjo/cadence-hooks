@@ -53,7 +53,7 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Telemetry and environment checks
-In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-day fail-open rows over threshold; 7-day telemetry health (the metrics spec's verdict; `version_mismatch` stays with the fail-open check); slow hooks; `hookTime` p95 over budget; ledgers >= 64 MiB; stale `metrics rotate` (>3 days); archives > 500 MiB; cloud-synced dirs; and inert `Bash(...)` permission rows. It SHALL emit at most one `health.jsonl` snapshot per 24h.
+In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; zero-row core ledgers when siblings wrote; recent legacy metrics dir writes; 7-day telemetry health (the metrics spec's verdict, sole owner of `schema_drift` and unpriced models); other fail-open rows; slow hooks and `hookTime` p95 over budget; 64 MiB+ ledgers; overdue rotation; 500 MiB+ archives; cloud-synced paths; inert `Bash(...)` permission rows. It SHALL write at most one `health.jsonl` row per 24h.
 
 #### Scenario: Hook p95 exceeds latency budget
 - **WHEN** `sessions.jsonl` in the last 7 days records a `PreToolUse` hook with `p95Ms` of 750ms (above the 500ms default budget)
@@ -66,6 +66,22 @@ In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-
 #### Scenario: Archive not running
 - **WHEN** `state/rotate.last-success` is 4 days old
 - **THEN** `doctor` warns and names the `metrics_rotate_failed` rows to read
+
+#### Scenario: Unpriced model in recent sessions
+- **WHEN** a recent `sessions.jsonl` row lists a model under `unpricedModels` that the current price table cannot price
+- **THEN** `doctor` emits exactly one `unpriced-models` warning
+
+#### Scenario: Model priced since the row was written
+- **WHEN** the only recent `unpricedModels` entry names a model the current price table prices
+- **THEN** `doctor` emits no unpriced warning
+
+#### Scenario: Recent writes in legacy metrics directory
+- **WHEN** `<config dir>/cadence/metrics` is active and a separate `<config dir>/metrics` directory receives recent `*.jsonl` writes
+- **THEN** `doctor` warns naming the legacy directory and the files with recent writes
+
+#### Scenario: Schema drift in failopen.jsonl
+- **WHEN** `failopen.jsonl` has a `schema_drift` row on this binary's version within the 7-day window
+- **THEN** `doctor` emits exactly one `schema_drift` warning with the count and the command that lists the drifted fields
 
 ### Requirement: Configuration health checks
 In default mode without `--root`, `doctor` SHALL warn about an unset `CADENCE_ALLOWED_OWNERS` or leftover `GIT_GUARDRAILS_ALLOWED_*` keys in the user settings, and, for the current repo, a leftover `.claude/redaction.json` or `.claude/terminology.json`, an unparseable `.claude/cadence.json`, and invalid `nudges` or `feedbackFooter` entries. Every check in default mode MUST fail open: an unreadable or malformed input yields no finding about itself unless that is what the check reports.
@@ -143,7 +159,7 @@ With `--keep-newest` or `--older-than`, `doctor --prune --apply` SHALL decide pe
 - **THEN** the orphaned directories are removed and the pinned install remains
 
 ### Requirement: Structured JSON report
-`cadence-hooks doctor --json` SHALL print exactly one JSON object on stdout on every run, with no human preamble and the same exit codes (0, 1, 2), carrying `binaryVersion`, `scanned`, `status` (`ok`, `warn`, `error`), `errors`, `warnings`, `notes`, `bypass` (`bypassEngaged`, `disableSet`, `lines`), `error` (`null`, or `code` and `message` when a configuration error stopped the scan), sanitized `findings`, and `health` (`null` under `--root`).
+`cadence-hooks doctor --json` SHALL print exactly one JSON object on stdout on every run that gets past argument parsing, with no human preamble and the same exit codes (0, 1, 2), carrying `binaryVersion`, `scanned`, `status` (`ok`, `warn`, `error`), `errors`, `warnings`, `notes`, `bypass` (`bypassEngaged`, `disableSet`, `lines`), `error` (`null`, or `code` and `message` when a configuration error stopped the scan), sanitized `findings`, and `health` (`null` under `--root`).
 
 #### Scenario: JSON report with schema skew
 - **WHEN** `sessions.jsonl` has a current-version row followed by a later row at an older `schemaVersion` and `cadence-hooks doctor --json` runs

@@ -84,6 +84,7 @@ pub(crate) fn run(specs: &[String]) -> ! {
                         Some(hook),
                         env!("CARGO_PKG_VERSION"),
                         Some("group member"),
+                        None,
                     );
                 }
                 notices.push(notice);

@@ -36,6 +36,11 @@ thread_local! {
     /// argv already names the hook.
     pub(crate) static CURRENT_HOOK: Cell<Option<(&'static str, &'static str)>> =
         const { Cell::new(None) };
+
+    /// The `session_id` of the payload currently being judged on this thread,
+    /// so a `panic` row in `failopen.jsonl` carries `sessionId` (#1755).
+    pub(crate) static CURRENT_SESSION_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// True when the positional subcommand path names a CLI/diagnostic command
@@ -416,6 +421,8 @@ enum GuardrailsCommands {
     WarnBranchBase,
     /// Remind to check datetime before scheduling cron jobs
     WarnCronDatetime,
+    /// Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS
+    WarnShellGateTraps,
     /// Warn about untracked files during git commit operations
     WarnUntracked,
     /// Block direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
@@ -708,6 +715,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-agent-dispatch" => GuardrailsCommands::WarnAgentDispatch,
             "warn-branch-base" => GuardrailsCommands::WarnBranchBase,
             "warn-cron-datetime" => GuardrailsCommands::WarnCronDatetime,
+            "warn-shell-gate-traps" => GuardrailsCommands::WarnShellGateTraps,
             "warn-untracked" => GuardrailsCommands::WarnUntracked,
             "guard-dotfiles" => GuardrailsCommands::GuardDotfiles,
             "enforcement-status" => GuardrailsCommands::EnforcementStatus,
@@ -856,6 +864,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WarnAgentDispatch => "warn-agent-dispatch",
             GuardrailsCommands::WarnBranchBase => "warn-branch-base",
             GuardrailsCommands::WarnCronDatetime => "warn-cron-datetime",
+            GuardrailsCommands::WarnShellGateTraps => "warn-shell-gate-traps",
             GuardrailsCommands::WarnUntracked => "warn-untracked",
             GuardrailsCommands::GuardDotfiles => "guard-dotfiles",
             GuardrailsCommands::EnforcementStatus => "enforcement-status",
@@ -1075,6 +1084,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnCronDatetime => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_cron_datetime::WarnCronDatetime),
+                pre,
+            ),
+            GuardrailsCommands::WarnShellGateTraps => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_shell_gate_traps::WarnShellGateTraps),
                 pre,
             ),
             GuardrailsCommands::WarnUntracked => CheckPlan::new(
@@ -1561,12 +1574,14 @@ fn main() {
         // cameronsjo/cadence-hooks#990); the durable ledger stays the privacy
         // boundary (cameronsjo/cadence-hooks#959).
         let error = panic_row_error(info.payload(), info.location());
+        let session_id = CURRENT_SESSION_ID.with(|current| current.borrow().clone());
         cadence_hooks_metrics::log_failopen(
             "panic",
             namespace.as_deref(),
             subcommand.as_deref(),
             env!("CARGO_PKG_VERSION"),
             Some(&error),
+            session_id.as_deref(),
         );
         // Exit only when nothing downstream is positioned to catch this unwind.
         // A panic hook runs before unwinding starts, so exiting here would make
@@ -1666,6 +1681,7 @@ fn main() {
                             subcommand.as_deref(),
                             installed,
                             Some(&format!("{:?}", e.kind())),
+                            None,
                         );
                         process::exit(1);
                     }
