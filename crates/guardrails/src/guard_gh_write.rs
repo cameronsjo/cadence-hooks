@@ -21,9 +21,9 @@ use cadence_hooks_core::shell::{
     parse_work_dir, requote_words, split_segments, split_segments_with_ops, tokenize,
 };
 use cadence_hooks_core::shell::{
-    UNRESOLVABLE_DIR, apply_cd_target, executable_tokens, is_assignment_word,
-    skip_env_assignment_operands, skip_runner_flags, skip_transparent_prefixes, unescape_word,
-    wrapped_scripts,
+    UNRESOLVABLE_DIR, apply_cd_target, executable_tokens, executable_tokens_marked,
+    is_assignment_word, redirect_operator_span, skip_env_assignment_operands, skip_runner_flags,
+    skip_transparent_prefixes, strip_compound_heads, unescape_word, wrapped_scripts,
 };
 use cadence_hooks_core::{BlockMetadata, Check, CheckResult, HookInput};
 use regex::Regex;
@@ -3242,10 +3242,13 @@ pub(crate) fn dir_after_runners(segment: &str, dir: &str) -> String {
 /// The directory a runner in front of `segment` moves `dir` to, and the
 /// scripts it hands a shell there (`env -C DIR sh -c '…'`, `sudo -D DIR sh -c
 /// '…'`), which the write walk judges in that directory (cadence-hooks#1141).
-/// `None` when no runner moves the directory.
+/// Also returns `Some` when a runner explicitly names the directory already in
+/// force (`sudo -D /tmp sh -c '…'` from `/tmp`), because core's
+/// `command_segments` does not split `sudo -D` / `--chdir` (#1545). `None` when
+/// no runner names or changes the directory.
 fn scripts_run_elsewhere(segment: &str, dir: &str) -> Option<(String, Vec<String>)> {
-    let (moved, peeled) = peel_runners(segment, dir);
-    if moved == dir {
+    let (moved, peeled, named_chdir) = peel_runners(segment, dir);
+    if !named_chdir && moved == dir {
         return None;
     }
     let mut scripts = wrapped_scripts(&peeled);
@@ -3257,12 +3260,110 @@ fn scripts_run_elsewhere(segment: &str, dir: &str) -> Option<(String, Vec<String
     Some((moved, scripts))
 }
 
-/// [`dir_after_runners`]'s directory, and the words left once the runners in
-/// front are peeled (the runner itself when the peel gave up).
-fn peel_runners(segment: &str, dir: &str) -> (String, Vec<String>) {
-    let tokens = tokenize(segment);
-    let mut argv: Vec<String> = skip_transparent_prefixes(&tokens).to_vec();
+/// Skip leading compound heads, `time [-p]`, `coproc [NAME]`, unquoted
+/// redirections (`>/dev/null`, `> /dev/null`, `2>&1`, `<&-`), and transparent
+/// prefixes/assignments so [`peel_runners`] sees the runner at the head of a
+/// segment (#1545).
+fn skip_leading_scaffolding(tokens: &[String], prefix_lens: &[usize]) -> Vec<String> {
+    const COMPOUND_STARTS: &[&str] = &[
+        "{", "(", "((", "[[", "if", "while", "until", "for", "select", "case",
+    ];
+    let mut toks: Vec<String> = tokens.to_vec();
+    let mut lens: Vec<usize> = prefix_lens.to_vec();
+
+    loop {
+        let before_len = toks.len();
+        let before_head = toks.first().cloned();
+
+        let stripped = strip_compound_heads(&toks);
+        if stripped.len() < toks.len() {
+            let drop = toks.len() - stripped.len();
+            toks.drain(..drop);
+            lens.drain(..drop.min(lens.len()));
+            continue;
+        }
+        if let Some(rest) = toks
+            .first()
+            .and_then(|w| w.strip_prefix(['(', '{']))
+            .filter(|r| !r.is_empty())
+            .map(str::to_string)
+        {
+            toks[0] = rest;
+            if let Some(l) = lens.first_mut() {
+                *l = l.saturating_sub(1);
+            }
+            continue;
+        }
+
+        if toks.first().map(String::as_str) == Some("time") && toks.len() > 1 {
+            let mut drop = 1;
+            while drop + 1 < toks.len() && matches!(toks[drop].as_str(), "-p" | "--") {
+                let stop = toks[drop] == "--";
+                drop += 1;
+                if stop {
+                    break;
+                }
+            }
+            if drop < toks.len() {
+                toks.drain(..drop);
+                lens.drain(..drop.min(lens.len()));
+                continue;
+            }
+        }
+
+        if toks.first().map(String::as_str) == Some("coproc") && toks.len() > 1 {
+            let is_name = |w: &str| {
+                !w.is_empty()
+                    && !w.starts_with(|c: char| c.is_ascii_digit())
+                    && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            };
+            let drop = if toks.len() > 2
+                && is_name(&toks[1])
+                && COMPOUND_STARTS.contains(&toks[2].as_str())
+            {
+                2
+            } else {
+                1
+            };
+            toks.drain(..drop);
+            lens.drain(..drop.min(lens.len()));
+            continue;
+        }
+
+        if let Some(first) = toks.first()
+            && let Some((op_len, bare)) = redirect_operator_span(first)
+            && lens.first().is_some_and(|&len| len >= op_len)
+        {
+            let drop = if bare { 2 } else { 1 }.min(toks.len());
+            toks.drain(..drop);
+            lens.drain(..drop.min(lens.len()));
+            continue;
+        }
+
+        let after_transparent = skip_transparent_prefixes(&toks);
+        if after_transparent.len() < toks.len() {
+            let drop = toks.len() - after_transparent.len();
+            toks.drain(..drop);
+            lens.drain(..drop.min(lens.len()));
+            continue;
+        }
+
+        if toks.len() == before_len && toks.first() == before_head.as_ref() {
+            break;
+        }
+    }
+
+    toks
+}
+
+/// [`dir_after_runners`]'s directory, the words left once the runners in
+/// front are peeled (the runner itself when the peel gave up), and whether any
+/// runner explicitly named a chdir option (`-C`/`-D`/`--chdir`).
+fn peel_runners(segment: &str, dir: &str) -> (String, Vec<String>, bool) {
+    let (tokens, prefix_lens) = executable_tokens_marked(segment);
+    let mut argv = skip_leading_scaffolding(&tokens, &prefix_lens);
     let mut dir = dir.to_string();
+    let mut named_chdir = false;
     for _ in 0..MAX_RUNNER_HOPS {
         let Some(first) = argv.first() else {
             break;
@@ -3276,11 +3377,14 @@ fn peel_runners(segment: &str, dir: &str) -> (String, Vec<String>) {
         } else {
             (argv[1..].to_vec(), Vec::new())
         };
+        if !chdirs.is_empty() {
+            named_chdir = true;
+        }
         for target in chdirs {
             dir = runner_chdir_target(&dir, &target);
         }
         let Some(rest) = skip_runner_flags(&runner, &operands) else {
-            return (UNRESOLVABLE_DIR.to_string(), argv);
+            return (UNRESOLVABLE_DIR.to_string(), argv, named_chdir);
         };
         let rest = if runner == "env" {
             skip_env_assignment_operands(rest)
@@ -3294,9 +3398,9 @@ fn peel_runners(segment: &str, dir: &str) -> (String, Vec<String>) {
         .is_some_and(|w| COMMAND_RUNNERS.contains(&command_word(w).as_ref()))
     {
         // Out of hops with a runner still in front.
-        return (UNRESOLVABLE_DIR.to_string(), argv);
+        return (UNRESOLVABLE_DIR.to_string(), argv, named_chdir);
     }
-    (dir, argv)
+    (dir, argv, named_chdir)
 }
 
 /// Judge every write among `segments`, each in the directory paired with it,
@@ -3312,6 +3416,10 @@ fn peel_runners(segment: &str, dir: &str) -> (String, Vec<String>) {
 /// `exported` is the `GH_REPO` gh inherits at the start of `segments`: the
 /// hook's own value at the top, and for a runner's script the value in force
 /// where the runner ran.
+/// Maximum recursion depth when judging wrapped shell scripts (`bash -c`,
+/// `sh -c`, `env -C DIR sh -c`) inside [`judge_write_segments_depth`].
+const MAX_SCRIPT_DEPTH: usize = 3;
+
 #[allow(clippy::too_many_arguments)]
 fn judge_write_segments(
     command: &str,
@@ -3322,6 +3430,31 @@ fn judge_write_segments(
     extra_hosts: &[String],
     judged: &mut Judged,
     exported: &[String],
+) -> Option<CheckResult> {
+    judge_write_segments_depth(
+        command,
+        whole,
+        segments,
+        allowed_owners,
+        allowed_repos,
+        extra_hosts,
+        judged,
+        exported,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_write_segments_depth(
+    command: &str,
+    whole: &[String],
+    segments: Reading,
+    allowed_owners: &[AllowEntry],
+    allowed_repos: &[AllowEntry],
+    extra_hosts: &[String],
+    judged: &mut Judged,
+    exported: &[String],
+    depth: usize,
 ) -> Option<CheckResult> {
     // `G=gh; $G pr create` runs gh: read a variable command word as the `gh`
     // the same command assigned it. Unreadable or unassigned stays as written.
@@ -3344,26 +3477,53 @@ fn judge_write_segments(
         // there (`env -C DIR sh -c '…'`), while the script's own segments
         // arrive below in the directory the runner itself was in
         // (cadence-hooks#1141). Judge the script's segments in the runner's
-        // directory as well; this only ever adds a verdict, so the reading
-        // in the original directory still stands.
-        if let Some((moved, scripts)) = scripts_run_elsewhere(&segment, &dir) {
-            let moved: std::rc::Rc<str> = std::rc::Rc::from(moved.as_str());
-            for body in scripts {
-                let inner: Reading = command_segments(&body)
-                    .into_iter()
-                    .map(|inner| (inner, moved.clone()))
-                    .collect();
-                if let Some(block) = judge_write_segments(
-                    &body,
-                    whole,
-                    inner,
-                    allowed_owners,
-                    allowed_repos,
-                    extra_hosts,
-                    judged,
-                    &exported,
-                ) {
-                    return Some(block);
+        // directory (tracking any `cd` inside the script too); this only ever
+        // adds a verdict, so the reading in the original directory still
+        // stands.
+        if depth < MAX_SCRIPT_DEPTH {
+            if let Some((moved, scripts)) = scripts_run_elsewhere(&segment, &dir) {
+                for body in scripts {
+                    let inner =
+                        command_segments_with_dirs_reading(&body, &moved, UnreadEval::StaysPut);
+                    if let Some(block) = judge_write_segments_depth(
+                        &body,
+                        whole,
+                        inner,
+                        allowed_owners,
+                        allowed_repos,
+                        extra_hosts,
+                        judged,
+                        &exported,
+                        depth + 1,
+                    ) {
+                        return Some(block);
+                    }
+                }
+            } else {
+                // A shell wrapper (`bash -c "cd ../other; gh …"`) whose own
+                // body changes directory via `cd` runs its inner `gh` writes
+                // in that target directory (cadence-hooks#1555). Judge the
+                // body with its own `cd` tracking whenever it moves off `dir`.
+                for body in wrapped_scripts(&executable_tokens(&segment)) {
+                    let inner =
+                        command_segments_with_dirs_reading(&body, &dir, UnreadEval::StaysPut);
+                    if inner
+                        .iter()
+                        .any(|(_, inner_dir)| inner_dir.as_ref() != dir.as_ref())
+                        && let Some(block) = judge_write_segments_depth(
+                            &body,
+                            whole,
+                            inner,
+                            allowed_owners,
+                            allowed_repos,
+                            extra_hosts,
+                            judged,
+                            &exported,
+                            depth + 1,
+                        )
+                    {
+                        return Some(block);
+                    }
                 }
             }
         }
@@ -11042,6 +11202,154 @@ mod tests {
         });
     }
 
+    /// Regression tests for #1545: `sudo -D` / `--chdir` scripts are judged
+    /// even when the runner names the directory already in force, opens a
+    /// compound command, or follows a leading redirection — without adding
+    /// false blocks on no-repo dirs or owned targets.
+    #[cfg(unix)]
+    #[test]
+    fn gh_write_judges_sudo_chdir_scripts_when_staying_put_compound_or_redirected() {
+        let owned = origin_checkout("https://github.com/cameronsjo/x.git");
+        let no_repo = tempfile::tempdir().unwrap();
+        let o = owned.path().to_str().unwrap();
+        let t = no_repo.path().to_str().unwrap();
+        with_env(&owners_env(), || {
+            for (cwd, command, blocks) in [
+                // Part 1: runner names the directory already in force.
+                (
+                    t,
+                    "sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'",
+                    true,
+                ),
+                (
+                    t,
+                    "sudo --chdir={T} sh -c 'gh pr merge 5 -R work-org/thing'",
+                    true,
+                ),
+                (
+                    t,
+                    "timeout 5 sudo -D {T} sh -c 'gh -R work-org/thing pr merge 5'",
+                    true,
+                ),
+                (
+                    o,
+                    "cd {T} && sudo -D {T} sh -c 'gh release delete v1 -R work-org/thing --yes'",
+                    true,
+                ),
+                // Part 1 controls: no-repo without -R stays allowed (ADR-0046 rule 3);
+                // owned -R stays allowed.
+                (t, "sudo -D {T} sh -c 'gh pr merge 5'", false),
+                (
+                    t,
+                    "sudo -D {T} sh -c 'gh pr merge 5 -R cameronsjo/x'",
+                    false,
+                ),
+                // Part 2: runner opens a compound command on the same line.
+                (
+                    o,
+                    "( sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing' )",
+                    true,
+                ),
+                (
+                    o,
+                    "(sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing')",
+                    true,
+                ),
+                (
+                    o,
+                    "{ sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'; }",
+                    true,
+                ),
+                (
+                    o,
+                    "if true; then sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'; fi",
+                    true,
+                ),
+                (
+                    o,
+                    "for r in a; do sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'; done",
+                    true,
+                ),
+                (
+                    o,
+                    "while true; do sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'; break; done",
+                    true,
+                ),
+                (
+                    o,
+                    "! sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'",
+                    true,
+                ),
+                (
+                    o,
+                    "case x in x) sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing';; esac",
+                    true,
+                ),
+                (
+                    o,
+                    "f() { sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'; }; f",
+                    true,
+                ),
+                (
+                    o,
+                    "time -p sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'",
+                    true,
+                ),
+                (
+                    o,
+                    "time ( sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing' )",
+                    true,
+                ),
+                (
+                    o,
+                    "coproc sudo -D {T} sh -c 'gh pr merge 5 -R work-org/thing'",
+                    true,
+                ),
+                // Part 3: leading redirection before the runner.
+                (
+                    o,
+                    ">/dev/null sudo -D {T} sh -c 'gh -R work-org/thing pr merge 5'",
+                    true,
+                ),
+                (
+                    o,
+                    "> /dev/null sudo -D {T} sh -c 'gh -R work-org/thing pr merge 5'",
+                    true,
+                ),
+                (
+                    o,
+                    "2>&1 sudo -D {T} sh -c 'gh -R work-org/thing pr merge 5'",
+                    true,
+                ),
+                (
+                    o,
+                    "<&- sudo -D {T} sh -c 'gh -R work-org/thing pr merge 5'",
+                    true,
+                ),
+                // Controls: owned target behind compound/redirect stays allowed.
+                (
+                    o,
+                    "( sudo -D {T} sh -c 'gh pr merge 5 -R cameronsjo/x' )",
+                    false,
+                ),
+                (
+                    o,
+                    ">/dev/null sudo -D {T} sh -c 'gh -R cameronsjo/x pr merge 5'",
+                    false,
+                ),
+            ] {
+                let command = command.replace("{O}", o).replace("{T}", t);
+                let result = GhWriteGuard.run(&input_with(&command, cwd));
+                assert_eq!(
+                    matches!(result.outcome, cadence_hooks_core::Outcome::Block),
+                    blocks,
+                    "cwd={cwd} cmd={command}: {:?}",
+                    result.message
+                );
+            }
+        });
+    }
+
     // --- #1529: a PR or issue URL argument names the target ---
 
     const URL_W: &str = "https://github.com/work-org/x/pull/1";
@@ -11357,6 +11665,70 @@ mod tests {
             ] {
                 let result = GhWriteGuard.run(&input_with(&command, &owned));
                 assert!(!blocks(&result), "{command}: {}", msg(&result));
+            }
+        });
+    }
+
+    #[test]
+    fn wrapped_shell_cd_into_unowned_sibling_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let owned = root.path().join("owned");
+        let other = root.path().join("other");
+        let owned_sib = root.path().join("owned-sib");
+        for (dir, remote) in [
+            (&owned, "https://github.com/cameronsjo/tool.git"),
+            (&other, "https://github.com/work-org/other.git"),
+            (&owned_sib, "https://github.com/cameronsjo/sib.git"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = |args: &[&str]| {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(dir)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["remote", "add", "origin", remote]);
+        }
+        let owned_str = owned.to_string_lossy();
+
+        with_env(&owners_env(), || {
+            // Literal `cd ../other` inside `bash -c` / `sh -c` targets work-org/other (#1555).
+            for command in [
+                r#"bash -c "cd ../other; gh issue close 1""#,
+                r#"sh -c "cd ../other; gh issue close 1""#,
+                "bash -c 'cd ../other && gh pr merge 5'",
+                r#"bash -c "cd ../other; for n in 1 2; do gh issue close $n; done""#,
+                r#"bash -c "bash -c 'cd ../other && gh issue close 1'""#,
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, &owned_str));
+                assert!(
+                    blocks(&result),
+                    "expected block for {command}: {}",
+                    msg(&result)
+                );
+                assert!(
+                    msg(&result).contains("work-org/other"),
+                    "expected work-org/other in message for {command}: {}",
+                    msg(&result)
+                );
+            }
+
+            // Controls: cd into owned sibling or explicit owned -R stay allowed.
+            for command in [
+                r#"bash -c "cd ../owned-sib; gh issue close 1""#,
+                r#"bash -c "cd ../other; gh issue close 1 -R cameronsjo/tool""#,
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, &owned_str));
+                assert!(
+                    !blocks(&result),
+                    "expected allow for {command}: {}",
+                    msg(&result)
+                );
             }
         });
     }

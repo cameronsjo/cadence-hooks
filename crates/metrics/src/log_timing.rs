@@ -97,6 +97,8 @@ fn build_timing_record(
         "event": event,
         "elapsedMs": elapsed_ms,
         "sessionId": session_id,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
     });
     // Absent namespace omits the field rather than writing a sentinel
     // (`"unknown"`, `"metrics"`) that reads as a real plugin name.
