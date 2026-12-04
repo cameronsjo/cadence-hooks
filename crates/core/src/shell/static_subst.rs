@@ -20,8 +20,7 @@
 //! a printed `;` or `>` is re-emitted single-quoted.
 
 use super::{
-    Quote, backtick_span_end, carries_substitution, executable_tokens, is_assignment_word,
-    peel_command_runners, scan_quote_syntax, scan_substitution_body, skip_transparent_prefixes,
+    Quote, backtick_span_end, carries_substitution, scan_quote_syntax, scan_substitution_body,
 };
 
 /// The two readings of [`rewrite`].
@@ -291,43 +290,6 @@ pub(super) fn rewrite(segment: &str) -> Option<Rewrite> {
     })
 }
 
-/// `segment` with every literal `echo`/`printf` substitution replaced by its
-/// output, or `None` when it has none.
-pub fn evaluated_static_substitutions(segment: &str) -> Option<String> {
-    rewrite(segment)?.evaluated
-}
-
-/// Whether the command `segment` runs is named by a substitution no guard can
-/// read: its command word, or the subcommand word of `git`/`gh`, carries
-/// `$(…)` or a backtick that is not a literal `echo`/`printf`
-/// (`$(which python) x.py`, `"$(git rev-parse --show-toplevel)/x.sh"`, `gh
-/// $(x) delete`). A nudge tier, never a block (cadence-hooks#1142).
-pub fn names_command_by_unknown_substitution(segment: &str) -> bool {
-    let read = match rewrite(segment) {
-        Some(Rewrite {
-            evaluated: Some(text),
-            ..
-        }) => text,
-        _ => segment.to_string(),
-    };
-    let tokens = executable_tokens(&read);
-    let mut argv = peel_command_runners(skip_transparent_prefixes(&tokens));
-    while let Some((first, rest)) = argv.split_first() {
-        if !is_assignment_word(first) {
-            break;
-        }
-        argv = rest;
-    }
-    let Some(head) = argv.first() else {
-        return false;
-    };
-    if carries_substitution(head) {
-        return true;
-    }
-    let base = head.rsplit('/').next().unwrap_or(head);
-    matches!(base, "git" | "gh") && argv.get(1).is_some_and(|w| carries_substitution(w))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,7 +405,7 @@ mod tests {
             "f $(echo \"it's\")",
             "f \"$(echo 'say \\\"hi\\\"')\"",
         ] {
-            let Some(evaluated) = evaluated_static_substitutions(command) else {
+            let Some(evaluated) = rewrite(command).and_then(|r| r.evaluated) else {
                 // Refused rows are the ones the module cannot spell safely.
                 assert!(
                     command.contains("it's") || command.contains("say"),
@@ -495,32 +457,6 @@ mod tests {
         ] {
             let got = rewrite(segment).and_then(|r| r.globbed);
             assert_eq!(got.as_deref(), want, "{segment}");
-        }
-    }
-
-    #[test]
-    fn unknown_substitution_names_the_command() {
-        for (segment, want) in [
-            ("$(which python) x.py", true),
-            ("\"$(git rev-parse --show-toplevel)/x.sh\"", true),
-            ("`which python` x.py", true),
-            ("FOO=1 $(which x) y", true),
-            ("gh $(which x) delete", true),
-            ("git $(x) push", true),
-            ("$(echo git) push", false),
-            ("git push $(echo --force)", false),
-            ("cat $(which python)", false),
-            ("cd \"$(git rev-parse --show-toplevel)\"", false),
-            ("echo $(date)", false),
-            ("FOO=$(date) ls", false),
-            ("git commit -m \"$(date)\"", false),
-            ("ls", false),
-        ] {
-            assert_eq!(
-                names_command_by_unknown_substitution(segment),
-                want,
-                "{segment}"
-            );
         }
     }
 

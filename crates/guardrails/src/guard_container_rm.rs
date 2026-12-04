@@ -27,10 +27,13 @@
 
 use crate::guard_op_vault_scan::executed_argv;
 use cadence_hooks_core::confirm::{Retry, confirm_block, whole_command_action};
+use cadence_hooks_core::display::sanitize_field;
 use cadence_hooks_core::shell::{
     command_segments, command_word, executable_tokens, is_redirect_token, redirect_operator_span,
+    strip_group_wrappers, tokenize_marked,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
+use std::collections::HashSet;
 
 /// Asks before `docker rm` / `docker container rm`; a deliberate identical
 /// retry passes once.
@@ -38,6 +41,9 @@ pub struct ContainerRmGuard;
 
 /// The hook's name, which also keys its confirmations.
 const NAME: &str = "guard-container-rm";
+
+/// Maximum displayed length for a single container name in the block message.
+const MAX_CONTAINER_NAME_LEN: usize = 128;
 
 /// Docker global options that take a value as the next word. Any other
 /// option word before the subcommand is a flag (`--debug`, `--tls`).
@@ -71,7 +77,11 @@ struct Removal {
 impl Removal {
     /// One line for the block message. Pure.
     fn describe(&self) -> String {
-        let names: Vec<String> = self.containers.iter().map(|c| format!("`{c}`")).collect();
+        let names: Vec<String> = self
+            .containers
+            .iter()
+            .map(|c| format!("`{}`", sanitize_field(c, MAX_CONTAINER_NAME_LEN)))
+            .collect();
         let what = match (names.is_empty(), self.runtime) {
             // `xargs docker rm` names nothing literally and still removes.
             (true, _) => "the containers named at run time".to_string(),
@@ -93,12 +103,26 @@ impl Removal {
     }
 }
 
-/// The words after Docker's global options. Pure.
-fn skip_global_options(words: &[String]) -> &[String] {
+/// Parse a Go pflag boolean value (`strconv.ParseBool`), as Docker's CLI does
+/// for `--force=<val>`, `--volumes=<val>`, and `--link=<val>`.
+fn parse_pflag_bool(value: &str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// The words after Docker's global options, or `None` when a global option
+/// asks for help (`--help`/`-h`) and executes no subcommand. Pure.
+fn skip_global_options(words: &[String]) -> Option<&[String]> {
     let mut rest = words;
     while let Some(word) = rest.first() {
         if !word.starts_with('-') || word == "-" {
             break;
+        }
+        if matches!(word.as_str(), "--help" | "-h") {
+            return None;
         }
         let width = if VALUE_OPTIONS.contains(&word.as_str()) {
             2
@@ -107,29 +131,37 @@ fn skip_global_options(words: &[String]) -> &[String] {
         };
         rest = rest.get(width..).unwrap_or_default();
     }
-    rest
+    Some(rest)
 }
 
 /// Read `rm`'s operands: the containers and the flags that change what goes.
-/// `None` when the command asks for help and removes nothing. Pure.
-fn read_operands(operands: &[String]) -> Option<Removal> {
+/// `None` when the command asks for help or removes a link (`-l`/`--link`)
+/// rather than a container. Pure.
+///
+/// `expanding` aligns 1-to-1 with `operands` and is true when the token can
+/// undergo shell expansion (unquoted or double-quoted), so a backtick or `$`
+/// inside single quotes is read as a literal name rather than a substitution.
+fn read_operands(operands: &[String], expanding: &[bool]) -> Option<Removal> {
     let mut removal = Removal {
         containers: Vec::new(),
         runtime: false,
         force: false,
         volumes: false,
     };
+    let mut link = false;
+    let mut after_double_dash = false;
     let mut i = 0;
     while let Some(word) = operands.get(i) {
+        let can_expand = expanding.get(i).copied().unwrap_or(true);
         i += 1;
-        if word.contains("$(") || word.contains('`') {
+        if can_expand && (word.contains("$(") || word.contains('`')) {
             // The tokenizer splits a substitution's inner command into
             // words; skip them so its flags and words are not read as rm's.
             removal.runtime = true;
             i = substitution_end(operands, i - 1);
             continue;
         }
-        if word.starts_with('$') || word == "{}" {
+        if (can_expand && word.starts_with('$')) || word == "{}" {
             removal.runtime = true;
             continue;
         }
@@ -140,17 +172,48 @@ fn read_operands(operands: &[String]) -> Option<Removal> {
             }
             continue;
         }
+        if word.is_empty() {
+            continue;
+        }
+        if after_double_dash {
+            removal.containers.push(word.to_string());
+            continue;
+        }
         match word.as_str() {
+            "--" => after_double_dash = true,
             "--help" | "-h" => return None,
             "--force" => removal.force = true,
             "--volumes" => removal.volumes = true,
+            "--link" => link = true,
+            w if w.starts_with("--force=") => {
+                if let Some(b) = parse_pflag_bool(&w["--force=".len()..]) {
+                    removal.force = b;
+                }
+            }
+            w if w.starts_with("--volumes=") => {
+                if let Some(b) = parse_pflag_bool(&w["--volumes=".len()..]) {
+                    removal.volumes = b;
+                }
+            }
+            w if w.starts_with("--link=") => {
+                if let Some(b) = parse_pflag_bool(&w["--link=".len()..]) {
+                    link = b;
+                }
+            }
             w if w.starts_with("--") => {}
             w if w.starts_with('-') && w.len() > 1 => {
+                if w.contains('h') {
+                    return None;
+                }
                 removal.force |= w.contains('f');
                 removal.volumes |= w.contains('v');
+                link |= w.contains('l');
             }
             w => removal.containers.push(w.to_string()),
         }
+    }
+    if link {
+        return None;
     }
     Some(removal)
 }
@@ -170,14 +233,24 @@ fn substitution_end(words: &[String], start: usize) -> usize {
     words.len()
 }
 
-/// The removal a segment's tokens perform, if any. Pure.
-fn removal_in(tokens: &[String]) -> Option<Removal> {
-    let argv = executed_argv(tokens);
+/// The removal a segment performs, if any. Pure.
+fn removal_in_segment(segment: &str) -> Option<Removal> {
+    let tokens = executable_tokens(segment);
+    let marked = tokenize_marked(strip_group_wrappers(segment));
+    let expanding: Vec<bool> = match marked.len().checked_sub(tokens.len()) {
+        Some(offset) => marked[offset..]
+            .iter()
+            .map(|t| t.expanding_prefix_len > 0)
+            .collect(),
+        None => vec![true; tokens.len()],
+    };
+
+    let argv = executed_argv(&tokens);
     let (head, rest) = argv.split_first()?;
     if command_word(head).as_ref() != "docker" {
         return None;
     }
-    let (sub, rest) = skip_global_options(rest).split_first()?;
+    let (sub, rest) = skip_global_options(rest)?.split_first()?;
     let operands = match sub.as_str() {
         "rm" => rest,
         "container" => {
@@ -189,23 +262,24 @@ fn removal_in(tokens: &[String]) -> Option<Removal> {
         }
         _ => return None,
     };
-    read_operands(operands)
+    let op_offset = tokens.len().saturating_sub(operands.len());
+    read_operands(operands, &expanding[op_offset..])
 }
 
 /// The removals `command` performs (deduplicated, in order) and the
 /// confirm-tier action, or `None` when it removes no container.
 ///
-/// The action is the whole command, whitespace-normalized, beside the
-/// removals read, as `guard-op-vault-scan` keys its scans: a `--context`, a
+/// The action is the whole command, whitespace-normalized: a `--context`, a
 /// `DOCKER_HOST=` prefix or an earlier `export` can each choose which daemon
 /// the removal reaches, and the whole command carries them all without the
 /// guard naming them.
 fn removals_and_action(command: &str) -> Option<(Vec<String>, String)> {
     let mut lines: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for segment in command_segments(command) {
-        if let Some(removal) = removal_in(&executable_tokens(&segment)) {
+        if let Some(removal) = removal_in_segment(&segment) {
             let line = removal.describe();
-            if !lines.contains(&line) {
+            if seen.insert(line.clone()) {
                 lines.push(line);
             }
         }
@@ -213,10 +287,7 @@ fn removals_and_action(command: &str) -> Option<(Vec<String>, String)> {
     if lines.is_empty() {
         return None;
     }
-    let mut key = lines.clone();
-    key.sort();
-    let action = format!("{}\u{1f}{}", key.join("\n"), whole_command_action(command));
-    Some((lines, action))
+    Some((lines, whole_command_action(command)))
 }
 
 fn block_message(lines: &[String]) -> String {
@@ -306,8 +377,11 @@ mod tests {
             "env DOCKER_HOST=tcp://h:2375 docker rm web",
             "DOCKER_HOST=tcp://h:2375 docker rm web",
             "timeout 30 docker rm -f web",
+            "gtimeout 30 docker rm -f web",
             "perl -e 'alarm 60; exec @ARGV' docker rm web",
             "bash -c 'docker rm web'",
+            "bash -n +n -c 'docker rm web'",
+            "docker rm --link=false web",
             "docker ps -aq | xargs docker rm",
             "docker ps -aq --filter status=exited | xargs -r docker rm",
             "docker rm $(docker ps -aq)",
@@ -356,6 +430,15 @@ mod tests {
             "docker pull alpine",
             "docker rm --help",
             "docker container rm -h",
+            "docker --help rm",
+            "docker -h rm",
+            "docker rm -l web/db",
+            "docker rm --link web/db",
+            "docker rm --link=true web/db",
+            "bash -n -c 'docker rm web'",
+            "bash -nc 'docker rm web'",
+            "bash --noexec -c 'docker rm web'",
+            "bash -o noexec -c 'docker rm web'",
             "podman ps",
         ] {
             let result = first_outcome(cmd);
@@ -425,6 +508,38 @@ mod tests {
             volumes.contains("-v also removes its anonymous volumes"),
             "{volumes}"
         );
+        // Long-form flags and `=true`/`=false` spellings (#1668).
+        let long_force = first_outcome("docker rm --force web").message.unwrap();
+        assert!(
+            long_force.contains("-f stops a running container first"),
+            "{long_force}"
+        );
+        let force_true = first_outcome("docker rm --force=true web").message.unwrap();
+        assert!(
+            force_true.contains("-f stops a running container first"),
+            "{force_true}"
+        );
+        let force_false = first_outcome("docker rm --force=false web")
+            .message
+            .unwrap();
+        assert!(
+            !force_false.contains("-f stops a running container first"),
+            "{force_false}"
+        );
+        let volumes_true = first_outcome("docker rm --volumes=true web")
+            .message
+            .unwrap();
+        assert!(
+            volumes_true.contains("-v also removes its anonymous volumes"),
+            "{volumes_true}"
+        );
+        let volumes_false = first_outcome("docker rm --volumes=false web")
+            .message
+            .unwrap();
+        assert!(
+            !volumes_false.contains("-v also removes its anonymous volumes"),
+            "{volumes_false}"
+        );
         let redirect = first_outcome("docker rm web > out.log").message.unwrap();
         assert!(
             redirect.contains("removes `web`\n") || redirect.contains("removes `web` ("),
@@ -471,6 +586,58 @@ mod tests {
     fn a_wrapped_removal_is_reported_once() {
         let msg = first_outcome("bash -c 'docker rm web'").message.unwrap();
         assert_eq!(msg.matches("Found:").count(), 1, "{msg}");
+        // Two identical removal segments actually exercise the dedupe (#1668).
+        let dup = first_outcome("docker rm web; docker rm web")
+            .message
+            .unwrap();
+        assert_eq!(dup.matches("Found:").count(), 1, "{dup}");
+    }
+
+    #[test]
+    fn single_quoted_backtick_is_not_a_substitution() {
+        let msg = first_outcome("docker rm 'a`b'").message.unwrap();
+        assert!(
+            msg.contains("removes `a`b`"),
+            "single-quoted backtick should be named literally, not as runtime: {msg}"
+        );
+        assert!(!msg.contains("named at run time"), "{msg}");
+    }
+
+    #[test]
+    fn control_characters_in_container_names_are_sanitized() {
+        let msg = first_outcome("docker rm \"web\nforged\x1b[31m\"")
+            .message
+            .unwrap();
+        assert!(
+            !msg.contains("web\nforged"),
+            "newline must not forge a new line in the block message: {msg:?}"
+        );
+        assert!(
+            !msg.contains('\x1b'),
+            "escape byte must not be echoed into the block message: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn find_exec_placeholder_does_not_report_an_empty_container_name() {
+        let msg = first_outcome(r"find . -exec docker rm {} \;")
+            .message
+            .unwrap();
+        assert!(
+            msg.contains("removes the containers named at run time\n"),
+            "find -exec placeholder should report runtime containers, not empty name: {msg}"
+        );
+        assert!(!msg.contains("``"), "{msg}");
+    }
+
+    #[test]
+    fn disabled_by_name_switches_the_guard_off() {
+        use cadence_hooks_core::bypass::{BypassState, resolve_from};
+        assert_eq!(
+            resolve_from(None, Some(NAME), NAME),
+            BypassState::Disabled,
+            "{NAME} must be disableable via CADENCE_DISABLE"
+        );
     }
 
     // --- confirm tier (cameronsjo/cadence-hooks#1658) ---

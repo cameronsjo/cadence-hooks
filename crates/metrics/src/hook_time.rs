@@ -17,6 +17,75 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Default 7-day p95 latency budget for tool and other non-SessionStart hooks (ms).
+pub const DEFAULT_TOOL_BUDGET_MS: u64 = 500;
+
+/// Default 7-day p95 latency budget for `SessionStart` hooks (ms).
+pub const DEFAULT_SESSION_START_BUDGET_MS: u64 = 1500;
+
+/// Env var overriding [`DEFAULT_TOOL_BUDGET_MS`].
+pub const TOOL_BUDGET_ENV: &str = "CADENCE_HOOK_P95_BUDGET_MS";
+
+/// Env var overriding [`DEFAULT_SESSION_START_BUDGET_MS`].
+pub const SESSION_START_BUDGET_ENV: &str = "CADENCE_SESSION_START_P95_BUDGET_MS";
+
+/// Per-event 7-day p95 latency budgets used by `cadence-hooks doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatencyBudgets {
+    pub tool_ms: u64,
+    pub session_start_ms: u64,
+}
+
+impl Default for LatencyBudgets {
+    fn default() -> Self {
+        Self {
+            tool_ms: DEFAULT_TOOL_BUDGET_MS,
+            session_start_ms: DEFAULT_SESSION_START_BUDGET_MS,
+        }
+    }
+}
+
+impl LatencyBudgets {
+    /// Read budgets from environment variables, falling back to defaults on
+    /// unset, unparseable, or zero values (fail-open, ADR-0001).
+    pub fn from_env() -> Self {
+        let parse_pos = |key: &str, default: u64| {
+            std::env::var(key)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0)
+                .unwrap_or(default)
+        };
+        Self {
+            tool_ms: parse_pos(TOOL_BUDGET_ENV, DEFAULT_TOOL_BUDGET_MS),
+            session_start_ms: parse_pos(SESSION_START_BUDGET_ENV, DEFAULT_SESSION_START_BUDGET_MS),
+        }
+    }
+
+    /// Budget in milliseconds for the given hook event name.
+    pub fn budget_for(self, event: &str) -> u64 {
+        if event == "SessionStart" {
+            self.session_start_ms
+        } else {
+            self.tool_ms
+        }
+    }
+}
+
+/// Aggregated 7-day latency summary for a hook whose p95 exceeded its budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookBudgetBreach {
+    pub hook: String,
+    pub event: String,
+    pub sessions: u64,
+    pub calls: u64,
+    pub total_ms: u64,
+    pub p95_ms: u64,
+    pub max_ms: u64,
+    pub budget_ms: u64,
+}
 
 /// The state subdirectory that holds each session's times file.
 pub const KIND: &str = "hooktime";
@@ -131,6 +200,140 @@ fn percentile(times: &[u64], pct: usize) -> u64 {
     times[rank.min(times.len()) - 1]
 }
 
+/// Scan `<metrics_dir>/sessions.jsonl` (and rotated segments) over `window`
+/// ending at `now`, returning hooks whose 7-day p95 exceeds `budgets`.
+///
+/// Strictly fail-open (ADR-0001): missing/unreadable files or malformed rows
+/// return an empty list.
+pub fn recent_budget_breaches(
+    metrics_dir: &Path,
+    window: Duration,
+    now: SystemTime,
+    budgets: LatencyBudgets,
+) -> Vec<HookBudgetBreach> {
+    let cutoff =
+        jiff::Timestamp::try_from(now.checked_sub(window).unwrap_or(SystemTime::UNIX_EPOCH))
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let cutoff_str = cutoff.to_string();
+    let Some(contents) =
+        common::read_ledger_since(&metrics_dir.join("sessions.jsonl"), &cutoff_str)
+    else {
+        return Vec::new();
+    };
+    budget_breaches_from_jsonl(&contents, cutoff, budgets)
+}
+
+/// Pure half of [`recent_budget_breaches`]: folds `sessions.jsonl` rows at or
+/// after `cutoff` and returns hooks whose 95th-percentile session `p95Ms`
+/// exceeds their event budget, ordered worst-first by `p95_ms / budget_ms`.
+pub fn budget_breaches_from_jsonl(
+    jsonl: &str,
+    cutoff: jiff::Timestamp,
+    budgets: LatencyBudgets,
+) -> Vec<HookBudgetBreach> {
+    struct Acc {
+        sessions: u64,
+        calls: u64,
+        total_ms: u64,
+        max_ms: u64,
+        p95s: Vec<u64>,
+    }
+
+    let mut by_key: BTreeMap<(String, String), Acc> = BTreeMap::new();
+
+    for line in jsonl.lines() {
+        if !line.contains("\"hookTime\"") {
+            continue;
+        }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(ts) = row
+            .get("ts")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        else {
+            continue;
+        };
+        if ts < cutoff {
+            continue;
+        }
+        let Some(by_hook) = row
+            .get("hookTime")
+            .and_then(|ht| ht.get("byHook"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        for (hook, stats) in by_hook {
+            if hook.is_empty() {
+                continue;
+            }
+            let Some(p95_ms) = stats.get("p95Ms").and_then(Value::as_u64) else {
+                continue;
+            };
+            let calls = stats.get("calls").and_then(Value::as_u64).unwrap_or(0);
+            if calls == 0 {
+                continue;
+            }
+            let event = stats
+                .get("event")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let total_ms = stats.get("totalMs").and_then(Value::as_u64).unwrap_or(0);
+            let max_ms = stats.get("maxMs").and_then(Value::as_u64).unwrap_or(p95_ms);
+            let acc = by_key
+                .entry((hook.clone(), event.to_string()))
+                .or_insert_with(|| Acc {
+                    sessions: 0,
+                    calls: 0,
+                    total_ms: 0,
+                    max_ms: 0,
+                    p95s: Vec::new(),
+                });
+            acc.sessions = acc.sessions.saturating_add(1);
+            acc.calls = acc.calls.saturating_add(calls);
+            acc.total_ms = acc.total_ms.saturating_add(total_ms);
+            acc.max_ms = acc.max_ms.max(max_ms);
+            acc.p95s.push(p95_ms);
+        }
+    }
+
+    let mut breaches = Vec::new();
+    for ((hook, event), mut acc) in by_key {
+        if acc.p95s.is_empty() {
+            continue;
+        }
+        acc.p95s.sort_unstable();
+        let p95_ms = percentile(&acc.p95s, 95);
+        let budget_ms = budgets.budget_for(&event);
+        if p95_ms > budget_ms {
+            breaches.push(HookBudgetBreach {
+                hook,
+                event,
+                sessions: acc.sessions,
+                calls: acc.calls,
+                total_ms: acc.total_ms,
+                p95_ms,
+                max_ms: acc.max_ms,
+                budget_ms,
+            });
+        }
+    }
+
+    // Worst-first by p95/budget ratio (cross-multiplied to avoid floats),
+    // then higher p95, higher total drag, then deterministic hook name.
+    breaches.sort_by(|a, b| {
+        (u128::from(b.p95_ms) * u128::from(a.budget_ms))
+            .cmp(&(u128::from(a.p95_ms) * u128::from(b.budget_ms)))
+            .then(b.p95_ms.cmp(&a.p95_ms))
+            .then(b.total_ms.cmp(&a.total_ms))
+            .then(a.hook.cmp(&b.hook))
+    });
+    breaches
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +407,48 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&file), 0o600);
         assert_eq!(mode(file.parent().unwrap()), 0o700);
+    }
+
+    #[test]
+    fn budget_breaches_flags_hooks_over_event_budget_and_skips_old_rows() {
+        let cutoff: jiff::Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        let jsonl = [
+            // Older than cutoff: ignored even though p95 is huge.
+            r#"{"ts":"2026-11-20T00:00:00Z","hookTime":{"calls":5,"totalMs":9000,"byHook":{"old-hook":{"event":"PreToolUse","calls":5,"totalMs":9000,"p50Ms":1800,"p95Ms":2000,"maxMs":2000}}}}"#,
+            // Tool hook over 500ms budget, SessionStart under 1500ms budget, fast tool hook.
+            r#"{"ts":"2026-12-02T12:00:00Z","hookTime":{"calls":25,"totalMs":14500,"byHook":{"slow-tool":{"event":"PreToolUse","calls":20,"totalMs":12000,"p50Ms":500,"p95Ms":750,"maxMs":900},"start":{"event":"SessionStart","calls":1,"totalMs":1100,"p50Ms":1100,"p95Ms":1100,"maxMs":1100},"fast-tool":{"event":"PostToolUse","calls":4,"totalMs":40,"p50Ms":10,"p95Ms":15,"maxMs":15}}}}"#,
+            // SessionStart over 1500ms budget.
+            r#"{"ts":"2026-12-03T12:00:00Z","hookTime":{"calls":1,"totalMs":2200,"byHook":{"heavy-start":{"event":"SessionStart","calls":1,"totalMs":2200,"p50Ms":2200,"p95Ms":2200,"maxMs":2200}}}}"#,
+            // Malformed line and row without hookTime: skipped fail-open.
+            "{not valid json",
+            r#"{"ts":"2026-12-03T13:00:00Z","sessionId":"s-no-hooktime"}"#,
+        ]
+        .join("\n");
+
+        let got = budget_breaches_from_jsonl(&jsonl, cutoff, LatencyBudgets::default());
+        assert_eq!(got.len(), 2, "expected 2 breaches: {got:?}");
+        // slow-tool: 750/500 = 1.50x; heavy-start: 2200/1500 = 1.466x -> slow-tool first.
+        assert_eq!(got[0].hook, "slow-tool");
+        assert_eq!(got[0].event, "PreToolUse");
+        assert_eq!(got[0].p95_ms, 750);
+        assert_eq!(got[0].budget_ms, 500);
+        assert_eq!(got[0].calls, 20);
+        assert_eq!(got[0].total_ms, 12000);
+        assert_eq!(got[1].hook, "heavy-start");
+        assert_eq!(got[1].event, "SessionStart");
+        assert_eq!(got[1].p95_ms, 2200);
+        assert_eq!(got[1].budget_ms, 1500);
+    }
+
+    #[test]
+    fn recent_budget_breaches_fails_open_when_metrics_dir_missing() {
+        let missing = Path::new("/nonexistent/cadence-metrics-dir-1742");
+        let got = recent_budget_breaches(
+            missing,
+            Duration::from_secs(7 * 86_400),
+            SystemTime::now(),
+            LatencyBudgets::default(),
+        );
+        assert!(got.is_empty());
     }
 }
