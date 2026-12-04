@@ -942,6 +942,70 @@ where
     })
 }
 
+/// JSON nesting depth limit matching `serde_json`'s default recursion limit.
+/// Any payload reaching this depth fails to parse in `serde_json`; on
+/// security-critical guards that failure must block rather than fail open
+/// (cameronsjo/cadence-hooks#1624).
+const JSON_MAX_NESTING_DEPTH: usize = 128;
+
+/// True when `raw` nests JSON containers (`{` / `[`) to at least `limit`
+/// levels outside string literals. Linear-time, allocation-free byte scan.
+fn exceeds_json_nesting_depth(raw: &str, limit: usize) -> bool {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in raw.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth >= limit {
+                    return true;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// True when a `serde_json` parse error came from exceeding the JSON nesting
+/// depth limit. Checks both the container-depth scan (independent of serde's
+/// wording) and serde's own recursion-limit syntax error (in case serde's
+/// default limit is ever lowered). Neither exposes payload text.
+fn is_nesting_depth_error(e: &serde_json::Error, raw: &str) -> bool {
+    exceeds_json_nesting_depth(raw, JSON_MAX_NESTING_DEPTH)
+        || (e.classify() == serde_json::error::Category::Syntax
+            && e.to_string().contains("recursion limit exceeded"))
+}
+
+/// Describe a JSON nesting-depth parse failure without echoing any payload text.
+fn json_nesting_failure(e: &serde_json::Error, raw: &str) -> String {
+    let bytes = raw.len();
+    if e.line() != 0 {
+        format!(
+            "Failed to parse hook JSON: nesting depth limit exceeded at line {} column {} ({bytes} bytes)",
+            e.line(),
+            e.column()
+        )
+    } else {
+        format!("Failed to parse hook JSON: nesting depth limit exceeded ({bytes} bytes)")
+    }
+}
+
 /// Describe a hook-payload parse failure without echoing any of the payload.
 ///
 /// serde's `Display` is not safe to record: a data error quotes the offending
@@ -1031,6 +1095,9 @@ pub struct ParseFailure {
     /// True when an `apply_patch` body was present but could not be resolved to
     /// a set of targets.
     pub patch_targets_unenumerable: bool,
+    /// True when the payload failed to parse because its JSON nesting exceeded
+    /// the parser's recursion depth limit (cameronsjo/cadence-hooks#1624).
+    pub nesting_depth_exceeded: bool,
 }
 
 impl std::fmt::Display for ParseFailure {
@@ -1055,6 +1122,7 @@ impl HookInput {
             .map_err(|e| ParseFailure {
                 message: format!("Failed to read stdin: {e}"),
                 patch_targets_unenumerable: false,
+                nesting_depth_exceeded: false,
             })?;
         Self::from_json_detailed(&buf)
     }
@@ -1089,9 +1157,19 @@ impl HookInput {
         let plain = |message: String| ParseFailure {
             message,
             patch_targets_unenumerable: false,
+            nesting_depth_exceeded: false,
         };
-        let mut value: serde_json::Value =
-            serde_json::from_str(raw).map_err(|e| plain(json_parse_failure(&e, raw, || None)))?;
+        let mut value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            if is_nesting_depth_error(&e, raw) {
+                ParseFailure {
+                    message: json_nesting_failure(&e, raw),
+                    patch_targets_unenumerable: false,
+                    nesting_depth_exceeded: true,
+                }
+            } else {
+                plain(json_parse_failure(&e, raw, || None))
+            }
+        })?;
         let tool_name = value
             .get("tool_name")
             .and_then(serde_json::Value::as_str)
@@ -1102,6 +1180,7 @@ impl HookInput {
                 .map_err(|e| ParseFailure {
                     message: e.to_string(),
                     patch_targets_unenumerable: true,
+                    nesting_depth_exceeded: false,
                 })?
                 .map(str::to_string);
             if let Some(patch) = patch {
@@ -4757,5 +4836,54 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(answers.get("Which approach?").unwrap(), "Option A");
+    }
+
+    #[test]
+    fn deeply_nested_json_reports_distinct_nesting_depth_failure() {
+        let secret = "never-echo-this-secret";
+        let open = "[".repeat(130);
+        let close = "]".repeat(130);
+        let raw = format!(
+            r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"gh repo delete {secret}","extra":{open}1{close}}}}}"#
+        );
+        let err = HookInput::from_json_detailed(&raw).unwrap_err();
+        assert!(err.nesting_depth_exceeded, "{err:?}");
+        assert!(!err.patch_targets_unenumerable);
+        assert!(
+            err.message.contains("nesting depth limit exceeded"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains(secret), "{}", err.message);
+    }
+
+    #[test]
+    fn deeply_nested_mcp_payload_reports_nesting_depth_failure() {
+        let open = "{\"a\":".repeat(130);
+        let close = "}".repeat(130);
+        let raw = format!(
+            r#"{{"hook_event_name":"PreToolUse","tool_name":"mcp__github__create_issue","tool_input":{{"body":"hi","extra":{open}1{close}}}}}"#
+        );
+        let err = HookInput::from_json_detailed(&raw).unwrap_err();
+        assert!(err.nesting_depth_exceeded, "{err:?}");
+    }
+
+    #[test]
+    fn brackets_inside_strings_and_ordinary_malformed_json_do_not_trigger_depth_error() {
+        let quoted_brackets = "[".repeat(150);
+        let valid = format!(
+            r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"echo {quoted_brackets}"}}}}"#
+        );
+        assert!(HookInput::from_json_detailed(&valid).is_ok());
+
+        // Malformed payload with many brackets inside an unterminated string.
+        let malformed_str = format!(r#"{{"tool_input":"{quoted_brackets}"#);
+        let err = HookInput::from_json_detailed(&malformed_str).unwrap_err();
+        assert!(!err.nesting_depth_exceeded, "{err:?}");
+
+        // Ordinary malformed JSON stays a plain parse error.
+        let err = HookInput::from_json_detailed("not json").unwrap_err();
+        assert!(!err.nesting_depth_exceeded, "{err:?}");
+        assert!(!err.patch_targets_unenumerable);
     }
 }

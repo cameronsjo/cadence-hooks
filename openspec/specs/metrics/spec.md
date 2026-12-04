@@ -739,6 +739,17 @@ A verdict row MUST NOT hold the command, path, content or any digest of them. Th
 - **WHEN** a block on `.env` is settled
 - **THEN** neither the verdict row nor any ledger names `.env`, and the pending marker is gone
 
+### Requirement: Fail-open rows carry the session id
+Every `failopen.jsonl` row (schema version 2) SHALL carry `sessionId`: the sanitized session id from the hook payload when one was parsed, or `null` when no session id is available (malformed stdin, CLI version mismatch, rotation failure, or a blank id). Control characters and ANSI sequences MUST be stripped from `sessionId` before writing.
+
+#### Scenario: Fail-open with a parsed payload
+- **WHEN** a hook fails open (such as `deadline`, `panic`, `schema_drift`, `unreadable_input`, `group_deadline`, or `unjudged`) on a payload with `session_id` `"probe-1"`
+- **THEN** the `failopen.jsonl` row has `"sessionId": "probe-1"`
+
+#### Scenario: Fail-open before payload parse
+- **WHEN** a hook receives malformed stdin and writes a `parse` row to `failopen.jsonl`
+- **THEN** the row carries `"sessionId": null`
+
 ### Requirement: Per-hook daily allow counts provide a denominator
 When a check returns `Allow`, the dispatch seam SHALL increment a private (`0700`/`0600`, no-symlink) counter at `state/allow-counts/<YYYY-MM-DD>/<hook>` rather than writing a ledger row. When `metrics rotate` runs, it SHALL fold each completed UTC day (`< today`) into `rollups/hook-calls-daily.jsonl` (`schemaVersion`, `day`, `hook`, `allows`), deduplicated by `(day, hook)`, and remove that state directory after `sync_all()`. Every step MUST fail open and record no command, path, or session id.
 

@@ -372,6 +372,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
+        name: "warn-shell-gate-traps",
+        description: "Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS",
+        namespace: "guardrails",
+        events: &[HookEvent::PreToolUse],
+        // Remote: read-only guard or nudge over the command or repo.
+        remote: RemotePolicy::Run,
+        suppressible: true,
+    },
+    HookEntry {
         name: "warn-untracked",
         description: "Warn about untracked files during git commit operations",
         namespace: "guardrails",
