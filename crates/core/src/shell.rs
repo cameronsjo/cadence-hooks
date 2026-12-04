@@ -10,7 +10,6 @@ use std::sync::LazyLock;
 
 pub mod ast;
 mod static_subst;
-pub use static_subst::{evaluated_static_substitutions, names_command_by_unknown_substitution};
 
 /// Strip quoted strings from a shell command to expose its structure.
 ///
@@ -5334,7 +5333,7 @@ pub enum GitSpawn {
     ///
     /// Routing for this variant is decided once, in [`git_output_detailed`],
     /// which reaches every fail-closed guard (`crates/cadence/src/git_safety.rs`,
-    /// `guard_push_remote.rs`, `guard_gh_write.rs`, `crates/guardrails/src/enforce_worktree.rs`).
+    /// `guard_gh_write.rs`, `crates/guardrails/src/enforce_worktree.rs`).
     Truncated(std::process::Output),
     /// The process could not be spawned (e.g. no `git` on PATH).
     SpawnFailed,
@@ -5719,13 +5718,12 @@ pub enum GitOutput {
 /// **Where a truncated read lands, stated honestly.** A non-zero exit is a
 /// complete answer about the exit code — every consumer discards stdout on
 /// non-success — so it keeps reading as [`GitOutput::Failed`], and the
-/// fail-closed arms in `crates/cadence/src/git_safety.rs`,
-/// `guard_push_remote.rs` and `guard_gh_write.rs` still block on it. A
+/// fail-closed arms in `crates/cadence/src/git_safety.rs` and
+/// `guard_gh_write.rs` still block on it. A
 /// SUCCESS-status truncation reads as [`GitOutput::TimedOut`], which is the
 /// ADR-0001 infrastructure-failure arm: for most of those guards that is a
 /// LOUD FAIL-OPEN (`note_suppressed_block()`), and only
-/// `guard_push_remote.rs`'s remote check and
-/// `crates/guardrails/src/enforce_worktree.rs` block there. The win is that an
+/// `crates/guardrails/src/enforce_worktree.rs` blocks there. The win is that an
 /// unobservable-EOF read stops masquerading as a confident answer and stops
 /// blowing the 5s external timeout — not that anything newly blocks.
 pub fn git_output_detailed(work_dir: &str, args: &[&str]) -> GitOutput {
@@ -7646,7 +7644,7 @@ pub fn segment_work_dirs(command: &str, cwd: &str) -> Vec<LocatedSegment> {
 
 /// [`segment_work_dirs`], reading an `eval` of text the walk cannot see as
 /// `unread_eval` says.
-pub fn segment_work_dirs_reading(
+fn segment_work_dirs_reading(
     command: &str,
     cwd: &str,
     unread_eval: UnreadEval,
@@ -26097,8 +26095,6 @@ mod tests {
     }
 
     // --- adversarial: LOOP_PATTERN ---
-
-    // --- looks_like_push_url: shape, not ownership (#557) ---
 
     // --- git_push_segments: the push is found by parsing, not substring (#554) ---
 

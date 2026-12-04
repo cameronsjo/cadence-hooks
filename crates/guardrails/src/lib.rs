@@ -1,7 +1,7 @@
 //! Hooks for the [git-guardrails](https://github.com/cameronsjo/git-guardrails) plugin.
 //!
-//! Ownership-aware guards that prevent Claude Code from pushing to repos
-//! you don't own, writing to upstream issues, or running irreversible operations.
+//! Ownership-aware guards that nudge on pushes to repos you don't own,
+//! block writes to upstream issues, and stop irreversible operations.
 
 /// Shared test lock serializing every test in this crate that mutates a
 /// process-global env var (`guard_push_remote`, `guard_gh_write`,
