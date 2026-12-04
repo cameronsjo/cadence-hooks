@@ -393,7 +393,7 @@ pub fn handle_create(origin_host: Option<&str>, stdout: &str, gh: &dyn GhRunner)
 /// flow at another PR.
 ///
 /// `bypassed` is read once, after the wait and before the first close, so a
-/// `CADENCE_BYPASS=1` (or a `CADENCE_DISABLE` naming the hook) seen there
+/// `CADENCE_BYPASS=1` (or a `CADENCE_DISABLE` naming either half) seen there
 /// closes nothing.
 pub fn handle_merge(
     slug: &str,
@@ -719,6 +719,26 @@ const FLOW_BUDGET: std::time::Duration = std::time::Duration::from_secs(25);
 /// closes anything.
 pub const WAIT_HOOK_NAME: &str = "verify-pr-autoclose-wait";
 
+/// The registry name of the sync half. Before the split it ran the merge
+/// flow too, so a `CADENCE_DISABLE` naming it still stops the close.
+pub const SYNC_HOOK_NAME: &str = "verify-pr-autoclose";
+
+/// Whether the straggler close stands down: `CADENCE_BYPASS=1`, or a
+/// `CADENCE_DISABLE` naming either half. `resolve` is the dispatcher's
+/// bypass resolver (`cadence_hooks_core::bypass::resolve` in production).
+/// The sync half's name counts because it named the whole flow before the
+/// merge wait moved here; an operator who disabled it then must not find the
+/// close running again under the new name.
+fn close_stood_down(resolve: impl Fn(&str) -> cadence_hooks_core::bypass::BypassState) -> bool {
+    [WAIT_HOOK_NAME, SYNC_HOOK_NAME].iter().any(|name| {
+        matches!(
+            resolve(name),
+            cadence_hooks_core::bypass::BypassState::Bypassed
+                | cadence_hooks_core::bypass::BypassState::Disabled
+        )
+    })
+}
+
 /// What both halves resolve from the payload alone: the directory `gh` ran
 /// in ([`gh_work_dir`]), origin's enterprise host (`None` for github.com)
 /// and origin's `owner/repo`. `None` keeps the hook quiet.
@@ -804,6 +824,11 @@ impl Check for VerifyPrAutocloseWait {
         if flow_for(cmd) != Flow::Merge {
             return CheckResult::allow();
         }
+        // The dispatcher already skips this hook when its own name is
+        // disabled; the sync half's name is checked here, before any spawn.
+        if close_stood_down(cadence_hooks_core::bypass::resolve) {
+            return CheckResult::allow();
+        }
         let Some((dir, host, slug)) = resolve_origin(cmd, input.cwd.as_deref()) else {
             return CheckResult::allow();
         };
@@ -812,13 +837,7 @@ impl Check for VerifyPrAutocloseWait {
             until: started + FLOW_BUDGET,
         };
         let wait_secs = wait_secs_from(std::env::var("GH_AUTOCLOSE_WAIT_SECONDS").ok().as_deref());
-        let bypassed = || {
-            matches!(
-                cadence_hooks_core::bypass::resolve(WAIT_HOOK_NAME),
-                cadence_hooks_core::bypass::BypassState::Bypassed
-                    | cadence_hooks_core::bypass::BypassState::Disabled
-            )
-        };
+        let bypassed = || close_stood_down(cadence_hooks_core::bypass::resolve);
         match handle_merge(
             &slug,
             host.as_deref(),
@@ -2043,6 +2062,28 @@ mod tests {
                 gh.close_calls.borrow().is_empty(),
                 "set_at_start={set_at_start}"
             );
+        }
+    }
+
+    /// Either half's name in `CADENCE_DISABLE` stands the close down, as does
+    /// `CADENCE_BYPASS=1`, through the dispatcher's own resolver. Before the
+    /// split `verify-pr-autoclose` ran the close, so disabling it must still
+    /// stop it. (bypass, disable, stands down)
+    #[test]
+    fn either_halfs_name_in_disable_stands_the_close_down() {
+        let cases: &[(Option<&str>, Option<&str>, bool)] = &[
+            (None, None, false),
+            (None, Some("verify-pr-autoclose"), true),
+            (None, Some("verify-pr-autoclose-wait"), true),
+            (None, Some("enforce-worktree, verify-pr-autoclose"), true),
+            (None, Some("enforce-worktree"), false),
+            (Some("1"), None, true),
+        ];
+        for &(bypass, disable, want) in cases {
+            let got = close_stood_down(|name| {
+                cadence_hooks_core::bypass::resolve_from(bypass, disable, name)
+            });
+            assert_eq!(got, want, "bypass={bypass:?} disable={disable:?}");
         }
     }
 

@@ -450,7 +450,10 @@ pub const HOOKS: &[HookEntry] = &[
         events: &[HookEvent::PostToolUse],
         // Remote: same calls as the sync half; closes only origin's issues.
         remote: RemotePolicy::Run,
-        suppressible: true,
+        // Not suppressible: its message reports issues it already closed (or
+        // failed to close). Silencing it would hide a side effect that has
+        // already happened, not a suggestion.
+        suppressible: false,
     },
     HookEntry {
         name: "guard-sops-decrypt",
