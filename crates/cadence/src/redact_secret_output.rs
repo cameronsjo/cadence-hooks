@@ -229,7 +229,8 @@ impl View<'_> {
     }
 }
 
-/// The output with ANSI CSI sequences (`ESC [ params final`) removed.
+/// The output with ANSI escape sequences (CSI, OSC, charset-select nF, 2-byte
+/// Fe/Fp/Fs) removed via [`crate::text_view::strip_ansi_mapped`].
 fn strip_ansi(src: &str) -> View<'_> {
     if !src.contains('\x1b') {
         return View {
@@ -237,90 +238,51 @@ fn strip_ansi(src: &str) -> View<'_> {
             map: None,
         };
     }
-    let bytes = src.as_bytes();
-    let mut text = String::with_capacity(src.len());
-    let mut map = Vec::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
-            let mut j = i + 2;
-            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
-                j += 1;
-            }
-            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
-                j += 1;
-            }
-            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
-                i = j + 1;
-                continue;
-            }
-        }
-        // Only ASCII bytes are ever skipped, so `i` is a char boundary.
-        let Some(c) = src.get(i..).and_then(|rest| rest.chars().next()) else {
-            break;
-        };
-        text.push(c);
-        map.extend(std::iter::repeat_n(i, c.len_utf8()));
-        i += c.len_utf8();
-    }
+    let (text, map) = crate::text_view::strip_ansi_mapped(src);
     View {
         text: Cow::Owned(text),
         map: Some(map),
     }
 }
 
-/// `view.text[start..end]` with JSON/C escapes (`\n \r \t \" \\ \/`) decoded,
-/// mapped to original offsets.
+/// `view.text[start..end]` with backslash (`\n \r \t \" \\ \/`) and
+/// percent-encoded (`%0A %0a %0D %0d %09`) escapes decoded via
+/// [`crate::text_view::decode_escapes_mapped`], mapped to original offsets.
 fn unescape_window(view: &View<'_>, start: usize, end: usize, orig_len: usize) -> View<'static> {
-    let slice = &view.text[start..end];
-    let mut text = String::with_capacity(slice.len());
-    let mut map = Vec::with_capacity(slice.len());
-    let mut chars = slice.char_indices().peekable();
-    while let Some((k, c)) = chars.next() {
-        let origin = view.orig(start + k).unwrap_or(orig_len);
-        if c == '\\'
-            && let Some(&(_, next)) = chars.peek()
-        {
-            let decoded = match next {
-                'n' => Some('\n'),
-                'r' => Some('\r'),
-                't' => Some('\t'),
-                '"' => Some('"'),
-                '\\' => Some('\\'),
-                '/' => Some('/'),
-                _ => None,
-            };
-            if let Some(d) = decoded {
-                chars.next();
-                text.push(d);
-                map.push(origin);
-                continue;
-            }
-        }
-        text.push(c);
-        map.extend(std::iter::repeat_n(origin, c.len_utf8()));
-    }
+    let (text, map) = crate::text_view::decode_escapes_mapped(&view.text[start..end], |k| {
+        view.orig(start + k).unwrap_or(orig_len)
+    });
     View {
         text: Cow::Owned(text),
         map: Some(map),
     }
 }
 
-/// The regions of `text` around backslashes, each bounded by its line and
+/// The regions of `text` around decoded backslash (`\n \r \t \" \\ \/`) and
+/// percent (`%0A %0a %0D %0d %09`) escapes, each bounded by its line and
 /// [`ESCAPE_WINDOW`], merged, on char boundaries.
 fn escape_windows(text: &str, mut settled: impl FnMut(usize) -> bool) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
     let mut out: Vec<(usize, usize)> = Vec::new();
-    for (p, _) in text.match_indices('\\') {
-        if out.last().is_some_and(|&(_, e)| p < e) || settled(p) {
+    let mut p = 0;
+    while p < bytes.len() {
+        if !matches!(bytes[p], b'\\' | b'%') {
+            p += 1;
+            continue;
+        }
+        if out.last().is_some_and(|&(_, e)| p < e) {
+            p += 1;
             continue;
         }
         // Only an escape the decoded pass changes earns a window: a `\` before
-        // a newline (line continuation) or any other char decodes to itself,
-        // and re-scanning identical text finds nothing new.
-        if !matches!(
-            text.as_bytes().get(p + 1),
-            Some(b'n' | b'r' | b't' | b'"' | b'\\' | b'/')
-        ) {
+        // a newline or any other char, or a plain `%`, decodes to itself, and
+        // re-scanning identical text finds nothing new.
+        let Some((_, esc_len)) = crate::text_view::decode_escape_at(bytes, p) else {
+            p += 1;
+            continue;
+        };
+        if settled(p) {
+            p += esc_len;
             continue;
         }
         let mut lo = p.saturating_sub(ESCAPE_WINDOW);
@@ -339,6 +301,7 @@ fn escape_windows(text: &str, mut settled: impl FnMut(usize) -> bool) -> Vec<(us
             Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
             _ => out.push((start, end)),
         }
+        p += esc_len;
     }
     out
 }
@@ -494,22 +457,18 @@ fn map_spans(original: &str, map: Option<&[usize]>, local: &[Span], spans: &mut 
     }
 }
 
-/// End of the original char (or two-byte `\x` escape) starting at `at`.
+/// End of the original char (or decoded `\x` / `%0A` escape) starting at `at`.
 fn char_end(original: &str, at: usize) -> usize {
+    if let Some((_, len)) = crate::text_view::decode_escape_at(original.as_bytes(), at) {
+        return (at + len).min(original.len());
+    }
     let Some(rest) = original.get(at..) else {
         return original.len();
     };
-    let mut chars = rest.chars();
-    let Some(first) = chars.next() else {
+    let Some(first) = rest.chars().next() else {
         return at;
     };
-    let mut end = at + first.len_utf8();
-    if first == '\\'
-        && let Some(next) = chars.next()
-    {
-        end += next.len_utf8();
-    }
-    end
+    at + first.len_utf8()
 }
 
 // ---------------------------------------------------------------------------
@@ -4754,5 +4713,46 @@ mod tests {
                 bound,
             );
         }
+    }
+
+    /// #1783: non-CSI escapes (`ESC ( B`, OSC, 2-byte) and `%0A`/`%0D`/`%09`
+    /// glue are stripped/decoded through the shared `text_view` engine, so
+    /// secrets right after them are masked cleanly without swallowing adjacent
+    /// escapes or breaking linearity.
+    #[test]
+    fn non_csi_escapes_and_percent_line_breaks_do_not_hide_secrets() {
+        let m = "[redacted: secret-named value]";
+        let v = "Zq9vKh7wR3xPq";
+        let cases = [
+            (
+                format!("x\x1b(Bapi_key={v}\x1b(B"),
+                Some(format!("x\x1b(Bapi_key={m}\x1b(B")),
+            ),
+            (
+                format!("\x1b]8;;https://example.com\x07api_key={v}\x1b]8;;\x07"),
+                Some(format!(
+                    "\x1b]8;;https://example.com\x07api_key={m}\x1b]8;;\x07"
+                )),
+            ),
+            (
+                format!("foo%0Aapi_key={v}%0Abar"),
+                Some(format!("foo%0Aapi_key={m}%0Abar")),
+            ),
+            (
+                format!("foo%0aapi_key: {v}%0d%0abar"),
+                Some(format!("foo%0aapi_key: {m}%0d%0abar")),
+            ),
+            (
+                format!("foo%09password={v}"),
+                Some(format!("foo%09password={m}")),
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact(&input), want, "{input:?}");
+        }
+        // Unterminated OSC sequences stay linear and do not swallow secrets.
+        let osc_flood = format!("{} api_key={v}", "\x1b]".repeat(10_000));
+        let masked = redact(&osc_flood).expect("secret after unterminated OSC must still mask");
+        assert!(!masked.contains(v), "secret survived: {masked}");
     }
 }
