@@ -553,3 +553,87 @@ fn padding_past_the_byte_cap_keeps_loop_and_chain_blocks() {
         assert!(stderr.contains(cause), "{guard} {command:?}: {stderr}");
     }
 }
+
+/// cameronsjo/cadence-hooks#1755: `failopen.jsonl` rows carry `sessionId` when
+/// the payload provides one (and `null` when stdin failed to parse or carried
+/// no session id), so real sessions can be separated from hand pipe-probes.
+#[test]
+fn failopen_rows_record_session_id_when_available() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Malformed stdin has no parsed payload -> `sessionId: null`.
+    let mut cmd = cadence_hooks();
+    cmd.args(["cadence", "terminology"]);
+    cmd.env("CADENCE_METRICS_DIR", tmp.path());
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("failed to spawn binary");
+    if let Some(ref mut stdin) = child.stdin {
+        let _ = stdin.write_all(b"not valid json");
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(0));
+
+    // 2. Schema drift on a parsed payload carries its `sessionId`.
+    let drift_payload = r#"{"session_id":"probe-session-1755","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls","description":{"unexpected":1}},"cwd":"/"}"#;
+    let mut cmd = cadence_hooks();
+    cmd.args(["cadence", "terminology"]);
+    cmd.env("CADENCE_METRICS_DIR", tmp.path());
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("failed to spawn binary");
+    if let Some(ref mut stdin) = child.stdin {
+        let _ = stdin.write_all(drift_payload.as_bytes());
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(0));
+
+    let rows = failopen_rows(tmp.path());
+    let parse_row = rows
+        .iter()
+        .find(|r| r["reason"] == "parse")
+        .expect("parse row");
+    assert_eq!(parse_row["schemaVersion"], 2);
+    assert!(parse_row.as_object().unwrap().contains_key("sessionId"));
+    assert!(parse_row["sessionId"].is_null(), "{parse_row}");
+
+    let drift_row = rows
+        .iter()
+        .find(|r| r["reason"] == "schema_drift")
+        .expect("schema_drift row");
+    assert_eq!(drift_row["schemaVersion"], 2);
+    assert_eq!(drift_row["sessionId"], "probe-session-1755", "{drift_row}");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "CADENCE_TEST_PANIC exists only in debug builds"
+)]
+fn panic_failopen_row_carries_session_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let payload = r#"{"session_id":"panic-session-1755","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"},"cwd":"/"}"#;
+    let mut cmd = cadence_hooks();
+    cmd.args(["cadence", "terminology"]);
+    cmd.env("CADENCE_METRICS_DIR", tmp.path());
+    cmd.env("CADENCE_TEST_PANIC", "1");
+    cmd.stdin(std::process::Stdio::piped());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("failed to spawn binary");
+    if let Some(ref mut stdin) = child.stdin {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    let out = child.wait_with_output().expect("wait");
+    assert_eq!(out.status.code(), Some(1));
+
+    let rows = failopen_rows(tmp.path());
+    let panic_row = rows
+        .iter()
+        .find(|r| r["reason"] == "panic")
+        .expect("panic row");
+    assert_eq!(panic_row["schemaVersion"], 2);
+    assert_eq!(panic_row["sessionId"], "panic-session-1755", "{panic_row}");
+}

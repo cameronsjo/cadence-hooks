@@ -131,13 +131,16 @@ pub fn is_invisible_or_control(c: char) -> bool {
             | '\u{06DD}' | '\u{070F}'
             | '\u{0890}'..='\u{0891}'         // Arabic pound / piastre marks
             | '\u{08E2}'
+            | '\u{115F}' | '\u{1160}'         // Hangul choseong / jungseong filler (Lo, invisible)
             | '\u{180E}'                      // Mongolian vowel separator
             | '\u{200B}'..='\u{200F}'         // zero-width space … RTL mark
             | '\u{202A}'..='\u{202E}'         // bidi embeddings + OVERRIDE
             | '\u{2060}'..='\u{2064}'         // word joiner, invisible operators
             | '\u{2066}'..='\u{2069}'         // directional isolates
             | '\u{206A}'..='\u{206F}'         // deprecated format controls
+            | '\u{3164}'                      // Hangul filler (Lo, invisible)
             | '\u{FEFF}'                      // zero-width no-break space (BOM)
+            | '\u{FFA0}'                      // halfwidth Hangul filler (Lo, invisible)
             | '\u{FFF9}'..='\u{FFFB}'         // interlinear annotation
             | '\u{110BD}' | '\u{110CD}'       // Kaithi number sign
             | '\u{13430}'..='\u{1343F}'       // Egyptian hieroglyph format
@@ -563,6 +566,20 @@ mod tests {
             "",
         ] {
             assert_eq!(mask_url_userinfo(value), value);
+        }
+    }
+
+    #[test]
+    fn invisible_hangul_lo_fillers_are_flattened() {
+        // cadence-hooks#1653: Lo-category Hangul fillers render blank and
+        // bypass Cf-only checks.
+        for filler in ['\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}'] {
+            assert!(
+                is_invisible_or_control(filler),
+                "U+{:04X} must be treated as invisible",
+                filler as u32
+            );
+            assert_eq!(sanitize_field(&format!("a{filler}b"), 16), "a b");
         }
     }
 }

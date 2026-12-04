@@ -1048,6 +1048,7 @@ mod tests {
                         Some("guard-push-remote"),
                         "1.0.0",
                         None,
+                        Some("solo-session"),
                     );
                 }
                 Start.run(&input)

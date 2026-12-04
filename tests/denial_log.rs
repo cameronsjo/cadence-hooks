@@ -300,3 +300,83 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
         assert!(!text.contains(secret), "no content: {text}");
     }
 }
+
+#[test]
+fn denials_and_metrics_cat_carry_harness_and_machine_id() {
+    let metrics = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let file_path = cwd.path().join(".env");
+    std::fs::write(&file_path, "A=1\n").unwrap();
+    let payload = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": file_path,
+            "old_string": "A=1\n",
+            "new_string": "A=2\n",
+        },
+        "session_id": "itsess-hm",
+        "cwd": cwd.path(),
+    })
+    .to_string();
+
+    // Row 1: explicit AI_AGENT + CADENCE_MACHINE_ID.
+    let mut cmd1 = cadence_hooks();
+    cmd1.args(["cadence", "prevent-secret-writes"])
+        .env("CADENCE_METRICS_DIR", metrics.path())
+        .env("AI_AGENT", "codex_0-2-0_agent")
+        .env("CADENCE_MACHINE_ID", "workstation-a")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child1 = cmd1.spawn().unwrap();
+    child1
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out1 = child1.wait_with_output().unwrap();
+    assert_eq!(out1.status.code(), Some(2));
+
+    // Row 2: claude-code AI_AGENT + unset CADENCE_MACHINE_ID (falls back to 12-hex digest).
+    let mut cmd2 = cadence_hooks();
+    cmd2.args(["cadence", "prevent-secret-writes"])
+        .env("CADENCE_METRICS_DIR", metrics.path())
+        .env("AI_AGENT", "claude-code_2-1-215_agent")
+        .env_remove("CADENCE_MACHINE_ID")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child2 = cmd2.spawn().unwrap();
+    child2
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert_eq!(out2.status.code(), Some(2));
+
+    // Read back via `metrics cat denials` and verify grouping fields.
+    let cat = cadence_hooks()
+        .args(["metrics", "cat", "denials"])
+        .env("CADENCE_METRICS_DIR", metrics.path())
+        .output()
+        .unwrap();
+    assert_eq!(cat.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&cat.stdout);
+    let rows: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    assert_eq!(rows.len(), 2, "{stdout}");
+    assert_eq!(rows[0]["harness"], "codex");
+    assert_eq!(rows[0]["machineId"], "workstation-a");
+    assert_eq!(rows[1]["harness"], "claude");
+    let digest = rows[1]["machineId"]
+        .as_str()
+        .expect("12-hex digest machineId");
+    assert_eq!(digest.len(), 12, "{digest}");
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
+}
