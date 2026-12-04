@@ -38,6 +38,28 @@ The commit arm SHALL judge every commit target the command names: a plain `cd <d
 - **WHEN** a command runs `git --work-tree=/nonexistent/x commit -m x` from a linked worktree
 - **THEN** the hook exits 0
 
+### Requirement: Links the command makes are placed from their names
+When a command makes a symlink with `ln -s` (also `--symbolic`, `-t`/`--target-directory`), `enforce-worktree` SHALL record the name each link takes and treat a commit at or beneath one as unknown. On Unix, operands and target-directory values SHALL be read after shell escape removal, so an escaped blank (`my\ link`) names a placed link.
+
+#### Scenario: Escaped blank in a link name
+- **WHEN** from a linked worktree a command runs `ln -s /src/A /tmp/my\ link && git -C <worktree>/sub commit -m x`
+- **THEN** the hook exits 0
+
+#### Scenario: Escaped blank in a target directory
+- **WHEN** from a linked worktree a command runs `ln -s -t /opt/My\ Dir /src/A && git -C <worktree>/sub commit -m x`, or the `--target-directory=/opt/My\ Dir` form
+- **THEN** the hook exits 0
+
+#### Scenario: Commit through the link the command makes
+- **WHEN** from a linked worktree a command runs `ln -s /src/A <worktree>/my\ link && git -C <worktree>/my\ link commit -m x`
+- **THEN** the hook exits 2 naming the symlink
+
+### Requirement: Link names on Windows and unplaced links
+On Windows, an `ln` operand or target-directory value holding a backslash before anything but a blank SHALL stay as written, because a double-quoted native path keeps its backslashes and the token no longer shows the quotes. A link name the guard cannot place (such a path, a `$VAR`, a glob, or a flag with a backslash inside it) MUST make every commit target other than the session cwd unknown, and that commit blocks without a confirm.
+
+#### Scenario: Quoted native path on Windows
+- **WHEN** on Windows a command runs `ln -s "C:\src\B" "C:\src\A\into-b" && git -C "C:\src\A\into-b" commit -am x` from primary A, twice
+- **THEN** both attempts block and A is not snoozed
+
 ### Requirement: Unreadable commit targets warn instead of block
 Per ADR-0046, when `enforce-worktree` cannot read where a commit lands, it SHALL let the command run with a warning (exit 0, beginning `enforce-worktree cannot tell where this commit lands`) naming what it could not read. This covers an unreadable `git -C`, `--git-dir` or inline `GIT_DIR=` value, a commit hidden in a brace expansion past its bounds, and a `cd` it could not follow in a non-plain command.
 

@@ -7756,9 +7756,10 @@ mod tests {
     }
 
     /// A link the retry itself makes, from `a` into `b`, then a commit
-    /// through it, both quoted native paths on Windows. Both `note_ln` (which
-    /// keeps raw backslashes so native paths trigger `links_unplaced`) and the
-    /// whole-command key stop the carry (cameronsjo/cadence-hooks#1661).
+    /// through it, both quoted native paths on Windows. The whole-command key
+    /// stops the carry on every platform; on Windows `note_ln` also keeps the
+    /// native operands as written, so the link is unplaced
+    /// (cameronsjo/cadence-hooks#1661).
     #[test]
     fn confirm_does_not_carry_through_a_link_made_in_the_command() {
         let scratch_a = scratch("confirm-link-a");
@@ -7780,31 +7781,27 @@ mod tests {
         });
     }
 
-    /// cameronsjo/cadence-hooks#1661: `note_ln` keeps link operands raw so a
-    /// double-quoted native Windows path (or backslash-containing name on Unix)
-    /// marks `links_unplaced` instead of stripping backslashes and missing the
-    /// link. Even typing the identical command twice must keep blocking.
+    /// cameronsjo/cadence-hooks#1661: on Windows `note_ln` keeps a link
+    /// operand with a backslash before an ordinary character as written, so a
+    /// double-quoted native path marks `links_unplaced` instead of being
+    /// unescaped into a bogus name. Even typing the identical command twice
+    /// must keep blocking. Windows only: on Unix the operand is unescaped as
+    /// before (an escaped blank is the common spelling there), and the old and
+    /// new code agree on every Unix spelling of this command, so a Unix arm
+    /// would pin nothing. `ln_path_keeps_an_ambiguous_backslash_only_on_windows`
+    /// pins the Windows rule on every host.
+    #[cfg(windows)]
     #[test]
     fn quoted_backslash_link_in_same_command_stays_unconfirmed() {
         let scratch_a = scratch("link-raw-a");
         let scratch_b = scratch("link-raw-b");
         let (a, _wt_a) = primary_and_worktree(&scratch_a);
-        #[cfg(unix)]
-        let (b, link) = {
-            let b = scratch_b.path().join("back\\slash");
-            std::fs::create_dir(&b).unwrap();
-            init_repo(&b);
-            (b, a.join("sub\\into-b"))
-        };
-        #[cfg(not(unix))]
-        let (b, link) = {
-            let (b, _wt_b) = primary_and_worktree(&scratch_b);
-            assert!(
-                b.display().to_string().contains('\\'),
-                "a native path, or this proves nothing"
-            );
-            (b, a.join("into-b"))
-        };
+        let (b, _wt_b) = primary_and_worktree(&scratch_b);
+        assert!(
+            b.display().to_string().contains('\\'),
+            "a native path, or this proves nothing"
+        );
+        let link = a.join("into-b");
         let cmd = format!(
             "ln -s \"{}\" \"{}\" && git -C \"{}\" commit -am x",
             b.display(),
