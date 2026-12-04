@@ -321,6 +321,17 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **WHEN** a Bash command prints `**DB pass:** Zq9vKhunter7Xw`
 - **THEN** the hook masks `Zq9vKhunter7Xw`, because a mark, a border or an arrow is not a word, so the first word of the value that holds a letter or a digit is judged
 
+### Requirement: Output masking reads through escapes
+`redact-secret-output` SHALL scan the output twice and mask the union of what either pass finds: once with every ANSI escape removed (CSI, OSC, charset-select nF, 2-byte Fe/Fp/Fs) and once with only CSI sequences removed, so a secret inside an escape's payload is still masked. Each pass SHALL also read the text with backslash escapes (`\n \r \t \" \\ \/`) and percent-encoded line breaks (`%0A %0D %09`, either case) decoded.
+
+#### Scenario: A secret right after a non-CSI escape or percent-encoded line break
+- **WHEN** a Bash command prints `x`, `ESC(B` and `api_key=<value>` with nothing between them, or `foo%0Aapi_key=<value>`
+- **THEN** the hook masks `<value>`
+
+#### Scenario: A secret inside an escape sequence
+- **WHEN** a Bash command prints an OSC 8 link whose URL holds a password or a `ghp_` token, an OSC 52 clipboard sequence holding a token, an OSC 0 title holding `password=<value>`, or `ESC(` directly followed by a `ghp_` token
+- **THEN** the hook masks the password, token or value whole
+
 ### Requirement: Output masking escape and limits
 `redact-secret-output` SHALL pass output through unmasked when `CADENCE_ALLOW_SECRET_OUTPUT` is truthy (`1`, `true`, `yes`) in the hook's environment, recording a bypass row only when it would have masked something. It SHALL act on the Bash tool only, and a hook failure, a timeout, or a span it cannot map safely MUST leave the raw output in place (fail open).
 

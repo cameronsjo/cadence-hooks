@@ -136,8 +136,8 @@ const URL_LABEL: &str = "URL password";
 /// Longest name the name-keyed rules consider.
 const MAX_NAME: usize = 128;
 
-/// How far either side of a backslash the decoded-escape pass looks (bounded
-/// by the line). Keeps that second pass proportional to the escaped regions,
+/// How far either side of a decoded escape (`\n` or `%0A`) the decoded-escape
+/// pass looks (bounded by the line). Keeps that second pass proportional to the escaped regions,
 /// not to the whole output.
 const ESCAPE_WINDOW: usize = 4096;
 
@@ -245,6 +245,20 @@ fn strip_ansi(src: &str) -> View<'_> {
     }
 }
 
+/// The output with only ANSI CSI sequences (`ESC [ params final`) removed, via
+/// [`crate::text_view::strip_csi_mapped`]. `None` when `src` has no ESC (the
+/// full strip already equals the raw text there).
+fn strip_csi_only(src: &str) -> Option<View<'_>> {
+    if !src.contains('\x1b') {
+        return None;
+    }
+    let (text, map) = crate::text_view::strip_csi_mapped(src);
+    Some(View {
+        text: Cow::Owned(text),
+        map: Some(map),
+    })
+}
+
 /// `view.text[start..end]` with backslash (`\n \r \t \" \\ \/`) and
 /// percent-encoded (`%0A %0a %0D %0d %09`) escapes decoded via
 /// [`crate::text_view::decode_escapes_mapped`], mapped to original offsets.
@@ -312,10 +326,44 @@ pub fn redact(text: &str) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    let mut spans = Vec::new();
     let mut names = Names::default();
-    let plain = strip_ansi(text);
-    collect_mapped(text, &plain, &mut names, &mut spans);
+    let mut spans = view_spans(text, &strip_ansi(text), &mut names);
+    // The full strip deletes OSC payloads (an OSC 8 link's URL, an OSC 52
+    // clipboard token, an OSC 0 title) and can read a token's first byte as an
+    // escape's final byte (`ESC(ghp_…`). A second pass over the CSI-only view
+    // still sees those bytes; its spans are unioned with the first pass's and
+    // merged, so a secret either pass finds is masked whole.
+    if let Some(csi) = strip_csi_only(text) {
+        spans.extend(view_spans(text, &csi, &mut names));
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let merged = merge(spans);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for span in &merged {
+        out.push_str(text.get(cursor..span.start)?);
+        text.get(span.start..span.end)?;
+        match span.label {
+            Label::Named => out.push_str(NAMED_MARK),
+            Label::Kind(kind) => {
+                out.push_str("[redacted: ");
+                out.push_str(kind);
+                out.push(']');
+            }
+        }
+        cursor = span.end;
+    }
+    out.push_str(text.get(cursor..)?);
+    (out != text).then_some(out)
+}
+
+/// Every span the detectors find in `plain` (a stripped view of `text`) and
+/// in its decoded-escape windows, mapped back to `text`.
+fn view_spans(text: &str, plain: &View<'_>, names: &mut Names) -> Vec<Span> {
+    let mut spans = Vec::new();
+    collect_mapped(text, plain, names, &mut spans);
     let plain_masks = merge(std::mem::take(&mut spans));
     // An escape adds nothing when decoded if one plain-pass mask runs from it
     // to the end of its line: every character from the escape on, where the
@@ -339,7 +387,8 @@ pub fn redact(text: &str) -> Option<String> {
             return false;
         };
         let eol = line_end(&plain.text, p, &mut line);
-        // `p` is a backslash, so the line holds at least that byte.
+        // `p` is an escape's first byte (`\` or `%`), so the line holds at
+        // least that byte.
         plain
             .orig(eol.max(p + 1) - 1)
             .is_some_and(|last| mask.end > last)
@@ -349,33 +398,13 @@ pub fn redact(text: &str) -> Option<String> {
     // A glued key's mask settles no escape. Its weak `=` value runs to the
     // first blank, so `+auth=abc\npassword: x` would cover the `\n` whose
     // decoded window reads `password: x` (#1537).
-    glued_spans(text, &plain, &mut names, &mut spans);
+    glued_spans(text, plain, names, &mut spans);
     for (start, end) in windows {
-        let window = unescape_window(&plain, start, end, text.len());
-        collect_mapped(text, &window, &mut names, &mut spans);
-        glued_spans(text, &window, &mut names, &mut spans);
+        let window = unescape_window(plain, start, end, text.len());
+        collect_mapped(text, &window, names, &mut spans);
+        glued_spans(text, &window, names, &mut spans);
     }
-    if spans.is_empty() {
-        return None;
-    }
-    let merged = merge(spans);
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for span in &merged {
-        out.push_str(text.get(cursor..span.start)?);
-        text.get(span.start..span.end)?;
-        match span.label {
-            Label::Named => out.push_str(NAMED_MARK),
-            Label::Kind(kind) => {
-                out.push_str("[redacted: ");
-                out.push_str(kind);
-                out.push(']');
-            }
-        }
-        cursor = span.end;
-    }
-    out.push_str(text.get(cursor..)?);
-    (out != text).then_some(out)
+    spans
 }
 
 /// Sort and merge overlapping spans; a token kind wins the label.
@@ -4796,16 +4825,17 @@ mod tests {
 
     /// #1783: non-CSI escapes (`ESC ( B`, OSC, 2-byte) and `%0A`/`%0D`/`%09`
     /// glue are stripped/decoded through the shared `text_view` engine, so
-    /// secrets right after them are masked cleanly without swallowing adjacent
-    /// escapes or breaking linearity.
+    /// secrets right after them are masked without breaking linearity.
     #[test]
     fn non_csi_escapes_and_percent_line_breaks_do_not_hide_secrets() {
         let m = "[redacted: secret-named value]";
         let v = "Zq9vKh7wR3xPq";
         let cases = [
             (
+                // The CSI-only pass reads the trailing `ESC(B` as part of the
+                // value and masks it too: over-masking, never a leak.
                 format!("x\x1b(Bapi_key={v}\x1b(B"),
-                Some(format!("x\x1b(Bapi_key={m}\x1b(B")),
+                Some(format!("x\x1b(Bapi_key={m}")),
             ),
             (
                 format!("\x1b]8;;https://example.com\x07api_key={v}\x1b]8;;\x07"),
@@ -4833,5 +4863,57 @@ mod tests {
         let osc_flood = format!("{} api_key={v}", "\x1b]".repeat(10_000));
         let masked = redact(&osc_flood).expect("secret after unterminated OSC must still mask");
         assert!(!masked.contains(v), "secret survived: {masked}");
+    }
+
+    /// #1843 review: the full strip deletes OSC payloads and can read a token's
+    /// first byte as an escape's final byte, so a secret inside or right after
+    /// an escape must still be masked whole (the CSI-only pass catches it).
+    #[test]
+    fn secrets_inside_escape_sequences_are_masked_whole() {
+        let tok = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5";
+        let pw = "Zq9vKh7wR3xPq";
+        let cases = [
+            (
+                "OSC 8 URL password",
+                format!("\x1b]8;;https://deploy:{pw}@example.com/x\x07link\x1b]8;;\x07"),
+                pw,
+            ),
+            (
+                "OSC 8 query token",
+                format!("\x1b]8;;https://github.com/?t={tok}\x07x\x1b]8;;\x07"),
+                tok,
+            ),
+            (
+                "OSC 52 clipboard token",
+                format!("\x1b]52;c;{tok}\x07"),
+                tok,
+            ),
+            (
+                "OSC 0 title password",
+                format!("\x1b]0;password={pw}\x07rest"),
+                pw,
+            ),
+            ("charset select before token", format!("\x1b({tok}"), tok),
+            (
+                "stray ESC and space before password",
+                format!("\x1b password={pw}"),
+                pw,
+            ),
+            (
+                "non-ASCII letter, charset select, password",
+                format!("caf\u{e9}\x1b(Bpassword={pw}"),
+                pw,
+            ),
+        ];
+        let mut leaks = Vec::new();
+        for (what, input, secret) in cases {
+            // No partial secret survives: neither the whole value nor its tail.
+            let tail = &secret[secret.len() - 8..];
+            match redact(&input) {
+                Some(masked) if !masked.contains(tail) => {}
+                other => leaks.push(format!("{what}: {other:?}")),
+            }
+        }
+        assert!(leaks.is_empty(), "secrets survived:\n{}", leaks.join("\n"));
     }
 }

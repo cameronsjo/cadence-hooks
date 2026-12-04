@@ -35,20 +35,7 @@ pub(crate) fn escape_seq_len(bytes: &[u8], i: usize) -> Option<usize> {
     let second = *bytes.get(i + 1)?;
     match second {
         // CSI: ESC [ params intermediates final
-        b'[' => {
-            let mut j = i + 2;
-            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
-                j += 1;
-            }
-            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
-                j += 1;
-            }
-            if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
-                Some(j + 1 - i)
-            } else {
-                None
-            }
-        }
+        b'[' => csi_seq_len(bytes, i),
         // OSC: ESC ] ... BEL (0x07) or ST (ESC \). Stops on any bare ESC or
         // CR/LF so adversarial repeated `ESC ]` stays strictly O(n).
         b']' => {
@@ -79,6 +66,27 @@ pub(crate) fn escape_seq_len(bytes: &[u8], i: usize) -> Option<usize> {
         // 2-byte Fe/Fp/Fs (excluding `[` and `]` handled above).
         0x30..=0x7e => Some(2),
         _ => None,
+    }
+}
+
+/// Length in bytes of a CSI sequence (`ESC [ <0x30..=0x3f>* <0x20..=0x2f>*
+/// <0x40..=0x7e>`) starting at `bytes[i]`, or `None` when `bytes[i..]` does
+/// not begin one.
+pub(crate) fn csi_seq_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&0x1b) || bytes.get(i + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+        j += 1;
+    }
+    while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+        j += 1;
+    }
+    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+        Some(j + 1 - i)
+    } else {
+        None
     }
 }
 
@@ -117,7 +125,7 @@ pub(crate) fn scan_view(text: &str) -> Option<(String, Vec<usize>)> {
     if !text.contains('\x1b') && !text.contains('\\') && !text.contains('%') {
         return None;
     }
-    let (stripped, strip_map) = strip_ansi_bytes(text, false);
+    let (stripped, strip_map) = strip_mapped(text, false, escape_seq_len);
     let (view, decode_map) = decode_escapes_for_scan(&stripped);
     if view == text {
         return None;
@@ -133,19 +141,31 @@ pub(crate) fn scan_view(text: &str) -> Option<(String, Vec<usize>)> {
 /// kept char to that char's starting byte offset in `src` (for span-end
 /// char-boundary mapping in `redact_secret_output`).
 pub(crate) fn strip_ansi_mapped(src: &str) -> (String, Vec<usize>) {
-    strip_ansi_bytes(src, true)
+    strip_mapped(src, true, escape_seq_len)
 }
 
-/// `src` with ANSI escape sequences removed. When `char_start_only` is true,
-/// every byte of a multi-byte char maps to the char's start offset; otherwise
-/// bytes map 1-to-1 (`i..i + len`).
-fn strip_ansi_bytes(src: &str, char_start_only: bool) -> (String, Vec<usize>) {
+/// `src` with only CSI sequences removed (OSC payloads, charset selects and
+/// 2-byte escapes kept), mapped like [`strip_ansi_mapped`]. The output masker
+/// scans this view beside the full strip, because the full strip deletes OSC
+/// payloads and can take a token's first byte as an escape's final byte.
+pub(crate) fn strip_csi_mapped(src: &str) -> (String, Vec<usize>) {
+    strip_mapped(src, true, csi_seq_len)
+}
+
+/// `src` with every escape sequence `seq_len` recognizes removed. When
+/// `char_start_only` is true, every byte of a multi-byte char maps to the
+/// char's start offset; otherwise bytes map 1-to-1 (`i..i + len`).
+fn strip_mapped(
+    src: &str,
+    char_start_only: bool,
+    seq_len: fn(&[u8], usize) -> Option<usize>,
+) -> (String, Vec<usize>) {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut map = Vec::with_capacity(src.len());
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(len) = escape_seq_len(bytes, i) {
+        if let Some(len) = seq_len(bytes, i) {
             i += len;
             continue;
         }

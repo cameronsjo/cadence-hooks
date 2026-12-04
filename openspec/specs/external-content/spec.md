@@ -31,6 +31,10 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** a posted text carries a credential token right after `ESC[31m` or a literal `\n`
 - **THEN** the hook exits 2 and stderr names the token's kind without the token
 
+#### Scenario: Token written right after a non-CSI escape or percent-encoded line break
+- **WHEN** a posted text carries a credential token right after a charset-select escape (`ESC(B`), an OSC sequence (`ESC]8;;url BEL`), a 2-byte escape (`ESC=`), or `%0A`, `%0D` or `%09`
+- **THEN** the hook exits 2 and stderr names the token's kind without the token
+
 ### Requirement: Identity tier blocks work-identifiable terms
 `redact-external-content` SHALL load work-identifiable terms from `<account home>/.config/cadence/redaction.toml` only (the account database home, never `HOME` or `USERPROFILE`) and block (exit 2) a post carrying one, with stderr headed `redact-external-content: BLOCKED` and each term named verbatim as `[<id>] <snippet>`. No repo file MUST be able to add, remove or soften a term; only an `allow` entry in the term source (by `path`, `pattern` or `destinations`) MAY excuse a match.
 
@@ -48,6 +52,10 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 
 #### Scenario: Term written right after a colour code or a JSON escape
 - **WHEN** the term source lists a term and a posted text carries it right after `ESC[31m` or a literal `\n`
+- **THEN** the hook exits 2 and stderr names the term's id
+
+#### Scenario: Term written right after a non-CSI escape or percent-encoded line break
+- **WHEN** the term source lists a term and a posted text carries it right after `ESC(B`, an OSC sequence, a 2-byte escape, or `%0A`, `%0D` or `%09`
 - **THEN** the hook exits 2 and stderr names the term's id
 
 #### Scenario: Multi-word term split by a newline
