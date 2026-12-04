@@ -741,3 +741,14 @@ Every `failopen.jsonl` row (schema version 2) SHALL carry `sessionId`: the sanit
 #### Scenario: Fail-open before payload parse
 - **WHEN** a hook receives malformed stdin and writes a `parse` row to `failopen.jsonl`
 - **THEN** the row carries `"sessionId": null`
+
+### Requirement: Per-hook daily allow counts provide a denominator
+When a check returns `Allow`, the dispatch seam SHALL increment a private (`0700`/`0600`, no-symlink) counter at `state/allow-counts/<YYYY-MM-DD>/<hook>` rather than writing a ledger row. When `metrics rotate` runs, it SHALL fold each completed UTC day (`< today`) into `rollups/hook-calls-daily.jsonl` (`schemaVersion`, `day`, `hook`, `allows`), deduplicated by `(day, hook)`, and remove that state directory after `sync_all()`. Every step MUST fail open and record no command, path, or session id.
+
+#### Scenario: Concurrent allows increment atomically
+- **WHEN** multiple invocations of `git-safety` return `Allow` on the same UTC day
+- **THEN** every increment is preserved in `state/allow-counts/<YYYY-MM-DD>/git-safety`
+
+#### Scenario: Rotate rolls up completed days and keeps today live
+- **WHEN** `metrics rotate` runs with counters from yesterday and today
+- **THEN** yesterday's counts are appended to `rollups/hook-calls-daily.jsonl`, yesterday's state directory is removed, and today's live state directory stays in place

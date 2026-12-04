@@ -477,6 +477,9 @@ fn decide_member(
             // with no strictest-wins ordering, and losing one loses the only
             // record that a guardrail was stepped outside of.
             cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes);
+            if result.outcome == Outcome::Allow {
+                cadence_hooks_metrics::allow_counts::record(hook_name);
+            }
             // Settle or open this hook's pending block, so a later run can say
             // whether the block was a catch or a false alarm (#1737).
             cadence_hooks_metrics::block_verdict::observe(
