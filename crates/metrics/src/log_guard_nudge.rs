@@ -43,6 +43,8 @@ fn build_guard_nudge_record(
         "sessionId": session_id.filter(|id| common::is_safe_session_id(id)),
         "peerCount": peer_count,
         "repo": repo,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
     })
 }
 

@@ -2559,20 +2559,47 @@ fn line_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         // `token = get_token(request)` — a spaced `=` (source code, not an env
         // line) whose value is a call, attribute path or `await …` expression.
         let spaced = sep == "=" && line[..head.end() - 1].ends_with([' ', '\t']);
-        let code = spaced && !quoted && is_code_expression(&line[vs..ve]);
-        let masks = if code {
-            false
-        } else if sep == ":" && !quoted {
-            value_masks(strength, &line[vs..ve], true)
-        } else {
-            value_masks(strength, &line[vs..ve], false)
-        };
-        if masks {
-            spans.push(named(start + vs, start + ve));
+        let colon_unquoted = sep == ":" && !quoted;
+        let mut end = ve;
+        // #1784: a placeholder mark in a later field on the same line (e.g.
+        // `api_key=V password=****` or `api_key: V note: redacted`) must not
+        // hide the line-start value. Judge the prefix up to the next inline
+        // `=`/`:` field, mirroring #1552 in `inline_spans`. Runs at most once
+        // per line, so total work stays linear in input length.
+        if !quoted && last_mark(&line.as_bytes()[vs..ve]).is_some() {
+            let Some(next) = next_inline_field(&line[vs..ve]) else {
+                continue;
+            };
+            end = vs + line[vs..vs + next].trim_end().len();
+            if end <= vs {
+                continue;
+            }
+        }
+        let code = spaced && !quoted && is_code_expression(&line[vs..end]);
+        if !code && value_masks(strength, &line[vs..end], colon_unquoted) {
+            spans.push(named(start + vs, start + end));
         }
     }
     if let Some((s, e)) = body {
         spans.push(named(s, e));
+    }
+}
+
+/// Byte offset within `tail` of the earliest inline `name=` (not `==`) or
+/// `name:` (not `::`) field header, or `None` when none appears. Linear in
+/// `tail.len()`.
+fn next_inline_field(tail: &str) -> Option<usize> {
+    let eq = INLINE_EQ
+        .find_iter(tail)
+        .find(|m| !tail[m.end()..].starts_with('='))
+        .map(|m| m.start());
+    let colon = INLINE_COLON
+        .find_iter(tail)
+        .find(|m| !tail[m.end()..].starts_with(':'))
+        .map(|m| m.start());
+    match (eq, colon) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
     }
 }
 
@@ -4574,6 +4601,58 @@ mod tests {
                 None,
             ),
             ("f(x token=self.token note=redacted)".to_string(), None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact(&input), want, "{input:?}");
+        }
+    }
+
+    /// #1784: `line_spans` mirrors #1552 at line start — a placeholder in a
+    /// later field on the same line must not hide a line-start secret value.
+    #[test]
+    fn line_start_value_before_later_placeholder_is_still_masked() {
+        let m = "[redacted: secret-named value]";
+        let v = "Zq9vKh7wR3xPq";
+        let cases = [
+            // Exact reproductions from #1784.
+            (
+                format!("api_key={v} password=****"),
+                Some(format!("api_key={m} password=****")),
+            ),
+            (
+                format!("api_key: {v} note: redacted"),
+                Some(format!("api_key: {m} note: redacted")),
+            ),
+            // Cross-separator fields (`=` followed by `:` and `:` followed by `=`).
+            (
+                format!("api_key={v} note: redacted"),
+                Some(format!("api_key={m} note: redacted")),
+            ),
+            (
+                format!("api_key: {v} password=****"),
+                Some(format!("api_key: {m} password=****")),
+            ),
+            // Intermediate field before the placeholder.
+            (
+                format!("api_key={v} user=bob note=redacted"),
+                Some(format!("api_key={m} user=bob note=redacted")),
+            ),
+            // `::` path separator is not treated as a field header.
+            (
+                format!("api_key: {v} std::env note: redacted"),
+                Some(format!("api_key: {m} note: redacted")),
+            ),
+            // Line-start value that is itself a placeholder stays unmasked; a
+            // later secret on the same line is still masked by `inline_spans`.
+            (
+                format!("api_key=**** password={v}"),
+                Some(format!("api_key=**** password={m}")),
+            ),
+            ("api_key: **** note: redacted".to_string(), None),
+            // No later field: trailing placeholder still skips the single field.
+            (format!("api_key={v} ****"), None),
+            // Code expression at line start with a later placeholder stays unmasked.
+            ("token = get_token(request) password=****".to_string(), None),
         ];
         for (input, want) in cases {
             assert_eq!(redact(&input), want, "{input:?}");

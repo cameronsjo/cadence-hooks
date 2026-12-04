@@ -14,6 +14,8 @@
 pub mod common;
 
 /// `metrics cat`: one ledger's archives, segments and live file as JSONL.
+/// Per-hook, per-day allow counters as the denominator for deny/nudge rates.
+pub mod allow_counts;
 /// Infer whether a guard's block was a real catch or a false alarm.
 pub mod block_verdict;
 /// USD cost from token totals and a model name.
@@ -22,6 +24,8 @@ pub mod compute_cost;
 pub mod failopen_disclose;
 /// Per-session rollup of every hook's wall-clock time.
 pub mod hook_time;
+/// Ledger-health canary for `doctor` (silent splits, unpriced models).
+pub mod ledger_canary;
 pub mod ledger_cat;
 /// Append AskUserQuestion stance/shape records to `askuserquestion.jsonl`.
 pub mod log_askuserquestion;

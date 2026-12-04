@@ -106,10 +106,11 @@ A command fires `warn-overshare` when any of four things holds:
 
 1. It is a `gh` or `tea` post, as above.
 2. The parsed push reader sees a push: a `git` command whose subcommand is
-   `push`, past git's global options (`git -C dir push`, `git -c k=v push`,
-   `git --no-pager push`), before a separator or a `)` (`git push;`,
-   `git push|cat`), and inside a subshell, a group, a `sh -c` script, an `eval`
-   or a command substitution (`(cd x && git push)`, `bash -c 'git push'`).
+   `push`, past git's global options (so standalone pushes such as
+   `git -C dir push`, `git -c k=v push`, and `git --no-pager push` remind on
+   their own), before a separator or a `)` (`git push;`, `git push|cat`), and
+   inside a subshell, a group, a `sh -c` script, an `eval` or a command
+   substitution (`(cd x && git push)`, `bash -c 'git push'`).
 3. The two words `git push` stand side by side in the whitespace-split command,
    exactly as the hook always matched them, with no trimming: behind a runner
    the parsed reader does not know (`ssh host git push`, `docker exec c git push`,
@@ -118,11 +119,12 @@ A command fires `warn-overshare` when any of four things holds:
 4. The command is a commit and its text contains the substring `push` anywhere
    (case-sensitive, raw text, no parsing).
 
-The fourth is the guarantee. A `git commit` leaves the machine only when it is
-pushed, so a commit that never contains `push` no longer fires, in any form (a
-`cd`, a `git -C`, a chain, a substitution, a heredoc). Every command that
-reminded through its commit before and holds a push in any shape that spells the
-word still reminds: `ssh host 'git push'`, `docker exec c git -C d push`,
+The fourth is the guarantee for the commit arm. A `git commit` leaves the
+machine only when it is pushed, so a commit that never contains `push` no
+longer fires, in any form (a `cd`, a `git -C`, a chain, a substitution, a
+heredoc). Every command that reminded through its commit before and holds a
+push in any shape that carries that substring still reminds: `ssh host 'git push'`,
+`docker exec c git -C d push`,
 `time -p git -C d push`, `make push`. So does a commit whose message or path
 contains `push`, as before. The one boundary: a push that never spells the word
 (a make target with another name, a script file) after a commit is silent. A
@@ -148,6 +150,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `enforce-worktree` | PreToolUse (Write, Edit, Bash) | Block mutations and `git commit` in a primary checkout of a branch-mode repo — work in a worktree instead (exempt: `CADENCE_ALLOW_MAIN` repos, temp/scratch repos, `.claude/` + `docs/plans/` paths). Confirm tier: a second attempt at the same edit, or the identical Bash command, in the same session passes and arms the 30-minute dismiss snooze ([confirm tier](configuration.md#confirming-a-blocked-action-the-confirm-tier)) | self-disable |
 | `warn-branch-base` | PreToolUse (Bash) | Warn when creating a branch from a non-main base | run |
 | `warn-cron-datetime` | PreToolUse (CronCreate) | Inject current datetime before scheduling cron jobs | run |
+| `warn-shell-gate-traps` | PreToolUse (Bash) | Nudge on Bash shell traps that mask failing gates or fail under zsh/macOS | run |
 | `warn-untracked` | PreToolUse (Bash) | Warn about untracked files during git commit | run |
 | `guard-dotfiles` | PreToolUse (Edit, Write) | Block direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
 | `warn-pr-issue-link` | PreToolUse (Bash) | Nudge when `gh pr create` has no closing issue keyword (`Closes #N`) in the body | run |
@@ -246,7 +249,7 @@ exit 0. They never block a tool call (see
 | `log-session-start` | SessionStart | Stamp the session start timestamp, so `log-session` can compute `durationMs` at `SessionEnd`; the first SessionStart of each UTC day also runs `metrics rotate` for up to 2 s, failing open | self-disable |
 | `log-polish-nudge` | PostToolUse (Bash, `gh pr create`) | Record every nudged PR and whether `/polish` ran earlier this session, append to `polish_nudges.jsonl` | self-disable |
 | `log-ask-user-question` | PreToolUse (`AskUserQuestion`) | Record each call's stance (recommended / declared-no-rec / silent) and shape (multiSelect, question/option counts), append to `askuserquestion.jsonl` | self-disable |
-| `log-skill` | PostToolUse (`Skill`) | Append each Skill invocation to `skills.jsonl` | self-disable |
+| `log-skill` | PostToolUse (`Skill`), UserPromptSubmit | Append each Skill tool call and slash-command skill load (`source: "slash"`) to `skills.jsonl` | self-disable |
 | `warn-stale` | SessionStart | Warn when metrics telemetry has gone stale, or when legacy `<config dir>/metrics` history is hidden behind the new root (a nudge, never a block) | self-disable |
 
 `metrics grade` is a **CLI action, not a hook** — it has no `hooks.json` wiring,

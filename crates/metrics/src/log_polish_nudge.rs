@@ -170,6 +170,8 @@ fn build_polish_nudge_record(
         "markerTarget": marker.target,
         "agentId": input.agent_id,
         "parentSessionId": input.parent_session_id,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
     })
 }
 
