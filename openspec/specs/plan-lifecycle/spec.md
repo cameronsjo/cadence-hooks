@@ -251,6 +251,18 @@ The `session start` plan lines, `session plans`, and the plan guards SHALL read 
 - **WHEN** `CADENCE_PLANS_DIR` is `.claude/plans`, and one in-flight plan is there and one in `docs/plans/`
 - **THEN** `session plans` starts `2 in-flight plans in .claude/plans/ and docs/plans/:`
 
+#### Scenario: Same plan name in both folders
+- **WHEN** `CADENCE_PLANS_DIR` is `Meta/plans`, and both `Meta/plans/p.md` and `docs/plans/p.md` are in flight
+- **THEN** `session plans` lists `- Meta/plans/p` and `- docs/plans/p`, each bullet naming its folder
+
+#### Scenario: Long configured folder beside docs/plans
+- **WHEN** `CADENCE_PLANS_DIR` is an 80-character folder holding two in-flight plans, and `docs/plans/` exists
+- **THEN** each `session plans` bullet shows the whole folder and the whole plan name, so the two lines differ
+
+#### Scenario: Configured path is a regular file
+- **WHEN** `CADENCE_PLANS_DIR` names a path that exists as a regular file, and `docs/plans/` exists
+- **THEN** `session plans` still reads that path, names it on stderr as an entry it could not list, and exits 2
+
 #### Scenario: Refused folder
 - **WHEN** `CADENCE_PLANS_DIR` is `../outside` or names a symlink that resolves outside the checkout
 - **THEN** the readers scan `docs/plans/`

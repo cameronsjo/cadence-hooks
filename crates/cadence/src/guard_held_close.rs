@@ -408,14 +408,7 @@ impl GuardHeldClose {
         // a bare close to another repo without changing the entries the guard
         // reads (cameronsjo/cadence-hooks#1659 round 2), so the entries alone
         // would let a confirmation reach a close it never judged.
-        let action = format!(
-            "{}\u{1f}{}",
-            hits.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" "),
-            cadence_hooks_core::confirm::whole_command_action(command)
-        );
+        let action = confirm_action(&hits, command);
         cadence_hooks_core::confirm::confirm_block(
             input,
             Check::name(self),
@@ -425,6 +418,20 @@ impl GuardHeldClose {
             None,
         )
     }
+}
+
+/// Build the confirm-tier action key for a held-close block. Shared by the
+/// guard and its expiry test so the test cannot drift from the production key
+/// (cameronsjo/cadence-hooks#1661).
+fn confirm_action(hits: &BTreeSet<HeldIssue>, command: &str) -> String {
+    format!(
+        "{}\u{1f}{}",
+        hits.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" "),
+        cadence_hooks_core::confirm::whole_command_action(command)
+    )
 }
 
 #[cfg(test)]
@@ -775,10 +782,10 @@ mod tests {
             }
             let input = close_attempt(HELD_CLOSE, Some("s1"), None, "t3");
             assert_eq!(guard.run_clean(&input).outcome, Outcome::Block);
-            let action = format!(
-                "cameronsjo/cadence-ecosystem#354\u{1f}{}",
-                cadence_hooks_core::confirm::whole_command_action(HELD_CLOSE)
-            );
+            let hits: BTreeSet<_> = parse_ledger("cameronsjo/cadence-ecosystem#354")
+                .into_iter()
+                .collect();
+            let action = confirm_action(&hits, HELD_CLOSE);
             assert!(cadence_hooks_core::confirm::backdate_for_tests(
                 &input,
                 "guard-held-close",

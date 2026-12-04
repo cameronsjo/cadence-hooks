@@ -1423,12 +1423,14 @@ fn is_plain_path_name(name: &str) -> bool {
 pub(crate) fn scan_plans_dir(repo_root: &Path) -> String {
     let session_root = std::env::var_os("CLAUDE_PROJECT_DIR")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
     scan_plans_dir_with(repo_root, session_root.as_deref())
 }
 
 /// [`scan_plans_dir`] with the session root passed in, for tests.
 fn scan_plans_dir_with(repo_root: &Path, session_root: Option<&Path>) -> String {
+    let session_root = session_root.filter(|p| p.is_absolute());
     // The writer reads the target checkout's settings, then the session
     // root's (an untracked settings.local.json lives only where it was
     // written). Mirror that for a linked worktree of the session's repo, so
@@ -1498,8 +1500,10 @@ pub(crate) fn scan_plans_dirs(repo_root: &Path) -> Vec<String> {
         && !same(&plans_dir_path(repo_root, &dirs[0]), &default)
     {
         // A configured folder that doesn't exist yet holds no plans, so
-        // naming it beside docs/plans would only mislead.
-        if !plans_dir_path(repo_root, &dirs[0]).is_dir() {
+        // naming it beside docs/plans would only mislead. Keep a path that
+        // exists as a non-directory (e.g. a regular file) so `session plans`
+        // reaches `list_plan_entries` and reports the listing error (#1651).
+        if !plans_dir_path(repo_root, &dirs[0]).exists() {
             dirs.clear();
         }
         dirs.push(DEFAULT_PLANS_DIR.to_string());
@@ -8654,5 +8658,29 @@ mod tests {
             msg.contains(&format!("already persisted this plan to `{recorded}`")),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn scan_plans_dir_ignores_relative_session_root() {
+        // #1651: readers require an absolute CLAUDE_PROJECT_DIR, matching the writer.
+        let tmp = TempDir::new().unwrap();
+        let got = scan_plans_dir_with(tmp.path(), Some(Path::new("relative/project")));
+        assert_eq!(got, DEFAULT_PLANS_DIR);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn scan_plans_dir_normalizes_letter_case_on_macos() {
+        // #1651: on macOS APFS (case-insensitive), `DOCS/PLANS` resolves to
+        // the real on-disk folder `docs/plans`.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"DOCS/PLANS"}}"#,
+        )
+        .unwrap();
+        assert_eq!(scan_plans_dir_with(tmp.path(), None), "docs/plans");
     }
 }

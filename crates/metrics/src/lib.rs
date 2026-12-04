@@ -22,9 +22,11 @@ pub mod block_verdict;
 pub mod compute_cost;
 /// Disclose at SessionStart when the guard suite has recently been failing open.
 pub mod failopen_disclose;
+/// Version/schema skew detection and daily `health.jsonl` snapshot.
+pub mod health;
 /// Per-session rollup of every hook's wall-clock time.
 pub mod hook_time;
-/// Ledger-health canary for `doctor` (silent splits, unpriced models).
+/// Ledger-health canary for `doctor` (silent splits, zero-row ledgers).
 pub mod ledger_canary;
 pub mod ledger_cat;
 /// Append AskUserQuestion stance/shape records to `askuserquestion.jsonl`.
