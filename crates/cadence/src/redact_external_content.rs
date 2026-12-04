@@ -2140,10 +2140,12 @@ fn run_mcp(
 
 /// Scan `text` for credential tokens, as written and as rendered.
 ///
-/// The rendered view ([`crate::text_view::scan_view`]) drops terminal colour
-/// codes and decodes JSON/C backslash escapes, so a token written right after
-/// `ESC[31m` or a literal `\n` has a clean left boundary and is caught
-/// (cameronsjo/cadence-hooks#1773). Each view hit maps back to its byte offset
+/// The rendered view ([`crate::text_view::scan_view`]) drops terminal escape
+/// sequences (CSI, OSC, charset-select nF, 2-byte Fe/Fp/Fs) and decodes JSON/C
+/// backslash escapes and `%0A`/`%0D`/`%09`, so a token written right after
+/// `ESC[31m`, `ESC(B`, a literal `\n` or `%0A` has a clean left boundary and is
+/// caught (cameronsjo/cadence-hooks#1773, #1783). The raw pass still sees an
+/// OSC payload the view deletes. Each view hit maps back to its byte offset
 /// and 1-based line in `text`, and hits found by both passes are reported once.
 /// [`credential_scan::scan`] itself stays unchanged so `prevent-secret-push` is
 /// not widened.
@@ -6405,6 +6407,27 @@ term = "acmecorp"
                 "clean text with ANSI/escapes must not false-positive: {clean:?}"
             );
         }
+    }
+
+    #[test]
+    fn credential_scan_view_catches_token_after_non_csi_escape_or_percent_line_break() {
+        // #1783: the byte before the token (`B`, `A`, `d`, `9`) is a word
+        // character in the raw text, so only the rendered view catches it.
+        let t = fake_ghp();
+        for text in [
+            format!("\x1b(B{t}"),
+            format!("foo%0A{t}"),
+            format!("foo%0d{t}"),
+            format!("foo%09{t}"),
+        ] {
+            let hits = scan_credentials(&text);
+            assert_eq!(hits.len(), 1, "{text:?}");
+            assert_eq!(hits[0].kind, "GitHub token");
+            assert_eq!(hits[0].offset, text.find(&t).unwrap(), "{text:?}");
+        }
+        // An OSC payload the view deletes is still seen by the raw pass.
+        let osc = format!("\x1b]8;;https://x.com/?t={t}\x07link\x1b]8;;\x07");
+        assert_eq!(scan_credentials(&osc).len(), 1, "{osc:?}");
     }
 
     #[test]

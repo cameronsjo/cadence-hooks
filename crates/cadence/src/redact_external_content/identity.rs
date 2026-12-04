@@ -708,9 +708,11 @@ fn is_covered(span: (usize, usize), allow_spans: &[(usize, usize)]) -> bool {
 
 /// Scan `text` for identity terms, as written and as rendered.
 ///
-/// The rendered view ([`crate::text_view::scan_view`]) drops terminal colour
-/// codes and decodes JSON/C backslash escapes, so a term written right after
-/// `ESC[31m` or a literal `\n` matches as it reads (cameronsjo/cadence-hooks#1637).
+/// The rendered view ([`crate::text_view::scan_view`]) drops terminal escape
+/// sequences (CSI, OSC, charset-select nF, 2-byte Fe/Fp/Fs) and decodes JSON/C
+/// backslash escapes and `%0A`/`%0D`/`%09`, so a term written right after
+/// `ESC[31m`, `ESC(B`, a literal `\n` or `%0A` matches as it reads
+/// (cameronsjo/cadence-hooks#1637, #1783).
 /// A view hit reports the original offset it maps to, its snippet comes from
 /// the view, and a hit found by both passes counts once.
 ///
@@ -911,6 +913,26 @@ mod tests {
         let l = list_of(&[("T1", "acme")]);
         // Literal backslash text, as a JSON body or a shell string carries it.
         for text in [r"line1\nacme", r"\tacme"] {
+            assert_eq!(
+                scan_identity(text, &l, None, None).len(),
+                1,
+                "should match: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glued_to_non_csi_escape_or_percent_line_break_matches() {
+        let l = list_of(&[("T1", "acme")]);
+        // #1783: the byte before the term (`B`, `0`, `A`, `d`, `9`) is a
+        // word character in the raw text, so only the rendered view matches.
+        for text in [
+            "\x1b(Bacme",
+            "x \x1b)0acme",
+            "foo%0Aacme",
+            "foo%0dacme",
+            "foo%09acme",
+        ] {
             assert_eq!(
                 scan_identity(text, &l, None, None).len(),
                 1,
