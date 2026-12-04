@@ -35,6 +35,8 @@ fn build_sweep_record(trigger: &str, session_id: Option<&str>, age_secs: u64) ->
         "trigger": trigger,
         "sessionId": session_id,
         "ageSecs": age_secs,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
         "ts": common::utc_timestamp(),
     })
 }
@@ -64,6 +66,8 @@ fn build_parse_skip_record(file: &str) -> Value {
     json!({
         "schemaVersion": PARSE_SKIP_SCHEMA_VERSION,
         "file": cadence_hooks_core::display::sanitize_field(file, 120),
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
         "ts": common::utc_timestamp(),
     })
 }

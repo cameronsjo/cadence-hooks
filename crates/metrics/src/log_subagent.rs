@@ -163,6 +163,8 @@ fn build_subagent_record(input: &MetricsInput, ts: &str, include_keys: bool) -> 
         "event": input.hook_event_name,
         "sessionId": input.session_id,
         "agentId": input.agent_id,
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
         "agentType": input.agent_type,
         "parentSessionId": input.parent_session_id,
         "parentAgentId": input.parent_agent_id,

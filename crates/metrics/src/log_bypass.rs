@@ -152,6 +152,8 @@ impl BypassEvent {
             "repo": self.repo,
             "sessionId": self.session,
             "agentId": self.agent,
+            "harness": common::harness(),
+            "machineId": common::machine_id(),
             "kind": self.kind,
             "mechanism": self.mechanism,
             "reason": self.reason,

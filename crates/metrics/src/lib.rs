@@ -24,6 +24,8 @@ pub mod compute_cost;
 pub mod failopen_disclose;
 /// Per-session rollup of every hook's wall-clock time.
 pub mod hook_time;
+/// Ledger-health canary for `doctor` (silent splits, unpriced models).
+pub mod ledger_canary;
 pub mod ledger_cat;
 /// Append AskUserQuestion stance/shape records to `askuserquestion.jsonl`.
 pub mod log_askuserquestion;
