@@ -167,19 +167,11 @@ impl Check for OpVaultScanGuard {
 fn scan_and_action(command: &str) -> Option<(String, String)> {
     // `command_segments` splits chains/pipes AND expands shell wrappers
     // (`bash -c '…'`), so the wrapper case is structural — no separate pass.
-    let mut scans: Vec<String> = command_segments(command)
+    let found = command_segments(command)
         .iter()
-        .filter_map(|segment| vault_scan_keyword(segment))
-        .map(|kw| format!("op {kw} list"))
-        .collect();
-    let found = scans.first().cloned()?;
-    scans.sort();
-    scans.dedup();
-    let action = format!(
-        "{}\u{1f}{}",
-        scans.join("\n"),
-        cadence_hooks_core::confirm::whole_command_action(command)
-    );
+        .find_map(|segment| vault_scan_keyword(segment))
+        .map(|kw| format!("op {kw} list"))?;
+    let action = cadence_hooks_core::confirm::whole_command_action(command);
     Some((found, action))
 }
 

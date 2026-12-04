@@ -385,7 +385,7 @@ On PreToolUse for Bash, `guard-op-vault-scan` SHALL block when a segment's comma
 - **THEN** each PreToolUse hook here allows
 
 ### Requirement: Confirmed vault listing
-`guard-op-vault-scan` SHALL be in the confirm tier, keyed by the whole command (every segment, spaces and tabs collapsed, ends trimmed) beside the scans it holds. A retry of the same command SHALL pair; any other difference MUST NOT. An identity set by an earlier, separate command (an exported variable, a prior sign-in) is not part of the key. Neither is one carried by a token in the environment.
+`guard-op-vault-scan` SHALL be in the confirm tier, keyed by the whole command (every segment, spaces and tabs collapsed, ends trimmed). A retry of the same command SHALL pair; any other difference MUST NOT. An identity set by an earlier, separate command (an exported variable, a prior sign-in) is not part of the key. Neither is one carried by a token in the environment.
 
 #### Scenario: The same command again
 - **WHEN** `op item list | grep api` blocks in session S1 and S1 then runs the same command

@@ -329,25 +329,37 @@ const WORKTREE_ADD: GitVerb = GitVerb {
 
 /// `ln -s`: the names it creates. A real directory as the last operand takes
 /// the link inside it, under the source's own name.
+///
+/// Option flags are read after `unescape_word`; operands and
+/// `--target-directory` values go through [`ln_path`], which keeps a word as
+/// written only where its backslashes are ambiguous (cameronsjo/cadence-hooks#1661).
 fn note_ln(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
+    let windows = cfg!(windows);
     let mut symbolic = false;
     let mut target_dir: Option<String> = None;
     let mut operands: Vec<String> = Vec::new();
+    // A flag whose raw spelling does not line up with its unescaped one (a
+    // backslash inside the flag itself): its value cannot be cut from the raw
+    // word, so the link is not placed.
+    let mut unreadable_flag = false;
     let mut i = 0;
     let mut options_done = false;
     while let Some(raw) = args.get(i) {
         i += 1;
-        let word = unescape_word(raw).into_owned();
+        let word = unescape_word(raw);
         if options_done || !word.starts_with('-') || word == "-" {
-            operands.push(word);
+            operands.push(ln_path(raw, windows));
         } else if word == "--" {
             options_done = true;
         } else if word == "--symbolic" {
             symbolic = true;
-        } else if let Some(dir) = word.strip_prefix("--target-directory=") {
-            target_dir = Some(dir.to_string());
+        } else if word.starts_with("--target-directory=") {
+            match raw.strip_prefix("--target-directory=") {
+                Some(dir) => target_dir = Some(ln_path(dir, windows)),
+                None => unreadable_flag = true,
+            }
         } else if word == "--target-directory" || word == "-t" {
-            target_dir = args.get(i).map(|w| unescape_word(w).into_owned());
+            target_dir = args.get(i).map(|w| ln_path(w, windows));
             i += 1;
         } else if word == "--suffix" || word == "-S" {
             i += 1;
@@ -356,16 +368,25 @@ fn note_ln(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
             symbolic |= cluster.contains('s');
             if let Some(at) = cluster.find('t') {
                 if cluster[at + 1..].is_empty() {
-                    target_dir = args.get(i).map(|w| unescape_word(w).into_owned());
+                    target_dir = args.get(i).map(|w| ln_path(w, windows));
                     i += 1;
                 } else {
-                    target_dir = Some(cluster[at + 1..].to_string());
+                    match raw
+                        .strip_prefix('-')
+                        .and_then(|rest| rest.find('t').map(|pos| &rest[pos + 1..]))
+                    {
+                        Some(dir) => target_dir = Some(ln_path(dir, windows)),
+                        None => unreadable_flag = true,
+                    }
                 }
             }
         }
     }
     if !symbolic {
         return;
+    }
+    if unreadable_flag {
+        out.links_unplaced = true;
     }
     // Every name the link could take, as written: relative to where `ln` runs.
     let mut names: Vec<String> = Vec::new();
@@ -402,6 +423,28 @@ fn note_ln(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
             }
             None => out.links_unplaced = true,
         }
+    }
+}
+
+/// The path an `ln` operand names, given the word as tokenized (quotes gone).
+///
+/// The shell drops a backslash outside quotes (`my\ link` is `my link`) and
+/// keeps one inside double quotes before an ordinary character (`"C:\a\b"`).
+/// The token no longer says which, so on Windows, where native paths are typed
+/// with backslashes, a backslash before anything but a blank leaves the word as
+/// written: `literal` then rejects it and the link is unplaced rather than
+/// misplaced at a mangled name. Elsewhere a backslash in a name is rare and an
+/// escaped blank is common, so the shell's escape removal applies.
+fn ln_path(raw: &str, windows: bool) -> String {
+    let ambiguous = windows
+        && raw
+            .split('\\')
+            .skip(1)
+            .any(|rest| !rest.starts_with([' ', '\t']));
+    if ambiguous {
+        raw.to_string()
+    } else {
+        unescape_word(raw).into_owned()
     }
 }
 
@@ -500,6 +543,30 @@ mod tests {
                 "from {}: {cmd}\n{:?}",
                 if *from_primary { "P" } else { "W" },
                 r.message
+            );
+        }
+    }
+
+    #[test]
+    fn ln_path_keeps_an_ambiguous_backslash_only_on_windows() {
+        // cameronsjo/cadence-hooks#1661: a double-quoted native Windows path
+        // keeps its backslashes so `literal` rejects it, while an escaped
+        // blank is removed on every platform and a Unix word is unescaped as
+        // the shell would. Runs on every host by passing the platform in.
+        for (raw, windows, want) in [
+            ("my\\ link", false, "my link"),
+            ("my\\ link", true, "my link"),
+            ("/opt/My\\ Dir", true, "/opt/My Dir"),
+            ("a\\b", false, "ab"),
+            ("C:\\a\\into-b", true, "C:\\a\\into-b"),
+            ("C:\\My\\ Dir", true, "C:\\My\\ Dir"),
+            ("C:\\dir\\", true, "C:\\dir\\"),
+            ("plain", true, "plain"),
+        ] {
+            assert_eq!(
+                super::ln_path(raw, windows),
+                want,
+                "ln_path({raw:?}, {windows})"
             );
         }
     }
@@ -606,6 +673,47 @@ mod tests {
                     false,
                     "ln {P}/a {W}/b && cd sub && git commit -m x",
                     Outcome::Allow,
+                ),
+                // An escaped blank in a link name or target directory is an
+                // ordinary Unix spelling: the link is placed, and a commit away
+                // from it stays allowed (cameronsjo/cadence-hooks#1661 review).
+                (
+                    false,
+                    "ln -s {P} {S}/my\\ link && git -C {W}/sub commit -m x",
+                    Outcome::Allow,
+                ),
+                (
+                    false,
+                    "ln -s {P} my\\ link && cd sub && git commit -m x",
+                    Outcome::Allow,
+                ),
+                (
+                    false,
+                    "ln -s -t {S}/My\\ Dir {P} && git -C {W}/sub commit -m x",
+                    Outcome::Allow,
+                ),
+                (
+                    false,
+                    "ln -s --target-directory={S}/My\\ Dir {P} && git -C {W}/sub commit -m x",
+                    Outcome::Allow,
+                ),
+                (
+                    false,
+                    "ln -st{S}/My\\ Dir {P} && git -C {W}/sub commit -m x",
+                    Outcome::Allow,
+                ),
+                // A backslash inside the flag itself: its value cannot be cut
+                // from the word as written, so the link is unplaced.
+                (
+                    false,
+                    "ln -s --target-directory\\={S}/d {P} && git -C {W}/sub commit -m x",
+                    Outcome::Block,
+                ),
+                // The same escaped name as the commit's directory still blocks.
+                (
+                    false,
+                    "ln -s {P} {W}/my\\ link && git -C {W}/my\\ link commit -m x",
+                    Outcome::Block,
                 ),
             ],
         );
