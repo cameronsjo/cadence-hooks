@@ -206,6 +206,9 @@ pub struct FailopenCounts {
     /// A fail-closed guard arm downgraded its block to allow because its probe
     /// timed out — enforcement was actually bypassed, the sharpest row here.
     pub deadline_block_suppressed: u64,
+    /// Host payload schema drift (`tool_input` / `tool_response` failed typed
+    /// deserialization and degraded to `None`, cameronsjo/cadence-hooks#1740).
+    pub schema_drift: u64,
 }
 
 /// How many distinct `namespace subcommand` pairs a recency clause names before
@@ -351,6 +354,7 @@ fn counts_from(contents: &str, cutoff: &str, current_version: &str) -> FailopenC
             "deadline_block_suppressed",
             None,
         ),
+        schema_drift: count_recent(contents, cutoff, "schema_drift", None),
     }
 }
 
@@ -947,6 +951,7 @@ mod tests {
                 version_mismatch: 1,
                 deadline: 0,
                 deadline_block_suppressed: 0,
+                schema_drift: 0,
             }
         );
     }

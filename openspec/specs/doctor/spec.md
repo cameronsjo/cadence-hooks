@@ -53,7 +53,7 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Telemetry and environment checks
-In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; fail-open telemetry over its thresholds in the last 7 days; slow hooks found in session logs; a metrics ledger of 64 MiB or more; a last `metrics rotate` success over 3 days old (or none with segments); archives over 500 MiB; a working or Claude config directory inside a cloud-synced tree; and inert `Bash(...)` rows in `permissions.deny` or `permissions.ask` of the user and project settings files.
+In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; zero-row core ledgers when siblings wrote; recent writes in a separate legacy metrics directory; non-empty `unpricedModels` in recent session/subagent rows; fail-open telemetry (`panic`, `parse`, `version_mismatch`, `deadline`, `deadline_block_suppressed`, `schema_drift`); slow hooks; 64 MiB+ ledgers; overdue rotation; 500 MiB+ archives; cloud-synced paths; and inert `Bash(...)` permission rows.
 
 #### Scenario: Oversized ledger
 - **WHEN** a `*.jsonl` file in the metrics directory is 64 MiB
@@ -62,6 +62,18 @@ In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined 
 #### Scenario: Archive not running
 - **WHEN** `state/rotate.last-success` is 4 days old
 - **THEN** `doctor` warns and names the `metrics_rotate_failed` rows to read
+
+#### Scenario: Unpriced model in recent sessions
+- **WHEN** a recent `sessions.jsonl` or `subagents.jsonl` row has a non-empty `unpricedModels` array
+- **THEN** `doctor` warns naming the unpriced model id(s) and affected row count
+
+#### Scenario: Recent writes in legacy metrics directory
+- **WHEN** `<config dir>/cadence/metrics` is active and a separate `<config dir>/metrics` directory receives recent `*.jsonl` writes
+- **THEN** `doctor` warns naming the legacy directory and the files with recent writes
+
+#### Scenario: Schema drift in failopen.jsonl
+- **WHEN** `failopen.jsonl` has a `schema_drift` row within the 7-day window
+- **THEN** `doctor` warns with the `schema_drift` count and how to inspect the drifted fields
 
 ### Requirement: Configuration health checks
 In default mode without `--root`, `doctor` SHALL warn about an unset `CADENCE_ALLOWED_OWNERS` or leftover `GIT_GUARDRAILS_ALLOWED_*` keys in the user settings, and, for the current repo, a leftover `.claude/redaction.json` or `.claude/terminology.json`, an unparseable `.claude/cadence.json`, and invalid `nudges` or `feedbackFooter` entries. Every check in default mode MUST fail open: an unreadable or malformed input yields no finding about itself unless that is what the check reports.
