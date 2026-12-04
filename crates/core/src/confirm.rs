@@ -431,10 +431,14 @@ pub enum Retry {
 /// of spaces and tabs collapsed to one space and the ends trimmed. Nothing
 /// else is normalized, so anything a command could use to choose its target
 /// (an earlier `export`, a sign-in, a flag, a prefix) is part of the key
-/// without the guard having to recognize it. Spaces inside quotes collapse
-/// too, so `"My  Vault"` pairs with `"My Vault"`: two targets whose names
-/// differ only by inner spacing are not a mistake a cooperative model makes.
-/// Adding a space where there was none (`a|b` against `a | b`) is a new key.
+/// without the guard having to recognize it. Because runs of spaces and tabs
+/// collapse everywhere, an escaped space (`\  ` against `\ `) and collapsed
+/// spaces inside a quoted message or argument (`"My  Vault"` against
+/// `"My Vault"`) pair with their neighbours — within one repository only,
+/// since callers that judge a repo key the repo separately. Two targets whose
+/// names differ only by inner spacing are not a mistake a cooperative model
+/// makes. Adding a space where there was none (`a|b` against `a | b`) is a
+/// new key.
 #[must_use]
 pub fn whole_command_action(command: &str) -> String {
     let mut out = String::with_capacity(command.len());

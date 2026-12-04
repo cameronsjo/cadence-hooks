@@ -329,6 +329,11 @@ const WORKTREE_ADD: GitVerb = GitVerb {
 
 /// `ln -s`: the names it creates. A real directory as the last operand takes
 /// the link inside it, under the source's own name.
+///
+/// Option flags are recognized after `unescape_word`, while operands and
+/// `--target-directory` values stay as written so a double-quoted native
+/// Windows path keeps its backslashes and triggers `links_unplaced` rather
+/// than being mangled into a bogus literal name (cameronsjo/cadence-hooks#1661).
 fn note_ln(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
     let mut symbolic = false;
     let mut target_dir: Option<String> = None;
@@ -337,17 +342,21 @@ fn note_ln(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
     let mut options_done = false;
     while let Some(raw) = args.get(i) {
         i += 1;
-        let word = unescape_word(raw).into_owned();
+        let word = unescape_word(raw);
         if options_done || !word.starts_with('-') || word == "-" {
-            operands.push(word);
+            operands.push(raw.clone());
         } else if word == "--" {
             options_done = true;
         } else if word == "--symbolic" {
             symbolic = true;
         } else if let Some(dir) = word.strip_prefix("--target-directory=") {
-            target_dir = Some(dir.to_string());
+            target_dir = Some(
+                raw.strip_prefix("--target-directory=")
+                    .unwrap_or(dir)
+                    .to_string(),
+            );
         } else if word == "--target-directory" || word == "-t" {
-            target_dir = args.get(i).map(|w| unescape_word(w).into_owned());
+            target_dir = args.get(i).cloned();
             i += 1;
         } else if word == "--suffix" || word == "-S" {
             i += 1;
@@ -356,10 +365,14 @@ fn note_ln(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
             symbolic |= cluster.contains('s');
             if let Some(at) = cluster.find('t') {
                 if cluster[at + 1..].is_empty() {
-                    target_dir = args.get(i).map(|w| unescape_word(w).into_owned());
+                    target_dir = args.get(i).cloned();
                     i += 1;
                 } else {
-                    target_dir = Some(cluster[at + 1..].to_string());
+                    let raw_dir = raw
+                        .strip_prefix('-')
+                        .and_then(|rest| rest.find('t').map(|pos| &rest[pos + 1..]))
+                        .unwrap_or(&cluster[at + 1..]);
+                    target_dir = Some(raw_dir.to_string());
                 }
             }
         }

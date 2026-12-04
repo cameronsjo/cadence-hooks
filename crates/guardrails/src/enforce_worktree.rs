@@ -5614,6 +5614,8 @@ fn confirm_action(
     use cadence_hooks_core::confirm::{Retry, whole_command_action};
     if is_bash {
         let command = whole_command_action(input.command().unwrap_or_default());
+        // `git commit` is a static kind label separating Bash keys from
+        // Edit/Write file-path keys, not a discriminator between commands.
         (
             format!("{repo_root}\u{1f}git commit\u{1f}{command}"),
             Retry::SameCommand,
@@ -5695,14 +5697,15 @@ fn commit_repo_roots(probe: &mut GitProbe) -> BTreeSet<String> {
 /// Only a block [`assess_dir`] returned for a primary checkout qualifies; a
 /// block about a command the guard could not read keeps blocking as before.
 /// The action is the judged repo plus the file for Edit and Write, or the
-/// whole command, whitespace-normalized, for Bash ([`confirm_action`]). A Bash command whose commits land
-/// in more than one primary checkout, or that holds a commit whose target the
-/// scan could not read, is never confirmed: the commit loop stops at the first
-/// blocked repo, and an unread target collapses onto the session cwd, so a
-/// pass would carry the other commits through unjudged. A pass arms the same snooze `dismiss-enforce-worktree
-/// --for 30m` writes, so one confirmation covers the edits that follow; if
-/// that write fails, the confirmed action still passes, with a nudge saying
-/// the next one will ask again.
+/// whole command, whitespace-normalized, for Bash ([`confirm_action`]). A Bash
+/// command whose commits land in more than one primary checkout, or that holds
+/// a commit whose target the scan could not read, is never confirmed: the
+/// commit loop stops at the first blocked repo, and an unread target collapses
+/// onto the session cwd, so a pass would carry the other commits through
+/// unjudged. A pass arms the same snooze `dismiss-enforce-worktree --for 30m`
+/// writes, so one confirmation covers the edits that follow; if that write
+/// fails, the confirmed action still passes, with a nudge saying the next one
+/// will ask again.
 fn confirm_primary_block(
     input: &HookInput,
     result: CheckResult,
@@ -7753,10 +7756,9 @@ mod tests {
     }
 
     /// A link the retry itself makes, from `a` into `b`, then a commit
-    /// through it, both quoted native paths on Windows. On Unix `note_ln`
-    /// reads the link and the command differs, so either stops it; on
-    /// Windows `note_ln` misreads the quoted native link, so only the
-    /// whole-command key does.
+    /// through it, both quoted native paths on Windows. Both `note_ln` (which
+    /// keeps raw backslashes so native paths trigger `links_unplaced`) and the
+    /// whole-command key stop the carry (cameronsjo/cadence-hooks#1661).
     #[test]
     fn confirm_does_not_carry_through_a_link_made_in_the_command() {
         let scratch_a = scratch("confirm-link-a");
@@ -7775,6 +7777,104 @@ mod tests {
             let r = retry_after_plain_commit(&a, &retry);
             assert_eq!(r.outcome, Outcome::Block, "{:?}", r.message);
             assert!(!snoozed(&a), "the carry armed a's snooze");
+        });
+    }
+
+    /// cameronsjo/cadence-hooks#1661: `note_ln` keeps link operands raw so a
+    /// double-quoted native Windows path (or backslash-containing name on Unix)
+    /// marks `links_unplaced` instead of stripping backslashes and missing the
+    /// link. Even typing the identical command twice must keep blocking.
+    #[test]
+    fn quoted_backslash_link_in_same_command_stays_unconfirmed() {
+        let scratch_a = scratch("link-raw-a");
+        let scratch_b = scratch("link-raw-b");
+        let (a, _wt_a) = primary_and_worktree(&scratch_a);
+        #[cfg(unix)]
+        let (b, link) = {
+            let b = scratch_b.path().join("back\\slash");
+            std::fs::create_dir(&b).unwrap();
+            init_repo(&b);
+            (b, a.join("sub\\into-b"))
+        };
+        #[cfg(not(unix))]
+        let (b, link) = {
+            let (b, _wt_b) = primary_and_worktree(&scratch_b);
+            assert!(
+                b.display().to_string().contains('\\'),
+                "a native path, or this proves nothing"
+            );
+            (b, a.join("into-b"))
+        };
+        let cmd = format!(
+            "ln -s \"{}\" \"{}\" && git -C \"{}\" commit -am x",
+            b.display(),
+            link.display(),
+            link.display()
+        );
+        let markers = tempfile::tempdir().unwrap();
+        cadence_hooks_core::test_builders::with_marker_dir(markers.path(), || {
+            let run_once = |call| {
+                let mut input = make_bash(&cmd);
+                input.cwd = Some(a.to_string_lossy().into_owned());
+                run_confirmed(
+                    &confirm_attempt(input, Some("s1"), None, call),
+                    &cfg(false, false),
+                )
+            };
+            let first = run_once("t1");
+            assert_eq!(first.outcome, Outcome::Block, "{:?}", first.message);
+            assert!(
+                !first
+                    .message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Are you sure"),
+                "unplaced link must not arm confirm: {:?}",
+                first.message
+            );
+            let second = run_once("t2");
+            assert_eq!(second.outcome, Outcome::Block, "{:?}", second.message);
+            assert!(!snoozed(&a), "unplaced link must not arm snooze");
+        });
+    }
+
+    /// cameronsjo/cadence-hooks#1661: pin the whole-command key directly on
+    /// Unix — adding a harmless prefix (`true && `) must block again without
+    /// arming the snooze, while a spaces/tabs-only difference passes and arms
+    /// the snooze.
+    #[test]
+    fn confirm_harmless_prefix_blocks_and_whitespace_only_difference_passes() {
+        let scratch = scratch("confirm-key-unix");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        let markers = tempfile::tempdir().unwrap();
+        cadence_hooks_core::test_builders::with_marker_dir(markers.path(), || {
+            let run_cmd = |cmd: &str, call: &str| {
+                let mut input = make_bash(cmd);
+                input.cwd = Some(primary.to_string_lossy().into_owned());
+                run_confirmed(
+                    &confirm_attempt(input, Some("s1"), None, call),
+                    &cfg(false, false),
+                )
+            };
+            let first = run_cmd("git commit -m x", "t1");
+            assert_eq!(first.outcome, Outcome::Block);
+            assert!(
+                first
+                    .message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Are you sure")
+            );
+
+            // Adding a harmless prefix changes the key: must block and not snooze.
+            let prefixed = run_cmd("true && git commit -m x", "t2");
+            assert_eq!(prefixed.outcome, Outcome::Block, "{:?}", prefixed.message);
+            assert!(!snoozed(&primary), "prefixed retry must not arm snooze");
+
+            // A spaces/tabs-only difference on the original command passes.
+            let spaced = run_cmd("  git   commit\t-m   x  ", "t3");
+            assert_eq!(spaced.outcome, Outcome::Allow, "{:?}", spaced.message);
+            assert!(snoozed(&primary), "whitespace-only retry must arm snooze");
         });
     }
 
