@@ -57,7 +57,10 @@
 //!    colour codes included. An END with no BEGIN before it in the same stream
 //!    (a key split across stdout and stderr, or cut off at the top) masks from
 //!    the stream start to that END. stdout and stderr are handled separately.
-//! 3. **URL credentials**: the password in any `scheme://user:pass@host`.
+//! 3. **URL credentials**: the password in any `scheme://user:pass@host`,
+//!    the value of a signature query parameter (`sig`, `signature`,
+//!    `X-Amz-Signature`, `X-Goog-Signature`, `x-oss-signature`), and the
+//!    secret segment of a Slack, Discord or Teams webhook URL (#1759).
 //! 4. **Secret-named values** — name-keyed. The value is masked when the NAME
 //!    is secret-shaped ([`is_secret_name`], matched by `_`/`-`/`.`/camelCase
 //!    segment — not `secret_patterns::is_secret_shaped_var_name`, whose bare
@@ -72,7 +75,10 @@
 //!    (`+password: x`) or markdown emphasis (`**Password:** x`) is read as a
 //!    key after a label ([`glued_spans`]). Cookie values are masked whatever
 //!    the cookie is called (`theme=dark` included): a session cookie is a
-//!    credential, and readability loses to that.
+//!    credential, and readability loses to that. XML too: an element named as
+//!    a secret (`<password>V</password>`), and the value a secret-named
+//!    `key`/`name` attribute or `<name>`/`<key>` element points at
+//!    ([`xml_spans`], #1759).
 //!
 //! **Deliberately left alone:** names whose last segment is metadata
 //! (`KEY_ID`, `secretName`, `PASSWORD_FILE`), a bare `key` (key/value
@@ -230,19 +236,42 @@ impl View<'_> {
 }
 
 /// The output with ANSI escape sequences (CSI, OSC, charset-select nF, 2-byte
-/// Fe/Fp/Fs) removed via [`crate::text_view::strip_ansi_mapped`].
+/// Fe/Fp/Fs) removed via [`crate::text_view::strip_ansi_mapped`], and each
+/// lone `\r` read as a line break ([`lone_cr_as_lf`]).
 fn strip_ansi(src: &str) -> View<'_> {
     if !src.contains('\x1b') {
         return View {
-            text: Cow::Borrowed(src),
+            text: lone_cr_as_lf(Cow::Borrowed(src)),
             map: None,
         };
     }
     let (text, map) = crate::text_view::strip_ansi_mapped(src);
     View {
-        text: Cow::Owned(text),
+        text: lone_cr_as_lf(Cow::Owned(text)),
         map: Some(map),
     }
+}
+
+/// `text` with every `\r` not followed by `\n` replaced by `\n` (#1759). A
+/// progress line (`downloading...\rpassword: x`) redraws from column 0, so
+/// what follows the `\r` starts a line as the reader sees it. A `\r\n` stays
+/// as it is. One byte for one byte, so the view's map is unchanged.
+fn lone_cr_as_lf(text: Cow<'_, str>) -> Cow<'_, str> {
+    let lone = |b: &[u8], i: usize| b[i] == b'\r' && b.get(i + 1) != Some(&b'\n');
+    let bytes = text.as_bytes();
+    if !(0..bytes.len()).any(|i| lone(bytes, i)) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\r' && chars.peek() != Some(&'\n') {
+            '\n'
+        } else {
+            c
+        });
+    }
+    Cow::Owned(out)
 }
 
 /// The output with only ANSI CSI sequences (`ESC [ params final`) removed, via
@@ -253,8 +282,13 @@ fn strip_csi_only(src: &str) -> Option<View<'_>> {
         return None;
     }
     let (text, map) = crate::text_view::strip_csi_mapped(src);
+    // Every ESC left here starts no CSI: a lone ESC, or the head of an OSC,
+    // charset-select or 2-byte escape the full strip already removed. Read it
+    // as a blank, so a name right after it (`x ESCpassword=v`) starts a word
+    // (#1759). One byte for one byte, so the map is unchanged.
+    let text = text.replace('\x1b', " ");
     Some(View {
-        text: Cow::Owned(text),
+        text: lone_cr_as_lf(Cow::Owned(text)),
         map: Some(map),
     })
 }
@@ -437,6 +471,9 @@ fn collect_mapped(original: &str, view: &View<'_>, names: &mut Names, spans: &mu
     let t: &str = &view.text;
     token_spans(t, &mut local);
     url_spans(t, &mut local);
+    url_signature_spans(t, &mut local);
+    webhook_spans(t, &mut local);
+    xml_spans(t, names, &mut local);
     json_pair_spans(t, names, &mut local);
     name_value_json_spans(t, names, &mut local);
     env_string_spans(t, names, &mut local);
@@ -578,6 +615,484 @@ fn url_spans(text: &str, spans: &mut Vec<Span>) {
     }
 }
 
+/// Query parameters that carry a URL's signature: Azure SAS `sig`, AWS
+/// SigV4 `X-Amz-Signature`, GCS V4 `X-Goog-Signature`, Alibaba OSS V4
+/// `x-oss-signature`, and the V2/CloudFront/OSS V1 `Signature`. Whoever holds
+/// the URL holds the access it grants until it expires (#1759). Matched in any
+/// case.
+const SIGNATURE_PARAMS: &[&str] = &[
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-goog-signature",
+    "x-oss-signature",
+];
+
+/// The longest parameter name read after a `?`, `&` or `;`. Every name in
+/// [`SIGNATURE_PARAMS`] fits; a longer run is not one of them.
+const MAX_PARAM_NAME: usize = 32;
+
+/// Does a query value end at this byte? A signature is base64 or hex,
+/// percent-encoded, so none of these occurs inside one.
+fn ends_query_value(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'&' | b'#' | b';' | b'"' | b'\'' | b'<' | b'>' | b'`' | b')' | b']' | b'\\'
+        )
+}
+
+/// The length of the query separator at `bytes[i]`: `?`, `&` or `;` (the end
+/// of an HTML-escaped `&amp;`), or a JSON-escaped `\u0026` in any hex case,
+/// which Go's `encoding/json` writes for `&`. `None` when none starts here.
+fn query_separator_len(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes.get(i)? {
+        b'?' | b'&' | b';' => Some(1),
+        b'\\'
+            if bytes
+                .get(i..i + 6)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"\\u0026")) =>
+        {
+            Some(6)
+        }
+        _ => None,
+    }
+}
+
+/// Can this signature query value be a signature? A boolean or null word, or
+/// a number of at most four digits (`?signature=true`, `&sig=1`), is a flag
+/// or a counter: no signing scheme makes a signature that short.
+fn signature_value(value: &str) -> bool {
+    const FLAGS: &[&str] = &["true", "false", "null", "none", "yes", "no", "on", "off"];
+    let digits = value.len() <= 4 && value.bytes().all(|b| b.is_ascii_digit());
+    !digits && !FLAGS.iter().any(|f| value.eq_ignore_ascii_case(f))
+}
+
+/// The value of a signature query parameter ([`SIGNATURE_PARAMS`]) after a
+/// separator ([`query_separator_len`]). Scheme, host, path and the other
+/// parameters stay readable, and a flag value ([`signature_value`]) too. Each separator reads at most
+/// [`MAX_PARAM_NAME`] bytes, and the scan resumes past each value, so this is
+/// linear.
+fn url_signature_spans(text: &str, spans: &mut Vec<Span>) {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'=') {
+        return;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(sep) = query_separator_len(bytes, i) else {
+            i += 1;
+            continue;
+        };
+        let start = i + sep;
+        let mut j = start;
+        while j < bytes.len()
+            && j - start <= MAX_PARAM_NAME
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'-' | b'_'))
+        {
+            j += 1;
+        }
+        if bytes.get(j) != Some(&b'=')
+            || !SIGNATURE_PARAMS
+                .iter()
+                .any(|p| text[start..j].eq_ignore_ascii_case(p))
+        {
+            i = start;
+            continue;
+        }
+        let value = j + 1;
+        let mut k = value;
+        while k < bytes.len() && !ends_query_value(bytes[k]) {
+            k += 1;
+        }
+        if k > value && signature_value(&text[value..k]) {
+            spans.push(named(value, k));
+        }
+        i = k;
+    }
+}
+
+/// What a webhook URL's secret path segment is masked as.
+const WEBHOOK_LABEL: &str = "webhook secret";
+
+/// `hooks.slack.com/services/T…/B…/<secret>`, Workflow Builder's
+/// `/workflows/T…/A…/<id>/<secret>` and `/triggers/T…/<id>/<secret>`: the
+/// last of at least three segments is the secret.
+static SLACK_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i:hooks\.slack\.com)/(?:services|workflows|triggers)/(?:[A-Za-z0-9_]+/){2,}([A-Za-z0-9_]+)",
+    )
+    .expect("slack webhook regex is valid")
+});
+
+/// Teams' `<tenant>.webhook.office.com/webhookb2/<ids>/IncomingWebhook/<secret>
+/// /<id>/<signature>`: everything after `IncomingWebhook/` up to the end of
+/// the path is masked, the secret and the signature after it.
+static TEAMS_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i:webhook\.office\.com/webhookb2/)[^\s/"'<>]+/(?i:IncomingWebhook)/([^\s"'<>?#\\]+)"#,
+    )
+    .expect("teams webhook regex is valid")
+});
+
+/// `discord.com/api/webhooks/<id>/<secret>` (also `discordapp.com`, and a
+/// versioned `/api/v10/`): the segment after the numeric id is the secret.
+static DISCORD_WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i:discord(?:app)?\.com)/api(?:/v[0-9]+)?/webhooks/[0-9]+/([A-Za-z0-9_\-]+)")
+        .expect("discord webhook regex is valid")
+});
+
+/// The secret path segment of a Slack, Discord or Teams webhook URL (#1759).
+/// The scheme, host and ids stay readable.
+fn webhook_spans(text: &str, spans: &mut Vec<Span>) {
+    let lower_has = |needle: &[u8]| {
+        text.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    for (re, needle) in [
+        (&*SLACK_WEBHOOK, &b"hooks.slack.com"[..]),
+        (&*DISCORD_WEBHOOK, &b"/webhooks/"[..]),
+        (&*TEAMS_WEBHOOK, &b"webhook.office.com"[..]),
+    ] {
+        if !lower_has(needle) {
+            continue;
+        }
+        for caps in re.captures_iter(text) {
+            if let Some(secret) = caps.get(1) {
+                spans.push(Span {
+                    start: secret.start(),
+                    end: secret.end(),
+                    label: Label::Kind(WEBHOOK_LABEL),
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XML
+// ---------------------------------------------------------------------------
+
+/// The tag that opens at `bytes[lt]` (a `<`): its name's end, the offset of
+/// its closing `>`, and whether it closes itself (`/>`). A `>` inside a
+/// quoted attribute value does not end the tag. `None` for a closing tag, a
+/// comment, a name that is no XML name or longer than [`MAX_NAME`], or a tag
+/// with a `<` (quoted or not) or no `>` before the next `<`. The scan stops at
+/// the next `<`, so the scans of all tags together stay linear.
+fn xml_tag(bytes: &[u8], lt: usize) -> Option<(usize, usize, bool)> {
+    let start = lt + 1;
+    if !bytes
+        .get(start)
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len()
+        && j - start <= MAX_NAME
+        && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.' | b':' | b'-'))
+    {
+        j += 1;
+    }
+    let name_end = j;
+    if !matches!(
+        bytes.get(name_end),
+        Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    ) {
+        return None;
+    }
+    let mut quote = None;
+    while j < bytes.len() {
+        match (bytes[j], quote) {
+            (b'<', _) => return None,
+            (q, Some(open)) if q == open => quote = None,
+            (_, Some(_)) => {}
+            (q @ (b'"' | b'\''), None) => quote = Some(q),
+            (b'>', None) => return Some((name_end, j, bytes[j - 1] == b'/')),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The local part of an XML name (`ns:password` → `password`).
+fn xml_local(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+/// The attributes in `text[from..to]` (inside one tag) as `(name, value
+/// start, value end)`, values taken out of their quotes. Parsing stops at
+/// the first thing that is not `name="value"` or `name='value'`.
+fn xml_attrs(text: &str, from: usize, to: usize) -> Vec<(&str, usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut j = from;
+    loop {
+        while j < to && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
+            j += 1;
+        }
+        let name_start = j;
+        while j < to
+            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'.' | b':' | b'-'))
+        {
+            j += 1;
+        }
+        if j == name_start {
+            return out;
+        }
+        let name = &text[name_start..j];
+        while j < to && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= to || bytes[j] != b'=' {
+            return out;
+        }
+        j += 1;
+        while j < to && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= to || !matches!(bytes[j], b'"' | b'\'') {
+            return out;
+        }
+        let q = bytes[j];
+        let Some(close) = text[j + 1..to].find(q as char) else {
+            return out;
+        };
+        out.push((name, j + 1, j + 1 + close));
+        j = j + 2 + close;
+    }
+}
+
+const CDATA_OPEN: &str = "<![CDATA[";
+const CDATA_CLOSE: &str = "]]>";
+
+/// Where the next `]]>` at or after a position starts, memoized so that a
+/// flood of unterminated `<![CDATA[` openings searches the text once.
+#[derive(Default)]
+struct CdataEnds {
+    /// `(searched_from, found)`: the first `]]>` at or after `searched_from`
+    /// starts at `found` (`None`: there is none).
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl CdataEnds {
+    fn next(&mut self, text: &str, from: usize) -> Option<usize> {
+        if let Some((searched, found)) = self.last
+            && searched <= from
+            && found.is_none_or(|f| f >= from)
+        {
+            return found;
+        }
+        let found = text[from..].find(CDATA_CLOSE).map(|i| from + i);
+        self.last = Some((from, found));
+        found
+    }
+}
+
+/// The text body of the element whose start tag `name` ends at `gt`, when
+/// that body is the element's only content: plain text up to the next `<`,
+/// or one CDATA section, then `</name>`. Returns the trimmed value's bounds
+/// and the offset of the closing tag, or `None` for an empty body, child
+/// elements, or a body the matching close tag does not follow.
+fn xml_text_body(
+    text: &str,
+    gt: usize,
+    name: &str,
+    cdata: &mut CdataEnds,
+) -> Option<(usize, usize, usize)> {
+    let bytes = text.as_bytes();
+    let body = gt + 1;
+    let lead = skip_blanks(bytes, body);
+    let (value_from, value_to, close_at) = if text[lead..].starts_with(CDATA_OPEN) {
+        let inner = lead + CDATA_OPEN.len();
+        let end = cdata.next(text, inner)?;
+        let after = end + CDATA_CLOSE.len();
+        let close = skip_blanks(bytes, after);
+        (inner, end, close)
+    } else {
+        let end = text[body..].find('<').map_or(text.len(), |i| body + i);
+        (body, end, end)
+    };
+    let closing = &bytes[close_at..];
+    let closes = closing.starts_with(b"</")
+        && closing[2..].starts_with(name.as_bytes())
+        && closing[2 + name.len()..]
+            .iter()
+            .take(MAX_GAP + 1)
+            .find(|b| !b.is_ascii_whitespace())
+            == Some(&b'>');
+    if !closes {
+        return None;
+    }
+    let value = &text[value_from..value_to];
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let a = value_from + (value.len() - value.trim_start().len());
+    Some((a, a + trimmed.len(), close_at))
+}
+
+/// The most blanks read between a tag and its body, or a body and its close
+/// tag; past this the element is not read. Keeps every look-ahead bounded.
+const MAX_GAP: usize = 256;
+
+/// `from` moved past at most [`MAX_GAP`] ASCII blanks.
+fn skip_blanks(bytes: &[u8], from: usize) -> usize {
+    let mut j = from;
+    while j < bytes.len() && j - from < MAX_GAP && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    j
+}
+
+/// A secret name read from one element that the next element's body holds
+/// the value of: `strength`, valid while the text after `from` holds only
+/// blanks and at most `closes` closing tags before the next start tag.
+#[derive(Clone, Copy)]
+struct XmlCarry {
+    strength: Strength,
+    from: usize,
+    closes: u8,
+}
+
+/// Does a start tag named `local` hold the value a carried name points to
+/// (`<value>`, plist's `<string>`)?
+fn is_value_tag(local: &str) -> bool {
+    local.eq_ignore_ascii_case("value") || local.eq_ignore_ascii_case("string")
+}
+
+/// Does a start tag named `local` name the setting the next sibling holds
+/// (Hadoop's `<name>`, plist's `<key>`)?
+fn is_name_tag(local: &str) -> bool {
+    local.eq_ignore_ascii_case("name") || local.eq_ignore_ascii_case("key")
+}
+
+/// XML-shaped secrets (#1759). Names are judged by [`Names::get`], values by
+/// [`value_masks`] as a quoted value is. Masked:
+/// - an element whose tag is a secret name: `<password>V</password>`,
+///   Maven's `<server><password>V</password></server>`, a CDATA body;
+/// - beside a secret-named `key`/`name` attribute, the `value` attribute
+///   (NuGet's `<add key="ClearTextPassword" value="V" />`), else the element's
+///   own body (`<entry key="db.password">V</entry>`) or its `<value>` child
+///   (`<setting name="ApiKey"><value>V</value></setting>`);
+/// - a `<value>`/`<string>` element right after a `<name>`/`<key>` sibling
+///   whose text is a secret name (Hadoop's `<name>fs.s3a.secret.key</name>
+///   <value>V</value>`, plist's `<key>password</key><string>V</string>`).
+///
+/// Each `<` is read once, every scan stops at the next `<` or after
+/// [`MAX_GAP`] blanks, and CDATA ends are memoized, so this is linear.
+fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
+    if !text.contains('<') || !text.contains('>') {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut cdata = CdataEnds::default();
+    let mut carry: Option<XmlCarry> = None;
+    let mut p = 0;
+    while let Some(off) = text[p..].find('<') {
+        let lt = p + off;
+        p = lt + 1;
+        // A carry holds only across blanks and its allowed closing tags.
+        if let Some(c) = carry
+            && (c.from > lt || !text[c.from..lt].bytes().all(|b| b.is_ascii_whitespace()))
+        {
+            carry = None;
+        }
+        if bytes.get(lt + 1) == Some(&b'/') {
+            carry = carry.and_then(|c| {
+                let gt = text[lt + 1..]
+                    .find(['>', '<'].as_slice())
+                    .map(|i| lt + 1 + i)?;
+                (c.closes > 0 && bytes[gt] == b'>').then(|| XmlCarry {
+                    from: gt + 1,
+                    closes: c.closes - 1,
+                    ..c
+                })
+            });
+            continue;
+        }
+        let carried = carry.take();
+        let Some((name_end, gt, self_closing)) = xml_tag(bytes, lt) else {
+            continue;
+        };
+        let name = &text[lt + 1..name_end];
+        let local = xml_local(name);
+        let attr_strength = xml_attr_spans(text, name_end, gt, names, spans);
+        if self_closing {
+            continue;
+        }
+        let Some((a, b, close_at)) = xml_text_body(text, gt, name, &mut cdata) else {
+            // Child elements: a secret-named `key`/`name` attribute points at
+            // the `<value>` child that comes next.
+            if let Some(strength) = attr_strength {
+                carry = Some(XmlCarry {
+                    strength,
+                    from: gt + 1,
+                    closes: 0,
+                });
+            }
+            continue;
+        };
+        let value = &text[a..b];
+        let strength = names
+            .get(local)
+            .or(attr_strength)
+            .or(carried.filter(|_| is_value_tag(local)).map(|c| c.strength));
+        if let Some(strength) = strength
+            && value_masks(strength, value, false)
+        {
+            spans.push(named(a, b));
+        } else if is_name_tag(local)
+            && let Some(strength) = names.get(xml_local(value))
+        {
+            // The next sibling, after this element's own close tag, holds it.
+            carry = Some(XmlCarry {
+                strength,
+                from: close_at,
+                closes: 1,
+            });
+        }
+        if text[gt + 1..a].contains(CDATA_OPEN) {
+            // Skip the CDATA content: a `<` inside it starts no tag.
+            p = b;
+        }
+    }
+}
+
+/// A tag's `key`/`name` attribute, when it is a secret name: masks the
+/// `value` attribute beside it and returns `None`, or, with no `value`
+/// attribute, returns the name's strength for the element's body. See
+/// [`xml_spans`].
+fn xml_attr_spans(
+    text: &str,
+    from: usize,
+    to: usize,
+    names: &mut Names,
+    spans: &mut Vec<Span>,
+) -> Option<Strength> {
+    let attrs = xml_attrs(text, from, to);
+    let mut strength = None;
+    let mut value = None;
+    for &(name, a, b) in &attrs {
+        if name.eq_ignore_ascii_case("key") || name.eq_ignore_ascii_case("name") {
+            strength = names.get(xml_local(&text[a..b]));
+        } else if name.eq_ignore_ascii_case("value") {
+            value = Some((a, b));
+        }
+    }
+    let strength = strength?;
+    let Some((a, b)) = value else {
+        return Some(strength);
+    };
+    if value_masks(strength, &text[a..b], false) {
+        spans.push(named(a, b));
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Names
 // ---------------------------------------------------------------------------
@@ -656,7 +1171,8 @@ impl Names {
 /// one of these (case-insensitively), so most names skip the segment split.
 fn might_be_secret(name: &str) -> bool {
     const NEEDLES: &[&[u8]] = &[
-        b"secret", b"token", b"pass", b"pw", b"cred", b"key", b"auth", b"cookie", b"docker", b"dsn",
+        b"secret", b"token", b"pass", b"pw", b"cred", b"key", b"auth", b"cookie", b"docker",
+        b"dsn", b"webhook",
     ];
     let bytes = name.as_bytes();
     NEEDLES
@@ -707,6 +1223,12 @@ pub fn name_strength(name: &str) -> Option<Strength> {
     }
     let segs = &seg_buf[..n];
     let (&last, body) = segs.split_last()?;
+    // `SLACK_WEBHOOK`, `WEBHOOK`, `SLACK_WEBHOOK_URL`, `webhookUri`: a
+    // webhook's URL is its credential (the secret is in the path), so the
+    // `url` suffix does not make it metadata here (#1759).
+    if last == "webhook" || (matches!(last, "url" | "uri") && body.last() == Some(&"webhook")) {
+        return Some(Strength::Strong);
+    }
     // A metadata last segment describes the secret rather than holding it —
     // unless the rest of the name is strong, where the VALUE decides (Meta).
     // `…PasswordKey`/`…TokenKey` and `existingSecret` are references too.
@@ -4811,6 +5333,46 @@ mod tests {
                 " ".repeat(4 * MB)
             ),
         ];
+        let inputs = inputs.into_iter().chain([
+            // #1759: signature query parameters, webhook URLs, XML and the
+            // `\r`/ESC boundaries.
+            "&sig=".repeat(5 * MB / 5),
+            format!("?{}", "a".repeat(5 * MB)),
+            "?".repeat(5 * MB),
+            format!("&sig={}", "x".repeat(5 * MB)),
+            "hooks.slack.com/services/T/B/".repeat(5 * MB / 29),
+            "discord.com/api/webhooks/1/".repeat(5 * MB / 27),
+            "<password>".repeat(5 * MB / 10),
+            "<password>x</passwor".repeat(5 * MB / 20),
+            "<a ".repeat(5 * MB / 3),
+            format!("<a {}", "k=\"v\" ".repeat(5 * MB / 6)),
+            "<add key=\"password\" value=\"x\" ".repeat(5 * MB / 32),
+            format!("<password>{}", " ".repeat(5 * MB)),
+            format!("<password>x</password{}", " ".repeat(5 * MB)),
+            "\r".repeat(5 * MB),
+            "\x1b".repeat(5 * MB),
+            "\x1bpassword=x ".repeat(5 * MB / 13),
+            // #1845 review: split name/value XML, CDATA, quoted `>`, `\u0026`
+            // and the wider webhook shapes.
+            "<property name=\"password\">".repeat(5 * MB / 26),
+            "<setting name=\"ApiKey\">".repeat(5 * MB / 24),
+            "<key>password</key>".repeat(5 * MB / 19),
+            format!("<key>password</key>{}", " ".repeat(5 * MB)),
+            format!("<key>password</key></a>{}<b>x</b>", " ".repeat(5 * MB)),
+            "<password><![CDATA[".repeat(5 * MB / 19),
+            format!(
+                "{}]]></password>",
+                "<password><![CDATA[".repeat(5 * MB / 19)
+            ),
+            format!("{}]]>", "<a><![CDATA[".repeat(5 * MB / 12)),
+            format!("<password>{}<![CDATA[x]]></password>", " ".repeat(5 * MB)),
+            "<a b=\"".repeat(5 * MB / 6),
+            format!("<a b=\"{}", ">".repeat(5 * MB)),
+            "\\u0026sig=".repeat(5 * MB / 10),
+            "\\u002".repeat(5 * MB / 6),
+            "hooks.slack.com/triggers/a/".repeat(5 * MB / 27),
+            "webhook.office.com/webhookb2/a/IncomingWebhook/".repeat(5 * MB / 47),
+        ]);
         for input in inputs {
             let started = std::time::Instant::now();
             let _ = redact(&input);
@@ -4832,10 +5394,10 @@ mod tests {
         let v = "Zq9vKh7wR3xPq";
         let cases = [
             (
-                // The CSI-only pass reads the trailing `ESC(B` as part of the
-                // value and masks it too: over-masking, never a leak.
+                // The CSI-only pass reads the ESC of the trailing `ESC(B` as a
+                // blank (#1759), so the value ends there and the escape is kept.
                 format!("x\x1b(Bapi_key={v}\x1b(B"),
-                Some(format!("x\x1b(Bapi_key={m}")),
+                Some(format!("x\x1b(Bapi_key={m}\x1b(B")),
             ),
             (
                 format!("\x1b]8;;https://example.com\x07api_key={v}\x1b]8;;\x07"),
@@ -4915,5 +5477,349 @@ mod tests {
             }
         }
         assert!(leaks.is_empty(), "secrets survived:\n{}", leaks.join("\n"));
+    }
+
+    /// cameronsjo/cadence-hooks#1759 I1: signature query parameters and
+    /// webhook URLs. Only the secret part is masked where the URL shape names
+    /// it; a `*WEBHOOK_URL` name masks its whole value. Ordinary URLs and the
+    /// word `signature` in prose pass through.
+    #[test]
+    fn url_signatures_and_webhook_urls_are_masked() {
+        let v = pw();
+        let m = NAMED_MARK;
+        let w = "[redacted: webhook secret]";
+        let masked_rows = [
+            (
+                format!("https://acct.blob.core.windows.net/c/f?sv=2022&sig={v}"),
+                format!("https://acct.blob.core.windows.net/c/f?sv=2022&sig={m}"),
+            ),
+            (
+                format!("https://b.s3.amazonaws.com/k?X-Amz-Date=1&X-Amz-Signature={v}&x=1"),
+                format!("https://b.s3.amazonaws.com/k?X-Amz-Date=1&X-Amz-Signature={m}&x=1"),
+            ),
+            (
+                format!("https://storage.googleapis.com/b/o?X-Goog-Signature={v}"),
+                format!("https://storage.googleapis.com/b/o?X-Goog-Signature={m}"),
+            ),
+            (
+                format!("https://x.example/y?signature={v}"),
+                format!("https://x.example/y?signature={m}"),
+            ),
+            (
+                format!("GET /x?Signature={v}&Expires=1&Key-Pair-Id=K"),
+                format!("GET /x?Signature={m}&Expires=1&Key-Pair-Id=K"),
+            ),
+            (format!("a=1&amp;sig={v}"), format!("a=1&amp;sig={m}")),
+            (
+                format!("\"se=2024&sp=r&sig={v}\""),
+                format!("\"se=2024&sp=r&sig={m}\""),
+            ),
+            (
+                format!("https://hooks.slack.com/services/T0001/B0002/{v}"),
+                format!("https://hooks.slack.com/services/T0001/B0002/{w}"),
+            ),
+            (
+                format!("https://discord.com/api/webhooks/123456789/{v}"),
+                format!("https://discord.com/api/webhooks/123456789/{w}"),
+            ),
+            (
+                format!("https://discordapp.com/api/v10/webhooks/1/{v}?wait=true"),
+                format!("https://discordapp.com/api/v10/webhooks/1/{w}?wait=true"),
+            ),
+            (
+                format!("SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T0001/B0002/{v}"),
+                format!("SLACK_WEBHOOK_URL={w}"),
+            ),
+            (
+                format!("WEBHOOK_URL=https://example.com/hook/{v}"),
+                format!("WEBHOOK_URL={m}"),
+            ),
+            (
+                format!("webhookUrl: https://example.com/hook/{v}"),
+                format!("webhookUrl: {m}"),
+            ),
+        ];
+        for (input, want) in masked_rows {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        // The X-Amz-Credential access-key id and the issue's other controls
+        // stay masked; the signature beside the credential is masked too.
+        for input in [
+            format!(
+                "https://b/k?X-Amz-Credential={}%2F2024&X-Amz-Signature={v}",
+                akia()
+            ),
+            format!("https://x/y?access_token={v}"),
+            format!("https://x/y?X-Amz-Security-Token={v}"),
+            format!("AZURE_STORAGE_SAS_TOKEN=sv=2022&sig={v}"),
+            format!("sasToken: sv=2022&sig={v}"),
+        ] {
+            let out = masked(&input);
+            assert!(!out.contains(&v), "{input:?} -> {out:?}");
+        }
+        for plain in [
+            "see https://x/y?page=2&sort=asc",
+            "https://example.com/search?q=signature&page=2",
+            "the signature is valid",
+            "gpg: Good signature from \"A <a@example.com>\"",
+            "?signature=",
+            "https://x/y?sign=up&design=a",
+            "https://hooks.slack.com/services/",
+            "https://discord.com/api/webhooks/",
+            "webhook_id: 12345",
+            "WEBHOOK_NAME=deploys",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
+        assert_eq!(name_strength("SLACK_WEBHOOK_URL"), Some(Strength::Strong));
+        assert_eq!(name_strength("WEBHOOK_URL"), Some(Strength::Strong));
+        assert_eq!(name_strength("WEBHOOK_ID"), None);
+        assert_eq!(name_strength("SITE_URL"), None);
+    }
+
+    /// cameronsjo/cadence-hooks#1759 I2: XML element bodies and key/value
+    /// attribute pairs whose name is a secret name. Ordinary elements,
+    /// metadata-named elements and placeholders pass through.
+    #[test]
+    fn xml_shaped_secrets_are_masked() {
+        let v = pw();
+        let m = NAMED_MARK;
+        for (input, want) in [
+            (
+                format!("<password>{v}</password>"),
+                format!("<password>{m}</password>"),
+            ),
+            (
+                format!("<Password>{v}</Password>"),
+                format!("<Password>{m}</Password>"),
+            ),
+            (
+                format!("<server><id>x</id><password>{v}</password></server>"),
+                format!("<server><id>x</id><password>{m}</password></server>"),
+            ),
+            (
+                format!("<server>\n  <password>\n    {v}\n  </password>\n</server>"),
+                format!("<server>\n  <password>\n    {m}\n  </password>\n</server>"),
+            ),
+            (
+                format!("<ns:apiToken attr=\"1\">{v}</ns:apiToken >"),
+                format!("<ns:apiToken attr=\"1\">{m}</ns:apiToken >"),
+            ),
+            (
+                format!("<add key=\"ClearTextPassword\" value=\"{v}\" />"),
+                format!("<add key=\"ClearTextPassword\" value=\"{m}\" />"),
+            ),
+            (
+                format!("<property name=\"password\" value=\"{v}\"/>"),
+                format!("<property name=\"password\" value=\"{m}\"/>"),
+            ),
+            (
+                format!("<property value='{v}' name='db.password'/>"),
+                format!("<property value='{m}' name='db.password'/>"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        for plain in [
+            "<user>name</user>",
+            "<label>Password</label>",
+            "<Key>photos/a.jpg</Key>",
+            "<maxTokens>100</maxTokens>",
+            "<passwordFile>/etc/secret</passwordFile>",
+            "<password>true</password>",
+            "<password>${env.PASS}</password>",
+            "<password></password>",
+            "<password>a</other>",
+            "<add key=\"Username\" value=\"bob\" />",
+            "<property name=\"password\" value=\"${db.password}\"/>",
+            "<input type=\"password\" value=\"\">",
+            "if a <password && b > c",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
+    }
+
+    /// cameronsjo/cadence-hooks#1759 M2 remainder: a lone `\r` starts a line
+    /// (a progress line redraws from column 0), and a bare ESC before a name
+    /// is a boundary, as a blank is. A `\r\n` and ESC-only text are unchanged.
+    #[test]
+    fn carriage_return_and_lone_escape_start_a_name() {
+        let v = pw();
+        let m = NAMED_MARK;
+        for (input, want) in [
+            (
+                format!("downloading...\rpassword: {v}"),
+                format!("downloading...\rpassword: {m}"),
+            ),
+            (
+                format!("50%\r100%\rtoken: {v}\r\n"),
+                format!("50%\r100%\rtoken: {m}\r\n"),
+            ),
+            (format!("\x1btoken: {v}"), format!("\x1btoken: {m}")),
+            (format!("\x1b token: {v}"), format!("\x1b token: {m}")),
+            (format!("x \x1bpassword={v}"), format!("x \x1bpassword={m}")),
+            (
+                format!("\x1b\x1bpassword={v}"),
+                format!("\x1b\x1bpassword={m}"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        for plain in [
+            "progress 10%\rprogress 20%\r",
+            "a\r\nb\r\n",
+            "Token expired\r\n",
+            "\x1b\x1b\x1b",
+            "name\x1b(0x\x1b(B ok",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
+    }
+
+    /// #1845 review: a secret-named `key`/`name` attribute with no `value`
+    /// attribute masks the element's body or its `<value>` child, and a
+    /// `<name>`/`<key>` element naming a secret masks the `<value>`/`<string>`
+    /// sibling right after it. A `>` inside a quoted attribute and a CDATA body
+    /// are read too.
+    #[test]
+    fn xml_name_value_split_forms_are_masked() {
+        let v = pw();
+        let m = NAMED_MARK;
+        for (input, want) in [
+            (
+                format!("<property name=\"password\">{v}</property>"),
+                format!("<property name=\"password\">{m}</property>"),
+            ),
+            (
+                format!("<property name=\"hibernate.connection.password\">{v}</property>"),
+                format!("<property name=\"hibernate.connection.password\">{m}</property>"),
+            ),
+            (
+                format!("<entry key=\"db.password\">{v}</entry>"),
+                format!("<entry key=\"db.password\">{m}</entry>"),
+            ),
+            (
+                format!("<string name=\"api_key\">{v}</string>"),
+                format!("<string name=\"api_key\">{m}</string>"),
+            ),
+            (
+                format!(
+                    "<setting name=\"ApiKey\" serializeAs=\"String\">\n  <value>{v}</value>\n</setting>"
+                ),
+                format!(
+                    "<setting name=\"ApiKey\" serializeAs=\"String\">\n  <value>{m}</value>\n</setting>"
+                ),
+            ),
+            (
+                format!("<property><name>fs.s3a.secret.key</name><value>{v}</value></property>"),
+                format!("<property><name>fs.s3a.secret.key</name><value>{m}</value></property>"),
+            ),
+            (
+                format!(
+                    "<property>\n  <name>fs.s3a.secret.key</name>\n  <value>{v}</value>\n</property>"
+                ),
+                format!(
+                    "<property>\n  <name>fs.s3a.secret.key</name>\n  <value>{m}</value>\n</property>"
+                ),
+            ),
+            (
+                format!("<key>password</key>\n\t<string>{v}</string>"),
+                format!("<key>password</key>\n\t<string>{m}</string>"),
+            ),
+            (
+                format!("<add key=\"ClearTextPassword\" value=\"ab>{v}\" />"),
+                format!("<add key=\"ClearTextPassword\" value=\"{m}\" />"),
+            ),
+            (
+                format!("<password><![CDATA[{v}]]></password>"),
+                format!("<password><![CDATA[{m}]]></password>"),
+            ),
+            (
+                format!("<password> <![CDATA[a<b{v}]]> </password><token>{v}</token>"),
+                format!("<password> <![CDATA[{m}]]> </password><token>{m}</token>"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        for plain in [
+            "<property name=\"url\">x</property>",
+            "<key>CFBundleName</key><string>App</string>",
+            "<key>password</key></dict><string>App</string>",
+            "<key>password</key> note <string>App</string>",
+            "<name>password</name><description>The pw</description>",
+            "<property name=\"password\">${db.password}</property>",
+            "<setting name=\"Theme\"><value>dark</value></setting>",
+            "<user><![CDATA[bob]]></user>",
+            "<password><![CDATA[x]]>",
+            "<a title=\"x > y\">text</a>",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
+    }
+
+    /// #1845 review: a JSON-escaped `\u0026` separates query parameters, flag
+    /// values stay readable, bare `*WEBHOOK` names are strong, and Slack
+    /// Workflow Builder and Teams webhook URLs mask their secret segment.
+    #[test]
+    fn escaped_separators_flag_values_and_more_webhooks() {
+        let v = pw();
+        let m = NAMED_MARK;
+        let w = "[redacted: webhook secret]";
+        for (input, want) in [
+            (
+                format!("{{\"url\":\"https://a.blob.core.windows.net/c/f?sv=1\\u0026sig={v}\"}}"),
+                format!("{{\"url\":\"https://a.blob.core.windows.net/c/f?sv=1\\u0026sig={m}\"}}"),
+            ),
+            (
+                format!("?X-Amz-Date=1\\U0026X-Amz-Signature={v}\\u0026x=1"),
+                format!("?X-Amz-Date=1\\U0026X-Amz-Signature={m}\\u0026x=1"),
+            ),
+            (format!("x=1;sig={v}"), format!("x=1;sig={m}")),
+            ("?sig=12345".to_string(), format!("?sig={m}")),
+            (
+                format!("SLACK_WEBHOOK=https://example.com/x/{v}"),
+                format!("SLACK_WEBHOOK={m}"),
+            ),
+            (
+                format!("TEAMS_WEBHOOK=https://x/{v}"),
+                format!("TEAMS_WEBHOOK={m}"),
+            ),
+            (
+                format!("WEBHOOK=https://example.com/hook/{v}"),
+                format!("WEBHOOK={m}"),
+            ),
+            (
+                format!("https://hooks.slack.com/workflows/T0001/A0002/123456/{v}"),
+                format!("https://hooks.slack.com/workflows/T0001/A0002/123456/{w}"),
+            ),
+            (
+                format!("https://hooks.slack.com/triggers/T0001/123456/{v}"),
+                format!("https://hooks.slack.com/triggers/T0001/123456/{w}"),
+            ),
+            (
+                format!(
+                    "https://acme.webhook.office.com/webhookb2/a-b@c/IncomingWebhook/{v}/d/V2x \n"
+                ),
+                format!("https://acme.webhook.office.com/webhookb2/a-b@c/IncomingWebhook/{w} \n"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        for plain in [
+            "https://example.com/api?signature=true",
+            "?q=rust&sig=1",
+            "?sig=off&x=2",
+            "a\\u0026page=2",
+            "webhook_id: 12345",
+            "WEBHOOK_NAME=deploys",
+            "https://hooks.slack.com/services/T0001",
+            "https://hooks.slack.com/triggers/T0001",
+            "https://acme.webhook.office.com/webhookb2/a-b@c/IncomingWebhook/",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
+        assert_eq!(name_strength("SLACK_WEBHOOK"), Some(Strength::Strong));
+        assert_eq!(name_strength("WEBHOOK"), Some(Strength::Strong));
+        assert_eq!(name_strength("WEBHOOK_NAME"), None);
     }
 }
