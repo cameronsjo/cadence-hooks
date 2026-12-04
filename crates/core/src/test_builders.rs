@@ -310,7 +310,7 @@ pub const GROUP_FAIL_OPEN_MARKERS: [&str; 2] = ["did not finish within", "did no
 ///
 /// Where that text lands depends on the exit code, as `merge_group_output`
 /// merges it. Exit 0 is the envelope a member that did finish earns by nudging
-/// (git-safety does on a heredoc flood), and the notice rides its
+/// (a nudging guard does), and the notice rides its
 /// `additionalContext` on **stdout** with stderr empty. Exit 1 is the group
 /// with nothing else to say, and the notice is on **stderr**. Reading stderr
 /// alone called the exit-0 case "no degraded text" and failed a loaded run that

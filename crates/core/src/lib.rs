@@ -529,6 +529,9 @@ pub struct ToolInput {
     /// Agent/Task tool: the model override for the spawn. Absent means the
     /// subagent inherits (or its agent definition decides).
     pub model: Option<String>,
+    /// Agent/Task tool: optional teammate/roster name (`name`). Under agent
+    /// teams, a named dispatch returns its result as an idle notification only.
+    pub name: Option<String>,
     /// Skill tool: the invoked skill id (e.g. `cadence:attune`).
     pub skill: Option<String>,
     /// Skill tool: the skill's argument string. NEVER logged raw — only a
@@ -780,6 +783,7 @@ const TOOL_INPUT_KEYS: &[&str] = &[
     "prompt",
     "description",
     "model",
+    "name",
     "skill",
     "args",
     "plan",
@@ -1415,6 +1419,11 @@ impl HookInput {
     /// The `model` override of an Agent/Task spawn, if set.
     pub fn agent_model(&self) -> Option<&str> {
         self.tool_input.as_ref().and_then(|ti| ti.model.as_deref())
+    }
+
+    /// The teammate `name` of an Agent/Task spawn, if set (cadence-hooks#1566).
+    pub fn agent_name(&self) -> Option<&str> {
+        self.tool_input.as_ref().and_then(|ti| ti.name.as_deref())
     }
 
     /// The content being written (Write tool) or the replacement text (Edit tool).
@@ -3935,6 +3944,11 @@ mod tests {
             assert_eq!(input.agent_description(), description, "{json}");
             assert_eq!(input.agent_model(), model, "{json}");
         }
+        let named = HookInput::from_json(
+            r#"{"tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","name":"reviewer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(named.agent_name(), Some("reviewer"));
     }
 
     // --- Path normalization ---

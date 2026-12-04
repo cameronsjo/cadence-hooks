@@ -1905,8 +1905,7 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> (Vec<Stop>, bool) {
 /// Every push [`push_invocations`] finds, plus every push it places nowhere
 /// the per-segment reading does ([`segment_work_dirs`]): each top-level
 /// segment that mentions a push, walked on its own in each directory that
-/// segment may run in — the reading guard-push-remote judges beside the push
-/// walk.
+/// segment may run in.
 ///
 /// The push walk keeps one directory and takes every `cd` it reads as run.
 /// Where a command has a span bash and zsh read apart, quoted text can read
