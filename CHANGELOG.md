@@ -29,6 +29,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **`warn-overshare` spec, docs, and tests aligned to the post-#1655 trigger rules.** Clarified in `openspec/specs/external-content/spec.md`, `docs/hooks.md`, and `warn_overshare.rs` that the raw-text `push` substring boundary applies only to the commit arm (and uses "substring", not "word"), that standalone pushes past git global options (such as `git -C dir push`) remind on their own, and that the `gh api` write scenario carries a prose field; renamed the `Commit nudges` scenario to `Commit with a push nudges`, trimmed superseded draft notes from the archived proposal, strengthened the matrix property test to assert commit-segment matching and post-bearing tails directly, and added a binary-level commit-only silence test. No verdict changes. (#1656)
 - `redact-external-content` blocks a Write or Edit to the redaction term source; the operator edits it in their own terminal (#1627).
 
 ### Fixed
