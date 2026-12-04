@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.140.1] - 2026-12-04
+
 ### Fixed
 
 - **`redact-secret-output` masks URL signatures, webhook URLs and XML-shaped secrets, and reads a lone `\r` or ESC as a boundary.** It now masks the value of a `sig`, `signature`, `X-Amz-Signature`, `X-Goog-Signature` or `x-oss-signature` query parameter, after `?`, `&`, `;` or a JSON-escaped `\u0026` (a boolean or a number of at most four digits stays readable), the secret segment of a Slack (`/services/`, `/workflows/`, `/triggers/`), Discord or Teams webhook URL, and the value of a `*WEBHOOK` or `*WEBHOOK_URL` name. In XML it masks the body (plain or CDATA) of an element named as a secret (`<password>`, Maven's `<server><password>`); beside a secret-named `key`/`name` attribute, the `value` attribute (NuGet's `ClearTextPassword`), else the element's body or `<value>` child (`<entry key="db.password">`, .NET `<setting name="ApiKey"><value>`); and the `<value>`/`<string>` right after a `<name>`/`<key>` naming a secret (Hadoop `fs.s3a.secret.key`, plist). Names use the shared secret-name classifier, and a `>` inside a quoted attribute no longer ends the tag. A carriage return not followed by a line feed starts a line (`downloading...\rpassword: V`), and in the CSI-only pass a lone ESC reads as a blank (`ESCtoken: V`, `x ESCpassword=V`). (#1759)
