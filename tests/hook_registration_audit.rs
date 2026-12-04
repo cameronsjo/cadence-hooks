@@ -317,6 +317,10 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "session nudge-context",
         "cameronsjo/cadence-hooks#1739: cadence wiring PR",
     ),
+    (
+        "guardrails warn-shell-gate-traps",
+        "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).

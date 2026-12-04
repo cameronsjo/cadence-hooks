@@ -233,3 +233,83 @@ fn block_message_names_the_field_not_the_value() {
     );
     assert!(!ledger.contains(secret), "{ledger}");
 }
+
+/// cameronsjo/cadence-hooks#1624: a payload nested past serde_json's recursion
+/// limit must block on security-critical guards (and groups containing one),
+/// keep failing open on non-critical hooks, never echo payload text, and leave
+/// ordinary malformed JSON failing open.
+#[test]
+fn deeply_nested_json_blocks_security_critical_guards_and_allows_non_critical() {
+    let secret = "never-echo-this-repo-name";
+    let open = "[".repeat(130);
+    let close = "]".repeat(130);
+    let payload = format!(
+        r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"gh repo delete {secret}","extra":{open}1{close}}},"cwd":"/"}}"#
+    );
+
+    // Security-critical guard blocks and withholds payload text.
+    let (code, stderr, ledger) =
+        run_hook_with_ledger(&["guardrails", "guard-gh-dangerous"], &payload);
+    assert_eq!(
+        code,
+        Some(2),
+        "security-critical guard must block: {stderr}"
+    );
+    assert!(
+        stderr.contains("nesting depth limit"),
+        "stderr must name the depth limit: {stderr}"
+    );
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(!ledger.contains(secret), "{ledger}");
+    let rows: Vec<serde_json::Value> = ledger
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("jsonl row"))
+        .collect();
+    assert!(
+        rows.iter().any(|row| row["reason"] == "parse"
+            && row["subcommand"] == "guard-gh-dangerous"
+            && row["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("nesting depth limit exceeded"))),
+        "{ledger}"
+    );
+
+    // Non-critical hook keeps failing open (ADR-0001).
+    let (code, stderr, ledger) =
+        run_hook_with_ledger(&["guardrails", "warn-main-branch"], &payload);
+    assert_eq!(code, Some(0), "non-critical hook must fail open: {stderr}");
+    assert!(ledger.contains("\"reason\":\"parse\""), "{ledger}");
+
+    // Group containing a security-critical guard blocks; non-critical group allows.
+    let (code, stderr) = run_hook(
+        &[
+            "group",
+            "cadence/terminology",
+            "guardrails/guard-gh-dangerous",
+        ],
+        &payload,
+    );
+    assert_eq!(
+        code,
+        Some(2),
+        "group with critical guard must block: {stderr}"
+    );
+
+    let (code, stderr) = run_hook(
+        &[
+            "group",
+            "cadence/terminology",
+            "guardrails/warn-main-branch",
+        ],
+        &payload,
+    );
+    assert_eq!(code, Some(0), "non-critical group must fail open: {stderr}");
+
+    // Ordinary malformed JSON still fails open on security-critical guards.
+    let (code, stderr) = run_hook(&["guardrails", "guard-gh-dangerous"], "not json");
+    assert_eq!(
+        code,
+        Some(0),
+        "ordinary malformed JSON fails open: {stderr}"
+    );
+}
