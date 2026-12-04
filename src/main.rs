@@ -36,6 +36,11 @@ thread_local! {
     /// argv already names the hook.
     pub(crate) static CURRENT_HOOK: Cell<Option<(&'static str, &'static str)>> =
         const { Cell::new(None) };
+
+    /// The `session_id` of the payload currently being judged on this thread,
+    /// so a `panic` row in `failopen.jsonl` carries `sessionId` (#1755).
+    pub(crate) static CURRENT_SESSION_ID: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// True when the positional subcommand path names a CLI/diagnostic command
@@ -1558,12 +1563,14 @@ fn main() {
         // cameronsjo/cadence-hooks#990); the durable ledger stays the privacy
         // boundary (cameronsjo/cadence-hooks#959).
         let error = panic_row_error(info.payload(), info.location());
+        let session_id = CURRENT_SESSION_ID.with(|current| current.borrow().clone());
         cadence_hooks_metrics::log_failopen(
             "panic",
             namespace.as_deref(),
             subcommand.as_deref(),
             env!("CARGO_PKG_VERSION"),
             Some(&error),
+            session_id.as_deref(),
         );
         // Exit only when nothing downstream is positioned to catch this unwind.
         // A panic hook runs before unwinding starts, so exiting here would make
@@ -1663,6 +1670,7 @@ fn main() {
                             subcommand.as_deref(),
                             installed,
                             Some(&format!("{:?}", e.kind())),
+                            None,
                         );
                         process::exit(1);
                     }
