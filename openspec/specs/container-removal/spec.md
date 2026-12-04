@@ -6,7 +6,7 @@ A guard on Bash commands that remove a Docker container: `cadence-hooks guardrai
 ## Requirements
 
 ### Requirement: Container removal asks first
-On PreToolUse for Bash, `guard-container-rm` SHALL block a command holding a segment that removes a Docker container, and SHALL be in the confirm tier. A segment removes a container when, after the shared runner peel and the `perl -e '…exec @ARGV'` peel, its command word is `docker` and the first word after Docker's global options is `rm`, or is `container` followed by `rm` or `remove`. A removal segment carrying `--help` or `-h` removes nothing and MUST be allowed.
+On PreToolUse for Bash, `guard-container-rm` SHALL block a command holding a segment that removes a Docker container, and SHALL be in the confirm tier. A segment removes a container when, after the shared runner peel (including `gtimeout`) and the `perl -e '…exec @ARGV'` peel, its command word is `docker` and the first word after Docker's global options is `rm`, or `container` followed by `rm` or `remove`. `--help`/`-h` (global or on `rm`) and `-l`/`--link` MUST be allowed.
 
 #### Scenario: A plain removal
 - **WHEN** a Bash command is `docker rm web`
@@ -47,7 +47,7 @@ The block message SHALL name the containers the segment removes (its non-option 
 - **THEN** the guard blocks, naming `web` and `db` and saying `-f` stops a running container first
 
 ### Requirement: Confirmed container removal
-`guard-container-rm` SHALL key its confirmation on the whole command (every segment, spaces and tabs collapsed, ends trimmed) beside the removals it read, as `guard-op-vault-scan` and `guard-held-close` key theirs. No repository or working directory is part of the key. A retry of the same command in the same session and agent within ten minutes SHALL pass once with a `confirmed` bypass row; any other difference MUST NOT pair.
+`guard-container-rm` SHALL key its confirmation on the whole command (every segment, spaces and tabs collapsed, ends trimmed). No repository or working directory is part of the key. A retry of the same command in the same session and agent within ten minutes SHALL pass once with a `confirmed` bypass row; any other difference MUST NOT pair.
 
 #### Scenario: The same command again
 - **WHEN** `docker rm -f web` blocks in session S1 and S1 then runs `docker rm -f web` in a new tool call

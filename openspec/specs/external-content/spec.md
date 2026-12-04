@@ -58,6 +58,10 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** a term-source allow `pattern` matches the posted text as written but not its rendered form (`temp.acme` over `C:\temp\acme`, where `\t` renders as a tab)
 - **THEN** the match stays excused and the hook allows it
 
+#### Scenario: PR or issue URL selector overrides `-R` for destination allows
+- **WHEN** a term-source allow has `destinations = ["me/*"]` and the command is `gh pr review https://github.com/them/other/pull/1 --body <term> -R me/tool --comment`
+- **THEN** `redact-external-content` resolves the destination from the URL (`them/other`) rather than `-R` and exits 2
+
 ### Requirement: Identity allow entries scope to what they name
 A `pattern` allow entry SHALL excuse only term occurrences whose byte span falls inside a match of that pattern, never unrelated occurrences of the same term elsewhere in the text. A `path` allow entry SHALL match on normalized path-segment boundaries (splitting on `/` and `\`, collapsing `.` and `..`, and requiring a following segment when `path` ends with a separator), never as an arbitrary substring.
 
@@ -194,7 +198,7 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 ### Requirement: Overshare audit triggers
 `cadence warn-overshare` SHALL nudge, never block, with a `Pre-ship audit:` message asking the model to check outgoing content for personal context (health, relationships, non-technical biography), on a Bash command carrying `git push` or a posting segment as defined for `redact-external-content` (a `git commit`, and a `gh api` write that posts no prose field, excepted), and on a Write, Edit or MultiEdit to a path containing `/docs/field-reports/`. Reads, views and listings MUST be allowed.
 
-#### Scenario: Commit nudges
+#### Scenario: Commit with a push nudges
 - **WHEN** a Bash call runs `git commit -m 'x' && git push`, which carries a push as well as the commit
 - **THEN** the hook exits 0 with a nudge containing `overshare`
 
@@ -215,7 +219,7 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 - **THEN** the hook exits 0 with no output
 
 #### Scenario: Push or post after a silenced commit
-- **WHEN** a commit-only command has run silently in the session, and a later Bash call runs `git push`, `gh pr create`, `gh pr comment`, `gh issue create`, `gh release create`, a `gh api` write or `gh repo edit`, or a Write targets `/docs/field-reports/x.md`
+- **WHEN** a commit-only command has run silently in the session, and a later Bash call runs `git push`, `gh pr create`, `gh pr comment`, `gh issue create`, `gh release create`, a `gh api` write with a prose field or `gh repo edit`, or a Write targets `/docs/field-reports/x.md`
 - **THEN** each of those calls exits 0 with a nudge, every time
 
 #### Scenario: Post to another repo after a reminder
@@ -336,7 +340,7 @@ In an MCP call, a string under an old-side key (`old_string`, `oldString`, `old_
 - **THEN** the hook exits 2
 
 ### Requirement: Overshare commit exemption
-A `git commit` SHALL NOT trigger the overshare reminder when its command text never contains the word `push`, in any form: plain, after a `cd` or `git add`, with `git -C` or another global option, or with a message built by substitution. A command that also carries a push or a posting segment SHALL still trigger it, for the push or the post.
+A `git commit` SHALL NOT trigger the overshare reminder when its command text never contains the substring `push`, in any form: plain, after a `cd` or `git add`, with `git -C` or another global option, or with a message built by substitution. A command that also carries a push or a posting segment SHALL still trigger it, for the push or the post.
 
 #### Scenario: Commit alone is silent
 - **WHEN** a Bash call runs `git commit -m 'x'`, `cd other && git commit -m 'x'`, `git -C other commit -m 'x'` or `git commit -m "$(cat msg.txt)"`
@@ -366,7 +370,7 @@ A `git commit` SHALL NOT trigger the overshare reminder when its command text ne
 - **THEN** the hook exits 0 with no output
 
 ### Requirement: Overshare commit that spells push
-`warn-overshare` SHALL trigger on a commit whose command text contains the substring `push` anywhere, case-sensitive and read as raw text, so a push that reminded through its commit before still reminds in any shape that spells the word. A push that never spells the word, after a commit, SHALL NOT trigger it: that is the whole documented boundary.
+`warn-overshare` SHALL trigger on a commit whose command text contains the substring `push` anywhere, case-sensitive and read as raw text, so a push that reminded through its commit before still reminds in any shape that carries that substring. That raw-text boundary applies only to the commit arm: a push the parsed arm reads (such as one split by a line continuation) still reminds, while an unrecognized push after a commit without that substring stays silent.
 
 #### Scenario: Commit plus a wrapped push
 - **WHEN** a Bash call runs `git commit -m x && ssh host 'git push'`, `git commit -m x && docker exec c git -C d push` or `git commit -m x && make push`

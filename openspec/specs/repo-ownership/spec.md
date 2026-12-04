@@ -163,11 +163,15 @@ The ownership guards SHALL read the operator's owners from `CADENCE_ALLOWED_OWNE
 - **THEN** the hook exits 0 with no output
 
 ### Requirement: Bare issue reference in a retargeted body
-`inject-gh-write-context` SHALL nudge when `gh issue create|edit|comment` or `gh pr create|edit|comment|review` posts with `-R other/repo` a body holding a bare `#N` and `other/repo` is not the `origin` of the checkout the command runs in, advising `owner/repo#N`. It SHALL stay silent when no origin can be read.
+`inject-gh-write-context` SHALL nudge when `gh issue create|edit|comment` or `gh pr create|edit|comment|review` posts to a repo other than the `origin` of the checkout the command runs in (named by a PR or issue URL selector argument before `-R`) with a body holding a bare `#N`, advising `owner/repo#N`. It SHALL stay silent when no origin can be read.
 
 #### Scenario: Cross-repo body
 - **WHEN** the checkout's origin is `cameronsjo/cadence` and the command is `gh issue comment 4 -R cameronsjo/forgectl --body "see #12"`
 - **THEN** the hook exits 0 with a nudge that a bare `#12` resolves against `cameronsjo/forgectl`
+
+#### Scenario: Cross-repo body targeted by PR URL over `-R`
+- **WHEN** the checkout's origin is `cameronsjo/cadence` and the command is `gh pr review https://github.com/them/other/pull/1 -R cameronsjo/forgectl --comment --body "see #12"`
+- **THEN** the hook exits 0 with a nudge naming `them/other`, not `cameronsjo/forgectl`
 
 ### Requirement: tea and glab writes
 `guard-forge-write` (PreToolUse, Bash) SHALL block (exit 2) a `tea` or `glab` write whose target is outside the allowlist or cannot be read, and SHALL allow reads and any verb outside its write table. For `glab` the target is `-R`/`--repo`; a bare target MUST match a bare entry only on a host in `CADENCE_EXTRA_HOSTS` or a `gitlab.com/<owner>` entry, never on the GitHub default host. With no allowlist every write it reaches MUST block. `glab api` and `tea api` SHALL be allowed.

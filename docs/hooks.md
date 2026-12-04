@@ -106,10 +106,11 @@ A command fires `warn-overshare` when any of four things holds:
 
 1. It is a `gh` or `tea` post, as above.
 2. The parsed push reader sees a push: a `git` command whose subcommand is
-   `push`, past git's global options (`git -C dir push`, `git -c k=v push`,
-   `git --no-pager push`), before a separator or a `)` (`git push;`,
-   `git push|cat`), and inside a subshell, a group, a `sh -c` script, an `eval`
-   or a command substitution (`(cd x && git push)`, `bash -c 'git push'`).
+   `push`, past git's global options (so standalone pushes such as
+   `git -C dir push`, `git -c k=v push`, and `git --no-pager push` remind on
+   their own), before a separator or a `)` (`git push;`, `git push|cat`), and
+   inside a subshell, a group, a `sh -c` script, an `eval` or a command
+   substitution (`(cd x && git push)`, `bash -c 'git push'`).
 3. The two words `git push` stand side by side in the whitespace-split command,
    exactly as the hook always matched them, with no trimming: behind a runner
    the parsed reader does not know (`ssh host git push`, `docker exec c git push`,
@@ -118,11 +119,12 @@ A command fires `warn-overshare` when any of four things holds:
 4. The command is a commit and its text contains the substring `push` anywhere
    (case-sensitive, raw text, no parsing).
 
-The fourth is the guarantee. A `git commit` leaves the machine only when it is
-pushed, so a commit that never contains `push` no longer fires, in any form (a
-`cd`, a `git -C`, a chain, a substitution, a heredoc). Every command that
-reminded through its commit before and holds a push in any shape that spells the
-word still reminds: `ssh host 'git push'`, `docker exec c git -C d push`,
+The fourth is the guarantee for the commit arm. A `git commit` leaves the
+machine only when it is pushed, so a commit that never contains `push` no
+longer fires, in any form (a `cd`, a `git -C`, a chain, a substitution, a
+heredoc). Every command that reminded through its commit before and holds a
+push in any shape that carries that substring still reminds: `ssh host 'git push'`,
+`docker exec c git -C d push`,
 `time -p git -C d push`, `make push`. So does a commit whose message or path
 contains `push`, as before. The one boundary: a push that never spells the word
 (a make target with another name, a script file) after a commit is silent. A
@@ -166,7 +168,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-chezmoi-apply` | PreToolUse (Bash) | Warn when `chezmoi apply` would overwrite files `chezmoi status` shows drifted locally (`MM`/`MD`), narrowed to the apply's targets and `--include`/`--exclude`; an unscoped apply gets a scoping clause. Silent on a clean tree, a dry run, a relocated source/config, or no `chezmoi` | run |
 | `guard-browser-device` | PreToolUse (Claude-in-Chrome MCP) | Block the first claude-in-chrome action per session until the target device is confirmed | run |
 | `inject-gh-write-context` | PreToolUse (Bash) | Re-inject the same allowlist + `-R owner/repo` rule just before a `gh` write that names no target | run |
-| `warn-agent-dispatch` | PreToolUse (Agent, Task) | Advisory only. Warn on a non-fork dispatch with no `model`, a `model` on a fork dispatch (ignored by the platform), and a brief that asks the subagent to execute commands without naming a scrubbed/isolated HOME. Never echoes the prompt | run |
+| `warn-agent-dispatch` | PreToolUse (Agent, Task) | Advisory only. Warn on a non-fork dispatch with no `model`, a `model` on a fork dispatch (ignored by the platform), a brief that asks the subagent to execute commands without naming a scrubbed/isolated HOME, and a non-fork fire-and-collect brief (`review`/`audit`/`scan`/`research`/`verify`/`find`) that names no absolute `.md`/`.json`/`.txt` report path or `Report:` line (adding a teammate note when `name` is set under agent teams). Never echoes the prompt | run |
 | `warn-subagent-worktree` | PreToolUse (Agent, Task) | Warn when dispatching a subagent from main while a sibling worktree exists | self-disable |
 | `enforcement-status` | SessionStart | Report when `CADENCE_BYPASS=1` or `CADENCE_DISABLE` names a protected guard | run |
 | `guard-read-model` | PreToolUse (Read, Grep, read-shaped `mcp__*` tools) | Block a read when the resolved session model is denied by policy (opt-in via `CADENCE_READ_MODEL_GUARD_MODELS`) | run |

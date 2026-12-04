@@ -10,7 +10,6 @@ use std::sync::LazyLock;
 
 pub mod ast;
 mod static_subst;
-pub use static_subst::{evaluated_static_substitutions, names_command_by_unknown_substitution};
 
 /// Strip quoted strings from a shell command to expose its structure.
 ///
@@ -4783,6 +4782,218 @@ pub fn gh_canonical_verb<'a>(group: &str, verb: &'a str) -> &'a str {
     }
 }
 
+/// Value-taking long flags of `gh pr edit` and `gh issue edit`, unioned: no
+/// name takes a value under one and not the other.
+const GH_EDIT_VALUE_FLAGS: &[&str] = &[
+    "--title",
+    "--body",
+    "--body-file",
+    "--attach",
+    "--base",
+    "--milestone",
+    "--type",
+    "--parent",
+    "--add-reviewer",
+    "--remove-reviewer",
+    "--add-assignee",
+    "--remove-assignee",
+    "--add-label",
+    "--remove-label",
+    "--add-project",
+    "--remove-project",
+    "--add-sub-issue",
+    "--remove-sub-issue",
+    "--add-blocked-by",
+    "--remove-blocked-by",
+    "--add-blocking",
+    "--remove-blocking",
+];
+
+/// The `gh pr` and `gh issue` write verbs whose argument may be a PR or issue
+/// URL, with the long flags and shorthand letters that take a value under
+/// each. Read from cli/cli `pkg/cmd/{pr,issue}/*` (trunk, 2026-10-24), and
+/// `--attach` from `attachments.AddFlag`; `-R` is the `pr`/`issue` group's
+/// own flag. A flag missing here is read as boolean, so a URL given as its
+/// value would be judged as the argument, and the value itself takes the
+/// argument's place: the real argument after it is never read, and the write
+/// is judged as before.
+const GH_SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
+    (
+        "pr",
+        "merge",
+        &[
+            "--body",
+            "--body-file",
+            "--subject",
+            "--match-head-commit",
+            "--author-email",
+        ],
+        "bFtA",
+    ),
+    ("pr", "close", &["--comment"], "c"),
+    (
+        "pr",
+        "comment",
+        &["--body", "--body-file", "--attach"],
+        "bF",
+    ),
+    ("pr", "edit", GH_EDIT_VALUE_FLAGS, "tbFBm"),
+    ("pr", "review", &["--body", "--body-file"], "bF"),
+    ("pr", "ready", &[], ""),
+    ("pr", "reopen", &["--comment"], "c"),
+    ("pr", "lock", &["--reason"], "r"),
+    ("pr", "unlock", &[], ""),
+    (
+        "issue",
+        "close",
+        &["--comment", "--reason", "--duplicate-of"],
+        "cr",
+    ),
+    (
+        "issue",
+        "comment",
+        &["--body", "--body-file", "--attach"],
+        "bF",
+    ),
+    ("issue", "edit", GH_EDIT_VALUE_FLAGS, "tbFm"),
+    ("issue", "reopen", &["--comment"], "c"),
+    ("issue", "delete", &[], ""),
+    ("issue", "lock", &["--reason"], "r"),
+    ("issue", "unlock", &[], ""),
+    ("issue", "transfer", &[], ""),
+];
+
+fn gh_long_flag_stride(word: &str, takes_value: bool) -> usize {
+    if takes_value && !word.contains('=') {
+        2
+    } else {
+        1
+    }
+}
+
+fn gh_cluster_consumes_next(cluster: &str, value_shorts: &str) -> bool {
+    let len = cluster.chars().count();
+    for (idx, c) in cluster.chars().enumerate() {
+        if value_shorts.contains(c) {
+            return idx + 1 == len;
+        }
+    }
+    false
+}
+
+/// Every `(host, owner/repo)` a [`GH_SELECTOR_VERBS`] write names by a PR or
+/// issue URL argument, which gh reads before `-R`, `GH_REPO` and the checkout
+/// (cadence-hooks#1529). Only the first argument is a selector, except under
+/// `gh issue edit`, which takes several. Empty when no argument is one.
+///
+/// Expects `argv` starting at `gh` (`argv[0]` is `gh`).
+pub fn gh_selector_url_targets(argv: &[String]) -> Vec<(String, String)> {
+    let path = gh_command_path(argv, 2);
+    let Some(&(noun, verb, longs, shorts)) =
+        GH_SELECTOR_VERBS.iter().find(|(n, v, ..)| path == [*n, *v])
+    else {
+        return Vec::new();
+    };
+    let mut args = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        let word = argv[i].as_str();
+        if word == "--" {
+            args.extend(&argv[i + 1..]);
+            break;
+        }
+        if word.starts_with("--") {
+            i += gh_long_flag_stride(word, word == "--repo" || longs.contains(&word));
+            continue;
+        }
+        if let Some(cluster) = word.strip_prefix('-')
+            && !cluster.is_empty()
+        {
+            let shorts = format!("R{shorts}");
+            i += if gh_cluster_consumes_next(cluster, &shorts) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        args.push(&argv[i]);
+        i += 1;
+    }
+    // The first two words are the noun and the verb cobra found; any other
+    // reading of the flags is not gh's, so judge as before.
+    if args.len() < 2 || args[0] != noun || args[1] != verb {
+        return Vec::new();
+    }
+    let selectors = &args[2..];
+    let selectors = if verb == "edit" && noun == "issue" {
+        selectors
+    } else {
+        &selectors[..selectors.len().min(1)]
+    };
+    let issue_paths = noun == "issue" || matches!(verb, "lock" | "unlock");
+    selectors
+        .iter()
+        .filter_map(|word| gh_selector_url_target(word, issue_paths))
+        .collect()
+}
+
+/// The `(host, owner/repo)` of a PR URL, or with `issue_paths` an issue or PR
+/// URL, read as gh reads one (cli/cli `pr/shared.ParseURL` and the issue
+/// lookup's `tryParseIssueFromURL`): an `http`/`https` URL whose path starts
+/// `/OWNER/REPO/pull/N` (or `/issues/N`), the host lowercased less a leading
+/// `www.`. `None` for anything else, and for any URL Go may decode or reject
+/// differently (a `%` before any `?` or `#`, a backslash, whitespace,
+/// userinfo, an odd host), which is then judged as before. Go keeps the
+/// query as typed, so any `%` there is read. It decodes the fragment and
+/// rejects a `%` there that two hex digits do not follow; gh then reads no
+/// URL, so neither does this. A `$` may stand for the number.
+pub fn gh_selector_url_target(word: &str, issue_paths: bool) -> Option<(String, String)> {
+    let before_query = word.split(['?', '#']).next().unwrap_or_default();
+    let fragment = word.split_once('#').map_or("", |(_, fragment)| fragment);
+    let bad_fragment_escape = fragment.split('%').skip(1).any(|after| {
+        !after
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    });
+    if before_query.contains('%')
+        || bad_fragment_escape
+        || word.contains('\\')
+        || word.contains(|c: char| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let (scheme, rest) = word.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find('/')?);
+    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !plain(host) || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut parts = path[1..].splitn(4, '/');
+    let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind_matches = kind == "pull" || (issue_paths && kind == "issues");
+    let numbered = number.starts_with(|c: char| c.is_ascii_digit() || c == '$');
+    if !plain(owner) || !plain(repo) || !kind_matches || !numbered {
+        return None;
+    }
+    let host = host
+        .strip_prefix("www.")
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    Some((host, format!("{owner}/{repo}")))
+}
+
 /// A `-R`/`--repo`/`GH_REPO` value, split the way gh splits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GhRepoSpec {
@@ -5122,7 +5333,7 @@ pub enum GitSpawn {
     ///
     /// Routing for this variant is decided once, in [`git_output_detailed`],
     /// which reaches every fail-closed guard (`crates/cadence/src/git_safety.rs`,
-    /// `guard_push_remote.rs`, `guard_gh_write.rs`, `crates/guardrails/src/enforce_worktree.rs`).
+    /// `guard_gh_write.rs`, `crates/guardrails/src/enforce_worktree.rs`).
     Truncated(std::process::Output),
     /// The process could not be spawned (e.g. no `git` on PATH).
     SpawnFailed,
@@ -5507,13 +5718,12 @@ pub enum GitOutput {
 /// **Where a truncated read lands, stated honestly.** A non-zero exit is a
 /// complete answer about the exit code — every consumer discards stdout on
 /// non-success — so it keeps reading as [`GitOutput::Failed`], and the
-/// fail-closed arms in `crates/cadence/src/git_safety.rs`,
-/// `guard_push_remote.rs` and `guard_gh_write.rs` still block on it. A
+/// fail-closed arms in `crates/cadence/src/git_safety.rs` and
+/// `guard_gh_write.rs` still block on it. A
 /// SUCCESS-status truncation reads as [`GitOutput::TimedOut`], which is the
 /// ADR-0001 infrastructure-failure arm: for most of those guards that is a
 /// LOUD FAIL-OPEN (`note_suppressed_block()`), and only
-/// `guard_push_remote.rs`'s remote check and
-/// `crates/guardrails/src/enforce_worktree.rs` block there. The win is that an
+/// `crates/guardrails/src/enforce_worktree.rs` blocks there. The win is that an
 /// unobservable-EOF read stops masquerading as a confident answer and stops
 /// blowing the 5s external timeout — not that anything newly blocks.
 pub fn git_output_detailed(work_dir: &str, args: &[&str]) -> GitOutput {
@@ -7434,7 +7644,7 @@ pub fn segment_work_dirs(command: &str, cwd: &str) -> Vec<LocatedSegment> {
 
 /// [`segment_work_dirs`], reading an `eval` of text the walk cannot see as
 /// `unread_eval` says.
-pub fn segment_work_dirs_reading(
+fn segment_work_dirs_reading(
     command: &str,
     cwd: &str,
     unread_eval: UnreadEval,
@@ -13076,6 +13286,7 @@ pub const COMMAND_RUNNERS: &[&str] = &[
     "nice",
     "stdbuf",
     "timeout",
+    "gtimeout",
     "env",
     "setsid",
     "ionice",
@@ -13405,7 +13616,7 @@ fn runner_grammar(verb: &str) -> Option<RunnerGrammar> {
             &[] as &[&str],
             STDBUF_VALUE_LONG_FLAGS,
         ),
-        "timeout" => (
+        "timeout" | "gtimeout" => (
             TIMEOUT_NO_ARGUMENT_SHORT_FLAGS,
             TIMEOUT_VALUE_SHORT_FLAGS,
             TIMEOUT_NO_ARGUMENT_LONG_FLAGS,
@@ -13455,7 +13666,7 @@ fn runner_grammar(verb: &str) -> Option<RunnerGrammar> {
         no_arg_long,
         value_long,
         numeric_short_cluster: verb == "nice",
-        operands_before_command: usize::from(verb == "timeout"),
+        operands_before_command: usize::from(matches!(verb, "timeout" | "gtimeout")),
         bare_dash_is_flag: verb == "env",
     })
 }
@@ -14106,13 +14317,25 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
     let mut script_file = false;
     // The previous option takes this word as its value (`-o pipefail`).
     let mut option_value = false;
+    let mut option_o_sign: Option<char> = None;
+    // `-n` / `--noexec` / `-o noexec`: syntax-check only, never executes the
+    // script; `+n` / `+o noexec` turns it back off (cadence-hooks#1668).
+    let mut noexec = false;
     for (i, raw) in tokens.iter().enumerate().skip(1) {
         // A redirection is not an operand: `bash <<< 'x' -c y` still runs
         // `y`, and `bash 2>/dev/null script.sh` still names a file.
         if is_redirect_token(raw) || i > 1 && is_redirect_operator_alone(&tokens[i - 1]) {
             continue;
         }
-        if script_file || std::mem::take(&mut option_value) {
+        if script_file {
+            continue;
+        }
+        if std::mem::take(&mut option_value) {
+            if let Some(sign) = option_o_sign.take()
+                && unescape_word(raw).as_ref() == "noexec"
+            {
+                noexec = sign == '-';
+            }
             continue;
         }
         // **The `-c` test reads the word the SHELL hands the wrapper.** Compared
@@ -14124,9 +14347,21 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
         // (cadence-hooks#237 security review, F17).
         let tok = unescape_word(raw);
         let tok = tok.as_ref();
+        if tok == "--noexec" {
+            noexec = true;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.contains('n') {
+            noexec = true;
+        } else if tok.starts_with('+') && !tok.starts_with("++") && tok.contains('n') {
+            noexec = false;
+        }
         let carries_c =
             tok == "-c" || (tok.starts_with('-') && !tok.starts_with("--") && tok.contains('c'));
         if carries_c {
+            if noexec {
+                return None;
+            }
             // `bash -co pipefail 'x'` takes the option's value first, then
             // the script.
             let i = i + usize::from(shell_option_takes_value(&verb, tok));
@@ -14151,6 +14386,12 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
         }
         if shell_option_takes_value(&verb, tok) {
             option_value = true;
+            if tok == "-o" || (tok.starts_with('-') && !tok.starts_with("--") && tok.ends_with('o'))
+            {
+                option_o_sign = Some('-');
+            } else if tok == "+o" || (tok.starts_with('+') && tok.ends_with('o')) {
+                option_o_sign = Some('+');
+            }
             continue;
         }
         // First non-flag token without a `-c` means this isn't the `-c` form
@@ -14163,6 +14404,9 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
             }
             script_file = true;
         }
+    }
+    if noexec {
+        return None;
     }
     shell_here_string(&tokens[1..])
 }
@@ -25851,8 +26095,6 @@ mod tests {
     }
 
     // --- adversarial: LOOP_PATTERN ---
-
-    // --- looks_like_push_url: shape, not ownership (#557) ---
 
     // --- git_push_segments: the push is found by parsing, not substring (#554) ---
 
