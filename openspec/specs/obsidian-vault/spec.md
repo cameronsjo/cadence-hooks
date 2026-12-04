@@ -17,7 +17,7 @@ Protection for an Obsidian vault's recoverability: `cadence-hooks obsidian trash
 - **THEN** the hook exits 0
 
 ### Requirement: Deleting commands in the vault block
-`trash-guard` SHALL block (exit 2) a Bash command that runs `rm`, `git rm` (without `--cached`), `unlink`, `shred`, `truncate`, `find ... -delete` or `find ... -exec rm` on a vault file: a relative operand from a cwd inside the vault, an operand naming a vault path (quoted or not), an ancestor of the vault, or a path that reaches the vault through `..` or a symlinked parent. The message MUST contain `Obsidian vault detected` and suggest `mkdir -p <vault>/.trash && mv <file> <vault>/.trash/`.
+`trash-guard` SHALL block (exit 2) a Bash command running `rm`, `git rm` (without `--cached` or `-n`/`--dry-run`), `unlink`, `shred`, `truncate`, `find ... -delete` or `find ... -exec rm` on a vault file: a relative operand from inside the vault, a vault path (quoted or not), an ancestor, or a path reaching the vault through `..` or a symlinked parent. The message MUST contain `Obsidian vault detected` and suggest `mkdir -p <vault>/.trash && mv <file> <vault>/.trash/`.
 
 #### Scenario: Relative delete inside the vault
 - **WHEN** the cwd is `/vault/notes` and a Bash call runs `rm old.md`
@@ -181,14 +181,18 @@ A deletion the guard reads behind a wrapper SHALL keep the cwd verdict, a block,
 - **THEN** the hook exits 2
 
 ### Requirement: A git rm that leaves the file on disk is allowed
-A `git rm` with `--cached` among its options takes the path out of the index and leaves the file on disk, so `trash-guard` SHALL allow it. Git reads `--cached` in any order with `-r`, `-q` and `-f`, ahead of any `--` or `--end-of-options`, and as an unambiguous prefix (`--cach`); a later `--no-cached` undoes it.
+A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined short flag such as `-rn`) among its options leaves the file on disk, so `trash-guard` SHALL allow it. Git reads those flags in any order with `-r`, `-q` and `-f`, ahead of any `--` or `--end-of-options`, and as unambiguous prefixes (`--cach`, `--dry`); a later `--no-cached` or `--no-dry-run` undoes its flag.
 
 #### Scenario: Index-only git rm in the vault
 - **WHEN** the cwd is the vault and a Bash call runs `git rm --cached note.md`, `git rm -r --cached sub/` or `git -C . rm --cached note.md`
 - **THEN** the hook exits 0
 
+#### Scenario: Dry-run git rm in the vault
+- **WHEN** the cwd is the vault and a Bash call runs `git rm -n note.md`, `git rm --dry-run note.md`, `git rm -rn sub/` or `git -C . rm -n note.md`
+- **THEN** the hook exits 0
+
 #### Scenario: git rm that deletes the file
-- **WHEN** the cwd is the vault and a Bash call runs `git rm note.md`, `git rm -- --cached` or `git rm --cached --no-cached note.md`
+- **WHEN** the cwd is the vault and a Bash call runs `git rm note.md`, `git rm -- --cached`, `git rm -- -n note.md`, `git rm --cached --no-cached note.md` or `git rm -n --no-dry-run note.md`
 - **THEN** the hook exits 2
 
 #### Scenario: An option word with a backslash
@@ -209,7 +213,7 @@ A `git rm` with `--cached` among its options takes the path out of the index and
 - **THEN** the hook exits 2, because the command is not plain
 
 ### Requirement: The --cached exemption applies only to a plain command
-`trash-guard` SHALL honor `--cached` only when every word of the `git rm` command is plain text (letters, digits, `._/@:+=,%-` and a leading `~/`, optionally quoted or backslash-escaped) and no `xargs` runs it. A `find -exec` action or any other shell syntax MUST be read as a deletion.
+`trash-guard` SHALL honor `--cached` and `-n`/`--dry-run` only when every word of the `git rm` command is plain text (letters, digits, `._/@:+=,%-` and a leading `~/`, optionally quoted or backslash-escaped) and no `xargs` runs it. A `find -exec` action or any other shell syntax MUST be read as a deletion.
 
 #### Scenario: Plain command behind a runner or from outside the vault
 - **WHEN** a Bash call runs `sudo git rm --cached note.md` in the vault, or `git rm -r --cached ~/Documents` from `/home/me`

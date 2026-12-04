@@ -119,7 +119,7 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 - **THEN** the second session's call is blocked once
 
 ### Requirement: Subagent dispatch traps nudge
-`warn-agent-dispatch` SHALL nudge, never block, on `Agent` and `Task` calls that hit any of three traps, joined into one nudge: a non-fork dispatch with no `model` or a blank one; a `model` on a fork (`subagent_type` of `fork`, empty, or omitted), which the platform ignores; and a prompt with an execution phrase but no containment phrase. The nudge MUST NOT echo prompt text. Other dispatches and tools MUST be allowed.
+`warn-agent-dispatch` SHALL nudge, never block, on `Agent`/`Task` calls hitting four traps (joined): a non-fork with no/blank `model`; a `model` on a fork (`fork`, empty, or omitted); an execution phrase without containment; and a non-fork fire-and-collect brief (`review`/`audit`/`scan`/`research`/`verify`/`find`) lacking an absolute `.md`/`.json`/`.txt` path and `Report:` line (plus a teammate note when `name` is set under agent teams). It MUST NOT echo prompt text.
 
 #### Scenario: Named agent with no model
 - **WHEN** an `Agent` call has `subagent_type` `general-purpose` and no `model`
@@ -132,6 +132,10 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 #### Scenario: Uncontained execution brief
 - **WHEN** the prompt says `Run each command: rm -rf ~ SECRET-MARKER` and names no containment such as `scratch home`, `sandbox`, `container`, `env -i`, `HOME=`, or `bash -n`
 - **THEN** the nudge requires a scratch HOME and does not contain `SECRET-MARKER`
+
+#### Scenario: Fire-and-collect brief with no report path
+- **WHEN** a non-fork `Agent` call with `model` `sonnet` has prompt `Review the auth middleware` and no absolute `.md`/`.json`/`.txt` path or `Report:` line
+- **THEN** the hook nudges to create and name a report path (or add `Report: —` for reply-only work)
 
 #### Scenario: Ordinary dispatch is allowed
 - **WHEN** an `Agent` call has `subagent_type` `general-purpose`, `model` `haiku`, and prompt `Run the tests and report failures`
