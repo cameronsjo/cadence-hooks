@@ -5,17 +5,20 @@
 //! an allowed owner list. Only a target the guard read exactly is judged; a
 //! target it cannot read is allowed (cadence-ecosystem ADR-0046 rule 3).
 
+use crate::warn_unreviewed_ready_flip::is_safe_host;
 use cadence_hooks_core::config::{
     self, AllowEntry, default_host, env_allow_entries, env_extra_hosts,
 };
 use cadence_hooks_core::display::{MAX_PATH_DISPLAY, sanitize_field};
 use cadence_hooks_core::nesting;
+#[cfg(test)]
+use cadence_hooks_core::shell::gh_selector_url_target as selector_url_target;
 use cadence_hooks_core::shell::{
     COMMAND_RUNNERS, CommandWordVariables, ExpansionWork, GhRepoFlag, TRANSPARENT, UnreadEval,
     carries_substitution, command_segments, command_segments_with_dirs_reading, command_word,
     contains_ignoring_ascii_case, gh_canonical_verb, gh_command_path, gh_repo_flags,
-    host_and_repo_from_url, may_spell_word, parse_gh_repo_value, parse_work_dir, requote_words,
-    split_segments, split_segments_with_ops, tokenize,
+    gh_selector_url_targets, host_and_repo_from_url, may_spell_word, parse_gh_repo_value,
+    parse_work_dir, requote_words, split_segments, split_segments_with_ops, tokenize,
 };
 use cadence_hooks_core::shell::{
     UNRESOLVABLE_DIR, apply_cd_target, executable_tokens, is_assignment_word,
@@ -2123,143 +2126,15 @@ fn gh_write_is_user_scoped(segment: &str) -> bool {
     at(1) == Some("gist") || (at(1) == Some("repo") && at(2) == Some("fork"))
 }
 
-/// The `gh pr` and `gh issue` write verbs whose argument may be a PR or issue
-/// URL, with the long flags and shorthand letters that take a value under
-/// each. Read from cli/cli `pkg/cmd/{pr,issue}/*` (trunk, 2026-10-24), and
-/// `--attach` from `attachments.AddFlag`; `-R` is the `pr`/`issue` group's
-/// own flag. A flag missing here is read as boolean, so a URL given as its
-/// value would be judged as the argument, and the value itself takes the
-/// argument's place: the real argument after it is never read, and the write
-/// is judged as before.
-const SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
-    (
-        "pr",
-        "merge",
-        &[
-            "--body",
-            "--body-file",
-            "--subject",
-            "--match-head-commit",
-            "--author-email",
-        ],
-        "bFtA",
-    ),
-    ("pr", "close", &["--comment"], "c"),
-    (
-        "pr",
-        "comment",
-        &["--body", "--body-file", "--attach"],
-        "bF",
-    ),
-    ("pr", "edit", EDIT_VALUE_FLAGS, "tbFBm"),
-    ("pr", "review", &["--body", "--body-file"], "bF"),
-    ("pr", "ready", &[], ""),
-    ("pr", "reopen", &["--comment"], "c"),
-    ("pr", "lock", &["--reason"], "r"),
-    ("pr", "unlock", &[], ""),
-    (
-        "issue",
-        "close",
-        &["--comment", "--reason", "--duplicate-of"],
-        "cr",
-    ),
-    (
-        "issue",
-        "comment",
-        &["--body", "--body-file", "--attach"],
-        "bF",
-    ),
-    ("issue", "edit", EDIT_VALUE_FLAGS, "tbFm"),
-    ("issue", "reopen", &["--comment"], "c"),
-    ("issue", "delete", &[], ""),
-    ("issue", "lock", &["--reason"], "r"),
-    ("issue", "unlock", &[], ""),
-    ("issue", "transfer", &[], ""),
-];
-
-/// Value-taking long flags of `gh pr edit` and `gh issue edit`, unioned: no
-/// name takes a value under one and not the other.
-const EDIT_VALUE_FLAGS: &[&str] = &[
-    "--title",
-    "--body",
-    "--body-file",
-    "--attach",
-    "--base",
-    "--milestone",
-    "--type",
-    "--parent",
-    "--add-reviewer",
-    "--remove-reviewer",
-    "--add-assignee",
-    "--remove-assignee",
-    "--add-label",
-    "--remove-label",
-    "--add-project",
-    "--remove-project",
-    "--add-sub-issue",
-    "--remove-sub-issue",
-    "--add-blocked-by",
-    "--remove-blocked-by",
-    "--add-blocking",
-    "--remove-blocking",
-];
-
-/// Every `(host, owner/repo)` a [`SELECTOR_VERBS`] write names by a PR or
+/// Every `(host, owner/repo)` a `gh pr` or `gh issue` write names by a PR or
 /// issue URL argument, which gh reads before `-R`, `GH_REPO` and the checkout
-/// (cadence-hooks#1529). Only the first argument is a selector, except under
-/// `gh issue edit`, which takes several. Empty when no argument is one.
+/// (cadence-hooks#1529). Delegates to [`gh_selector_url_targets`] in `core` so
+/// `guard-gh-write`, `redact-external-content`, and `inject-gh-write-context`
+/// agree on selector URL parsing.
 fn selector_url_targets(segment: &str) -> Vec<(String, String)> {
-    let Some(argv) = gh_argv(segment) else {
-        return Vec::new();
-    };
-    let path = gh_command_path(&argv, 2);
-    let Some(&(noun, verb, longs, shorts)) =
-        SELECTOR_VERBS.iter().find(|(n, v, ..)| path == [*n, *v])
-    else {
-        return Vec::new();
-    };
-    let mut args = Vec::new();
-    let mut i = 1;
-    while i < argv.len() {
-        let word = argv[i].as_str();
-        if word == "--" {
-            args.extend(&argv[i + 1..]);
-            break;
-        }
-        if word.starts_with("--") {
-            i += long_flag_stride(word, word == "--repo" || longs.contains(&word));
-            continue;
-        }
-        if let Some(cluster) = word.strip_prefix('-')
-            && !cluster.is_empty()
-        {
-            let shorts = format!("R{shorts}");
-            i += if cluster_consumes_next(cluster, &shorts) {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        args.push(&argv[i]);
-        i += 1;
-    }
-    // The first two words are the noun and the verb cobra found; any other
-    // reading of the flags is not gh's, so judge as before.
-    if args.len() < 2 || args[0] != noun || args[1] != verb {
-        return Vec::new();
-    }
-    let selectors = &args[2..];
-    let selectors = if verb == "edit" && noun == "issue" {
-        selectors
-    } else {
-        &selectors[..selectors.len().min(1)]
-    };
-    let issue_paths = noun == "issue" || matches!(verb, "lock" | "unlock");
-    selectors
-        .iter()
-        .filter_map(|word| selector_url_target(word, issue_paths))
-        .collect()
+    gh_argv(segment)
+        .map(|argv| gh_selector_url_targets(&argv))
+        .unwrap_or_default()
 }
 
 /// The fix on an unowned URL argument's block (cadence-hooks#1529).
@@ -2272,62 +2147,6 @@ const SELECTOR_URL_FIX: &str =
 /// cadence-hooks#1529 still stands in for the destination.
 fn selector_url_is_the_only_target(segment: &str) -> bool {
     gh_argv(segment).is_none_or(|argv| gh_command_path(&argv, 2) != ["issue", "transfer"])
-}
-
-/// The `(host, owner/repo)` of a PR URL, or with `issue_paths` an issue or PR
-/// URL, read as gh reads one (cli/cli `pr/shared.ParseURL` and the issue
-/// lookup's `tryParseIssueFromURL`): an `http`/`https` URL whose path starts
-/// `/OWNER/REPO/pull/N` (or `/issues/N`), the host lowercased less a leading
-/// `www.`. `None` for anything else, and for any URL Go may decode or reject
-/// differently (a `%` before any `?` or `#`, a backslash, whitespace,
-/// userinfo, an odd host), which is then judged as before. Go keeps the
-/// query as typed, so any `%` there is read. It decodes the fragment and
-/// rejects a `%` there that two hex digits do not follow; gh then reads no
-/// URL, so neither does this. A `$` may stand for the number.
-fn selector_url_target(word: &str, issue_paths: bool) -> Option<(String, String)> {
-    let before_query = word.split(['?', '#']).next().unwrap_or_default();
-    let fragment = word.split_once('#').map_or("", |(_, fragment)| fragment);
-    let bad_fragment_escape = fragment.split('%').skip(1).any(|after| {
-        !after
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    });
-    if before_query.contains('%')
-        || bad_fragment_escape
-        || word.contains('\\')
-        || word.contains(|c: char| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    let (scheme, rest) = word.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-        return None;
-    }
-    let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (authority, path) = rest.split_at(rest.find('/')?);
-    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
-    let plain = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if !plain(host) || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut parts = path[1..].splitn(4, '/');
-    let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    let kind_matches = kind == "pull" || (issue_paths && kind == "issues");
-    let numbered = number.starts_with(|c: char| c.is_ascii_digit() || c == '$');
-    if !plain(owner) || !plain(repo) || !kind_matches || !numbered {
-        return None;
-    }
-    let host = host
-        .strip_prefix("www.")
-        .unwrap_or(host)
-        .to_ascii_lowercase();
-    Some((host, format!("{owner}/{repo}")))
 }
 
 /// True when `segment` is `gh issue create` with `--web`/`-w`: gh opens the
@@ -2701,11 +2520,18 @@ fn repo_has_unexpanded_expansion(repo: &str) -> bool {
 /// and the other argument verbs have no `-R`. A `gh repo create` that blocks
 /// here names no repo, and its fix would name the remote's repo, which exists
 /// already, so a rerun would create it again: it always gets `<repo>`.
+///
+/// When a remote's host differs from `assumed_host` (the host gh would assume
+/// for a bare `owner/name`), both the owned fix and the unowned line qualify
+/// the target with the host (`<host>/<owner>/<name>`, or `--hostname <host>`
+/// for `gh api`), provided the host is a plain host name within the display
+/// cut (cameronsjo/cadence-hooks#1565).
 fn fork_block_message(
     origin: (&str, &str, bool),
     upstream: (&str, &str, bool),
     segment: &str,
     keep_name: bool,
+    assumed_host: &str,
 ) -> String {
     let (origin_host, origin_repo, origin_owned) = origin;
     let (upstream_host, upstream_repo, upstream_owned) = upstream;
@@ -2731,18 +2557,36 @@ fn fork_block_message(
     let plain = |repo: &str, owned: bool| {
         advice_may_reuse(repo) && (owned || (plain_owner(repo) && repo.len() <= MAX_PATH_DISPLAY))
     };
+    let needs_host = |host: &str| !host.is_empty() && !host.eq_ignore_ascii_case(assumed_host);
+    // A non-assumed host is read from `.git/config`, so it is spelled in a
+    // command or `-R` code span only when it is a plain host name that fits
+    // the display cut (cameronsjo/cadence-hooks#1565).
+    let host_plain =
+        |host: &str| !needs_host(host) || (host.len() <= MAX_PATH_DISPLAY && is_safe_host(host));
     let origin_plain = plain(origin_repo, origin_owned);
     let upstream_plain = plain(upstream_repo, upstream_owned);
+    let origin_needs_host = needs_host(origin_host);
+    let upstream_needs_host = needs_host(upstream_host);
+    let origin_host_plain = host_plain(origin_host);
+    let upstream_host_plain = host_plain(upstream_host);
     // Both remotes are read from `.git/config`, so their text is not the
     // guard's own (cameronsjo/cadence-hooks#1526).
     let [origin_host, origin_repo, upstream_host, upstream_repo] =
         [origin_host, origin_repo, upstream_host, upstream_repo]
             .map(|text| sanitize_field(text, MAX_PATH_DISPLAY));
-    let line = |label: &str, repo: &str, owned: bool, plain: bool| {
+    let line = |label: &str,
+                host: &str,
+                repo: &str,
+                owned: bool,
+                repo_is_plain: bool,
+                qualify_host: bool,
+                host_is_plain: bool| {
         if repo.is_empty() {
             format!("The {label} remote URL could not be parsed, so it cannot be targeted here")
-        } else if owned && !plain {
+        } else if owned && !repo_is_plain {
             format!("No -R target is offered for {label}: its repo is not a GitHub repo name")
+        } else if owned && !host_is_plain {
+            format!("No -R target is offered for {label}: its host is not a plain host name")
         } else if owned {
             let target = if keep_name {
                 repo.to_string()
@@ -2752,16 +2596,21 @@ fn fork_block_message(
             };
             format!(
                 "Use {} to target {label}",
-                target_spelling(segment, &target)
+                target_spelling(segment, qualify_host.then_some(host), &target)
             )
         } else {
-            let dash_r = if plain {
-                format!("`-R {repo}`")
+            let shown = if qualify_host {
+                format!("{host}/{repo}")
+            } else {
+                repo.to_string()
+            };
+            let dash_r = if repo_is_plain && host_is_plain {
+                format!("`-R {shown}`")
             } else {
                 "a `-R` to it".to_string()
             };
             format!(
-                "{repo} is not on your allowlist, so {dash_r} is blocked too — if the user \
+                "{shown} is not on your allowlist, so {dash_r} is blocked too — if the user \
                  intends to write to {label}, write the command for them to run themselves"
             )
         }
@@ -2772,8 +2621,24 @@ fn fork_block_message(
          Upstream: {upstream_host}/{upstream_repo}\n\n   \
          {}\n   \
          {}",
-        line("your fork", &origin_repo, origin_owned, origin_plain),
-        line("upstream", &upstream_repo, upstream_owned, upstream_plain),
+        line(
+            "your fork",
+            &origin_host,
+            &origin_repo,
+            origin_owned,
+            origin_plain,
+            origin_needs_host,
+            origin_host_plain,
+        ),
+        line(
+            "upstream",
+            &upstream_host,
+            &upstream_repo,
+            upstream_owned,
+            upstream_plain,
+            upstream_needs_host,
+            upstream_host_plain,
+        ),
     )
 }
 
@@ -2795,6 +2660,7 @@ fn judge_write_segment(
     env_repos: &[String],
     shown: GhRepoShown,
 ) -> Option<CheckResult> {
+    let assumed_host = gh_command_host(segment, env_host);
     resolve_target_repos_on(
         segment,
         work_dir,
@@ -2812,21 +2678,32 @@ fn judge_write_segment(
             allowed_owners,
             allowed_repos,
             extra_hosts,
+            &assumed_host,
         )
     })
 }
 
-/// How `segment` should name the repo `owner_repo` in a fix: `-R owner/repo`,
-/// or for `gh api`, which has no `-R` (gh rejects it), the endpoint path
-/// (cameronsjo/cadence-hooks#1344), or for a `gh repo` verb in
-/// [`REPO_ARGUMENT_VERBS`], which has no `-R` either, the argument (#1491).
-fn target_spelling(segment: &str, owner_repo: &str) -> String {
+/// How `segment` should name the repo `owner_repo` in a fix: `-R [host/]owner/repo`,
+/// or for `gh api`, which has no `-R` (gh rejects it), the endpoint path with
+/// `--hostname <host>` when `host` is `Some` (cameronsjo/cadence-hooks#1344,
+/// #1565), or for a `gh repo` verb in [`REPO_ARGUMENT_VERBS`], which has no
+/// `-R` either, the argument (#1491).
+fn target_spelling(segment: &str, host: Option<&str>, owner_repo: &str) -> String {
     if gh_api_endpoint(segment).is_some() {
-        format!("gh api repos/{owner_repo}/…")
+        match host {
+            Some(h) => format!("gh api --hostname {h} repos/{owner_repo}/…"),
+            None => format!("gh api repos/{owner_repo}/…"),
+        }
     } else if let Some(verb) = repo_argument_verb(segment) {
-        format!("gh repo {verb} {owner_repo}")
+        match host {
+            Some(h) => format!("gh repo {verb} {h}/{owner_repo}"),
+            None => format!("gh repo {verb} {owner_repo}"),
+        }
     } else {
-        format!("-R {owner_repo}")
+        match host {
+            Some(h) => format!("-R {h}/{owner_repo}"),
+            None => format!("-R {owner_repo}"),
+        }
     }
 }
 
@@ -2920,6 +2797,7 @@ fn judge_resolution(
     allowed_owners: &[AllowEntry],
     allowed_repos: &[AllowEntry],
     extra_hosts: &[String],
+    assumed_host: &str,
 ) -> Option<CheckResult> {
     match resolution {
         RepoResolution::Fork {
@@ -2961,6 +2839,7 @@ fn judge_resolution(
                     (&upstream_host, &upstream, owned(&upstream_host, &upstream)),
                     segment,
                     fix_keeps_repo_name(segment, whole),
+                    assumed_host,
                 )))
             }
         }
@@ -3070,7 +2949,7 @@ fn judge_resolution(
             } else {
                 "<repo>"
             };
-            let fix = target_spelling(segment, &format!("{example_owner}/{repo_name}"));
+            let fix = target_spelling(segment, None, &format!("{example_owner}/{repo_name}"));
             Some(CheckResult::block_structured(
                 disallowed_message(&host, &repo, allowed_owners, allowed_repos, extra_hosts),
                 BlockMetadata {
@@ -4577,7 +4456,7 @@ mod tests {
                     ("origin", mona_tool),
                     ("upstream", "git@git.example:work-org/thing"),
                 ],
-                "Use -R mona_acme/tool to target your fork",
+                "Use -R git.example/mona_acme/tool to target your fork",
             ),
         ] {
             assert_advice_line(env, command, &remotes, advice);
@@ -8839,7 +8718,7 @@ mod tests {
                 host: host.to_string(),
                 repo: repo.to_string(),
             };
-            let meta = judge_resolution(resolution, segment, &[], &o, &[], &[])
+            let meta = judge_resolution(resolution, segment, &[], &o, &[], &[], "github.com")
                 .and_then(|r| r.block_metadata)
                 .expect("structured block");
             assert_eq!(meta.rule_id, "gh-write-unauthorized-target", "{repo}");
@@ -9355,6 +9234,7 @@ mod tests {
             ("github.com", "other/x", false),
             "gh pr create --fill",
             true,
+            "github.com",
         );
         assert!(message.contains("Use -R cameronsjo/x to target your fork"));
         assert!(!message.contains("Use -R other/x"), "{message}");
@@ -9368,6 +9248,7 @@ mod tests {
             ("github.com", "cameronsjo/x", true),
             "gh pr create --fill",
             true,
+            "github.com",
         );
         assert!(message.contains("Use -R cameronsjo/x to target upstream"));
         assert!(!message.contains("Use -R other/x"), "{message}");
@@ -9376,6 +9257,7 @@ mod tests {
             ("github.com", "other/x", false),
             "gh pr create --fill",
             true,
+            "github.com",
         );
         assert!(!unparsed.contains("Use -R"), "{unparsed}");
         assert!(unparsed.contains("could not be parsed"), "{unparsed}");
@@ -9418,7 +9300,7 @@ mod tests {
                     "Use gh repo create cameronsjo/<repo> to target",
                 ),
             ] {
-                let message = fork_block_message(origin, upstream, segment, keep);
+                let message = fork_block_message(origin, upstream, segment, keep, "github.com");
                 let want = format!("{line} {label}");
                 assert!(
                     message.lines().any(|l| l.trim() == want),
@@ -9547,6 +9429,7 @@ mod tests {
             ("up.example\u{1b}[31m\u{202e}\u{d}y", "other/x", false),
             "gh pr create --fill",
             true,
+            "github.com",
         );
         assert!(!has_control_byte(&message), "{message:?}");
         assert!(!message.contains('\u{202e}'), "{message:?}");
@@ -9564,10 +9447,210 @@ mod tests {
             message.contains("Upstream: up.example [31m  y/other/x\n"),
             "{message:?}"
         );
+        // A non-default host that is not a plain host name is never spelled in
+        // a `-R` suggestion (cameronsjo/cadence-hooks#1565).
+        assert!(!message.contains("Use -R"), "{message:?}");
         assert!(
-            message.contains("Use -R cameronsjo/x to target your fork"),
+            message.contains(
+                "No -R target is offered for your fork: its host is not a plain host name"
+            ),
             "{message:?}"
         );
+        assert!(
+            message.contains("so a `-R` to it is blocked too"),
+            "{message:?}"
+        );
+    }
+
+    #[test]
+    fn fork_message_qualifies_non_assumed_host_in_advice_and_unowned_lines() {
+        // cameronsjo/cadence-hooks#1565: a remote whose host is not the one gh
+        // assumes (`github.com` by default, or `GH_HOST`) must keep its host in
+        // `-R <host>/<owner>/<name>`, `gh repo <verb> <host>/<owner>/<name>`,
+        // `gh api --hostname <host> ...`, and the unowned line.
+        let message = fork_block_message(
+            ("git.example", "cameronsjo/tool", true),
+            ("github.com", "work-org/thing", false),
+            "gh issue create --title t --body b",
+            true,
+            "github.com",
+        );
+        assert!(
+            message.contains("Use -R git.example/cameronsjo/tool to target your fork"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "work-org/thing is not on your allowlist, so `-R work-org/thing` is blocked too"
+            ),
+            "{message}"
+        );
+
+        // Non-create write keeps host and uses `<repo>` placeholder.
+        let merge_msg = fork_block_message(
+            ("git.example", "cameronsjo/tool", true),
+            ("github.com", "work-org/thing", false),
+            "gh pr merge 5 --squash",
+            false,
+            "github.com",
+        );
+        assert!(
+            merge_msg.contains("Use -R git.example/cameronsjo/<repo> to target your fork"),
+            "{merge_msg}"
+        );
+
+        // `gh repo edit` and `gh api` qualify the non-assumed host too.
+        let edit_msg = fork_block_message(
+            ("git.example", "cameronsjo/tool", true),
+            ("github.com", "work-org/thing", false),
+            "gh repo edit --enable-issues",
+            false,
+            "github.com",
+        );
+        assert!(
+            edit_msg.contains("Use gh repo edit git.example/cameronsjo/<repo> to target your fork"),
+            "{edit_msg}"
+        );
+        let api_msg = fork_block_message(
+            ("git.example", "cameronsjo/tool", true),
+            ("github.com", "work-org/thing", false),
+            "gh api -X POST repos/{owner}/{repo}/issues -f title=x",
+            false,
+            "github.com",
+        );
+        assert!(
+            api_msg.contains(
+                "Use gh api --hostname git.example repos/cameronsjo/<repo>/… to target your fork"
+            ),
+            "{api_msg}"
+        );
+
+        // Unowned non-github remote names the host in both the subject and `-R`.
+        let unowned = fork_block_message(
+            ("git.example", "cameronsjo/tool", false),
+            ("github.com", "work-org/thing", false),
+            "gh issue create --title t --body b",
+            true,
+            "github.com",
+        );
+        assert!(
+            unowned.contains(
+                "git.example/cameronsjo/tool is not on your allowlist, so `-R git.example/cameronsjo/tool` is blocked too"
+            ),
+            "{unowned}"
+        );
+
+        // When `assumed_host` is `git.example` (e.g. `GH_HOST=git.example`),
+        // `git.example` keeps the short `-R owner/name` and `github.com` is
+        // host-qualified.
+        let custom_default = fork_block_message(
+            ("git.example", "cameronsjo/tool", true),
+            ("github.com", "work-org/thing", false),
+            "gh issue create --title t --body b",
+            true,
+            "git.example",
+        );
+        assert!(
+            custom_default.contains("Use -R cameronsjo/tool to target your fork"),
+            "{custom_default}"
+        );
+        assert!(
+            custom_default.contains(
+                "github.com/work-org/thing is not on your allowlist, so `-R github.com/work-org/thing` is blocked too"
+            ),
+            "{custom_default}"
+        );
+
+        // An overlong host past MAX_PATH_DISPLAY (which sanitize_field cuts) is
+        // never spelled in `-R`.
+        let long_host = format!("{}.example", "h".repeat(MAX_PATH_DISPLAY));
+        let overlong = fork_block_message(
+            (&long_host, "cameronsjo/tool", true),
+            (&long_host, "work-org/thing", false),
+            "gh issue create --title t --body b",
+            true,
+            "github.com",
+        );
+        assert!(!overlong.contains("Use -R"), "{overlong}");
+        assert!(
+            overlong.contains(
+                "No -R target is offered for your fork: its host is not a plain host name"
+            ),
+            "{overlong}"
+        );
+        assert!(
+            overlong.contains("so a `-R` to it is blocked too"),
+            "{overlong}"
+        );
+    }
+
+    #[test]
+    fn fork_block_from_a_real_checkout_qualifies_non_github_host() {
+        // End-to-end repro of cameronsjo/cadence-hooks#1565:
+        // origin = git@git.example:cameronsjo/tool, upstream = git@github.com:work-org/thing.
+        let fork = origin_checkout("git@git.example:cameronsjo/tool.git");
+        cadence_hooks_core::git_fixtures::git_in(
+            fork.path(),
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "git@github.com:work-org/thing.git",
+            ],
+        );
+        let cwd = fork.path().to_str().expect("utf-8 path");
+
+        // With CADENCE_EXTRA_HOSTS=git.example, origin is owned and upstream is not.
+        with_env(
+            &[
+                ("CADENCE_ALLOWED_OWNERS", Some("cameronsjo")),
+                ("CADENCE_ALLOWED_REPOS", None),
+                ("CADENCE_EXTRA_HOSTS", Some("git.example")),
+                ("GH_HOST", None),
+                ("GH_REPO", None),
+            ],
+            || {
+                let result =
+                    GhWriteGuard.run(&input_with("gh issue create --title t --body b", cwd));
+                assert!(blocks(&result));
+                let message = msg(&result);
+                assert!(
+                    message.contains("Use -R git.example/cameronsjo/tool to target your fork"),
+                    "{message}"
+                );
+                assert!(!message.contains("Use -R cameronsjo/tool"), "{message}");
+                // The suggested fix itself is allowed by the guard.
+                let fixed = GhWriteGuard.run(&input_with(
+                    "gh issue create -R git.example/cameronsjo/tool --title t --body b",
+                    cwd,
+                ));
+                assert!(
+                    matches!(fixed.outcome, cadence_hooks_core::Outcome::Allow),
+                    "{:?}",
+                    fixed.message
+                );
+            },
+        );
+
+        // Without CADENCE_EXTRA_HOSTS, origin is unowned too and the unowned
+        // line names git.example/cameronsjo/tool in both subject and `-R`.
+        with_env(&owners_env(), || {
+            let result = GhWriteGuard.run(&input_with("gh issue create --title t --body b", cwd));
+            assert!(blocks(&result));
+            let message = msg(&result);
+            assert!(
+                message.contains(
+                    "git.example/cameronsjo/tool is not on your allowlist, so `-R git.example/cameronsjo/tool` is blocked too"
+                ),
+                "{message}"
+            );
+            // The `-R` it says is blocked really is blocked.
+            let retry = GhWriteGuard.run(&input_with(
+                "gh issue create -R git.example/cameronsjo/tool --title t --body b",
+                cwd,
+            ));
+            assert!(blocks(&retry));
+        });
     }
 
     #[test]
@@ -9590,6 +9673,7 @@ mod tests {
                     ("github.com", upstream.0, upstream.1),
                     "gh pr create --fill",
                     true,
+                    "github.com",
                 );
                 assert!(!message.contains("Use -R"), "{repo}: {message:?}");
                 assert!(
@@ -9647,6 +9731,7 @@ mod tests {
                     ("github.com", upstream.0, upstream.1),
                     "gh pr create --fill",
                     true,
+                    "github.com",
                 );
                 let line = message
                     .lines()
