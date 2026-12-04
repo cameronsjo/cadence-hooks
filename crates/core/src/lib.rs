@@ -529,6 +529,9 @@ pub struct ToolInput {
     /// Agent/Task tool: the model override for the spawn. Absent means the
     /// subagent inherits (or its agent definition decides).
     pub model: Option<String>,
+    /// Agent/Task tool: optional teammate/roster name (`name`). Under agent
+    /// teams, a named dispatch returns its result as an idle notification only.
+    pub name: Option<String>,
     /// Skill tool: the invoked skill id (e.g. `cadence:attune`).
     pub skill: Option<String>,
     /// Skill tool: the skill's argument string. NEVER logged raw — only a
@@ -780,6 +783,7 @@ const TOOL_INPUT_KEYS: &[&str] = &[
     "prompt",
     "description",
     "model",
+    "name",
     "skill",
     "args",
     "plan",
@@ -1417,6 +1421,11 @@ impl HookInput {
         self.tool_input.as_ref().and_then(|ti| ti.model.as_deref())
     }
 
+    /// The teammate `name` of an Agent/Task spawn, if set (cadence-hooks#1566).
+    pub fn agent_name(&self) -> Option<&str> {
+        self.tool_input.as_ref().and_then(|ti| ti.name.as_deref())
+    }
+
     /// The content being written (Write tool) or the replacement text (Edit tool).
     ///
     /// For Edit, this is the replacement *fragment*, not the resulting document.
@@ -1838,6 +1847,10 @@ pub enum BypassKind {
     /// at the same action in the same session and agent passed
     /// (cameronsjo/cadence-hooks#1658, [`confirm`]).
     Confirmed,
+    /// A committed exceptions list (e.g. `.cadence/secret-name-exceptions`)
+    /// spared a path that would otherwise have blocked
+    /// (cameronsjo/cadence-hooks#1803).
+    ExceptionList,
 }
 
 impl BypassKind {
@@ -1851,6 +1864,7 @@ impl BypassKind {
             BypassKind::GlobalDisable => "global_disable",
             BypassKind::ConfigDisagreement => "config_disagreement",
             BypassKind::Confirmed => "confirmed",
+            BypassKind::ExceptionList => "exception_list",
         }
     }
 }
@@ -1887,6 +1901,18 @@ impl BypassProvenance {
     pub fn env_switch(mechanism: impl Into<String>) -> Self {
         Self {
             kind: BypassKind::EnvSwitch,
+            mechanism: mechanism.into(),
+            reason: None,
+            expires_at: None,
+            armed_by_session: None,
+        }
+    }
+
+    /// Provenance for a committed exceptions list named `mechanism`
+    /// (e.g. `.cadence/secret-name-exceptions`).
+    pub fn exception_list(mechanism: impl Into<String>) -> Self {
+        Self {
+            kind: BypassKind::ExceptionList,
             mechanism: mechanism.into(),
             reason: None,
             expires_at: None,
@@ -3839,6 +3865,8 @@ mod tests {
             BypassKind::ConfigDisagreement.as_str(),
             "config_disagreement"
         );
+        assert_eq!(BypassKind::Confirmed.as_str(), "confirmed");
+        assert_eq!(BypassKind::ExceptionList.as_str(), "exception_list");
     }
 
     // --- JSON deserialization ---
@@ -3916,6 +3944,11 @@ mod tests {
             assert_eq!(input.agent_description(), description, "{json}");
             assert_eq!(input.agent_model(), model, "{json}");
         }
+        let named = HookInput::from_json(
+            r#"{"tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","name":"reviewer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(named.agent_name(), Some("reviewer"));
     }
 
     // --- Path normalization ---

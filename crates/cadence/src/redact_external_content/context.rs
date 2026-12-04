@@ -20,8 +20,8 @@ use cadence_hooks_core::gh_bodies::parse_gh_api;
 use cadence_hooks_core::paths;
 use cadence_hooks_core::shell::{
     GhRepoFlag, command_segments, command_word, executable_tokens, gh_command_path, gh_repo_flags,
-    git_command, host_and_repo_from_url, parse_gh_repo_value, peel_command_runners,
-    skip_git_global_options, unescape_word,
+    gh_selector_url_targets, git_command, host_and_repo_from_url, parse_gh_repo_value,
+    peel_command_runners, skip_git_global_options, unescape_word,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -411,16 +411,19 @@ pub(super) fn longest_fence(text: &str) -> usize {
 /// One resolved post target: `(host, "owner/repo")`, lowercase.
 pub(super) type Target = (String, String);
 
-/// The repo each posting segment of `command` targets, one entry per segment
-/// [`is_external_post`] accepts; `None` where it cannot be read with certainty.
+/// The repo each posting segment of `command` targets, one entry per target
+/// of each segment [`is_external_post`] accepts; `None` where it cannot be
+/// read with certainty.
 ///
-/// Read with certainty: a `gh pr|issue|release|discussion` verb takes its
-/// `-R`/`--repo` (a single agreeing reading), else `GH_REPO`, else the origin
-/// of `base_dir`; a plain `git commit` takes that origin. Everything else is
-/// `None` — `gh api` (its path names the repo), gists (user-level), `tea`, a
-/// `git -C …`, a command that sets `GH_REPO=` inline, a value gh may or may not
-/// have used, and a checkout with an `upstream` remote (`gh pr create` there
-/// posts to the upstream, not the fork's origin).
+/// Read with certainty: a `gh pr|issue|release|discussion` verb takes any PR
+/// or issue URL selector argument first (cameronsjo/cadence-hooks#1529: gh
+/// ignores `-R`, `GH_REPO`, and the checkout when a URL selector is given),
+/// else its `-R`/`--repo` (a single agreeing reading), else `GH_REPO`, else
+/// the origin of `base_dir`; a plain `git commit` takes that origin.
+/// Everything else is `None` — `gh api` (its path names the repo), gists
+/// (user-level), `tea`, a `git -C …`, a command that sets `GH_REPO=` inline,
+/// a value gh may or may not have used, and a checkout with an `upstream`
+/// remote (`gh pr create` there posts to the upstream, not the fork's origin).
 pub(super) fn post_targets(command: &str, base_dir: &str) -> Vec<Option<Target>> {
     let mut origin: Option<Option<Target>> = None;
     let mut origin_of = || -> Option<Target> {
@@ -452,29 +455,46 @@ pub(super) fn post_targets(command: &str, base_dir: &str) -> Vec<Option<Target>>
             out.push(None);
             continue;
         };
-        let target = match command_word(head).as_ref() {
-            "gh" if parse_gh_api(argv).is_none() => {
-                let path = gh_command_path(argv, 2);
-                let group = path.first().map(|g| unescape_word(g).into_owned());
-                match group.as_deref() {
-                    Some("pr" | "issue" | "release" | "discussion") => {
-                        match gh_repo_flags(argv).resolve() {
-                            GhRepoFlag::Target(value) => parse_gh_repo_value(&value).map(|spec| {
-                                (
-                                    spec.host.unwrap_or_else(|| dh.clone()).to_ascii_lowercase(),
-                                    format!("{}/{}", spec.owner, spec.name).to_ascii_lowercase(),
-                                )
-                            }),
-                            GhRepoFlag::Absent => match std::env::var("GH_REPO") {
-                                Ok(v) if !v.is_empty() => None,
-                                _ => origin_of(),
-                            },
-                            GhRepoFlag::TargetOrAbsent(_) | GhRepoFlag::Ambiguous => None,
-                        }
+        if command_word(head).as_ref() == "gh" && parse_gh_api(argv).is_none() {
+            let path = gh_command_path(argv, 2);
+            let group = path.first().map(|g| unescape_word(g).into_owned());
+            if matches!(
+                group.as_deref(),
+                Some("pr" | "issue" | "release" | "discussion")
+            ) {
+                let url_targets = gh_selector_url_targets(argv);
+                if !url_targets.is_empty() {
+                    for (host, repo) in url_targets {
+                        out.push(Some((host, repo.to_ascii_lowercase())));
                     }
-                    _ => None,
+                    // `gh issue transfer` also writes to its destination repo
+                    // argument, which we do not read here: fail closed by
+                    // appending an unresolved target.
+                    if path == ["issue", "transfer"] {
+                        out.push(None);
+                    }
+                    continue;
                 }
+                let target = match gh_repo_flags(argv).resolve() {
+                    GhRepoFlag::Target(value) => parse_gh_repo_value(&value).map(|spec| {
+                        (
+                            spec.host.unwrap_or_else(|| dh.clone()).to_ascii_lowercase(),
+                            format!("{}/{}", spec.owner, spec.name).to_ascii_lowercase(),
+                        )
+                    }),
+                    GhRepoFlag::Absent => match std::env::var("GH_REPO") {
+                        Ok(v) if !v.is_empty() => None,
+                        _ => origin_of(),
+                    },
+                    GhRepoFlag::TargetOrAbsent(_) | GhRepoFlag::Ambiguous => None,
+                };
+                out.push(target);
+                continue;
             }
+            out.push(None);
+            continue;
+        }
+        let target = match command_word(head).as_ref() {
             "git" => {
                 let rest = &argv[1..];
                 // Any global option (`-C dir`, `--git-dir`, `-c k=v`) changes
@@ -991,6 +1011,50 @@ mod tests {
             ("git -C /elsewhere commit -m x", vec![None]),
             // Not a posting command.
             ("ls -la", vec![]),
+        ];
+        for (cmd, want) in table {
+            assert_eq!(resolve(cmd), want, "cmd: {cmd}");
+        }
+    }
+
+    #[test]
+    fn post_targets_reads_selector_url_before_repo_flag() {
+        let dh = config::default_host();
+        let table: Vec<(&str, Vec<Option<Target>>)> = vec![
+            // PR URL selector wins over -R (cadence-hooks#1529).
+            (
+                "gh pr review https://github.com/Them/Other/pull/1 --body x -R me/tool --comment",
+                vec![t("github.com", "them/other")],
+            ),
+            (
+                "gh pr review https://github.com/me/tool/pull/1 --body x -R them/other --comment",
+                vec![t("github.com", "me/tool")],
+            ),
+            // Issue URL selector wins over -R and works with no -R at all.
+            (
+                "gh issue comment https://github.com/them/other/issues/7 -R me/tool --body x",
+                vec![t("github.com", "them/other")],
+            ),
+            (
+                "gh issue comment https://github.com/them/other/issues/7 --body x",
+                vec![t("github.com", "them/other")],
+            ),
+            // Non-default host preserves its host (normalized, www. stripped).
+            (
+                "gh pr comment https://www.ghe.example.com/me/tool/pull/4 --body x -R me/tool",
+                vec![t("ghe.example.com", "me/tool")],
+            ),
+            // Multi-URL gh issue edit emits every URL target so mixed targets
+            // fail closed on shared_destination/all_owned and trigger foreign_target.
+            (
+                "gh issue edit https://github.com/me/tool/issues/1 https://github.com/them/other/issues/2 --body x",
+                vec![t("github.com", "me/tool"), t("github.com", "them/other")],
+            ),
+            // URL passed as a flag value is NOT a selector: -R still wins.
+            (
+                "gh pr comment 1 -R me/tool --body https://github.com/them/other/pull/1",
+                vec![t(&dh, "me/tool")],
+            ),
         ];
         for (cmd, want) in table {
             assert_eq!(resolve(cmd), want, "cmd: {cmd}");

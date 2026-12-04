@@ -7358,6 +7358,28 @@ destinations = ["me/*", "them/exact"]
                 "gh issue comment 1 -R them/other --body acmecorp",
                 Outcome::Block,
             ),
+            // PR/issue URL selector wins over -R (cadence-hooks#1529): an
+            // allowed -R cannot excuse a post whose URL targets another repo.
+            (
+                "gh pr review https://github.com/them/other/pull/1 --body acmecorp -R me/tool --comment",
+                Outcome::Block,
+            ),
+            (
+                "gh issue comment https://github.com/them/other/issues/1 --body acmecorp -R me/tool",
+                Outcome::Block,
+            ),
+            (
+                "gh pr review https://github.com/me/tool/pull/1 --body acmecorp -R them/other --comment",
+                Outcome::Allow,
+            ),
+            (
+                "gh issue edit https://github.com/me/tool/issues/1 https://github.com/them/other/issues/2 --body acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "gh pr comment https://ghe.example.com/me/tool/pull/1 --body acmecorp -R me/tool",
+                Outcome::Block,
+            ),
             // Outside every scope.
             (
                 "gh issue comment 1 -R out/side --body acmecorp",

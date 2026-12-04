@@ -1,6 +1,6 @@
 //! Warn on an Agent/Task dispatch that trips a known dispatch trap.
 //!
-//! Advisory only: every arm nudges, none blocks (ADR-0001). Three arms:
+//! Advisory only: every arm nudges, none blocks (ADR-0001). Four arms:
 //!
 //! 1. **Omit-model** (cadence-hooks#606): a non-fork dispatch with no `model`
 //!    silently inherits the session's most expensive tier.
@@ -12,15 +12,41 @@
 //!    HOME/env. On 2026-09-04 a reviewer ran a corpus containing `rm -rf ~`
 //!    against the real HOME. This is a nudge naming the requirement, not the
 //!    structural control the issue asks for.
+//! 4. **Missing report path** (#1566): a non-fork fire-and-collect brief
+//!    (`review`, `audit`, `scan`, `research`, `verify`, or `find`) that names
+//!    no absolute `.md`/`.json`/`.txt` report path and no `Report:` line (such
+//!    as `Report: —` for reply-only work). Adds a teammate warning when `name`
+//!    is set and `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` is truthy.
 //!
 //! The `SendMessage` arm of #606 (a named dispatch whose agent definition
 //! omits `SendMessage` from `tools:`) is NOT implemented: it needs agent-file
 //! resolution across project, user and plugin-cache roots plus a frontmatter
 //! parse, and the payload keys that mark a teammate spawn are unprobed.
 //!
-//! The prompt is untrusted free text: it is scanned, never echoed.
+//! The prompt and name are untrusted free text: they are scanned, never echoed.
 
 use cadence_hooks_core::{Check, CheckResult, HookInput};
+use regex::Regex;
+use std::sync::LazyLock;
+
+/// Environment variable that enables agent teams (teammate dispatches when
+/// `name` is set).
+const AGENT_TEAMS_ENV: &str = "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS";
+
+/// Word-bounded fire-and-collect verbs that expect a written report file
+/// (cadence-hooks#1566).
+static COLLECT_VERB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:review|audit|scan|research|verify|find)\b")
+        .expect("collect verb regex should compile")
+});
+
+/// An absolute path ending in `.md`, `.json`, or `.txt` (cadence-hooks#1566).
+static REPORT_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(?:^|[\s"'(\[{=:`])/(?:[^\s"'`)\]}<>]+)\.(?:md|json|txt)(?:$|[\s"'),;:\]}>`]|\.\s|\.$)"#,
+    )
+    .expect("report path regex should compile")
+});
 
 /// Phrases that say the subagent is to execute candidate commands. Lowercase
 /// substrings, deliberately narrow: "run the tests" must stay silent.
@@ -77,14 +103,42 @@ fn is_uncontained_execution(prompt: &str) -> bool {
     EXEC_PHRASES.iter().any(|x| p.contains(x)) && !ISOLATION_PHRASES.iter().any(|x| p.contains(x))
 }
 
-/// Pure decision over the four dispatch fields.
+/// Pure: does the prompt look like a fire-and-collect brief (names a review,
+/// audit, scan, research, verify, or find verb, word-bounded)?
+fn is_fire_and_collect(prompt: &str) -> bool {
+    COLLECT_VERB_RE.is_match(prompt)
+}
+
+/// Pure: does the prompt declare a `Report:` line (including `Report: —` for
+/// reply-only work) or name an absolute `.md`/`.json`/`.txt` report path?
+fn has_report_contract(prompt: &str) -> bool {
+    prompt
+        .lines()
+        .any(|line| line.trim_start().starts_with("Report:"))
+        || REPORT_PATH_RE.is_match(prompt)
+}
+
+/// Pure: is an env var value truthy (`1`, `true`, `yes`, `on`, case-insensitive)?
+fn is_truthy_env(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Pure decision over the dispatch fields and agent-teams toggle.
 fn assess(
     subagent_type: Option<&str>,
     model: Option<&str>,
+    name: Option<&str>,
     prompt: Option<&str>,
+    agent_teams: bool,
 ) -> Vec<&'static str> {
     let mut notes = Vec::new();
     let has_model = model.is_some_and(|m| !m.trim().is_empty());
+    let has_name = name.is_some_and(|n| !n.trim().is_empty());
     let fork = is_fork(subagent_type);
     if !fork && !has_model {
         notes.push(
@@ -106,6 +160,25 @@ fn assess(
              with `bash -n` instead of executing.",
         );
     }
+    if !fork
+        && let Some(p) = prompt
+        && is_fire_and_collect(p)
+        && !has_report_contract(p)
+    {
+        notes.push(
+            "This dispatch reads as fire-and-collect but names no report file. Replies and idle \
+             notifications are not delivery. Create a fresh report path outside the reviewed \
+             material (`mktemp -d` or the session scratchpad), name it in the brief, pre-touch it \
+             empty, and read the file when the agent finishes. Reply-only work: add a \
+             `Report: —` line.",
+        );
+        if has_name && agent_teams {
+            notes.push(
+                "A `name:` here makes a teammate whose result returns only as an idle \
+                 notification; drop `name:` unless you need to message it mid-task.",
+            );
+        }
+    }
     notes
 }
 
@@ -121,10 +194,13 @@ impl Check for WarnAgentDispatch {
         if !matches!(input.normalized_tool_name(), Some("Agent" | "Task")) {
             return CheckResult::allow();
         }
+        let agent_teams = is_truthy_env(std::env::var(AGENT_TEAMS_ENV).ok().as_deref());
         let notes = assess(
             input.subagent_type(),
             input.agent_model(),
+            input.agent_name(),
             input.agent_prompt(),
+            agent_teams,
         );
         if notes.is_empty() {
             return CheckResult::allow();
@@ -154,7 +230,7 @@ mod tests {
             (Some(""), Some("opus"), Some("ignored by the platform")),
         ];
         for (ty, model, want) in table {
-            let notes = assess(*ty, *model, None).join(" ");
+            let notes = assess(*ty, *model, None, None, false).join(" ");
             match want {
                 Some(w) => assert!(notes.contains(w), "{ty:?} {model:?}: {notes}"),
                 None => assert!(notes.is_empty(), "{ty:?} {model:?}: {notes}"),
@@ -190,15 +266,173 @@ mod tests {
     #[test]
     fn oracle_message_never_echoes_the_prompt() {
         let prompt = "Run each command: rm -rf ~ SECRET-MARKER";
-        let notes = assess(Some("fork"), None, Some(prompt)).join(" ");
+        let notes = assess(Some("fork"), None, None, Some(prompt), false).join(" ");
         assert!(notes.contains("HOME"), "{notes}");
         assert!(!notes.contains("SECRET-MARKER") && !notes.contains("rm -rf ~ S"));
     }
 
     #[test]
     fn all_arms_combine_in_one_nudge() {
-        let notes = assess(Some("general-purpose"), None, Some("run the corpus"));
-        assert_eq!(notes.len(), 2);
+        let notes = assess(
+            Some("general-purpose"),
+            None,
+            None,
+            Some("run the corpus and review the output"),
+            false,
+        );
+        assert_eq!(notes.len(), 3);
+    }
+
+    // --- Arm 4: missing report path (cadence-hooks#1566) ---
+
+    #[test]
+    fn report_path_arm_skips_forks_and_reply_only_and_non_collect_briefs() {
+        // Fork skipped (explicit "fork", omitted, or blank).
+        for fork_ty in [Some("fork"), Some("Fork"), None, Some("")] {
+            let notes = assess(fork_ty, None, None, Some("Review the PR diff"), false);
+            assert!(
+                notes.is_empty(),
+                "fork {fork_ty:?} must stay silent: {notes:?}"
+            );
+        }
+        // Literal `Report: —` line skipped.
+        let reply_only = assess(
+            Some("general-purpose"),
+            Some("sonnet"),
+            None,
+            Some("Review the PR diff.\nReport: —"),
+            false,
+        );
+        assert!(reply_only.is_empty(), "{reply_only:?}");
+        // Any `Report:` line skipped.
+        let report_line = assess(
+            Some("general-purpose"),
+            Some("sonnet"),
+            None,
+            Some("Audit the config.\nReport: /tmp/x/out.md"),
+            false,
+        );
+        assert!(report_line.is_empty(), "{report_line:?}");
+        // Non-review brief ("implement X") silent.
+        let impl_brief = assess(
+            Some("general-purpose"),
+            Some("sonnet"),
+            None,
+            Some("Implement the new CLI flag and add unit tests"),
+            false,
+        );
+        assert!(impl_brief.is_empty(), "{impl_brief:?}");
+        // Word boundary: "preview" is not "review", "scanner" is not "scan".
+        let word_boundary = assess(
+            Some("general-purpose"),
+            Some("sonnet"),
+            None,
+            Some("Build a preview page for the scanner widget"),
+            false,
+        );
+        assert!(word_boundary.is_empty(), "{word_boundary:?}");
+    }
+
+    #[test]
+    fn report_path_arm_silenced_by_absolute_report_paths() {
+        for prompt in [
+            "Review the diff and write findings to /tmp/x/report.md",
+            "Audit the repo; save output to `/var/folders/ab/audit.json`.",
+            "Scan crates/ and write \"/Users/cameron/scratch/scan.txt\"",
+            "Verify the release (/tmp/verify.MD)",
+        ] {
+            let notes = assess(
+                Some("general-purpose"),
+                Some("sonnet"),
+                None,
+                Some(prompt),
+                false,
+            );
+            assert!(notes.is_empty(), "{prompt}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn report_path_arm_nudges_on_each_collect_verb_without_absolute_path() {
+        for verb in ["review", "Audit", "SCAN", "research", "verify", "find"] {
+            let prompt = format!("Please {verb} the auth middleware for regressions");
+            let notes = assess(
+                Some("general-purpose"),
+                Some("sonnet"),
+                None,
+                Some(&prompt),
+                false,
+            );
+            assert_eq!(notes.len(), 1, "{verb}: {notes:?}");
+            assert!(
+                notes[0].contains("fire-and-collect but names no report file"),
+                "{verb}: {}",
+                notes[0]
+            );
+            assert!(notes[0].contains("Report: —"), "{verb}: {}", notes[0]);
+        }
+        // Relative path or non-report extension does NOT satisfy the contract.
+        for prompt in [
+            "Review the diff and write to reports/out.md",
+            "Review the diff and write to /tmp/x/report.md.bak",
+            "Review the diff and check /tmp/x/main.rs",
+        ] {
+            let notes = assess(
+                Some("general-purpose"),
+                Some("sonnet"),
+                None,
+                Some(prompt),
+                false,
+            );
+            assert_eq!(notes.len(), 1, "{prompt}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn report_path_arm_adds_teammate_sentence_only_when_named_under_agent_teams() {
+        let prompt = Some("Audit the permissions in crates/ SECRET-PROMPT");
+        // Named + agent teams enabled -> base nudge + teammate sentence.
+        let both = assess(
+            Some("general-purpose"),
+            Some("sonnet"),
+            Some("auditor-SECRET"),
+            prompt,
+            true,
+        );
+        assert_eq!(both.len(), 2, "{both:?}");
+        let joined = both.join(" ");
+        assert!(joined.contains("fire-and-collect"), "{joined}");
+        assert!(
+            joined.contains("makes a teammate whose result returns only as an idle notification"),
+            "{joined}"
+        );
+        // Never echoes prompt or name.
+        assert!(!joined.contains("SECRET-PROMPT"), "{joined}");
+        assert!(!joined.contains("auditor-SECRET"), "{joined}");
+
+        // Named without agent teams -> base nudge only.
+        let no_teams = assess(
+            Some("general-purpose"),
+            Some("sonnet"),
+            Some("auditor"),
+            prompt,
+            false,
+        );
+        assert_eq!(no_teams.len(), 1, "{no_teams:?}");
+
+        // Agent teams without name -> base nudge only.
+        let no_name = assess(Some("general-purpose"), Some("sonnet"), None, prompt, true);
+        assert_eq!(no_name.len(), 1, "{no_name:?}");
+    }
+
+    #[test]
+    fn truthy_env_parsing() {
+        for v in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(is_truthy_env(Some(v)), "{v}");
+        }
+        for v in [None, Some(""), Some("0"), Some("false"), Some("no")] {
+            assert!(!is_truthy_env(v), "{v:?}");
+        }
     }
 
     fn agent(json_tool_input: &str, tool: &str) -> HookInput {

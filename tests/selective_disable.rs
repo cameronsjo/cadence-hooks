@@ -489,3 +489,43 @@ fn session_enforcement_hooks_still_bypassed() {
         "guard is an enforcement hook and must be bypassed: {stderr}"
     );
 }
+
+#[test]
+fn guard_push_remote_can_be_disabled_via_cadence_disable() {
+    // `guard-push-remote` is a nudge-only guard and is not in PROTECTED_GUARDS,
+    // so `CADENCE_DISABLE=guard-push-remote` must suppress its nudge through
+    // the built binary (#1634).
+    let payload = r#"{"tool_name":"Bash","tool_input":{"command":"git push https://github.com/other/repo.git main"}}"#;
+
+    // Control: without CADENCE_DISABLE, pushing to an unowned literal URL nudges.
+    let mut enabled = cadence_hooks();
+    enabled.args(["guardrails", "guard-push-remote"]);
+    enabled.env_remove("CADENCE_DISABLE");
+    enabled.env("CADENCE_ALLOWED_OWNERS", "cameronsjo");
+    let enabled_out = run_with_stdin(enabled, payload);
+    let enabled_stdout = String::from_utf8_lossy(&enabled_out.stdout);
+    assert_eq!(enabled_out.status.code(), Some(0));
+    assert!(
+        enabled_stdout.contains("additionalContext"),
+        "control must nudge on push to unowned repo: {enabled_stdout}"
+    );
+
+    // Disabled: CADENCE_DISABLE=guard-push-remote exits 0 with no stdout nudge
+    // and leaves the standard stderr trace.
+    let mut disabled = cadence_hooks();
+    disabled.args(["guardrails", "guard-push-remote"]);
+    disabled.env("CADENCE_DISABLE", "guard-push-remote");
+    disabled.env("CADENCE_ALLOWED_OWNERS", "cameronsjo");
+    let disabled_out = run_with_stdin(disabled, payload);
+    let disabled_stdout = String::from_utf8_lossy(&disabled_out.stdout);
+    let disabled_stderr = String::from_utf8_lossy(&disabled_out.stderr);
+    assert_eq!(disabled_out.status.code(), Some(0));
+    assert!(
+        disabled_stdout.is_empty(),
+        "disabled guard-push-remote must produce no stdout nudge: {disabled_stdout}"
+    );
+    assert!(
+        disabled_stderr.contains("disabled via CADENCE_DISABLE"),
+        "disabling guard-push-remote must leave a stderr trace: {disabled_stderr}"
+    );
+}
