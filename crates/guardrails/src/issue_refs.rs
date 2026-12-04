@@ -9,7 +9,7 @@ use cadence_hooks_core::display::sanitize_field;
 use cadence_hooks_core::gh_bodies::extract_bodies;
 use cadence_hooks_core::shell::{
     GhRepoFlag, command_segments, command_word, gh_command_path, gh_repo_flags,
-    host_and_repo_from_url, parse_gh_repo_value, tokenize,
+    gh_selector_url_targets, host_and_repo_from_url, parse_gh_repo_value, tokenize,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -74,17 +74,20 @@ pub fn bare_refs(body: &str) -> Vec<u64> {
     nums
 }
 
-/// Nudge text when a `gh` issue/PR write is retargeted with `-R <repo>` at a
-/// repo other than the checkout's own, and its body carries a bare `#N`.
+/// Nudge text when a `gh` issue/PR write targets a repo other than the
+/// checkout's own (via a PR/issue URL selector argument or `-R <repo>`), and
+/// its body carries a bare `#N`.
 ///
 /// A bare `#N` resolves against the repo the body is posted to, so a
 /// reference typed for the checkout's repo dangles or, worse, points at an
-/// unrelated issue there. Local only (cameronsjo/cadence-hooks#150, option
-/// b): no network, no `gh api` — the only outside reading is the checkout's
-/// `origin` slug, handed in as `origin_slug` and asked for lazily, so a
-/// command with no bare ref pays nothing. An unreadable origin, an unreadable
-/// or ambiguous `-R` value, and a `-R` naming the checkout's own repo are all
-/// silent: advisory only, and never a guess.
+/// unrelated issue there. A PR/issue URL selector takes precedence over `-R`,
+/// matching gh (cameronsjo/cadence-hooks#1529). Local only
+/// (cameronsjo/cadence-hooks#150, option b): no network, no `gh api` — the
+/// only outside reading is the checkout's `origin` slug, handed in as
+/// `origin_slug` and asked for lazily, so a command with no bare ref pays
+/// nothing. An unreadable origin, an unreadable or ambiguous `-R` value, and
+/// a target naming the checkout's own repo are all silent: advisory only, and
+/// never a guess.
 pub fn cross_repo_bare_ref_nudge(
     command: &str,
     base_dir: &str,
@@ -104,13 +107,18 @@ pub fn cross_repo_bare_ref_nudge(
         if !is_posting {
             continue;
         }
-        let GhRepoFlag::Target(value) = gh_repo_flags(argv).resolve() else {
-            continue;
+        let url_targets = gh_selector_url_targets(argv);
+        let targets: Vec<String> = if !url_targets.is_empty() {
+            url_targets.into_iter().map(|(_host, repo)| repo).collect()
+        } else {
+            let GhRepoFlag::Target(value) = gh_repo_flags(argv).resolve() else {
+                continue;
+            };
+            let Some(spec) = parse_gh_repo_value(&value) else {
+                continue;
+            };
+            vec![format!("{}/{}", spec.owner, spec.name)]
         };
-        let Some(spec) = parse_gh_repo_value(&value) else {
-            continue;
-        };
-        let target = format!("{}/{}", spec.owner, spec.name);
         let mut refs: Vec<u64> = extract_bodies(&segment, base_dir)
             .iter()
             .flat_map(|body| bare_refs(body))
@@ -123,9 +131,12 @@ pub fn cross_repo_bare_ref_nudge(
         let Some(origin) = origin_slug() else {
             continue;
         };
-        if origin.eq_ignore_ascii_case(&target) {
+        let Some(target) = targets
+            .into_iter()
+            .find(|t| !origin.eq_ignore_ascii_case(t))
+        else {
             continue;
-        }
+        };
         let shown: Vec<String> = refs.iter().take(5).map(|n| format!("#{n}")).collect();
         let target = sanitize_field(&target, 80);
         return Some(format!(

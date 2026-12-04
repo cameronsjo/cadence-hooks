@@ -103,10 +103,11 @@
 //!   CONTENT is still scanned;
 //! - a secret-*named* check skipped for a path the repository vouches for:
 //!   one exact repo-relative path per line of `.cadence/secret-name-exceptions`
-//!   ([`EXCEPTIONS_FILE`]), `#` comments and blank lines ignored, read from
+//!   ([`EXCEPTIONS_FILE`]), leading UTF-8 BOM stripped, whole-line `#` comments
+//!   and blank lines ignored (no inline comments), read from
 //!   the tree of the commit that carries the file (so the entry must be
 //!   committed with it or before it; a working-tree edit counts for nothing).
-//!   Entries are literals: absolute, `..`, backslash and glob entries are
+//!   Entries are literals: absolute, `..`, backslash and glob entries (`* ? [ ] { }`) are
 //!   dropped. Only a `<stem>.env` name whose stem names no secret
 //!   (`deploy-pins.env`) can be listed: the canonical dotenv files (`.env`,
 //!   `.env.local`, `.env.keys`, `.envrc`) hold secrets by convention, and key
@@ -121,7 +122,8 @@
 //!   An entry no remote has yet ([`NEW_ENTRY_WHAT`]) asks too: the list is
 //!   the one allow source here the agent can write, so the push that adds an
 //!   entry is confirmed by the operator, and only entries already published
-//!   (in a boundary commit's list) go ahead silently (cadence-ecosystem
+//!   (in a boundary commit's list) go ahead silently — recording a bypass
+//!   provenance row naming [`EXCEPTIONS_FILE`] (cadence-ecosystem
 //!   ADR-0046 rule 2);
 //! - deleting a secret-named file (removal publishes no content);
 //! - a submodule-recursing push in a repository with no submodules;
@@ -226,14 +228,65 @@ const MAX_EXCEPTION_COMMITS: usize = 32;
 /// [`EXCEPTIONS_FILE`].
 type Exceptions = std::collections::HashMap<String, std::collections::HashSet<String>>;
 
-/// Fragments that, anywhere in a `<stem>.env` stem, say the file may hold a
-/// secret. Matched as substrings so `apikey`, `dbpassword` and `aws-creds`
-/// are caught; a benign stem that happens to contain one (`keycloak-pins`)
-/// stays blocked, which is the safe direction.
-const SECRET_STEM_FRAGMENTS: &[&str] = &[
-    "key", "secret", "token", "pass", "pwd", "pw", "cred", "private", "auth", "signing", "jwt",
-    "cert", "salt", "dsn",
+/// Unambiguous fragments that, anywhere in a `<stem>.env` stem, say the file
+/// may hold a secret. Matched as substrings so `apikey`, `dbpassword`, and
+/// `aws-creds` are caught; a benign stem that happens to contain one
+/// (`keycloak-pins`) stays blocked, which is the safe direction.
+const SECRET_STEM_SUBSTRINGS: &[&str] = &[
+    "key",
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "passphrase",
+    "passcode",
+    "pwd",
+    "cred",
+    "private",
+    "auth",
+    "signing",
+    "jwt",
+    "cert",
 ];
+
+/// Benign English words ending in `pass` that are not password stems. Any other
+/// `<prefix>pass` token (such as `dbpass`, `pgpass`, `rootpass`) stays
+/// unlistable (fail-closed).
+const BENIGN_PASS_TOKENS: &[&str] = &[
+    "compass",
+    "bypass",
+    "overpass",
+    "underpass",
+    "surpass",
+    "encompass",
+];
+
+/// Does a lowercased `<stem>.env` stem name a secret?
+///
+/// Unambiguous fragments match as substrings; shorter fragments (`pass`, `pw`,
+/// `salt`, `dsn`) match on alphanumeric tokens (with trailing digits stripped)
+/// so benign names like `compass.env`, `pwa-pins.env`, `passthrough.env`, and
+/// `basalt.env` can be listed while genuine secret stems (`dbpass.env`,
+/// `dbpassword.env`, `user_pw.env`, `dbpw.env`, `auth-salt.env`, `pg_dsn.env`,
+/// `dbdsn.env`) remain unlistable.
+fn has_secret_stem(stem: &str) -> bool {
+    if SECRET_STEM_SUBSTRINGS.iter().any(|f| stem.contains(f)) {
+        return true;
+    }
+    stem.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|tok| tok.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            tok == "pass"
+                || (tok.ends_with("pass") && !BENIGN_PASS_TOKENS.contains(&tok))
+                || tok == "pw"
+                || tok.ends_with("pw")
+                || tok == "salt"
+                || tok == "salts"
+                || tok == "dsn"
+                || tok.ends_with("dsn")
+        })
+}
 
 /// Stems that name only an environment (`production.env`). Such a file can be
 /// listed, but a push carrying it asks the operator instead of going ahead:
@@ -282,19 +335,23 @@ fn listable(name: &str, path: &str) -> bool {
         return false;
     };
     !stem.is_empty()
-        && !SECRET_STEM_FRAGMENTS.iter().any(|f| stem.contains(f))
+        && !has_secret_stem(stem)
         && is_env_family_secret_at(&name, Filename::Known)
         && !BLOCKED_FILENAMES.contains(&name.as_str())
         && !is_key_material_name(&name, Filename::Known)
         && !BLOCKED_PATH_FRAGMENTS.iter().any(|f| path.contains(f))
 }
 
-/// The entries of an exceptions list: one repo-relative path per line, `#`
-/// comments and blank lines ignored, one leading `./` tolerated. An entry
-/// that is absolute, holds a `..` or empty component, a backslash or a glob
-/// character is dropped, so nothing matches more than the one path it spells.
+/// The entries of an exceptions list: one repo-relative path per line, leading
+/// UTF-8 BOM stripped, whole-line `#` comments and blank lines ignored (inline
+/// comments are not stripped), one leading `./` tolerated. An entry that is
+/// absolute, holds a `..` or empty component, a backslash or a glob character
+/// (`* ? [ ] { }`) is dropped, so nothing matches more than the one path it
+/// spells.
 fn parse_exceptions(body: &str) -> std::collections::HashSet<String> {
-    body.lines()
+    body.strip_prefix('\u{feff}')
+        .unwrap_or(body)
+        .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.strip_prefix("./").unwrap_or(l))
@@ -1191,6 +1248,7 @@ fn scan_patch(
     published: &std::collections::HashSet<String>,
     hits: &mut Vec<Hit>,
     named: &mut Vec<String>,
+    spared: &mut bool,
 ) {
     let mut sha = String::new();
     let mut full = String::new();
@@ -1202,7 +1260,8 @@ fn scan_patch(
                  full: &str,
                  file: &mut FileState,
                  hits: &mut Vec<Hit>,
-                 named: &mut Vec<String>| {
+                 named: &mut Vec<String>,
+                 spared: &mut bool| {
         let f = std::mem::take(file);
         // Past the cap no hit is recorded, but a listable name still notes its
         // commit: the second pass judges past this point once the listed hits
@@ -1262,6 +1321,8 @@ fn scan_patch(
                     path: path.clone(),
                     what: what.into(),
                 });
+            } else {
+                *spared = true;
             }
         }
         if capped || f.added.is_empty() || exempt_repo {
@@ -1278,12 +1339,12 @@ fn scan_patch(
 
     for line in output.split('\n') {
         if let Some(rest) = line.strip_prefix('\u{1}') {
-            flush(&sha, &full, &mut file, hits, named);
+            flush(&sha, &full, &mut file, hits, named, spared);
             full = rest.trim().to_string();
             sha = full.chars().take(8).collect();
             in_hunk = false;
         } else if let Some(rest) = line.strip_prefix("diff --git ") {
-            flush(&sha, &full, &mut file, hits, named);
+            flush(&sha, &full, &mut file, hits, named, spared);
             in_hunk = false;
             match header_path(rest) {
                 Some(p) => file.path = Some(p),
@@ -1293,7 +1354,7 @@ fn scan_patch(
             .strip_prefix("diff --cc ")
             .or_else(|| line.strip_prefix("diff --combined "))
         {
-            flush(&sha, &full, &mut file, hits, named);
+            flush(&sha, &full, &mut file, hits, named, spared);
             in_hunk = false;
             file.path = Some(combined_path(rest));
         } else if !in_hunk && line.starts_with("deleted file mode") {
@@ -1316,7 +1377,7 @@ fn scan_patch(
             }
         }
     }
-    flush(&sha, &full, &mut file, hits, named);
+    flush(&sha, &full, &mut file, hits, named, spared);
 }
 
 /// The directory paths are joined to for the exemption: the work tree's top,
@@ -1349,7 +1410,12 @@ fn repository_root(work_dir: &str) -> Result<String, Stop> {
     }
 }
 
-fn scan_commits(work_dir: &str, range: &Range, exempt: Exempt) -> Result<Vec<Hit>, Stop> {
+fn scan_commits(
+    work_dir: &str,
+    range: &Range,
+    exempt: Exempt,
+    spared: &mut bool,
+) -> Result<Vec<Hit>, Stop> {
     let toplevel = repository_root(work_dir)?;
     let limit = MAX_COMMITS.to_string();
     let mut args: Vec<&str> = vec![
@@ -1392,6 +1458,7 @@ fn scan_commits(work_dir: &str, range: &Range, exempt: Exempt) -> Result<Vec<Hit
                 &std::collections::HashSet::new(),
                 &mut hits,
                 &mut named,
+                spared,
             );
             // Only a push with a secret-named hit pays for reading the lists;
             // the second pass re-judges every file with them in hand.
@@ -1408,6 +1475,7 @@ fn scan_commits(work_dir: &str, range: &Range, exempt: Exempt) -> Result<Vec<Hit
                         &published,
                         &mut hits,
                         &mut named,
+                        spared,
                     );
                 }
             }
@@ -1749,10 +1817,12 @@ fn scan_refs_and_tags_listed(work_dir: &str, range: &Range) -> Result<Vec<Hit>, 
 
 /// Every reason the command's pushes stop short of a clean scan: a
 /// [`Stop::Found`] for each push that carries a secret, and a warning for
-/// each it could not fully read. A warning never ends the walk, so a later
-/// push still has its secrets found.
-fn judge(command: &str, cwd: &str, exempt: Exempt) -> Vec<Stop> {
+/// each it could not fully read. Also reports whether any secret-named path
+/// was spared silently by [`EXCEPTIONS_FILE`]. A warning never ends the walk,
+/// so a later push still has its secrets found.
+fn judge(command: &str, cwd: &str, exempt: Exempt) -> (Vec<Stop>, bool) {
     let mut stops = Vec::new();
+    let mut spared = false;
     let calls = git_calls(command, cwd);
     let hints = command_hints(&calls);
     let writer = ref_writer_before_push(&calls);
@@ -1811,7 +1881,8 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> Vec<Stop> {
             ));
             continue;
         }
-        let Err(stop) = judge_invocation(&inv, &hints, writer.as_deref(), exempt) else {
+        let Err(stop) = judge_invocation(&inv, &hints, writer.as_deref(), exempt, &mut spared)
+        else {
             continue;
         };
         stops.push(match stop {
@@ -1828,14 +1899,13 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> Vec<Stop> {
             stop => stop,
         });
     }
-    stops
+    (stops, spared)
 }
 
 /// Every push [`push_invocations`] finds, plus every push it places nowhere
 /// the per-segment reading does ([`segment_work_dirs`]): each top-level
 /// segment that mentions a push, walked on its own in each directory that
-/// segment may run in — the reading guard-push-remote judges beside the push
-/// walk.
+/// segment may run in.
 ///
 /// The push walk keeps one directory and takes every `cd` it reads as run.
 /// Where a command has a span bash and zsh read apart, quoted text can read
@@ -2052,6 +2122,7 @@ fn judge_invocation(
     hints: &CommandHints,
     writer: Option<&str>,
     exempt: Exempt,
+    spared: &mut bool,
 ) -> Result<(), Stop> {
     let Some(mut range) = range_of(inv, hints)? else {
         return Ok(());
@@ -2127,7 +2198,10 @@ fn judge_invocation(
         }
     };
     if !shas.is_empty() {
-        keep(scan_commits(&inv.work_dir, &range, exempt), &mut hits);
+        keep(
+            scan_commits(&inv.work_dir, &range, exempt, spared),
+            &mut hits,
+        );
         if hits.len() <= MAX_HITS {
             keep(scan_messages(&inv.work_dir, &shas), &mut hits);
         }
@@ -2182,9 +2256,10 @@ fn render_found(hits: &[Hit]) -> String {
     }) {
         out.push_str(&format!(
             "If a secret-named file holds no secret (pins, versions, digests), list its exact \
-             repo-relative path in `{EXCEPTIONS_FILE}`, committed in or before the commit that \
-             carries it; its content is still scanned, and the push that adds the entry asks the \
-             operator to confirm.\n"
+             repo-relative path in `{EXCEPTIONS_FILE}` (one path per line, whole-line `#` \
+             comments only — no inline comments, and paths containing glob characters `* ? [ ] {{ }}` \
+             cannot be listed), committed in or before the commit that carries it; its content is \
+             still scanned, and the push that adds the entry asks the operator to confirm.\n"
         ));
     }
     out.push_str(ACK);
@@ -2264,7 +2339,7 @@ impl PreventSecretPushGuard {
             return CheckResult::allow();
         };
         let cwd = input.cwd.as_deref().unwrap_or(".");
-        let stops = judge(command, cwd, exempt);
+        let (stops, spared) = judge(command, cwd, exempt);
         let mut hits: Vec<Hit> = Vec::new();
         let mut unscanned = None;
         for stop in stops {
@@ -2280,9 +2355,14 @@ impl PreventSecretPushGuard {
             // A push this guard cannot read goes ahead with a warning naming
             // why (cameronsjo/cadence-hooks#1373): only a secret it found
             // blocks.
-            return match unscanned {
-                Some(stop) => CheckResult::nudge(render_unscanned(&stop)),
-                None => CheckResult::allow(),
+            return match (unscanned, spared) {
+                (Some(stop), true) => CheckResult::nudge(render_unscanned(&stop))
+                    .with_bypass(BypassProvenance::exception_list(EXCEPTIONS_FILE)),
+                (Some(stop), false) => CheckResult::nudge(render_unscanned(&stop)),
+                (None, true) => {
+                    CheckResult::allow_bypassed(BypassProvenance::exception_list(EXCEPTIONS_FILE))
+                }
+                (None, false) => CheckResult::allow(),
             };
         }
         // Evaluated only once the guard WOULD block, so a standing setting does
@@ -2761,11 +2841,27 @@ mod tests {
     fn parse_exceptions_keeps_only_literal_repo_relative_paths() {
         let got = parse_exceptions(
             "# pins\n\n  ./k8s/a.env  \nk8s/b.env\n/abs.env\na/../b.env\na//b.env\n\
-             ./.env\n*.env\nk8s/[ab].env\nx\\y.env\n",
+             ./.env\n*.env\nk8s/[ab].env\nk8s/{a,b}.env\nx\\y.env\n",
         );
         let mut got: Vec<_> = got.into_iter().collect();
         got.sort();
         assert_eq!(got, vec![".env", "k8s/a.env", "k8s/b.env"]);
+    }
+
+    #[test]
+    fn parse_exceptions_strips_leading_utf8_bom_and_does_not_strip_inline_comments() {
+        // cameronsjo/cadence-hooks#1803: leading BOM is stripped before both a
+        // path and a comment; inline `#` comments are not stripped, so an entry
+        // carrying one does not match the bare path.
+        let with_bom_path = parse_exceptions("\u{feff}k8s/deploy-pins.env\n");
+        assert!(with_bom_path.contains("k8s/deploy-pins.env"));
+
+        let with_bom_comment = parse_exceptions("\u{feff}# header comment\nk8s/deploy-pins.env\n");
+        assert_eq!(with_bom_comment.len(), 1);
+        assert!(with_bom_comment.contains("k8s/deploy-pins.env"));
+
+        let with_inline = parse_exceptions("k8s/deploy-pins.env # pins\n");
+        assert!(!with_inline.contains("k8s/deploy-pins.env"));
     }
 
     #[test]
@@ -2776,6 +2872,8 @@ mod tests {
             what: "secret-named file".into(),
         }]);
         assert!(named.contains(EXCEPTIONS_FILE), "{named}");
+        assert!(named.contains("no inline comments"), "{named}");
+        assert!(named.contains("* ? [ ] { }"), "{named}");
         let token = render_found(&[Hit {
             sha: "abc".into(),
             path: "notes.md".into(),
@@ -2940,6 +3038,228 @@ mod tests {
             fx.commit(path, &format!("CHART_VERSION=1.2.{i}\n"), "bump");
         }
         assert_blocks(&fx.run("git push origin main"), &["certs/client.p12"]);
+    }
+
+    #[test]
+    fn published_exceptions_past_the_commit_cap_fails_to_ask() {
+        // cameronsjo/cadence-hooks#1803: more than MAX_EXCEPTION_COMMITS
+        // boundary commits causes published_exceptions to return empty, failing
+        // closed to Ask rather than silently allowing.
+        let run_with_boundaries = |tag: &str, count: usize| {
+            let fx = Fx::new(tag);
+            commit_files(
+                &fx,
+                &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
+                "pins",
+            );
+            fx.git(&["push", "-q", "origin", "main"]);
+            let base = git_out(&fx.work, &["rev-parse", "HEAD"]);
+            let base_tree = git_out(&fx.work, &["rev-parse", "HEAD^{tree}"]);
+
+            // Create `count` distinct published commits off `base` and mark
+            // them as remote-tracking refs so they are boundary commits.
+            let mut parents = Vec::with_capacity(count);
+            for i in 0..count {
+                let sha = git_out(
+                    &fx.work,
+                    &[
+                        "commit-tree",
+                        &base_tree,
+                        "-p",
+                        &base,
+                        "-m",
+                        &format!("b{i}"),
+                    ],
+                );
+                fx.git(&["update-ref", &format!("refs/remotes/origin/b{i}"), &sha]);
+                parents.push(sha);
+            }
+
+            // Chain 2-parent merges (avoiding octopus merges, whose combined-diff
+            // parent bitmask overflows 32-bit `unsigned long` on Windows) so the
+            // outbound range has `count` distinct boundary commits, then add a
+            // normal 1-parent commit that edits PINS.
+            let mut tip = git_out(
+                &fx.work,
+                &["commit-tree", &base_tree, "-p", &parents[0], "-m", "m0"],
+            );
+            for (i, p) in parents.iter().enumerate().skip(1) {
+                tip = git_out(
+                    &fx.work,
+                    &[
+                        "commit-tree",
+                        &base_tree,
+                        "-p",
+                        &tip,
+                        "-p",
+                        p,
+                        "-m",
+                        &format!("m{i}"),
+                    ],
+                );
+            }
+            fx.git(&["reset", "-q", "--hard", &tip]);
+            fx.commit(PINS, "CHART_VERSION=1.2.4\n", "bump");
+            fx.run("git push origin main")
+        };
+
+        // Control: at the cap (MAX_EXCEPTION_COMMITS = 32), boundary commits
+        // are read and the published entry spares the push.
+        let at_cap = run_with_boundaries("exc-boundary-at-cap", MAX_EXCEPTION_COMMITS);
+        assert_allows(&at_cap);
+        assert_eq!(
+            at_cap.bypass,
+            Some(BypassProvenance::exception_list(EXCEPTIONS_FILE))
+        );
+
+        // Over the cap (33 boundary commits): published_exceptions returns
+        // empty, so the listed path fails closed to Ask.
+        let over_cap = run_with_boundaries("exc-boundary-over-cap", MAX_EXCEPTION_COMMITS + 1);
+        assert_eq!(over_cap.outcome, Outcome::Ask, "{:?}", over_cap.message);
+        let msg = over_cap.message.as_deref().unwrap_or("");
+        assert!(msg.contains(PINS) && msg.contains(NEW_ENTRY_WHAT), "{msg}");
+        assert!(over_cap.bypass.is_none(), "{:?}", over_cap.bypass);
+    }
+
+    #[test]
+    fn a_push_spared_by_the_exceptions_list_records_bypass_provenance() {
+        // cameronsjo/cadence-hooks#1803: a push spared silently by
+        // `.cadence/secret-name-exceptions` records a bypass provenance row
+        // (matching CADENCE_ALLOW_SECRET_PUSH), while a clean push in the same
+        // repo or an Ask records none.
+        let fx = Fx::new("exc-provenance");
+        commit_files(
+            &fx,
+            &[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))],
+            "pins",
+        );
+        // New entry asks -> no bypass row.
+        let ask = fx.run("git push origin main");
+        assert_eq!(ask.outcome, Outcome::Ask, "{:?}", ask.message);
+        assert!(ask.bypass.is_none(), "{:?}", ask.bypass);
+
+        fx.git(&["push", "-q", "origin", "main"]);
+
+        // Clean push touching an ordinary file -> no bypass row.
+        fx.commit("notes.md", "plain\n", "notes");
+        let clean = fx.run("git push origin main");
+        assert_allows(&clean);
+        assert!(clean.bypass.is_none(), "{:?}", clean.bypass);
+
+        // Editing the published listed path -> Allow with ExceptionList provenance.
+        fx.commit(PINS, "CHART_VERSION=1.2.4\n", "bump");
+        let spared = fx.run("git push origin main");
+        assert_allows(&spared);
+        assert_eq!(
+            spared.bypass,
+            Some(BypassProvenance::exception_list(EXCEPTIONS_FILE))
+        );
+    }
+
+    #[test]
+    fn refined_secret_stem_matching_allows_benign_names_and_blocks_secret_stems() {
+        // cameronsjo/cadence-hooks#1803: harmless stems that merely contain
+        // `pass`, `pw`, `salt`, or `dsn` as part of a benign word can be
+        // listed, while genuine secret stems remain unlistable (fail-closed).
+        for path in [
+            "compass.env",
+            "k8s/compass-pins.env",
+            "k8s/pwa-pins.env",
+            "deploy/passthrough.env",
+            "ops/basalt.env",
+            "ops/upwind.env",
+            "ops/redsnow.env",
+        ] {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            assert!(listable(name, path), "expected {path} to be listable");
+        }
+        for path in [
+            "dbpass.env",
+            "k8s/dbpass1.env",
+            "k8s/dbpassword.env",
+            "k8s/rootpasswd.env",
+            "k8s/ssh_passphrase.env",
+            "k8s/pass.env",
+            "k8s/db-pass.env",
+            "k8s/user_pw.env",
+            "k8s/db-pw.env",
+            "k8s/dbpw.env",
+            "k8s/pw2.env",
+            "k8s/auth-salt.env",
+            "k8s/user_salt.env",
+            "k8s/salt.env",
+            "k8s/pg_dsn.env",
+            "k8s/sentry-dsn.env",
+            "k8s/dbdsn.env",
+            "k8s/dsn.env",
+        ] {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            assert!(!listable(name, path), "expected {path} to be unlistable");
+        }
+
+        // End-to-end: a published benign name is spared with bypass provenance,
+        // and a genuine secret stem still blocks even when listed.
+        for (tag, path) in [
+            ("exc-benign-compass", "k8s/compass.env"),
+            ("exc-benign-pwa", "k8s/pwa-pins.env"),
+            ("exc-benign-passthrough", "k8s/passthrough.env"),
+        ] {
+            let fx = Fx::new(tag);
+            commit_files(
+                &fx,
+                &[(path, PINS_BODY), (EXCEPTIONS_FILE, &format!("{path}\n"))],
+                "benign",
+            );
+            fx.git(&["push", "-q", "origin", "main"]);
+            fx.commit(path, "CHART_VERSION=1.2.4\n", "bump");
+            let r = fx.run("git push origin main");
+            assert_allows(&r);
+            assert_eq!(
+                r.bypass,
+                Some(BypassProvenance::exception_list(EXCEPTIONS_FILE))
+            );
+        }
+        for (tag, path) in [
+            ("exc-secret-dbpass", "k8s/dbpass.env"),
+            ("exc-secret-pw", "k8s/user_pw.env"),
+            ("exc-secret-salt", "k8s/auth-salt.env"),
+            ("exc-secret-dsn", "k8s/pg_dsn.env"),
+        ] {
+            let fx = Fx::new(tag);
+            commit_files(
+                &fx,
+                &[(path, "opaque\n"), (EXCEPTIONS_FILE, &format!("{path}\n"))],
+                "secret-stem",
+            );
+            assert_blocks(
+                &fx.run("git push origin main"),
+                &[path, "secret-named file"],
+            );
+        }
+    }
+
+    #[test]
+    fn a_bom_prefixed_exceptions_list_spares_its_first_entry() {
+        // cameronsjo/cadence-hooks#1803: a UTF-8 BOM at the start of
+        // `.cadence/secret-name-exceptions` is stripped so the first line still
+        // matches.
+        let fx = Fx::new("exc-bom");
+        commit_files(
+            &fx,
+            &[
+                (PINS, PINS_BODY),
+                (EXCEPTIONS_FILE, &format!("\u{feff}{PINS}\n")),
+            ],
+            "pins",
+        );
+        fx.git(&["push", "-q", "origin", "main"]);
+        fx.commit(PINS, "CHART_VERSION=1.2.4\n", "bump");
+        let r = fx.run("git push origin main");
+        assert_allows(&r);
+        assert_eq!(
+            r.bypass,
+            Some(BypassProvenance::exception_list(EXCEPTIONS_FILE))
+        );
     }
 
     #[test]
