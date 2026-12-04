@@ -5649,23 +5649,58 @@ fn kill_process_group(child: &std::process::Child) {
 #[cfg(not(unix))]
 fn kill_process_group(_child: &std::process::Child) {}
 
+/// The disabled-deadline run for [`run_git_bounded_input`]: no bound at all.
+/// Input is written from its own thread so a child filling its stdout pipe
+/// cannot deadlock against a parent still writing stdin.
+fn run_unbounded_input(cmd: &mut Command, input: Option<Vec<u8>>) -> GitSpawn {
+    use std::process::Stdio;
+    let Some(bytes) = input else {
+        return match cmd.output() {
+            Ok(output) => GitSpawn::Completed(output),
+            Err(_) => GitSpawn::SpawnFailed,
+        };
+    };
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return GitSpawn::SpawnFailed;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&bytes);
+        });
+    }
+    match child.wait_with_output() {
+        Ok(output) => GitSpawn::Completed(output),
+        Err(_) => GitSpawn::SpawnFailed,
+    }
+}
+
 /// Run a prepared git command bounded by the process deadline
 /// ([`crate::deadline`]): armed hook paths share one budget across spawns
 /// (a pre-exhausted budget skips the spawn entirely), unarmed CLI paths cap
 /// each spawn individually, and a disabled deadline runs unbounded.
 pub fn run_git_bounded(cmd: &mut Command) -> GitSpawn {
+    run_git_bounded_input(cmd, None)
+}
+
+/// [`run_git_bounded`] that hands `input` to git on stdin (for
+/// `git check-ignore -z --stdin`, whose `-z` works only with `--stdin`).
+/// Same deadline rules; `None` keeps stdin null.
+pub fn run_git_bounded_input(cmd: &mut Command, input: Option<Vec<u8>>) -> GitSpawn {
     use crate::deadline::{self, BudgetState};
 
     let timeout = match deadline::state() {
         BudgetState::Disabled => {
             // Escape hatch (CADENCE_HOOK_DEADLINE_MS=0): legacy unbounded run.
             // `GitSpawn::Truncated` is unreachable here by construction —
-            // `cmd.output()` blocks until EOF, so there is no drain budget to
+            // the wait blocks until EOF, so there is no drain budget to
             // exhaust and no partial answer to report.
-            return match cmd.output() {
-                Ok(output) => GitSpawn::Completed(output),
-                Err(_) => GitSpawn::SpawnFailed,
-            };
+            return run_unbounded_input(cmd, input);
         }
         BudgetState::Armed(remaining) => {
             if remaining.is_zero() {
@@ -5676,7 +5711,7 @@ pub fn run_git_bounded(cmd: &mut Command) -> GitSpawn {
         }
         BudgetState::Unarmed(cap) => cap,
     };
-    run_bounded_with(cmd, timeout)
+    run_bounded_capped_input(cmd, timeout, None, input)
 }
 
 /// Outcome of [`git_output_detailed`] — the four states that are genuinely
@@ -18062,6 +18097,23 @@ mod tests {
             started.elapsed(),
             std::time::Duration::from_secs(5),
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_git_bounded_input_hands_input_to_the_child() {
+        // More than a pipe buffer, through the deadline-bounded git path.
+        let input = vec![b'y'; 256 * 1024];
+        let mut cmd = Command::new("cat");
+        match run_git_bounded_input(&mut cmd, Some(input.clone())) {
+            GitSpawn::Completed(out) => assert_eq!(out.stdout, input),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        let mut cmd = Command::new("cat");
+        match run_unbounded_input(&mut cmd, Some(input.clone())) {
+            GitSpawn::Completed(out) => assert_eq!(out.stdout, input),
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 
     #[cfg(unix)]

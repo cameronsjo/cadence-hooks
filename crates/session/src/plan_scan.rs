@@ -88,6 +88,12 @@ const PLAN_SCAN_MAX_FILES: usize = 50;
 /// shape every plan uses.
 const SLUG_MAX_FIELD_DISPLAY: usize = 80;
 
+/// Maximum rendered length for the folder prefix on a multi-folder
+/// `session plans` bullet. Capped apart from the stem so a long configured
+/// folder (up to `MAX_SCAN_PLANS_DIR_BYTES`, 120) never eats the stem that
+/// tells two plans apart (#1651).
+const FOLDER_MAX_FIELD_DISPLAY: usize = 120;
+
 /// The frontmatter facts this scanner cares about — a strict subset of
 /// Design 2's schema. `status` is required to reach this struct at all (see
 /// [`parse_frontmatter_facts`]); the rest are `None` when absent or reduced
@@ -633,10 +639,17 @@ fn orchestrator_driver_present(body: &str) -> bool {
 }
 
 /// Every plan doc whose `status:` is `in-flight` or `blocked`, under the same
-/// candidate bounds as [`scan_in_flight_plans`]. Empty on a missing or
+/// candidate bounds as [`scan_in_flight_plans_in_dirs`]. Empty on a missing or
 /// unreadable directory (fail-open).
 pub(crate) fn in_flight_plans(repo_root: &Path) -> Vec<InFlightPlan> {
-    crate::persist_plan::scan_plans_dirs(repo_root)
+    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    in_flight_plans_in_dirs(repo_root, &rel_dirs)
+}
+
+/// [`in_flight_plans`] over pre-resolved `rel_dirs` so callers like
+/// `SessionStart` do not re-read settings multiple times (#1651).
+pub(crate) fn in_flight_plans_in_dirs(repo_root: &Path, rel_dirs: &[String]) -> Vec<InFlightPlan> {
+    rel_dirs
         .iter()
         .flat_map(|rel_dir| in_flight_plans_in(repo_root, rel_dir))
         .collect()
@@ -671,15 +684,25 @@ fn in_flight_plans_in(repo_root: &Path, rel_dir: &str) -> Vec<InFlightPlan> {
         .collect()
 }
 
-/// Every matching plan as `(slug, facts)` among the capped candidates, in
-/// `list_markdown_files` order, and whether the file cap dropped any
-/// candidate. Empty on a missing or unreadable directory (fail-open).
+#[cfg(test)]
 fn matching_plans(repo_root: &Path) -> (Vec<(String, PlanFacts)>, bool) {
+    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    matching_plans_in_dirs(repo_root, &rel_dirs)
+}
+
+/// Every matching plan as `(slug, facts)` among the capped candidates across
+/// all scanned plans folders (`rel_dirs`), in `list_markdown_files` order, and
+/// whether the file cap dropped any candidate. Empty on missing or unreadable
+/// directories (fail-open).
+fn matching_plans_in_dirs(
+    repo_root: &Path,
+    rel_dirs: &[String],
+) -> (Vec<(String, PlanFacts)>, bool) {
     let mut all = Vec::new();
     let mut any_capped = false;
-    for rel_dir in crate::persist_plan::scan_plans_dirs(repo_root) {
+    for rel_dir in rel_dirs {
         let (matches, capped) =
-            matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, &rel_dir));
+            matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, rel_dir));
         all.extend(matches);
         any_capped |= capped;
     }
@@ -736,29 +759,36 @@ fn problem(path: &Path, err: &dyn std::fmt::Display) -> String {
 /// `pub` because `main.rs` dispatches the subcommand across the crate boundary.
 pub fn plans_report(repo_root: &Path) -> PlansReport {
     let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
-    let dirs: Vec<PathBuf> = rel_dirs
+    let dirs: Vec<(PathBuf, String)> = rel_dirs
         .iter()
-        .map(|d| crate::persist_plan::plans_dir_path(repo_root, d))
+        .map(|d| (crate::persist_plan::plans_dir_path(repo_root, d), d.clone()))
         .collect();
-    let label = crate::persist_plan::plans_dirs_label(&rel_dirs);
-    plans_report_with(&dirs, &label, &read_capped_strict)
+    plans_report_with(&dirs, &read_capped_strict)
 }
 
-/// [`plans_report`] over `plans_dir` with the file reader injected, so a read
-/// failure is testable when the suite runs as root (which reads a mode-000
-/// file without complaint).
+/// [`plans_report`] over `plans_dirs` (each folder's real path paired with
+/// the repo-relative name it renders under) with the file reader injected, so
+/// a read failure is testable when the suite runs as root (which reads a
+/// mode-000 file without complaint). The header label is built from the
+/// relative names, as production does.
 fn plans_report_with(
-    plans_dirs: &[PathBuf],
-    rel_dir: &str,
+    plans_dirs: &[(PathBuf, String)],
     read: &dyn Fn(&Path) -> std::io::Result<Option<String>>,
 ) -> PlansReport {
+    let rel_dirs: Vec<String> = plans_dirs.iter().map(|(_, rel)| rel.clone()).collect();
+    let label = crate::persist_plan::plans_dirs_label(&rel_dirs);
     let mut problems = Vec::new();
-    let mut paths = Vec::new();
-    for plans_dir in plans_dirs {
-        list_plan_entries(plans_dir, &mut paths, &mut problems);
+    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    let multi_folder = plans_dirs.len() > 1;
+    for (plans_dir, rel_dir) in plans_dirs {
+        let mut dir_paths = Vec::new();
+        list_plan_entries(plans_dir, &mut dir_paths, &mut problems);
+        for path in dir_paths {
+            entries.push((path, rel_dir.clone()));
+        }
     }
-    paths.sort();
-    plans_report_from(paths, problems, rel_dir, read)
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    plans_report_from(entries, multi_folder, problems, &label, read)
 }
 
 /// Push every regular `.md` entry directly in `plans_dir` onto `paths`, and a
@@ -793,14 +823,17 @@ fn list_plan_entries(plans_dir: &Path, paths: &mut Vec<PathBuf>, problems: &mut 
 }
 
 /// Read each listed plan and render the tier-2 report over the matches.
+/// When `multi_folder` is true, each bullet names `<rel_dir>/<stem>` so two
+/// identically named plans from different folders are distinguishable (#1651).
 fn plans_report_from(
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, String)>,
+    multi_folder: bool,
     mut problems: Vec<String>,
-    rel_dir: &str,
+    label: &str,
     read: &dyn Fn(&Path) -> std::io::Result<Option<String>>,
 ) -> PlansReport {
     let mut matches = Vec::new();
-    for path in paths {
+    for (path, rel_dir) in paths {
         let content = match read(&path) {
             Ok(Some(content)) => content,
             // Empty, or not UTF-8 from byte 0: no frontmatter to read.
@@ -818,11 +851,12 @@ fn plans_report_from(
         }
         // Lossy, not `to_str()?`: a non-UTF-8 name must not drop a plan
         // from the list that claims to be complete.
-        let slug = path
+        let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        matches.push((slug, facts));
+        let folder = multi_folder.then_some(rel_dir);
+        matches.push((folder, stem, facts));
     }
 
     let report = (!matches.is_empty()).then(|| {
@@ -830,13 +864,13 @@ fn plans_report_from(
             // Over the cap, blocked plans go first (stable, so path order
             // holds within each group): the cut drops in-flight lines, never
             // the blocked ones a reader most needs.
-            matches.sort_by_key(|(_, facts)| facts.status != "blocked");
+            matches.sort_by_key(|(_, _, facts)| facts.status != "blocked");
         }
         let lines: Vec<String> = matches
             .iter()
-            .map(|(slug, facts)| render_plan_line(slug, facts))
+            .map(|(folder, stem, facts)| render_plan_line_in(folder.as_deref(), stem, facts))
             .collect();
-        render_block(&lines, rel_dir)
+        render_block(&lines, label)
     });
     PlansReport { report, problems }
 }
@@ -849,21 +883,30 @@ fn plans_report_from(
 /// so the list never comes back short without saying so (#968).
 const PLANS_REPORT_MAX_ENTRIES: usize = PLAN_SCAN_MAX_FILES;
 
-/// Scan `<repo_root>/docs/plans/*.md` and render the **tier-1** SessionStart
-/// pointer: a count, a blocked count, and the tier-2 command. `None` when the
-/// directory doesn't exist, is unreadable, or no plan matches — the "zero
-/// matching plans = silence" contract at `session start`.
-///
-/// `pub(crate)`, not `pub`: this scanner's consumers all live in this crate
-/// ([`crate::start`], [`crate::plan_guards`]) — unlike the `Check`/`Logger`
-/// types `main.rs` dispatches across the crate boundary.
+/// Test-only wrapper: resolve the plans folders, then run
+/// [`scan_in_flight_plans_in_dirs`], the production entry point
+/// `SessionStart` calls with folders it already resolved.
+#[cfg(test)]
 pub(crate) fn scan_in_flight_plans(repo_root: &Path) -> Option<String> {
-    let (matches, capped) = matching_plans(repo_root);
-    let rel_dir =
-        crate::persist_plan::plans_dirs_label(&crate::persist_plan::scan_plans_dirs(repo_root));
+    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    scan_in_flight_plans_in_dirs(repo_root, &rel_dirs)
+}
+
+/// Scan every plans folder in `rel_dirs` (the configured one and/or
+/// `docs/plans`) for `*.md` plans and render the **tier-1** SessionStart
+/// pointer: a count, a blocked count, and the tier-2 command. `None` when no
+/// folder exists or is readable, or no plan matches — the "zero matching
+/// plans = silence" contract at `session start`. Takes pre-resolved
+/// `rel_dirs` so `SessionStart` resolves `CADENCE_PLANS_DIR` once (#1651).
+pub(crate) fn scan_in_flight_plans_in_dirs(
+    repo_root: &Path,
+    rel_dirs: &[String],
+) -> Option<String> {
+    let (matches, capped) = matching_plans_in_dirs(repo_root, rel_dirs);
     if matches.is_empty() {
         return None;
     }
+    let rel_dir = crate::persist_plan::plans_dirs_label(rel_dirs);
     Some(render_start_block(&matches, capped, &rel_dir))
 }
 
@@ -1055,7 +1098,22 @@ fn neutralize_fences(s: &str) -> String {
 /// `(` / `)` / `[` / `]` in `branch`/`pr` so they cannot close the parenthetical
 /// or forge `[blocked]` (cadence-hooks#1653).
 fn render_plan_line(slug: &str, facts: &PlanFacts) -> String {
-    let slug = neutralize_fences(&identity::sanitize_field(slug, SLUG_MAX_FIELD_DISPLAY));
+    render_plan_line_in(None, slug, facts)
+}
+
+/// [`render_plan_line`] with an optional `folder` prefix (`<folder>/<stem>`).
+/// The folder and the stem are capped separately, so a long folder never
+/// truncates the stem (#1651).
+fn render_plan_line_in(folder: Option<&str>, stem: &str, facts: &PlanFacts) -> String {
+    let stem = identity::sanitize_field(stem, SLUG_MAX_FIELD_DISPLAY);
+    let slug = match folder {
+        Some(folder) => format!(
+            "{}/{stem}",
+            identity::sanitize_field(folder, FOLDER_MAX_FIELD_DISPLAY)
+        ),
+        None => stem,
+    };
+    let slug = neutralize_fences(&slug);
     let mut line = format!("- {slug}");
     if let Some(next) = &facts.next {
         let next = neutralize_fences(&identity::sanitize_field(next, identity::MAX_FIELD_DISPLAY))
@@ -1554,7 +1612,7 @@ mod tests {
                 read_capped_strict(path)
             }
         };
-        let scan = plans_report_with(std::slice::from_ref(&dir), "docs/plans", &read);
+        let scan = plans_report_with(&[(dir.clone(), "docs/plans".to_string())], &read);
         assert_eq!(scan.problems.len(), 1, "{:?}", scan.problems);
         assert!(
             scan.problems[0].contains("2026-09-02-bad.md"),
@@ -3263,5 +3321,81 @@ mod tests {
         ] {
             assert_eq!(estimate_minutes(body), want, "{body:?}");
         }
+    }
+
+    #[test]
+    fn multi_folder_plans_report_disambiguates_same_filename() {
+        // #1651: when both the configured folder and docs/plans hold `p.md`,
+        // `session plans` names each plan's folder so the two lines are distinct.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("Meta/plans")).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
+        let body = "---\nstatus: in-flight\n---\n# P\n- [ ] step\n";
+        fs::write(tmp.path().join("Meta/plans/p.md"), body).unwrap();
+        fs::write(tmp.path().join("docs/plans/p.md"), body).unwrap();
+
+        let report = plans_report(tmp.path());
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let text = report.report.expect("report");
+        assert!(text.contains("- Meta/plans/p\n"), "{text}");
+        assert!(text.contains("- docs/plans/p\n"), "{text}");
+    }
+
+    #[test]
+    fn multi_folder_plans_report_keeps_long_folder_and_stem_whole() {
+        // #1651 review: an 80-char configured folder beside docs/plans must
+        // not push the stem past the slug cap. Each line keeps the whole
+        // folder and the whole stem, so plans stay distinct.
+        let folder = format!("{}/plans", "f".repeat(74));
+        assert_eq!(folder.len(), 80);
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            format!(r#"{{"env":{{"CADENCE_PLANS_DIR":"{folder}"}}}}"#),
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join(&folder)).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
+        let body = "---\nstatus: in-flight\n---\n# P\n- [ ] step\n";
+        let stem_a = "2026-11-25-a-fairly-long-plan-name-alpha";
+        let stem_b = "2026-11-25-a-fairly-long-plan-name-bravo";
+        fs::write(tmp.path().join(&folder).join(format!("{stem_a}.md")), body).unwrap();
+        fs::write(tmp.path().join(&folder).join(format!("{stem_b}.md")), body).unwrap();
+
+        let report = plans_report(tmp.path());
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let text = report.report.expect("report");
+        assert!(text.contains(&format!("- {folder}/{stem_a}\n")), "{text}");
+        assert!(text.contains(&format!("- {folder}/{stem_b}\n")), "{text}");
+        assert!(!text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn plans_report_surfaces_problem_when_configured_dir_is_a_regular_file() {
+        // #1651: a configured plans path that exists as a regular file stays
+        // in `scan_plans_dirs` so `session plans` reports the listing error.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("Meta")).unwrap();
+        fs::write(tmp.path().join("Meta/plans"), "not a dir").unwrap();
+        fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
+
+        let report = plans_report(tmp.path());
+        assert!(
+            !report.problems.is_empty(),
+            "expected a listing error for regular file at configured plans path"
+        );
     }
 }
