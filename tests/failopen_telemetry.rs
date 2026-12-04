@@ -110,6 +110,11 @@ fn repeated_unknown_subcommand_writes_one_version_mismatch_row_per_pair() {
         run("future-plugin", "some-hook");
     }
     assert_eq!(failopen_rows(tmp.path()).len(), 1, "same pair: one row");
+    // The marker lives beside the ledger it rate-limits, not in the config dir.
+    let markers = std::fs::read_dir(tmp.path().join("state"))
+        .expect("the claim writes under <metrics_dir>/state")
+        .count();
+    assert_eq!(markers, 1, "one marker for the one pair");
     run("future-plugin", "other-hook");
     let rows = failopen_rows(tmp.path());
     assert_eq!(rows.len(), 2, "a second pair gets its own row: {rows:?}");
