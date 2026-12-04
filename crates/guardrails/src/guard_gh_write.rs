@@ -3312,6 +3312,10 @@ fn peel_runners(segment: &str, dir: &str) -> (String, Vec<String>) {
 /// `exported` is the `GH_REPO` gh inherits at the start of `segments`: the
 /// hook's own value at the top, and for a runner's script the value in force
 /// where the runner ran.
+/// Maximum recursion depth when judging wrapped shell scripts (`bash -c`,
+/// `sh -c`, `env -C DIR sh -c`) inside [`judge_write_segments_depth`].
+const MAX_SCRIPT_DEPTH: usize = 3;
+
 #[allow(clippy::too_many_arguments)]
 fn judge_write_segments(
     command: &str,
@@ -3322,6 +3326,31 @@ fn judge_write_segments(
     extra_hosts: &[String],
     judged: &mut Judged,
     exported: &[String],
+) -> Option<CheckResult> {
+    judge_write_segments_depth(
+        command,
+        whole,
+        segments,
+        allowed_owners,
+        allowed_repos,
+        extra_hosts,
+        judged,
+        exported,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn judge_write_segments_depth(
+    command: &str,
+    whole: &[String],
+    segments: Reading,
+    allowed_owners: &[AllowEntry],
+    allowed_repos: &[AllowEntry],
+    extra_hosts: &[String],
+    judged: &mut Judged,
+    exported: &[String],
+    depth: usize,
 ) -> Option<CheckResult> {
     // `G=gh; $G pr create` runs gh: read a variable command word as the `gh`
     // the same command assigned it. Unreadable or unassigned stays as written.
@@ -3344,26 +3373,53 @@ fn judge_write_segments(
         // there (`env -C DIR sh -c '…'`), while the script's own segments
         // arrive below in the directory the runner itself was in
         // (cadence-hooks#1141). Judge the script's segments in the runner's
-        // directory as well; this only ever adds a verdict, so the reading
-        // in the original directory still stands.
-        if let Some((moved, scripts)) = scripts_run_elsewhere(&segment, &dir) {
-            let moved: std::rc::Rc<str> = std::rc::Rc::from(moved.as_str());
-            for body in scripts {
-                let inner: Reading = command_segments(&body)
-                    .into_iter()
-                    .map(|inner| (inner, moved.clone()))
-                    .collect();
-                if let Some(block) = judge_write_segments(
-                    &body,
-                    whole,
-                    inner,
-                    allowed_owners,
-                    allowed_repos,
-                    extra_hosts,
-                    judged,
-                    &exported,
-                ) {
-                    return Some(block);
+        // directory (tracking any `cd` inside the script too); this only ever
+        // adds a verdict, so the reading in the original directory still
+        // stands.
+        if depth < MAX_SCRIPT_DEPTH {
+            if let Some((moved, scripts)) = scripts_run_elsewhere(&segment, &dir) {
+                for body in scripts {
+                    let inner =
+                        command_segments_with_dirs_reading(&body, &moved, UnreadEval::StaysPut);
+                    if let Some(block) = judge_write_segments_depth(
+                        &body,
+                        whole,
+                        inner,
+                        allowed_owners,
+                        allowed_repos,
+                        extra_hosts,
+                        judged,
+                        &exported,
+                        depth + 1,
+                    ) {
+                        return Some(block);
+                    }
+                }
+            } else {
+                // A shell wrapper (`bash -c "cd ../other; gh …"`) whose own
+                // body changes directory via `cd` runs its inner `gh` writes
+                // in that target directory (cadence-hooks#1555). Judge the
+                // body with its own `cd` tracking whenever it moves off `dir`.
+                for body in wrapped_scripts(&executable_tokens(&segment)) {
+                    let inner =
+                        command_segments_with_dirs_reading(&body, &dir, UnreadEval::StaysPut);
+                    if inner
+                        .iter()
+                        .any(|(_, inner_dir)| inner_dir.as_ref() != dir.as_ref())
+                        && let Some(block) = judge_write_segments_depth(
+                            &body,
+                            whole,
+                            inner,
+                            allowed_owners,
+                            allowed_repos,
+                            extra_hosts,
+                            judged,
+                            &exported,
+                            depth + 1,
+                        )
+                    {
+                        return Some(block);
+                    }
                 }
             }
         }
@@ -11357,6 +11413,70 @@ mod tests {
             ] {
                 let result = GhWriteGuard.run(&input_with(&command, &owned));
                 assert!(!blocks(&result), "{command}: {}", msg(&result));
+            }
+        });
+    }
+
+    #[test]
+    fn wrapped_shell_cd_into_unowned_sibling_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let owned = root.path().join("owned");
+        let other = root.path().join("other");
+        let owned_sib = root.path().join("owned-sib");
+        for (dir, remote) in [
+            (&owned, "https://github.com/cameronsjo/tool.git"),
+            (&other, "https://github.com/work-org/other.git"),
+            (&owned_sib, "https://github.com/cameronsjo/sib.git"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            let git = |args: &[&str]| {
+                assert!(
+                    std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(dir)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            git(&["init", "-q"]);
+            git(&["remote", "add", "origin", remote]);
+        }
+        let owned_str = owned.to_string_lossy();
+
+        with_env(&owners_env(), || {
+            // Literal `cd ../other` inside `bash -c` / `sh -c` targets work-org/other (#1555).
+            for command in [
+                r#"bash -c "cd ../other; gh issue close 1""#,
+                r#"sh -c "cd ../other; gh issue close 1""#,
+                "bash -c 'cd ../other && gh pr merge 5'",
+                r#"bash -c "cd ../other; for n in 1 2; do gh issue close $n; done""#,
+                r#"bash -c "bash -c 'cd ../other && gh issue close 1'""#,
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, &owned_str));
+                assert!(
+                    blocks(&result),
+                    "expected block for {command}: {}",
+                    msg(&result)
+                );
+                assert!(
+                    msg(&result).contains("work-org/other"),
+                    "expected work-org/other in message for {command}: {}",
+                    msg(&result)
+                );
+            }
+
+            // Controls: cd into owned sibling or explicit owned -R stay allowed.
+            for command in [
+                r#"bash -c "cd ../owned-sib; gh issue close 1""#,
+                r#"bash -c "cd ../other; gh issue close 1 -R cameronsjo/tool""#,
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, &owned_str));
+                assert!(
+                    !blocks(&result),
+                    "expected allow for {command}: {}",
+                    msg(&result)
+                );
             }
         });
     }
