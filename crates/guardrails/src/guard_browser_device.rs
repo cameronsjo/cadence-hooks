@@ -89,6 +89,7 @@ impl Check for GuardBrowserDevice {
 mod tests {
     use super::*;
     use cadence_hooks_core::Outcome;
+    use cadence_hooks_core::test_builders::with_marker_dir;
 
     /// Build a minimal MCP-tool `HookInput` with a given tool name and a
     /// unique session id so tests don't share marker state.
@@ -103,47 +104,54 @@ mod tests {
     #[test]
     fn wrong_tool_allows() {
         // A non-chrome tool (Bash) is never in scope, even with no marker.
-        let input = make_mcp("Bash", "guard-bd-wrong-tool");
-        let result = GuardBrowserDevice.run(&input);
-        assert_eq!(result.outcome, Outcome::Allow);
-        // And it must not create a marker.
-        assert!(!GuardBrowserDevice::marker_path(&input).exists());
+        let dir = tempfile::tempdir().unwrap();
+        with_marker_dir(dir.path(), || {
+            let input = make_mcp("Bash", "guard-bd-wrong-tool");
+            let result = GuardBrowserDevice.run(&input);
+            assert_eq!(result.outcome, Outcome::Allow);
+            // And it must not create a marker.
+            assert!(!GuardBrowserDevice::marker_path(&input).exists());
+        });
     }
 
     #[test]
     fn first_chrome_call_blocks_and_creates_marker() {
-        let input = make_mcp("mcp__claude-in-chrome__navigate", "guard-bd-first-call");
-        let marker = GuardBrowserDevice::marker_path(&input);
-        // Ensure a clean slate, then exercise.
-        let _ = std::fs::remove_file(&marker);
+        let dir = tempfile::tempdir().unwrap();
+        with_marker_dir(dir.path(), || {
+            let input = make_mcp("mcp__claude-in-chrome__navigate", "guard-bd-first-call");
+            let marker = GuardBrowserDevice::marker_path(&input);
 
-        let result = GuardBrowserDevice.run(&input);
-        assert_eq!(result.outcome, Outcome::Block);
-        assert!(
-            result
-                .message
-                .as_deref()
-                .expect("block should carry a message")
-                .contains("target device unconfirmed")
-        );
-        assert!(marker.exists(), "first call must write the session marker");
-
-        let _ = std::fs::remove_file(&marker);
+            let result = GuardBrowserDevice.run(&input);
+            assert_eq!(result.outcome, Outcome::Block);
+            assert!(
+                result
+                    .message
+                    .as_deref()
+                    .expect("block should carry a message")
+                    .contains("target device unconfirmed")
+            );
+            assert!(marker.exists(), "first call must write the session marker");
+        });
     }
 
     #[test]
     fn second_chrome_call_allows_with_marker() {
-        let input = make_mcp("mcp__claude-in-chrome__computer", "guard-bd-second-call");
-        let marker = GuardBrowserDevice::marker_path(&input);
+        // Hold the shared `CADENCE_MARKER_DIR` lock via `with_marker_dir` so
+        // concurrent tests in this binary (`enforce_worktree`,
+        // `guard_container_rm`, `guard_op_vault_scan`, `warn_entry_posture`)
+        // cannot flip `CADENCE_MARKER_DIR` between the two calls (#1672).
+        let dir = tempfile::tempdir().unwrap();
+        with_marker_dir(dir.path(), || {
+            let input = make_mcp("mcp__claude-in-chrome__computer", "guard-bd-second-call");
+            let marker = GuardBrowserDevice::marker_path(&input);
 
-        // First call blocks and writes the marker.
-        assert_eq!(GuardBrowserDevice.run(&input).outcome, Outcome::Block);
-        assert!(marker.exists());
+            // First call blocks and writes the marker.
+            assert_eq!(GuardBrowserDevice.run(&input).outcome, Outcome::Block);
+            assert!(marker.exists());
 
-        // Identical second call sees the marker → allow.
-        assert_eq!(GuardBrowserDevice.run(&input).outcome, Outcome::Allow);
-
-        let _ = std::fs::remove_file(&marker);
+            // Identical second call sees the marker → allow.
+            assert_eq!(GuardBrowserDevice.run(&input).outcome, Outcome::Allow);
+        });
     }
 
     /// Every claude-in-chrome MCP tool the extension exposes, as of 2026-07-30.
@@ -187,23 +195,23 @@ mod tests {
     #[test]
     fn every_chrome_tool_reaches_the_guard_through_from_json() {
         assert_eq!(ALL_CHROME_TOOLS.len(), 22, "tool roster changed");
-        let mut escaped = Vec::new();
-        for (index, tool) in ALL_CHROME_TOOLS.iter().enumerate() {
-            let payload = format!(
-                r#"{{"tool_name":"mcp__claude-in-chrome__{tool}","session_id":"guard-bd-roster-{index}","tool_input":{{}}}}"#
-            );
-            let input = HookInput::from_json(&payload).expect("parse chrome payload");
-            let marker = GuardBrowserDevice::marker_path(&input);
-            let _ = std::fs::remove_file(&marker);
-            if GuardBrowserDevice.run(&input).outcome != Outcome::Block {
-                escaped.push(*tool);
+        let dir = tempfile::tempdir().unwrap();
+        with_marker_dir(dir.path(), || {
+            let mut escaped = Vec::new();
+            for (index, tool) in ALL_CHROME_TOOLS.iter().enumerate() {
+                let payload = format!(
+                    r#"{{"tool_name":"mcp__claude-in-chrome__{tool}","session_id":"guard-bd-roster-{index}","tool_input":{{}}}}"#
+                );
+                let input = HookInput::from_json(&payload).expect("parse chrome payload");
+                if GuardBrowserDevice.run(&input).outcome != Outcome::Block {
+                    escaped.push(*tool);
+                }
             }
-            let _ = std::fs::remove_file(&marker);
-        }
-        assert!(
-            escaped.is_empty(),
-            "these claude-in-chrome tools escaped the device handshake: {escaped:?}"
-        );
+            assert!(
+                escaped.is_empty(),
+                "these claude-in-chrome tools escaped the device handshake: {escaped:?}"
+            );
+        });
     }
 
     /// The harness-neutral view may still classify a chrome tool — that is what
@@ -225,14 +233,17 @@ mod tests {
 
     #[test]
     fn marker_path_differs_per_session() {
-        let a = GuardBrowserDevice::marker_path(&make_mcp(
-            "mcp__claude-in-chrome__navigate",
-            "session-a",
-        ));
-        let b = GuardBrowserDevice::marker_path(&make_mcp(
-            "mcp__claude-in-chrome__navigate",
-            "session-b",
-        ));
-        assert_ne!(a, b, "different sessions must not share a marker");
+        let dir = tempfile::tempdir().unwrap();
+        with_marker_dir(dir.path(), || {
+            let a = GuardBrowserDevice::marker_path(&make_mcp(
+                "mcp__claude-in-chrome__navigate",
+                "session-a",
+            ));
+            let b = GuardBrowserDevice::marker_path(&make_mcp(
+                "mcp__claude-in-chrome__navigate",
+                "session-b",
+            ));
+            assert_ne!(a, b, "different sessions must not share a marker");
+        });
     }
 }
