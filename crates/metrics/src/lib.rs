@@ -14,6 +14,8 @@
 pub mod common;
 
 /// `metrics cat`: one ledger's archives, segments and live file as JSONL.
+/// Per-hook, per-day allow counters as the denominator for deny/nudge rates.
+pub mod allow_counts;
 /// Infer whether a guard's block was a real catch or a false alarm.
 pub mod block_verdict;
 /// USD cost from token totals and a model name.

@@ -56,6 +56,8 @@ pub const DAILY_MARKER_FILE: &str = "rotate.day";
 pub const TESTROWS_ARCHIVE: &str = "denials.testrows.jsonl.gz";
 /// The `denials` daily rollup ledger, under `rollups/`.
 pub const DENIALS_ROLLUP: &str = "denials-daily.jsonl";
+/// The per-hook daily allow-counts rollup ledger, under `rollups/`.
+pub const HOOK_CALLS_ROLLUP: &str = crate::allow_counts::HOOK_CALLS_ROLLUP;
 /// `failopen.jsonl` reason for every `metrics rotate` failure.
 pub const FAILOPEN_REASON: &str = "metrics_rotate_failed";
 
@@ -184,6 +186,9 @@ pub struct RotateReport {
     /// `denials` segments past retention held back because
     /// `--quarantine-test-rows` has not run here yet ([`quarantine_has_run`]).
     pub awaiting_quarantine: usize,
+    /// Completed UTC days of `state/allow-counts/` rolled into
+    /// `rollups/hook-calls-daily.jsonl`.
+    pub allow_days_rolled_up: usize,
 }
 
 /// The crash-recovery record for one move.
@@ -1394,8 +1399,13 @@ pub fn rotate(dir: &Path, opts: &RotateOptions<'_>) -> Result<RotateReport, Stri
         }
     }
 
-    let (swept, errors) = sweep_session_state(&state, opts.now);
+    let (swept, mut errors) = sweep_session_state(&state, opts.now);
     report.swept = swept;
+    let today = crate::allow_counts::utc_day_from_unix(opts.now);
+    match crate::allow_counts::rollup_completed_days(dir, &today) {
+        Ok(n) => report.allow_days_rolled_up = n,
+        Err(err) => errors.push(format!("rollup {HOOK_CALLS_ROLLUP}: {err}")),
+    }
     let errors: Vec<String> = damage_notes.into_iter().chain(errors).collect();
     if !errors.is_empty() {
         return Err(errors.join("; "));

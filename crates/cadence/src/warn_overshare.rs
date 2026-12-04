@@ -140,12 +140,15 @@ fn is_commit_that_spells_push(command: &str, segments: &[String]) -> bool {
 /// contains the substring `push` ([`is_commit_that_spells_push`]).
 ///
 /// The guarantee: every command that reminds on `main` and is silent here is a
-/// commit, as `main` read it, whose text never contains `push`. A commit alone
-/// leaves the machine only when pushed, so it no longer reminds; a push that
-/// spells the substring still does, in any shape. A push that never spells it
-/// (a make target with another name, a script file) after a commit is silent:
-/// that is the whole documented boundary. The shared reader is not widened: it
-/// serves blocking guards, and this nudge must not change them.
+/// commit, as `main` read it, whose text never contains the substring `push`. A
+/// commit alone leaves the machine only when pushed, so it no longer reminds; a
+/// push that carries the substring still does, in any shape. That raw-text
+/// boundary applies only to the commit arm: a push the parsed arm reads (such
+/// as one split by a line continuation) still reminds even without `push` in
+/// the raw text, while an unrecognized push without that substring (a make
+/// target with another name, a script file) after a commit is silent. The
+/// shared reader is not widened: it serves blocking guards, and this nudge must
+/// not change them.
 ///
 /// [`is_external_post_beyond_commit`]: crate::redact_external_content::is_external_post_beyond_commit
 ///
@@ -826,40 +829,52 @@ mod tests {
             "git status",
             "make build",
         ];
-        let tails = [
-            "",
-            " && git push",
-            " && git -C d push",
-            " && ssh host 'git push'",
-            " && ssh host 'git push&&echo ok'",
-            " && ssh host \"git push>/dev/null\"",
-            " && git push>/dev/null",
-            " && docker exec c git -C d push",
-            " && make push",
-            " && make deploy",
-            " && echo done",
-            " && gh pr create -t t",
-            " && time -p git -C d push",
-            " && parallel git -C {} push ::: a b",
-            " | tee log",
+        let tails: &[(&str, bool)] = &[
+            ("", false),
+            (" && git push", false),
+            (" && git -C d push", false),
+            (" && ssh host 'git push'", false),
+            (" && ssh host 'git push&&echo ok'", false),
+            (" && ssh host \"git push>/dev/null\"", false),
+            (" && git push>/dev/null", false),
+            (" && docker exec c git -C d push", false),
+            (" && make push", false),
+            (" && make deploy", false),
+            (" && echo done", false),
+            (" && gh pr create -t t", true),
+            (" && time -p git -C d push", false),
+            (" && parallel git -C {} push ::: a b", false),
+            (" | tee log", false),
         ];
 
         let (mut went_silent, mut gained, mut total) = (0, 0, 0);
         for prefix in prefixes {
             for commit in commits {
-                for tail in tails {
+                for &(tail, is_post_tail) in tails {
                     let cmd = format!("{prefix}{commit}{tail}");
                     total += 1;
                     let (old, new) = (main_trigger(&cmd), is_bash_overshare_trigger(&cmd));
+                    if is_post_tail {
+                        assert!(new, "post-bearing tail must always remind: {cmd}");
+                    }
                     if old && !new {
                         went_silent += 1;
-                        // The guarantee: main read it as a commit, and it never
-                        // spells `push`.
+                        let segs = command_segments(&cmd);
+                        // The guarantee: main read a commit segment (not a
+                        // gh/tea post), and the command never carries `push`.
                         assert!(
-                            command_segments(&cmd)
-                                .iter()
-                                .any(|s| crate::redact_external_content::is_external_post(s)),
-                            "silent now but not a commit on main: {cmd}"
+                            segs.iter().any(|s| {
+                                crate::redact_external_content::is_external_post(s)
+                                    && !crate::redact_external_content::is_external_post_beyond_commit(s)
+                            }),
+                            "silent now but no commit segment matched: {cmd}"
+                        );
+                        assert!(
+                            !segs.iter().any(|s| {
+                                crate::redact_external_content::is_external_post_beyond_commit(s)
+                                    && !crate::redact_external_content::api_posts_no_prose(s)
+                            }),
+                            "silent now despite a non-commit post segment: {cmd}"
                         );
                         assert!(!cmd.contains("push"), "silent now but spells push: {cmd}");
                     }
