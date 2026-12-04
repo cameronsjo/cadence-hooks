@@ -786,18 +786,37 @@ fn same_body(a: &str, b: &str) -> bool {
 }
 
 /// Is a `jq` stage's argument list the identity filter with only options that
-/// keep each `"key": value` pair (`-c`, `-r`, `-S`, `-M`, `-C`, `--tab`,
-/// `--indent N`, `--arg k v`)? `--stream` and any other option change the
-/// output's shape, which no redactor test covers (security review of round 3).
+/// keep each `"key": value` pair (`-c`, `-r`, `-S`, `-M`, `-C`, `-j`, `-e`,
+/// `-a`, clustered short forms like `-cr`/`-rc`, `--tab`, `--unbuffered`,
+/// `--color-output`, `--monochrome-output`, `--indent N`, `--arg k v`)?
+/// `--stream` and any other option change the output's shape, which no redactor
+/// test covers (security review of round 3, #1665).
 fn jq_identity_keeps_names(args: &[String]) -> bool {
     let mut filter = None;
     let mut i = 0;
     while let Some(t) = args.get(i) {
         match t.as_str() {
-            "-c" | "-r" | "-S" | "-M" | "-C" | "--tab" | "--compact-output" | "--raw-output"
-            | "--sort-keys" => i += 1,
+            "--tab"
+            | "--compact-output"
+            | "--raw-output"
+            | "--sort-keys"
+            | "--color-output"
+            | "--monochrome-output"
+            | "--join-output"
+            | "--exit-status"
+            | "--ascii-output"
+            | "--unbuffered" => i += 1,
             "--indent" => i += 2,
             "--arg" | "--argjson" => i += 3,
+            t if t.len() > 1
+                && t.starts_with('-')
+                && !t.starts_with("--")
+                && t[1..].bytes().all(|b| {
+                    matches!(b, b'c' | b'r' | b'S' | b'M' | b'C' | b'j' | b'e' | b'a')
+                }) =>
+            {
+                i += 1;
+            }
             t if t.starts_with('-') => return false,
             t if filter.is_none() => {
                 filter = Some(t);
@@ -1588,11 +1607,23 @@ fn kubectl_gets_secret(rest: &[String]) -> bool {
             }
         } else if KUBECTL_VALUED.contains(&t.as_str()) {
             reached[i + 2] = true;
-        } else if t.starts_with("--") && t.contains('=') {
+        } else if (t.starts_with("--") && t.contains('='))
+            || (t.len() > 2
+                && KUBECTL_VALUED
+                    .iter()
+                    .any(|opt| opt.len() == 2 && t.starts_with(opt)))
+        {
+            // `--name=value` or glued short valued flag (`-nprod`, `-oyaml`)
+            // carries its value in the same token and takes no next word (#1665).
             reached[i + 1] = true;
         } else {
             reached[i + 1] = true;
-            reached[i + 2] = true;
+            // Do not treat the next word as this option's value when it starts
+            // with `-` (e.g. `kubectl get -w -n secrets pods -o yaml`): `-n` is
+            // another option, not `-w`'s value (#1665).
+            if words.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                reached[i + 2] = true;
+            }
         }
     }
     false
@@ -3129,5 +3160,72 @@ mod tests {
             started.elapsed(),
             std::time::Duration::from_secs(5),
         );
+    }
+
+    /// Regression tests for #1665 false blocks:
+    /// 1. `kubectl get <flag> -n secrets pods -o yaml` no longer skips `-n` and
+    ///    misreads the namespace `secrets` as the resource type.
+    /// 2. `kubectl get -nprod pods secrets -o yaml` reads `-nprod` as glued.
+    /// 3. `jq` clustered/long identity flags (`-cr`, `-rc`, `--color-output`,
+    ///    `-j`, `-e`, `-a`, `--unbuffered`) keep the ask instead of blocking.
+    #[test]
+    fn false_block_followups_1665() {
+        use cadence_hooks_core::Outcome::{Allow, Ask, Block};
+        let run_cmd = |cmd: &str| {
+            let payload = serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": cmd }
+            });
+            let input = HookInput::from_json(&payload.to_string()).unwrap();
+            SecretDumpGuard.run(&input).outcome
+        };
+
+        // kubectl: non-secret resource with namespace or object named `secrets`
+        // is Allowed (no false block).
+        for cmd in [
+            "kubectl get -w -n secrets pods -o yaml",
+            "kubectl get --show-labels -n secrets pods -o yaml",
+            "kubectl get --no-headers -n secrets pods -o yaml",
+            "kubectl get --watch -n secrets pods -o yaml",
+            "kubectl get -A -n secrets pods -o yaml",
+            "kubectl get -nprod pods secrets -o yaml",
+        ] {
+            assert_eq!(
+                run_cmd(cmd),
+                Allow,
+                "expected Allow (no false block) for {cmd}"
+            );
+        }
+
+        // kubectl: real Secret reads still Block.
+        for cmd in [
+            "kubectl get -w secrets -o yaml",
+            "kubectl get --as admin secrets -o yaml",
+            "kubectl get -nprod secrets -o yaml",
+            "kubectl get -w -n prod secret/db -o yaml",
+        ] {
+            assert_eq!(run_cmd(cmd), Block, "expected Block for {cmd}");
+        }
+
+        // jq: clustered and long identity flags keep the Ask on masked cloud reads.
+        for cmd in [
+            "aws secretsmanager get-secret-value --secret-id x | jq -cr .",
+            "aws secretsmanager get-secret-value --secret-id x | jq -rc .",
+            "aws secretsmanager get-secret-value --secret-id x | jq --color-output .",
+            "aws secretsmanager get-secret-value --secret-id x | jq -j .",
+            "aws secretsmanager get-secret-value --secret-id x | jq -e .",
+            "aws secretsmanager get-secret-value --secret-id x | jq -a .",
+            "aws secretsmanager get-secret-value --secret-id x | jq --unbuffered .",
+        ] {
+            assert_eq!(run_cmd(cmd), Ask, "expected Ask for {cmd}");
+        }
+
+        // jq: shape-changing flags and field extractors still Block.
+        for cmd in [
+            "aws secretsmanager get-secret-value --secret-id x | jq --stream .",
+            "aws secretsmanager get-secret-value --secret-id x | jq -cr .SecretString",
+        ] {
+            assert_eq!(run_cmd(cmd), Block, "expected Block for {cmd}");
+        }
     }
 }

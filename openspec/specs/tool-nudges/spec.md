@@ -206,7 +206,7 @@ When `guard-read-model` is enabled but cannot identify the session model (no tra
 - **THEN** the remaining Claude Code nudge fires again the same day
 
 ### Requirement: Advisory tool nudges can be silenced per repo
-Nudges from `warn-cron-datetime`, `warn-chezmoi-apply`, `warn-agent-dispatch`, `warn-recommended-option`, and `warn-empty-answers` SHALL be silenceable by the repository's `.claude/cadence.json` `nudges` map. The other five hooks in this capability MUST NOT be, and suppression MUST never turn a block into an allow. Every hook here SHALL run unchanged in a cloud session.
+Nudges from `warn-cron-datetime`, `warn-chezmoi-apply`, `warn-agent-dispatch`, `warn-shell-gate-traps`, `warn-recommended-option`, and `warn-empty-answers` SHALL be silenceable by the repository's `.claude/cadence.json` `nudges` map. The other five hooks in this capability MUST NOT be, and suppression MUST never turn a block into an allow. Every hook here SHALL run unchanged in a cloud session.
 
 #### Scenario: Repo silences the cron nudge
 - **WHEN** the repo's `.claude/cadence.json` has `"nudges": {"warn-cron-datetime": {"suppress": true}}` and a `CronCreate` call runs
@@ -215,3 +215,30 @@ Nudges from `warn-cron-datetime`, `warn-chezmoi-apply`, `warn-agent-dispatch`, `
 #### Scenario: Repo cannot silence the device gate
 - **WHEN** the repo's `nudges` map names `guard-browser-device`
 - **THEN** the first Claude-in-Chrome call of a session is still blocked
+
+### Requirement: Shell gate traps nudge without blocking
+`warn-shell-gate-traps` SHALL nudge (exit 0 with `additionalContext`, never block) on PreToolUse `Bash` calls matching any of six zsh/macOS shell traps: a gate command piped into `tail`, `head`, `grep -v`, or `tee` without status capture; `${PIPESTATUS[`; `"$NAME:<letter>"` unbraced modifiers; an unquoted leading `=` argument; `set -- $VAR` or an unquoted `$VAR` command word; or `timeout` on macOS. It MUST NOT echo command text or spawn subprocesses.
+
+#### Scenario: Gate piped into tail
+- **WHEN** the Bash command is `cargo test | tail -3`
+- **THEN** the hook exits 0 with a nudge warning that the pipeline exit status is the last command's
+
+#### Scenario: Status captured before tail
+- **WHEN** the Bash command is `cargo test > log 2>&1; rc=$?; tail -3 log`
+- **THEN** the hook allows silently
+
+#### Scenario: Unbraced zsh modifier in double quotes
+- **WHEN** the Bash command is `git push origin "$SHA:refs/heads/feat"`
+- **THEN** the hook exits 0 with a nudge to brace `${NAME}:…`
+
+#### Scenario: Leading equals argument
+- **WHEN** the Bash command is `echo =foo`
+- **THEN** the hook exits 0 with a nudge to quote the leading `=` argument
+
+#### Scenario: Unquoted variable as command word
+- **WHEN** the Bash command is `CMD='git status'; $CMD` or `set -- $ARGS`
+- **THEN** the hook exits 0 with a nudge that zsh does not word-split `$VAR`
+
+#### Scenario: timeout on macOS
+- **WHEN** the Bash command is `timeout 10 cargo test` on macOS
+- **THEN** the hook exits 0 with a nudge naming `perl -e 'alarm N; exec @ARGV' -- cmd`

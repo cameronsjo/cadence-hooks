@@ -183,7 +183,7 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 - **THEN** the entry records that text verbatim with `matchedRecommended` false
 
 ### Requirement: Skill invocations without raw arguments
-`log-skill` SHALL append one row to `skills.jsonl` for each PostToolUse `Skill` call, carrying `event` `skill`, `sessionId`, `repo` (the cwd basename), `skill`, `argsHash`, `agentId`, `agentType`, and `parentSessionId`. The skill's arguments MUST NOT be written; `argsHash` SHALL be a stable 16-hex-digit digest of them, or `null` when the call has none. Any other tool or event MUST write nothing.
+`log-skill` SHALL append a `skills.jsonl` row for each PostToolUse `Skill` call and each `UserPromptSubmit` prompt starting with `/name` or `/plugin:name` (excluding built-in slash commands), marking slash rows `source: "slash"`. Rows carry `event` `skill`, `sessionId`, `repo`, `skill`, `argsHash`, `agentId`, `agentType`, and `parentSessionId`. Raw arguments MUST NOT be written; `argsHash` is 16 hex digits or `null`. Other events write nothing.
 
 #### Scenario: Skill with arguments
 - **WHEN** a `Skill` call for `cadence:capture` carries args `secret idea`
@@ -192,6 +192,14 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 #### Scenario: Skill without arguments
 - **WHEN** a `Skill` call carries no args
 - **THEN** the row's `argsHash` is `null`
+
+#### Scenario: Slash-command skill with arguments
+- **WHEN** a `UserPromptSubmit` prompt is `/cadence:attune plan secret-feature`
+- **THEN** `log-skill` appends a row with `skill` `cadence:attune`, `source` `slash`, a 16-hex-digit `argsHash`, and `secret-feature` appears nowhere in `skills.jsonl`
+
+#### Scenario: Built-in slash command or file path is ignored
+- **WHEN** a `UserPromptSubmit` prompt is `/compact` or `/Users/cameron/file.md`
+- **THEN** `log-skill` writes nothing to `skills.jsonl`
 
 ### Requirement: Payload key debugging
 When `CADENCE_METRICS_DEBUG` is exactly `1`, `log-subagent`, `log-skill`, and `log-ask-user-question` SHALL add a `_keys` array of the raw payload's top-level keys to each row they write. Any other value MUST leave rows without `_keys`.
@@ -734,6 +742,17 @@ A verdict row MUST NOT hold the command, path, content or any digest of them. Th
 #### Scenario: A blocked secret path
 - **WHEN** a block on `.env` is settled
 - **THEN** neither the verdict row nor any ledger names `.env`, and the pending marker is gone
+
+### Requirement: Fail-open rows carry the session id
+Every `failopen.jsonl` row (schema version 2) SHALL carry `sessionId`: the sanitized session id from the hook payload when one was parsed, or `null` when no session id is available (malformed stdin, CLI version mismatch, rotation failure, or a blank id). Control characters and ANSI sequences MUST be stripped from `sessionId` before writing.
+
+#### Scenario: Fail-open with a parsed payload
+- **WHEN** a hook fails open (such as `deadline`, `panic`, `schema_drift`, `unreadable_input`, `group_deadline`, or `unjudged`) on a payload with `session_id` `"probe-1"`
+- **THEN** the `failopen.jsonl` row has `"sessionId": "probe-1"`
+
+#### Scenario: Fail-open before payload parse
+- **WHEN** a hook receives malformed stdin and writes a `parse` row to `failopen.jsonl`
+- **THEN** the row carries `"sessionId": null`
 
 ### Requirement: Per-hook daily allow counts provide a denominator
 When a check returns `Allow`, the dispatch seam SHALL increment a private (`0700`/`0600`, no-symlink) counter at `state/allow-counts/<YYYY-MM-DD>/<hook>` rather than writing a ledger row. When `metrics rotate` runs, it SHALL fold each completed UTC day (`< today`) into `rollups/hook-calls-daily.jsonl` (`schemaVersion`, `day`, `hook`, `allows`), deduplicated by `(day, hook)`, and remove that state directory after `sync_all()`. Every step MUST fail open and record no command, path, or session id.
