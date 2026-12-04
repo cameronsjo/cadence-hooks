@@ -2642,6 +2642,62 @@ fn hook_latency_findings(projects: &Path, window: Duration, now: SystemTime) -> 
     }
 }
 
+/// Per-hook 7-day p95 latency budget check against `sessions.jsonl`'s
+/// `hookTime` rollup (cameronsjo/cadence-hooks#1742). Surfaces routine drag
+/// under the 1 s `hooks.jsonl` / session-log slow threshold. A `Warning`,
+/// never an `Error`, and never a `--quiet` blocker; strictly fail-open when
+/// `sessions.jsonl` is absent or unreadable.
+fn hook_time_budget_findings(
+    metrics_dir: &Path,
+    window: Duration,
+    now: SystemTime,
+    budgets: cadence_hooks_metrics::hook_time::LatencyBudgets,
+) -> Vec<Finding> {
+    let breaches =
+        cadence_hooks_metrics::hook_time::recent_budget_breaches(metrics_dir, window, now, budgets);
+    if breaches.is_empty() {
+        return Vec::new();
+    }
+    let days = window.as_secs() / 86_400;
+    let listed: Vec<String> = breaches
+        .iter()
+        .take(5)
+        .map(|b| {
+            format!(
+                "{} [{}] (p95 {}ms > {}ms budget, {} calls, {}ms total across {} session(s))",
+                b.hook, b.event, b.p95_ms, b.budget_ms, b.calls, b.total_ms, b.sessions
+            )
+        })
+        .collect();
+    let more = if breaches.len() > 5 {
+        format!(" (+{} more)", breaches.len() - 5)
+    } else {
+        String::new()
+    };
+    vec![Finding {
+        severity: Severity::Warning,
+        blocker: Blocker::No,
+        plugin: "cadence-metrics".to_string(),
+        file: metrics_dir.join("sessions.jsonl"),
+        line: None,
+        snippet: format!("{} hook(s) over p95 budget", breaches.len()),
+        diagnosis: format!(
+            "{} hook(s) exceeded their {days}-day p95 latency budget in sessions.jsonl: {}{more}",
+            breaches.len(),
+            listed.join("; "),
+        ),
+        remediation: format!(
+            "inspect hookTime rollups in sessions.jsonl; tune budgets with {}=<ms> \
+             (default {}ms) and {}=<ms> (default {}ms), or disable rollup with \
+             CADENCE_HOOK_TIMING_ROLLUP=0 (#1742)",
+            cadence_hooks_metrics::hook_time::TOOL_BUDGET_ENV,
+            cadence_hooks_metrics::hook_time::DEFAULT_TOOL_BUDGET_MS,
+            cadence_hooks_metrics::hook_time::SESSION_START_BUDGET_ENV,
+            cadence_hooks_metrics::hook_time::DEFAULT_SESSION_START_BUDGET_MS,
+        ),
+    }]
+}
+
 /// Shared with [`platform_drift_status_lines`]'s not-found message, so the two
 /// can never independently drift the way two separately-typed literals would
 /// (cadence#667): one names where [`find_baseline_in`] actually looked, the
@@ -4643,6 +4699,12 @@ pub fn run(
             &crate::hook_latency::projects_dir(),
             window,
             now,
+        ));
+        findings.extend(hook_time_budget_findings(
+            &metrics_dir,
+            window,
+            now,
+            cadence_hooks_metrics::hook_time::LatencyBudgets::from_env(),
         ));
         findings.extend(ledger_size_findings(
             &metrics_dir,
@@ -10078,5 +10140,48 @@ mod tests {
         assert!(paths.contains(&PathBuf::from("/c/settings.local.json")));
         assert!(paths.contains(&PathBuf::from("/p/.claude/settings.local.json")));
         assert_eq!(permission_settings_paths(Path::new("/c"), None).len(), 2);
+    }
+
+    #[test]
+    fn hook_time_budget_findings_warns_when_p95_exceeds_budget_and_fails_open() {
+        use cadence_hooks_metrics::hook_time::LatencyBudgets;
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_300_000);
+        let ts = jiff::Timestamp::try_from(now - Duration::from_secs(3600))
+            .unwrap()
+            .to_string();
+        let window = Duration::from_secs(7 * 86_400);
+
+        // Missing metrics dir: fail-open, no findings.
+        let missing = Path::new("/nonexistent/cadence-doctor-1742");
+        assert!(
+            hook_time_budget_findings(missing, window, now, LatencyBudgets::default()).is_empty()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions.jsonl");
+
+        // Under budget (tool 400ms <= 500ms, SessionStart 1200ms <= 1500ms): clean.
+        let under = format!(
+            r#"{{"ts":"{ts}","hookTime":{{"calls":11,"totalMs":5200,"byHook":{{"git-safety":{{"event":"PreToolUse","calls":10,"totalMs":4000,"p50Ms":350,"p95Ms":400,"maxMs":420}},"start":{{"event":"SessionStart","calls":1,"totalMs":1200,"p50Ms":1200,"p95Ms":1200,"maxMs":1200}}}}}}}}"#
+        );
+        std::fs::write(&sessions, format!("{under}\n")).unwrap();
+        assert!(
+            hook_time_budget_findings(dir.path(), window, now, LatencyBudgets::default())
+                .is_empty()
+        );
+
+        // Over budget with custom tighter tool budget (300ms): warns, non-blocker.
+        let tighter = LatencyBudgets {
+            tool_ms: 300,
+            session_start_ms: 1500,
+        };
+        let findings = hook_time_budget_findings(dir.path(), window, now, tighter);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].blocker, Blocker::No);
+        assert!(findings[0].diagnosis.contains("git-safety [PreToolUse]"));
+        assert!(findings[0].diagnosis.contains("p95 400ms > 300ms budget"));
+        assert!(!findings[0].diagnosis.contains("start [SessionStart]"));
     }
 }
