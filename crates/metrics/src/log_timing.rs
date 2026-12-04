@@ -2,6 +2,13 @@
 //! *slow* hook to `<metrics_dir>/hooks.jsonl`, so a guard or logger that starts
 //! costing real wall-clock time surfaces in telemetry instead of hiding.
 //!
+//! **`hooks.jsonl` is a slow-run list, not a run log.** It holds only runs over
+//! the threshold (default 1000 ms), so its row count says how often hooks were
+//! slow, never how often they ran, and it cannot give a p50 or a per-hook
+//! rate. Per-session totals for every run are in the `hookTime` block of the
+//! `sessions.jsonl` row; per-hook daily allow counts are in
+//! `rollups/hook-calls-daily.jsonl`.
+//!
 //! Called from the **binary** (`src/dispatch.rs`), which is the only layer that
 //! wraps a hook's full run and knows the canonical registry name. The timing
 //! write is the last side effect before exit: it runs *after* the guard's
