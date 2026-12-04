@@ -223,6 +223,7 @@ mod tests {
                 Some("guard-push-remote"),
                 "1.0.0",
                 None,
+                None,
             );
         }
         // SAFETY: serialized against every other env-mutating test via ENV_LOCK.
