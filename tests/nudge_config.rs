@@ -234,3 +234,59 @@ fn feedback_footer_config_and_env() {
         );
     }
 }
+
+#[test]
+fn warn_overshare_commit_only_bash_is_silent_through_binary() {
+    // End-to-end binary check (#1656): a commit-only Bash command stays silent,
+    // while a standalone push (including past a git global option) nudges.
+    let dir = repo(None);
+    let bash_payload = |command: &str| {
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": dir.path(),
+            "tool_input": { "command": command },
+        })
+        .to_string()
+    };
+
+    for cmd in [
+        "git commit -m 'fix: typo'",
+        "cd sub && git commit -m 'fix: typo'",
+        "git -C sub commit -m 'fix: typo'",
+    ] {
+        let out = run(
+            dir.path(),
+            &["cadence", "warn-overshare"],
+            &bash_payload(cmd),
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        assert!(
+            out.stdout.is_empty(),
+            "commit-only must be silent on stdout ({cmd}): {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "commit-only must be silent on stderr ({cmd}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Control: standalone pushes remind through the same binary path.
+    for cmd in ["git push origin main", "git -C sub push origin main"] {
+        let out = run(
+            dir.path(),
+            &["cadence", "warn-overshare"],
+            &bash_payload(cmd),
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(0), "{cmd}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("overshare"),
+            "control push must nudge ({cmd}): {stdout}"
+        );
+    }
+}

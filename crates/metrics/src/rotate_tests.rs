@@ -2685,3 +2685,31 @@ fn a_far_future_mtime_does_not_hold_a_fragment_forever() {
     run_ok(dir);
     assert!(!path.exists(), "archived whole in one run");
 }
+
+#[test]
+fn rotate_rolls_up_completed_allow_counts_and_keeps_today_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = dir.join("state");
+    let today = crate::allow_counts::utc_day_from_unix(NOW);
+    let yesterday = crate::allow_counts::utc_day_from_unix(NOW - 86_400);
+
+    crate::allow_counts::record_in(&state, &yesterday, "git-safety");
+    crate::allow_counts::record_in(&state, &yesterday, "git-safety");
+    crate::allow_counts::record_in(&state, &today, "git-safety");
+
+    let report = run_ok(dir);
+    assert_eq!(report.allow_days_rolled_up, 1);
+    assert_eq!(crate::allow_counts::list_days(&state), vec![today.clone()]);
+
+    let rollup = dir.join(ROLLUPS_DIR).join(HOOK_CALLS_ROLLUP);
+    let text = std::fs::read_to_string(&rollup).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["day"], yesterday);
+    assert_eq!(rows[0]["hook"], "git-safety");
+    assert_eq!(rows[0]["allows"], 2);
+}
