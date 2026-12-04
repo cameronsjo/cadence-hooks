@@ -16,7 +16,7 @@
 - **THEN** the pair writes a row again
 
 ### Requirement: hooks.jsonl is a slow-run list
-`hooks.jsonl` SHALL hold only hook runs whose wall-clock time exceeds `CADENCE_HOOK_TIMING_THRESHOLD_MS` (default 1000), so its row count MUST NOT be read as a count of runs. Every run is counted in the `hookTime` block of the `sessions.jsonl` row and in `rollups/hook-calls-daily.jsonl`.
+`hooks.jsonl` SHALL hold only hook runs whose wall-clock time exceeds `CADENCE_HOOK_TIMING_THRESHOLD_MS` (default 1000), so its row count MUST NOT be read as a count of runs. Every run with a session ID is counted in the `hookTime` block of the `sessions.jsonl` row, and `rollups/hook-calls-daily.jsonl` holds completed-day allow counts, not counts of every run.
 
 #### Scenario: A fast hook
 - **WHEN** a hook finishes under the threshold

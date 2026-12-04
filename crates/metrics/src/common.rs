@@ -866,18 +866,32 @@ pub fn today_utc() -> String {
 /// error is swallowed. Both fail toward *speaking* — a repeated alarm beats a
 /// missed one.
 pub fn claim_daily_alarm(dir: &Path, filename: &str, verdict: &str) -> bool {
-    let marker = dir.join("state").join(filename);
-    let token = format!("{} {}", today_utc(), verdict);
-    if let Ok(existing) = std::fs::read_to_string(&marker)
-        && existing.trim() == token
-    {
+    if daily_alarm_seen(dir, filename, verdict) {
         return false;
     }
+    record_daily_alarm(dir, filename, verdict);
+    true
+}
+
+/// True when today's marker already names `verdict`: the read half of
+/// [`claim_daily_alarm`], for a caller that must write the marker only after
+/// its own work succeeded (pair with [`record_daily_alarm`]). An unreadable
+/// marker counts as absent (fail-open).
+pub fn daily_alarm_seen(dir: &Path, filename: &str, verdict: &str) -> bool {
+    let token = format!("{} {}", today_utc(), verdict);
+    std::fs::read_to_string(dir.join("state").join(filename))
+        .is_ok_and(|existing| existing.trim() == token)
+}
+
+/// Write today's marker for `verdict`: the write half of [`claim_daily_alarm`].
+/// A write error is swallowed (fail-open).
+pub fn record_daily_alarm(dir: &Path, filename: &str, verdict: &str) {
+    let marker = dir.join("state").join(filename);
+    let token = format!("{} {}", today_utc(), verdict);
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&marker, &token);
-    true
 }
 
 /// Strip display-affecting characters from a file-sourced string before it is

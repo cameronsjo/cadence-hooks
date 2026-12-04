@@ -5,9 +5,10 @@
 //! **`hooks.jsonl` is a slow-run list, not a run log.** It holds only runs over
 //! the threshold (default 1000 ms), so its row count says how often hooks were
 //! slow, never how often they ran, and it cannot give a p50 or a per-hook
-//! rate. Per-session totals for every run are in the `hookTime` block of the
-//! `sessions.jsonl` row; per-hook daily allow counts are in
-//! `rollups/hook-calls-daily.jsonl`.
+//! rate. Per-session totals for every run that carries a session id are in the
+//! `hookTime` block of the `sessions.jsonl` row (a run with no session id skips
+//! `hook_time::record` and is absent from it); per-hook daily allow counts (runs
+//! that returned allow, not blocked runs) are in `rollups/hook-calls-daily.jsonl`.
 //!
 //! Called from the **binary** (`src/dispatch.rs`), which is the only layer that
 //! wraps a hook's full run and knows the canonical registry name. The timing
