@@ -16,9 +16,11 @@ use std::time::{Duration, SystemTime};
 /// (cadence#238 convention) — does not share `common`'s existing version
 /// constants.
 ///
-/// **v2** (cameronsjo/cadence-hooks#398) added the `error` field. v1 rows stay
-/// readable: every reader reaches `error` through `Value::get`, so an absent
-/// field yields `None` exactly as an explicit `null` does. No migration.
+/// **v2** (cameronsjo/cadence-hooks#398) added the `error` field; #1755 adds
+/// `sessionId` (nullable string, sanitized like `error`) as an additive v2
+/// column so fail-open counts can separate real sessions from hand pipe-probes.
+/// Older rows stay readable: every reader reaches optional fields through
+/// `Value::get`, so an absent field yields `None` exactly as `null` does.
 const FAILOPEN_SCHEMA_VERSION: u32 = 2;
 
 /// Ceiling, in characters, on a recorded `error` string. Long enough for a
@@ -27,6 +29,15 @@ const FAILOPEN_SCHEMA_VERSION: u32 = 2;
 /// location), short enough that a runaway message can't bloat the append-only
 /// ledger.
 const MAX_ERROR_CHARS: usize = 200;
+
+/// Sanitize a session id for the durable `failopen.jsonl` ledger: strip
+/// control/ANSI/bidi bytes, cap length like `error`, and collapse blank values
+/// to `None` (`null` in JSON).
+fn sanitize_session_id(session_id: Option<&str>) -> Option<String> {
+    let clean = sanitize_error(session_id?);
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
 
 /// Build the `failopen.jsonl` record. Pure — no I/O.
 ///
@@ -40,8 +51,17 @@ fn build_failopen_record(
     subcommand: Option<&str>,
     binary_version: &str,
     error: Option<&str>,
+    session_id: Option<&str>,
 ) -> Value {
-    build_failopen_record_with(reason, namespace, subcommand, binary_version, error, &[])
+    build_failopen_record_with(
+        reason,
+        namespace,
+        subcommand,
+        binary_version,
+        error,
+        session_id,
+        &[],
+    )
 }
 
 /// [`build_failopen_record`] plus reason-specific `fields`, each sanitized like
@@ -53,6 +73,7 @@ fn build_failopen_record_with(
     subcommand: Option<&str>,
     binary_version: &str,
     error: Option<&str>,
+    session_id: Option<&str>,
     fields: &[(&'static str, Option<&str>)],
 ) -> Value {
     let mut record = json!({
@@ -61,7 +82,10 @@ fn build_failopen_record_with(
         "namespace": namespace,
         "subcommand": subcommand,
         "binaryVersion": binary_version,
+        "sessionId": sanitize_session_id(session_id),
         "error": error.map(sanitize_error),
+        "harness": common::harness(),
+        "machineId": common::machine_id(),
         "ts": common::utc_timestamp(),
     });
     if let Some(obj) = record.as_object_mut() {
@@ -106,8 +130,17 @@ pub fn log_failopen(
     subcommand: Option<&str>,
     binary_version: &str,
     error: Option<&str>,
+    session_id: Option<&str>,
 ) {
-    log_failopen_with(reason, namespace, subcommand, binary_version, error, &[]);
+    log_failopen_with(
+        reason,
+        namespace,
+        subcommand,
+        binary_version,
+        error,
+        session_id,
+        &[],
+    );
 }
 
 /// [`log_failopen`] with reason-specific extra `fields` on the row, such as
@@ -121,10 +154,18 @@ pub fn log_failopen_with(
     subcommand: Option<&str>,
     binary_version: &str,
     error: Option<&str>,
+    session_id: Option<&str>,
     fields: &[(&'static str, Option<&str>)],
 ) {
-    let record =
-        build_failopen_record_with(reason, namespace, subcommand, binary_version, error, fields);
+    let record = build_failopen_record_with(
+        reason,
+        namespace,
+        subcommand,
+        binary_version,
+        error,
+        session_id,
+        fields,
+    );
 
     let dir = common::metrics_dir();
     if std::fs::create_dir_all(&dir).is_err() {
@@ -151,6 +192,7 @@ pub(crate) fn log_failopen_at(dir: &Path, reason: &str, subcommand: &str, error:
         Some(subcommand),
         env!("CARGO_PKG_VERSION"),
         Some(error),
+        None,
     );
     if let Ok(mut file) = common::open_ledger(dir.join("failopen.jsonl")) {
         let mut line = record.to_string();
@@ -182,6 +224,7 @@ pub(crate) fn log_rotation_failure(ledger: &Path, error: &std::io::Error) {
         Some(name),
         env!("CARGO_PKG_VERSION"),
         Some(&format!("rotate {name} to a dated segment: {error}")),
+        None,
     );
     if let Ok(mut file) = common::open_ledger(dir.join("failopen.jsonl")) {
         let mut line = record.to_string();
@@ -206,6 +249,9 @@ pub struct FailopenCounts {
     /// A fail-closed guard arm downgraded its block to allow because its probe
     /// timed out — enforcement was actually bypassed, the sharpest row here.
     pub deadline_block_suppressed: u64,
+    /// Host payload schema drift (`tool_input` / `tool_response` failed typed
+    /// deserialization and degraded to `None`, cameronsjo/cadence-hooks#1740).
+    pub schema_drift: u64,
 }
 
 /// How many distinct `namespace subcommand` pairs a recency clause names before
@@ -351,6 +397,7 @@ fn counts_from(contents: &str, cutoff: &str, current_version: &str) -> FailopenC
             "deadline_block_suppressed",
             None,
         ),
+        schema_drift: count_recent(contents, cutoff, "schema_drift", None),
     }
 }
 
@@ -527,9 +574,11 @@ mod tests {
             Some("persist-plan-approval"),
             "0.0.0",
             Some("tool_input: object did not match its typed shape"),
+            Some("sess-123"),
             &[("toolName", Some("Bash\u{1b}[31m")), ("field", None)],
         );
         assert_eq!(rec["reason"], "schema_drift");
+        assert_eq!(rec["sessionId"], "sess-123");
         assert!(rec["field"].is_null());
         let tool = rec["toolName"].as_str().unwrap();
         assert!(!tool.contains('\u{1b}'), "{tool:?}");
@@ -547,12 +596,14 @@ mod tests {
             Some("terminology"),
             "1.2.3",
             Some("boom (at src/lib.rs:42)"),
+            Some("550e8400-e29b-41d4-a716-446655440000"),
         );
         assert_eq!(rec["schemaVersion"], 2);
         assert_eq!(rec["reason"], "panic");
         assert_eq!(rec["namespace"], "cadence");
         assert_eq!(rec["subcommand"], "terminology");
         assert_eq!(rec["binaryVersion"], "1.2.3");
+        assert_eq!(rec["sessionId"], "550e8400-e29b-41d4-a716-446655440000");
         assert_eq!(rec["error"], "boom (at src/lib.rs:42)");
         assert!(rec["ts"].is_string());
     }
@@ -565,11 +616,13 @@ mod tests {
             Some("log-subagent"),
             "0.50.0",
             Some("Failed to parse hook JSON: expected value at line 1 column 1"),
+            None,
         );
         assert_eq!(rec["reason"], "parse");
         assert_eq!(rec["namespace"], "metrics");
         assert_eq!(rec["subcommand"], "log-subagent");
         assert_eq!(rec["binaryVersion"], "0.50.0");
+        assert!(rec["sessionId"].is_null());
         assert_eq!(
             rec["error"],
             "Failed to parse hook JSON: expected value at line 1 column 1"
@@ -584,6 +637,7 @@ mod tests {
             Some("some-hook"),
             "0.50.0",
             Some("InvalidSubcommand"),
+            None,
         );
         assert_eq!(rec["reason"], "version_mismatch");
         assert_eq!(rec["namespace"], "future-plugin");
@@ -593,10 +647,11 @@ mod tests {
 
     #[test]
     fn record_nulls_namespace_and_subcommand_when_unknown() {
-        let rec = build_failopen_record("panic", None, None, "0.50.0", None);
+        let rec = build_failopen_record("panic", None, None, "0.50.0", None, None);
         assert_eq!(rec["reason"], "panic");
         assert!(rec["namespace"].is_null());
         assert!(rec["subcommand"].is_null());
+        assert!(rec["sessionId"].is_null());
         assert_eq!(rec["binaryVersion"], "0.50.0");
     }
 
@@ -611,14 +666,39 @@ mod tests {
             Some("terminology"),
             "1.2.3",
             None,
+            Some("probe-session"),
         );
         assert!(rec["error"].is_null());
+        assert_eq!(rec["sessionId"], "probe-session");
         assert!(
             rec.as_object()
                 .expect("record is an object")
                 .contains_key("error"),
             "the key is emitted even when null: {rec}"
         );
+    }
+
+    #[test]
+    fn record_sanitizes_session_id_and_nulls_blank() {
+        let rec = build_failopen_record(
+            "deadline",
+            Some("guardrails"),
+            Some("guard-gh-write"),
+            "1.2.3",
+            None,
+            Some("probe\n\u{1b}[31m-1"),
+        );
+        assert_eq!(rec["sessionId"], "probe[31m-1");
+
+        let blank = build_failopen_record(
+            "deadline",
+            Some("guardrails"),
+            Some("guard-gh-write"),
+            "1.2.3",
+            None,
+            Some("   \n\t  "),
+        );
+        assert!(blank["sessionId"].is_null());
     }
 
     // --- sanitize_error (pure) ---
@@ -775,6 +855,7 @@ mod tests {
                 Some("terminology"),
                 "1.2.3",
                 Some("Failed to parse hook JSON: expected value at line 1 column 1"),
+                Some("sess-abc"),
             );
         });
         let rows = read_lines(tmp.path());
@@ -783,6 +864,7 @@ mod tests {
         assert_eq!(rows[0]["namespace"], "cadence");
         assert_eq!(rows[0]["subcommand"], "terminology");
         assert_eq!(rows[0]["binaryVersion"], "1.2.3");
+        assert_eq!(rows[0]["sessionId"], "sess-abc");
         assert_eq!(
             rows[0]["error"],
             "Failed to parse hook JSON: expected value at line 1 column 1"
@@ -793,13 +875,14 @@ mod tests {
     fn log_failopen_writes_null_fields_when_none() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_failopen("panic", None, None, "0.50.0", None);
+            log_failopen("panic", None, None, "0.50.0", None, None);
         });
         let rows = read_lines(tmp.path());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["reason"], "panic");
         assert!(rows[0]["namespace"].is_null());
         assert!(rows[0]["subcommand"].is_null());
+        assert!(rows[0]["sessionId"].is_null());
         assert!(rows[0]["error"].is_null());
     }
 
@@ -809,7 +892,14 @@ mod tests {
         // byte never reaches the file.
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_failopen("panic", None, None, "0.50.0", Some("boom\n\u{1b}[31mred"));
+            log_failopen(
+                "panic",
+                None,
+                None,
+                "0.50.0",
+                Some("boom\n\u{1b}[31mred"),
+                None,
+            );
         });
         let rows = read_lines(tmp.path());
         assert_eq!(rows[0]["error"], "boom[31mred");
@@ -913,14 +1003,29 @@ mod tests {
     fn recent_failopen_report_groups_by_reason_and_current_version() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_failopen("panic", Some("cadence"), Some("terminology"), "1.0.0", None);
-            log_failopen("parse", Some("cadence"), Some("terminology"), "1.0.0", None);
+            log_failopen(
+                "panic",
+                Some("cadence"),
+                Some("terminology"),
+                "1.0.0",
+                None,
+                None,
+            );
+            log_failopen(
+                "parse",
+                Some("cadence"),
+                Some("terminology"),
+                "1.0.0",
+                None,
+                None,
+            );
             // Old-version mismatch: the sanctioned rollout transition — excluded.
             log_failopen(
                 "version_mismatch",
                 Some("future"),
                 Some("hook"),
                 "0.9.0",
+                None,
                 None,
             );
             // Current-version mismatch: didn't resolve — counted.
@@ -929,6 +1034,7 @@ mod tests {
                 Some("future"),
                 Some("hook"),
                 "1.0.0",
+                None,
                 None,
             );
         });
@@ -947,6 +1053,7 @@ mod tests {
                 version_mismatch: 1,
                 deadline: 0,
                 deadline_block_suppressed: 0,
+                schema_drift: 0,
             }
         );
     }
@@ -1239,6 +1346,7 @@ mod tests {
                 Some("heartbeat"),
                 "0.61.0",
                 Some("Failed to parse hook JSON: EOF while parsing a value"),
+                None,
             );
         });
         let (_, recency) = recent_failopen_report(
@@ -1269,6 +1377,7 @@ mod tests {
                 Some("heartbeat"),
                 "1.0.0",
                 Some("bad stdin"),
+                None,
             );
             log_failopen(
                 "panic",
@@ -1276,6 +1385,7 @@ mod tests {
                 Some("terminology"),
                 "1.0.0",
                 Some("boom"),
+                None,
             );
         });
         let (_, recency) = recent_failopen_report(
@@ -1294,7 +1404,14 @@ mod tests {
     fn recent_failopen_report_omits_a_reason_with_no_rows() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_failopen("parse", Some("cadence"), Some("heartbeat"), "1.0.0", None);
+            log_failopen(
+                "parse",
+                Some("cadence"),
+                Some("heartbeat"),
+                "1.0.0",
+                None,
+                None,
+            );
         });
         let (_, recency) = recent_failopen_report(
             tmp.path(),

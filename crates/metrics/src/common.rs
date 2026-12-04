@@ -620,13 +620,31 @@ fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
-/// Harness stamped on schema-v2 rows.
+/// Normalize the active harness name for ledger rows (cameronsjo/cadence-hooks#1605).
 ///
-/// Constant since the Codex adapters were retired (#1040). The field stays
-/// because rows written before 2026-08-23 carry the other value, and a reader
-/// of the ledger still needs it to interpret them.
-pub fn harness() -> &'static str {
-    "claude"
+/// Reads `AI_AGENT` when set and valid (e.g. `claude-code_2-1-215_agent` →
+/// `"claude"`, `codex_0-2-0_agent` → `"codex"`, `antigravity` → `"antigravity"`),
+/// falling back to `"claude"` when unset or malformed.
+pub fn harness() -> String {
+    harness_from(std::env::var("AI_AGENT").ok().as_deref())
+}
+
+fn harness_from(ai_agent: Option<&str>) -> String {
+    if let Some(raw) = ai_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = raw.strip_suffix("_agent").unwrap_or(raw);
+        let name = stripped
+            .split('_')
+            .next()
+            .unwrap_or(stripped)
+            .to_ascii_lowercase();
+        if name == "claude-code" || name == "claude" {
+            return "claude".to_string();
+        }
+        if valid_machine_label(&name) {
+            return name;
+        }
+    }
+    "claude".to_string()
 }
 
 /// Append a schema-only transcript diagnostic. No transcript text, tool input,
@@ -656,6 +674,7 @@ fn append_transcript_diagnostic_to(
         "schemaVersion": DIAGNOSTIC_SCHEMA_VERSION,
         "ts": utc_timestamp(),
         "harness": harness,
+        "machineId": machine_id(),
         "sourceFormat": source_format,
         "code": code,
         "stream": stream,
@@ -1998,5 +2017,19 @@ mod tests {
     #[test]
     fn machine_id_is_none_with_no_label_and_no_host() {
         assert_eq!(machine_id_from(None, "  "), None);
+    }
+
+    #[test]
+    fn harness_normalizes_ai_agent_and_falls_back() {
+        assert_eq!(harness_from(None), "claude");
+        assert_eq!(harness_from(Some("")), "claude");
+        assert_eq!(harness_from(Some("claude-code_2-1-215_agent")), "claude");
+        assert_eq!(harness_from(Some("CLAUDE-CODE_2-1-220_agent")), "claude");
+        assert_eq!(harness_from(Some("claude")), "claude");
+        assert_eq!(harness_from(Some("codex_0-2-0_agent")), "codex");
+        assert_eq!(harness_from(Some("antigravity_1-0-0_agent")), "antigravity");
+        assert_eq!(harness_from(Some("cursor")), "cursor");
+        assert_eq!(harness_from(Some("has space")), "claude");
+        assert_eq!(harness_from(Some(&"x".repeat(33))), "claude");
     }
 }
