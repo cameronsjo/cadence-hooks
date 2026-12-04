@@ -394,9 +394,17 @@ impl Check for WarnUntrackedFiles {
             if !msg.is_empty() {
                 msg.push('\n');
             }
+            let add_arg = if plan
+                .chars()
+                .any(|c| c.is_whitespace() || c == '\'' || c == '"')
+            {
+                format!("'{}'", plan.replace('\'', "'\\''"))
+            } else {
+                plan.clone()
+            };
             msg.push_str(&format!(
                 "living plan edited but not staged: {plan} is modified in the working tree and \
-                 this commit will not include it. `git add {plan}` first so the tick rides the \
+                 this commit will not include it. `git add {add_arg}` first so the tick rides the \
                  work commit instead of a follow-up. Advisory only.\n"
             ));
         }

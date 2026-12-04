@@ -636,7 +636,14 @@ fn orchestrator_driver_present(body: &str) -> bool {
 /// candidate bounds as [`scan_in_flight_plans`]. Empty on a missing or
 /// unreadable directory (fail-open).
 pub(crate) fn in_flight_plans(repo_root: &Path) -> Vec<InFlightPlan> {
-    crate::persist_plan::scan_plans_dirs(repo_root)
+    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    in_flight_plans_in_dirs(repo_root, &rel_dirs)
+}
+
+/// [`in_flight_plans`] over pre-resolved `rel_dirs` so callers like
+/// `SessionStart` do not re-read settings multiple times (#1651).
+pub(crate) fn in_flight_plans_in_dirs(repo_root: &Path, rel_dirs: &[String]) -> Vec<InFlightPlan> {
+    rel_dirs
         .iter()
         .flat_map(|rel_dir| in_flight_plans_in(repo_root, rel_dir))
         .collect()
@@ -671,15 +678,25 @@ fn in_flight_plans_in(repo_root: &Path, rel_dir: &str) -> Vec<InFlightPlan> {
         .collect()
 }
 
-/// Every matching plan as `(slug, facts)` among the capped candidates, in
-/// `list_markdown_files` order, and whether the file cap dropped any
-/// candidate. Empty on a missing or unreadable directory (fail-open).
+#[cfg(test)]
 fn matching_plans(repo_root: &Path) -> (Vec<(String, PlanFacts)>, bool) {
+    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    matching_plans_in_dirs(repo_root, &rel_dirs)
+}
+
+/// Every matching plan as `(slug, facts)` among the capped candidates across
+/// all scanned plans folders (`rel_dirs`), in `list_markdown_files` order, and
+/// whether the file cap dropped any candidate. Empty on missing or unreadable
+/// directories (fail-open).
+fn matching_plans_in_dirs(
+    repo_root: &Path,
+    rel_dirs: &[String],
+) -> (Vec<(String, PlanFacts)>, bool) {
     let mut all = Vec::new();
     let mut any_capped = false;
-    for rel_dir in crate::persist_plan::scan_plans_dirs(repo_root) {
+    for rel_dir in rel_dirs {
         let (matches, capped) =
-            matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, &rel_dir));
+            matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, rel_dir));
         all.extend(matches);
         any_capped |= capped;
     }
@@ -736,29 +753,47 @@ fn problem(path: &Path, err: &dyn std::fmt::Display) -> String {
 /// `pub` because `main.rs` dispatches the subcommand across the crate boundary.
 pub fn plans_report(repo_root: &Path) -> PlansReport {
     let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
-    let dirs: Vec<PathBuf> = rel_dirs
+    let dirs: Vec<(PathBuf, String)> = rel_dirs
         .iter()
-        .map(|d| crate::persist_plan::plans_dir_path(repo_root, d))
+        .map(|d| (crate::persist_plan::plans_dir_path(repo_root, d), d.clone()))
         .collect();
     let label = crate::persist_plan::plans_dirs_label(&rel_dirs);
-    plans_report_with(&dirs, &label, &read_capped_strict)
+    plans_report_with_rel_dirs(&dirs, &label, &read_capped_strict)
 }
 
-/// [`plans_report`] over `plans_dir` with the file reader injected, so a read
+/// [`plans_report`] over `plans_dirs` with the file reader injected, so a read
 /// failure is testable when the suite runs as root (which reads a mode-000
-/// file without complaint).
+/// file without complaint). `label` is the one- or two-folder display label.
+#[cfg(test)]
 fn plans_report_with(
     plans_dirs: &[PathBuf],
-    rel_dir: &str,
+    label: &str,
+    read: &dyn Fn(&Path) -> std::io::Result<Option<String>>,
+) -> PlansReport {
+    let dirs: Vec<(PathBuf, String)> = plans_dirs
+        .iter()
+        .map(|p| (p.clone(), label.to_string()))
+        .collect();
+    plans_report_with_rel_dirs(&dirs, label, read)
+}
+
+fn plans_report_with_rel_dirs(
+    plans_dirs: &[(PathBuf, String)],
+    label: &str,
     read: &dyn Fn(&Path) -> std::io::Result<Option<String>>,
 ) -> PlansReport {
     let mut problems = Vec::new();
-    let mut paths = Vec::new();
-    for plans_dir in plans_dirs {
-        list_plan_entries(plans_dir, &mut paths, &mut problems);
+    let mut entries: Vec<(PathBuf, String)> = Vec::new();
+    let multi_folder = plans_dirs.len() > 1;
+    for (plans_dir, rel_dir) in plans_dirs {
+        let mut dir_paths = Vec::new();
+        list_plan_entries(plans_dir, &mut dir_paths, &mut problems);
+        for path in dir_paths {
+            entries.push((path, rel_dir.clone()));
+        }
     }
-    paths.sort();
-    plans_report_from(paths, problems, rel_dir, read)
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    plans_report_from(entries, multi_folder, problems, label, read)
 }
 
 /// Push every regular `.md` entry directly in `plans_dir` onto `paths`, and a
@@ -793,14 +828,17 @@ fn list_plan_entries(plans_dir: &Path, paths: &mut Vec<PathBuf>, problems: &mut 
 }
 
 /// Read each listed plan and render the tier-2 report over the matches.
+/// When `multi_folder` is true, each bullet names `<rel_dir>/<stem>` so two
+/// identically named plans from different folders are distinguishable (#1651).
 fn plans_report_from(
-    paths: Vec<PathBuf>,
+    paths: Vec<(PathBuf, String)>,
+    multi_folder: bool,
     mut problems: Vec<String>,
-    rel_dir: &str,
+    label: &str,
     read: &dyn Fn(&Path) -> std::io::Result<Option<String>>,
 ) -> PlansReport {
     let mut matches = Vec::new();
-    for path in paths {
+    for (path, rel_dir) in paths {
         let content = match read(&path) {
             Ok(Some(content)) => content,
             // Empty, or not UTF-8 from byte 0: no frontmatter to read.
@@ -818,10 +856,15 @@ fn plans_report_from(
         }
         // Lossy, not `to_str()?`: a non-UTF-8 name must not drop a plan
         // from the list that claims to be complete.
-        let slug = path
+        let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let slug = if multi_folder {
+            format!("{rel_dir}/{stem}")
+        } else {
+            stem
+        };
         matches.push((slug, facts));
     }
 
@@ -836,7 +879,7 @@ fn plans_report_from(
             .iter()
             .map(|(slug, facts)| render_plan_line(slug, facts))
             .collect();
-        render_block(&lines, rel_dir)
+        render_block(&lines, label)
     });
     PlansReport { report, problems }
 }
@@ -857,13 +900,23 @@ const PLANS_REPORT_MAX_ENTRIES: usize = PLAN_SCAN_MAX_FILES;
 /// `pub(crate)`, not `pub`: this scanner's consumers all live in this crate
 /// ([`crate::start`], [`crate::plan_guards`]) — unlike the `Check`/`Logger`
 /// types `main.rs` dispatches across the crate boundary.
+#[cfg(test)]
 pub(crate) fn scan_in_flight_plans(repo_root: &Path) -> Option<String> {
-    let (matches, capped) = matching_plans(repo_root);
-    let rel_dir =
-        crate::persist_plan::plans_dirs_label(&crate::persist_plan::scan_plans_dirs(repo_root));
+    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    scan_in_flight_plans_in_dirs(repo_root, &rel_dirs)
+}
+
+/// [`scan_in_flight_plans`] over pre-resolved `rel_dirs` so `SessionStart`
+/// resolves `CADENCE_PLANS_DIR` once (#1651).
+pub(crate) fn scan_in_flight_plans_in_dirs(
+    repo_root: &Path,
+    rel_dirs: &[String],
+) -> Option<String> {
+    let (matches, capped) = matching_plans_in_dirs(repo_root, rel_dirs);
     if matches.is_empty() {
         return None;
     }
+    let rel_dir = crate::persist_plan::plans_dirs_label(rel_dirs);
     Some(render_start_block(&matches, capped, &rel_dir))
 }
 
@@ -3189,5 +3242,51 @@ mod tests {
         ] {
             assert_eq!(estimate_minutes(body), want, "{body:?}");
         }
+    }
+
+    #[test]
+    fn multi_folder_plans_report_disambiguates_same_filename() {
+        // #1651: when both the configured folder and docs/plans hold `p.md`,
+        // `session plans` names each plan's folder so the two lines are distinct.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("Meta/plans")).unwrap();
+        fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
+        let body = "---\nstatus: in-flight\n---\n# P\n- [ ] step\n";
+        fs::write(tmp.path().join("Meta/plans/p.md"), body).unwrap();
+        fs::write(tmp.path().join("docs/plans/p.md"), body).unwrap();
+
+        let report = plans_report(tmp.path());
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let text = report.report.expect("report");
+        assert!(text.contains("- Meta/plans/p\n"), "{text}");
+        assert!(text.contains("- docs/plans/p\n"), "{text}");
+    }
+
+    #[test]
+    fn plans_report_surfaces_problem_when_configured_dir_is_a_regular_file() {
+        // #1651: a configured plans path that exists as a regular file stays
+        // in `scan_plans_dirs` so `session plans` reports the listing error.
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("Meta")).unwrap();
+        fs::write(tmp.path().join("Meta/plans"), "not a dir").unwrap();
+        fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
+
+        let report = plans_report(tmp.path());
+        assert!(
+            !report.problems.is_empty(),
+            "expected a listing error for regular file at configured plans path"
+        );
     }
 }

@@ -313,8 +313,9 @@ fn worktree_posture_line(cwd: &str) -> Option<String> {
 /// repo root the same way [`crate::persist_plan`] does.
 fn plan_disclosure_line(cwd: &str) -> Option<String> {
     let root = registry::repo_root(cwd)?;
-    let scan = crate::plan_scan::scan_in_flight_plans(&root);
-    let uncommitted = uncommitted_plans_line(&root);
+    let dirs = crate::persist_plan::scan_plans_dirs(&root);
+    let scan = crate::plan_scan::scan_in_flight_plans_in_dirs(&root, &dirs);
+    let uncommitted = uncommitted_plans_line_in_dirs(&root, &dirs);
     match (scan, uncommitted) {
         (Some(scan), Some(unc)) => Some(format!("{scan}\n{unc}")),
         (Some(scan), None) => Some(scan),
@@ -330,14 +331,19 @@ fn plan_disclosure_line(cwd: &str) -> Option<String> {
 /// Task 3 guard 1). One `git status` spawn, once per session start, only when
 /// an in-flight plan exists; any spawn failure or clean status is silence.
 /// File names are repo-authored text — sanitized before rendering.
+#[cfg(test)]
 fn uncommitted_plans_line(repo_root: &Path) -> Option<String> {
-    let plans = crate::plan_scan::in_flight_plans(repo_root);
+    let dirs = crate::persist_plan::scan_plans_dirs(repo_root);
+    uncommitted_plans_line_in_dirs(repo_root, &dirs)
+}
+
+fn uncommitted_plans_line_in_dirs(repo_root: &Path, dirs: &[String]) -> Option<String> {
+    let plans = crate::plan_scan::in_flight_plans_in_dirs(repo_root, dirs);
     if plans.is_empty() {
         return None;
     }
     // Every folder the scan read, so a plan in the repo's configured plans
     // folder is flagged too (cadence#2153). An ignored folder never shows.
-    let dirs = crate::persist_plan::scan_plans_dirs(repo_root);
     // `-z` keeps paths unquoted: plain `--porcelain` puts a path with a
     // space or a non-ASCII byte in double quotes, which never matches.
     let mut args = vec!["status", "--porcelain", "-z", "--untracked-files=all", "--"];

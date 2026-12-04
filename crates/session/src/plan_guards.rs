@@ -547,16 +547,45 @@ fn plans_for_current_branch(repo_root: &Path) -> Vec<InFlightPlan> {
         .collect()
 }
 
-/// The subset of `rel_paths` git ignores, from one `git check-ignore` spawn,
-/// which prints each ignored path on its own line. No output (or a failed
-/// spawn) reads as "none ignored", so the guards keep their old behavior
-/// when git can't answer.
+/// The subset of `rel_paths` git ignores, from one `git check-ignore -z --stdin`
+/// spawn (NUL-delimited on both sides so paths holding `"`, `\`, or control
+/// bytes are never C-quoted, #1651). No output (or a failed spawn) reads as
+/// "none ignored", so the guards keep their old behavior when git can't answer.
 fn git_ignored<'a>(repo_root: &str, rel_paths: impl Iterator<Item = &'a str>) -> Vec<String> {
-    let mut args = vec!["-c", "core.quotePath=false", "check-ignore", "--"];
-    args.extend(rel_paths);
-    cadence_hooks_core::shell::git_command(repo_root, &args)
-        .map(|out| out.lines().map(|l| l.trim().to_string()).collect())
-        .unwrap_or_default()
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut payload = Vec::new();
+    for path in rel_paths {
+        payload.extend_from_slice(path.as_bytes());
+        payload.push(0);
+    }
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    let Ok(mut child) = Command::new("git")
+        .args(["-C", repo_root, "check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&payload);
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// The plans folders a commit-time check should pass to `git status`,
@@ -583,8 +612,8 @@ pub fn plan_status_pathspecs(repo_root: &Path) -> Vec<String> {
 /// Only the index-clean, worktree-modified state (` M`) counts. A staged plan
 /// (`M `, `MM`, `A `) is already in the commit's diff; an untracked plan is
 /// already named by the untracked-files warning. The scan is skipped unless a
-/// ` M docs/plans/*.md` line exists, so an ordinary commit pays nothing.
-/// Fails open on every input (no repo, no plan): `None`.
+/// ` M *.md` path in the scanned folders exists, so an ordinary commit pays
+/// nothing. Fails open on every input (no repo, no plan): `None`.
 ///
 /// `porcelain` is `git status --porcelain -z` output, whose paths are
 /// relative to the repo root and never quoted (plain `--porcelain` puts a
@@ -1809,5 +1838,43 @@ mod tests {
         let msg = res.message.unwrap_or_default();
         assert!(msg.contains("2026-11-25-owned-plan.md"), "{msg}");
         assert!(!msg.contains("2026-09-28-old-plan.md"), "{msg}");
+    }
+
+    #[test]
+    fn ready_flip_skips_gitignored_plan() {
+        // #1651: warn-plan-ready-flip skips a plan inside a gitignored
+        // CADENCE_PLANS_DIR, matching nudge-plan-tick.
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        fs::write(tmp.path().join(".gitignore"), ".claude/plans/\n").unwrap();
+        fs::create_dir_all(tmp.path().join(".claude/plans")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":".claude/plans"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.path().join(".claude/plans/2026-11-25-local.md"),
+            "---\nstatus: in-flight\nbranch: main\n---\n\n# Local\n\n- [ ] step\n",
+        )
+        .unwrap();
+        commit_all(tmp.path(), "setup");
+        let input = bash_input("s-1651", tmp.path(), "gh pr ready 42", "");
+        let res = run_warn_plan_ready_flip(&input);
+        assert_eq!(res.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn porcelain_z_entries_keeps_leading_space_on_first_entry() {
+        // #1651: warn_untracked passes untrimmed `git status --porcelain -z`
+        // output whose first entry begins with a leading space (` M x\0`).
+        let parsed = porcelain_z_entries(" M docs/plans/p.md\0 M Second Brain/plans/q.md\0");
+        assert_eq!(
+            parsed,
+            vec![
+                (" M".to_string(), "docs/plans/p.md"),
+                (" M".to_string(), "Second Brain/plans/q.md"),
+            ]
+        );
     }
 }
