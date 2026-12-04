@@ -2609,36 +2609,18 @@ fn failopen_findings_with_wiring(
         });
     }
 
-    // Threshold 1: each schema_drift row means the host sent a field whose
-    // shape no longer matches our typed deserializers (#1740).
-    if counts.schema_drift >= 1 {
-        findings.push(Finding {
-            severity: Severity::Warning,
-            blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
-            file: dir.to_path_buf(),
-            line: None,
-            snippet: format!("schema_drift: {}", counts.schema_drift),
-            diagnosis: format!(
-                "{} payload schema_drift event(s) in the last {days} days (failopen.jsonl) \
-                 — hook payloads carried fields that failed typed deserialization",
-                counts.schema_drift
-            ),
-            remediation: format!(
-                "inspect the drifted `toolName` and `field` pairs with `{}` and update \
-                 the payload models in `cadence-hooks`",
-                failopen_inspect_cmd(dir, "schema_drift")
-            ),
-        });
-    }
+    // `schema_drift` has one owner: the telemetry health findings
+    // ([`health_skew_findings`]), which count this binary's own rows (#1741).
 
     findings
 }
 
 /// Ledger-health canary findings for `cadence-hooks doctor` (#1740):
 /// - active core ledgers with zero rows during a window when sibling ledgers wrote;
-/// - recent writes landing in the legacy metrics directory while the current one is active;
-/// - non-empty `unpricedModels` in recent `sessions.jsonl` / `subagents.jsonl` rows.
+/// - recent writes landing in the legacy metrics directory while the current one is active.
+///
+/// Unpriced models belong to [`health_skew_findings`], which re-checks each
+/// listed model against the current price table (#1741).
 fn ledger_canary_findings(
     metrics_dir: &Path,
     legacy_dir: Option<&Path>,
@@ -2687,26 +2669,6 @@ fn ledger_canary_findings(
             remediation: "a stale binary or env var is still writing to the legacy metrics \
                           directory; upgrade `cadence-hooks` and merge legacy rows into \
                           the active directory"
-                .to_string(),
-        });
-    }
-
-    if !report.unpriced_models.is_empty() {
-        let models = report.unpriced_models.join(", ");
-        findings.push(Finding {
-            severity: Severity::Warning,
-            blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
-            file: metrics_dir.to_path_buf(),
-            line: None,
-            snippet: format!("unpricedModels: {models}"),
-            diagnosis: format!(
-                "{} recent session/subagent row(s) in the last {days} days priced unknown \
-                 model(s) at $0: {models}",
-                report.unpriced_rows
-            ),
-            remediation: "upgrade `cadence-hooks` (or add the model rates to the price \
-                          table) so token spend is priced accurately"
                 .to_string(),
         });
     }
@@ -4661,8 +4623,9 @@ fn health_skew_findings(
             remediation: format!(
                 "upgrade cadence-hooks, since a newer release may read the new payload \
                  shape: {upgrade}. If the rows continue on the latest release, file an \
-                 issue on cameronsjo/cadence-hooks naming the `toolName` and `field` from \
-                 those failopen.jsonl rows"
+                 issue on cameronsjo/cadence-hooks naming the `toolName` and `field` pairs \
+                 that `{}` lists",
+                failopen_inspect_cmd(metrics_dir, "schema_drift")
             ),
         });
     }
@@ -6918,7 +6881,7 @@ mod tests {
     }
 
     #[test]
-    fn failopen_findings_schema_drift_warns_at_threshold_one() {
+    fn failopen_findings_leave_schema_drift_to_health() {
         let tmp = tempfile::tempdir().unwrap();
         let ts = cadence_hooks_metrics::common::utc_timestamp();
         let row = format!(
@@ -6926,16 +6889,13 @@ mod tests {
         );
         fs::write(tmp.path().join("failopen.jsonl"), format!("{row}\n")).unwrap();
 
+        // One owner per signal: `health_skew_findings` reports it (#1741).
         let findings = failopen_findings(tmp.path(), WEEK, SystemTime::now(), "1.0.0");
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::Warning);
-        assert_eq!(findings[0].snippet, "schema_drift: 1");
-        assert!(findings[0].diagnosis.contains("schema_drift"));
-        assert!(findings[0].remediation.contains("schema_drift"));
+        assert!(findings.is_empty(), "{} finding(s)", findings.len());
     }
 
     #[test]
-    fn ledger_canary_findings_surface_splits_unpriced_and_zero_row_ledgers() {
+    fn ledger_canary_findings_surface_splits_and_zero_row_ledgers() {
         let root = tempfile::tempdir().unwrap();
         let active = root.path().join("cadence/metrics");
         let legacy = root.path().join("metrics");
@@ -6956,7 +6916,8 @@ mod tests {
         .unwrap();
 
         let findings = ledger_canary_findings(&active, Some(&legacy), WEEK, SystemTime::now());
-        assert_eq!(findings.len(), 3, "expected 3 canary warnings");
+        // Unpriced models are `health_skew_findings`' signal, not the canary's.
+        assert_eq!(findings.len(), 2, "expected 2 canary warnings");
         assert!(findings.iter().any(
             |f| f.snippet.contains("zero-row ledgers") && f.diagnosis.contains("commits.jsonl")
         ));
@@ -6966,9 +6927,7 @@ mod tests {
                 .any(|f| f.snippet.contains("legacy metrics writes")
                     && f.diagnosis.contains("sessions.jsonl"))
         );
-        assert!(findings.iter().any(
-            |f| f.snippet.contains("unpricedModels") && f.diagnosis.contains("claude-future-9")
-        ));
+        assert!(!findings.iter().any(|f| f.snippet.contains("unpriced")));
     }
 
     // ── extract_invocation table tests ──────────────────────────────────────
