@@ -4289,6 +4289,74 @@ fn draft_setting(token: &str) -> Option<bool> {
     None
 }
 
+/// The `--base` / `-B` branch named on a `gh pr create` segment, if any
+/// (cadence-hooks#1706). Returns `None` for any other subcommand, when no
+/// `--base`/`-B` flag is given, or when the value is empty.
+///
+/// Uses the same `CREATE_FLAGS` pflag walk as [`create_is_draft`]: handles
+/// `--base <b`, `--base=<b>`, `-B <b>`, `-B<b>`, `-B=<b>`, and shorthand
+/// clusters (`-fB <b>`, `-fB<b>`), skips redirects and other flags' values
+/// (`-t -Bfake`), stops at `--` / `#` / an unknown flag, and applies last-wins.
+pub fn pr_create_base(segment_tokens: &[String]) -> Option<String> {
+    let invocation = gh_pr_invocation(segment_tokens)?;
+    if invocation.subcommand != "create" {
+        return None;
+    }
+    let operands = invocation.operands;
+    let mut base: Option<String> = None;
+    let mut i = 0;
+    while let Some(token) = operands.get(i) {
+        let token = token.as_str();
+        if token == "#" || token == "--" {
+            break;
+        }
+        if let Some(next) = skip_redirect(operands, i) {
+            i = next;
+            continue;
+        }
+        let next = operands.get(i + 1).map(String::as_str);
+        if let Some(val) = create_base_value(token, next) {
+            base = val.filter(|v| !v.is_empty());
+        }
+        let read = read_flag_token(&CREATE_FLAGS, token, next);
+        if read.taints_rest {
+            break;
+        }
+        i += read.consumed;
+    }
+    base
+}
+
+/// Extract the `--base` / `-B` value from a single `gh pr create` flag token,
+/// or `None` when the token does not set `--base`.
+///
+/// Returns `Some(Some(val))` when a value is present, `Some(None)` when a
+/// separate-form flag had no following token.
+fn create_base_value(token: &str, next: Option<&str>) -> Option<Option<String>> {
+    if let Some(long) = token.strip_prefix("--") {
+        return match long.split_once('=') {
+            Some(("base", value)) => Some(Some(value.to_string())),
+            None if long == "base" => Some(next.map(str::to_string)),
+            _ => None,
+        };
+    }
+    let cluster = token.strip_prefix('-').filter(|c| !c.is_empty())?;
+    for (idx, letter) in cluster.char_indices() {
+        if letter == 'B' {
+            let rest = &cluster[idx + 1..];
+            if rest.is_empty() {
+                return Some(next.map(str::to_string));
+            }
+            let val = rest.strip_prefix('=').unwrap_or(rest);
+            return Some(Some(val.to_string()));
+        }
+        if !CREATE_FLAGS.short_bools.contains(letter) {
+            return None;
+        }
+    }
+    None
+}
+
 /// True for the spellings Go's `strconv.ParseBool` reads as true, which is
 /// what pflag uses for a bool flag's `=value`.
 fn parse_bool_true(value: &str) -> bool {
@@ -13008,6 +13076,7 @@ pub const COMMAND_RUNNERS: &[&str] = &[
     "nice",
     "stdbuf",
     "timeout",
+    "gtimeout",
     "env",
     "setsid",
     "ionice",
@@ -13337,7 +13406,7 @@ fn runner_grammar(verb: &str) -> Option<RunnerGrammar> {
             &[] as &[&str],
             STDBUF_VALUE_LONG_FLAGS,
         ),
-        "timeout" => (
+        "timeout" | "gtimeout" => (
             TIMEOUT_NO_ARGUMENT_SHORT_FLAGS,
             TIMEOUT_VALUE_SHORT_FLAGS,
             TIMEOUT_NO_ARGUMENT_LONG_FLAGS,
@@ -13387,7 +13456,7 @@ fn runner_grammar(verb: &str) -> Option<RunnerGrammar> {
         no_arg_long,
         value_long,
         numeric_short_cluster: verb == "nice",
-        operands_before_command: usize::from(verb == "timeout"),
+        operands_before_command: usize::from(matches!(verb, "timeout" | "gtimeout")),
         bare_dash_is_flag: verb == "env",
     })
 }
@@ -14038,13 +14107,25 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
     let mut script_file = false;
     // The previous option takes this word as its value (`-o pipefail`).
     let mut option_value = false;
+    let mut option_o_sign: Option<char> = None;
+    // `-n` / `--noexec` / `-o noexec`: syntax-check only, never executes the
+    // script; `+n` / `+o noexec` turns it back off (cadence-hooks#1668).
+    let mut noexec = false;
     for (i, raw) in tokens.iter().enumerate().skip(1) {
         // A redirection is not an operand: `bash <<< 'x' -c y` still runs
         // `y`, and `bash 2>/dev/null script.sh` still names a file.
         if is_redirect_token(raw) || i > 1 && is_redirect_operator_alone(&tokens[i - 1]) {
             continue;
         }
-        if script_file || std::mem::take(&mut option_value) {
+        if script_file {
+            continue;
+        }
+        if std::mem::take(&mut option_value) {
+            if let Some(sign) = option_o_sign.take()
+                && unescape_word(raw).as_ref() == "noexec"
+            {
+                noexec = sign == '-';
+            }
             continue;
         }
         // **The `-c` test reads the word the SHELL hands the wrapper.** Compared
@@ -14056,9 +14137,21 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
         // (cadence-hooks#237 security review, F17).
         let tok = unescape_word(raw);
         let tok = tok.as_ref();
+        if tok == "--noexec" {
+            noexec = true;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.contains('n') {
+            noexec = true;
+        } else if tok.starts_with('+') && !tok.starts_with("++") && tok.contains('n') {
+            noexec = false;
+        }
         let carries_c =
             tok == "-c" || (tok.starts_with('-') && !tok.starts_with("--") && tok.contains('c'));
         if carries_c {
+            if noexec {
+                return None;
+            }
             // `bash -co pipefail 'x'` takes the option's value first, then
             // the script.
             let i = i + usize::from(shell_option_takes_value(&verb, tok));
@@ -14083,6 +14176,12 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
         }
         if shell_option_takes_value(&verb, tok) {
             option_value = true;
+            if tok == "-o" || (tok.starts_with('-') && !tok.starts_with("--") && tok.ends_with('o'))
+            {
+                option_o_sign = Some('-');
+            } else if tok == "+o" || (tok.starts_with('+') && tok.ends_with('o')) {
+                option_o_sign = Some('+');
+            }
             continue;
         }
         // First non-flag token without a `-c` means this isn't the `-c` form
@@ -14095,6 +14194,9 @@ fn shell_c_argument_tokens(tokens: &[String], view: Backslashes) -> Option<Strin
             }
             script_file = true;
         }
+    }
+    if noexec {
+        return None;
     }
     shell_here_string(&tokens[1..])
 }
@@ -18837,6 +18939,59 @@ mod tests {
     fn pr_selector_skips_redirects() {
         assert_eq!(selector_of("gh pr ready 12 > log"), PrSelector::Number(12));
         assert_eq!(selector_of("gh pr ready > log 12"), PrSelector::Number(12));
+    }
+
+    // --- pr_create_base (cadence-hooks#1706) ---
+
+    fn base_of(command: &str) -> Option<String> {
+        pr_create_base(&tokenize(command))
+    }
+
+    #[test]
+    fn pr_create_base_reads_every_pflag_spelling() {
+        assert_eq!(
+            base_of("gh pr create --base stack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create --base=feat/lower --title x").as_deref(),
+            Some("feat/lower")
+        );
+        assert_eq!(
+            base_of("gh pr create -B stack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -Bstack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -B=stack-base --title x").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -fB stack-base").as_deref(),
+            Some("stack-base")
+        );
+        assert_eq!(
+            base_of("gh pr create -fBstack-base").as_deref(),
+            Some("stack-base")
+        );
+        // Last wins.
+        assert_eq!(
+            base_of("gh pr create --base first --base second").as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn pr_create_base_ignores_non_flags_other_subcommands_and_unknown_flags() {
+        assert_eq!(base_of("gh pr create --title x"), None);
+        assert_eq!(base_of("gh pr create -t -Bfake"), None);
+        assert_eq!(base_of("gh pr create -- --base fake"), None);
+        assert_eq!(base_of("gh pr create --title x # --base fake"), None);
+        assert_eq!(base_of("gh pr ready --base fake"), None);
+        assert_eq!(base_of("gh pr create --unknown-flag x --base later"), None);
     }
 
     #[test]

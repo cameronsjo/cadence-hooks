@@ -1276,7 +1276,7 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
     for posted in &bodies {
         let passed = shell_passed_value(posted);
         for text in std::iter::once(posted.0.as_str()).chain(passed.as_deref()) {
-            cred_hits.extend(credential_scan::scan(text));
+            cred_hits.extend(scan_credentials(text));
         }
     }
     let (identity_list, status) = identity::load();
@@ -2087,7 +2087,7 @@ fn run_mcp(
     let cred_hits: Vec<credential_scan::CredHit> = credential_texts
         .into_iter()
         .filter(|text| scanned.insert(text))
-        .flat_map(credential_scan::scan)
+        .flat_map(scan_credentials)
         .collect();
     let Some((identity_list, status)) = identity else {
         return with_credential_block(&cred_hits, CheckResult::allow());
@@ -2115,6 +2115,38 @@ fn run_mcp(
         CheckResult::allow()
     };
     with_credential_block(&cred_hits, folded)
+}
+
+/// Scan `text` for credential tokens, as written and as rendered.
+///
+/// The rendered view ([`crate::text_view::scan_view`]) drops terminal colour
+/// codes and decodes JSON/C backslash escapes, so a token written right after
+/// `ESC[31m` or a literal `\n` has a clean left boundary and is caught
+/// (cameronsjo/cadence-hooks#1773). Each view hit maps back to its byte offset
+/// and 1-based line in `text`, and hits found by both passes are reported once.
+/// [`credential_scan::scan`] itself stays unchanged so `prevent-secret-push` is
+/// not widened.
+fn scan_credentials(text: &str) -> Vec<credential_scan::CredHit> {
+    let mut hits = credential_scan::scan(text);
+    if let Some((view, map)) = crate::text_view::scan_view(text) {
+        for mut hit in credential_scan::scan(&view) {
+            let offset = map.get(hit.offset).copied().unwrap_or(text.len());
+            hit.offset = offset;
+            hit.line = text.as_bytes()[..offset.min(text.len())]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            if !hits
+                .iter()
+                .any(|h| h.kind == hit.kind && h.offset == hit.offset)
+            {
+                hits.push(hit);
+            }
+        }
+        hits.sort_by_key(|h| h.offset);
+    }
+    hits
 }
 
 /// `folded`, unless `cred_hits` holds a token: then a block naming the tokens
@@ -2891,7 +2923,7 @@ pub fn run_scan_to(
     // mode, audience or CADENCE_ALLOW_SENSITIVE_TERMS, so the CLI does too.
     // It scans the whole input (the split-token pass joins pieces across
     // lines) and prints first: the other tiers' findings follow this block.
-    let cred_hits = credential_scan::scan(&input);
+    let cred_hits = scan_credentials(&input);
     if !cred_hits.is_empty() {
         eprintln!("{}", credential_scan::render(&cred_hits));
     }
@@ -6233,6 +6265,117 @@ term = "acmecorp"
             assert_eq!(hook_blocks, blocks, "hook verdict on {body:?}");
             assert_eq!(cli_blocks, blocks, "CLI verdict on {body:?}");
         }
+    }
+
+    #[test]
+    fn credential_scan_view_catches_ansi_and_json_escape_without_widening_raw_scan() {
+        // cameronsjo/cadence-hooks#1773: a token directly after an SGR colour
+        // code or a literal `\n` escape had a word character (`m`, `n`) at its
+        // left boundary in the raw text. `scan_credentials` runs on the
+        // rendered view too, maps offsets and lines back to the original text,
+        // and deduplicates against the raw pass, while `credential_scan::scan`
+        // itself stays unchanged so `prevent-secret-push` is not widened.
+        let t = fake_ghp();
+
+        let sgr_direct = format!("\x1b[31m{t}");
+        let hits = scan_credentials(&sgr_direct);
+        assert_eq!(hits.len(), 1, "ESC[31m + token");
+        assert_eq!(hits[0].kind, "GitHub token");
+        assert_eq!(hits[0].offset, sgr_direct.find(&t).unwrap());
+        assert_eq!(hits[0].line, 1);
+        assert!(!hits[0].split);
+        assert!(
+            credential_scan::scan(&sgr_direct).is_empty(),
+            "raw credential_scan::scan stays unchanged"
+        );
+
+        let sgr_spaced = format!("\x1b[31m {t}");
+        let hits = scan_credentials(&sgr_spaced);
+        assert_eq!(hits.len(), 1, "ESC[31m + space + token deduplicates");
+        assert_eq!(hits[0].offset, sgr_spaced.find(&t).unwrap());
+        assert_eq!(hits[0].line, 1);
+
+        let json_nl = format!(r"line1\n{t}");
+        let hits = scan_credentials(&json_nl);
+        assert_eq!(hits.len(), 1, "literal \\n + token");
+        assert_eq!(hits[0].kind, "GitHub token");
+        assert_eq!(hits[0].offset, json_nl.find(&t).unwrap());
+        assert_eq!(hits[0].line, 1, "line is counted in original text");
+        assert!(!hits[0].split);
+        assert!(
+            credential_scan::scan(&json_nl).is_empty(),
+            "raw credential_scan::scan stays unchanged"
+        );
+
+        let multiline_json_nl = format!("first\nsecond\\n{t}");
+        let hits = scan_credentials(&multiline_json_nl);
+        assert_eq!(hits.len(), 1, "multiline literal \\n + token");
+        assert_eq!(hits[0].offset, multiline_json_nl.find(&t).unwrap());
+        assert_eq!(hits[0].line, 2);
+
+        let plain = t.clone();
+        let hits = scan_credentials(&plain);
+        assert_eq!(hits.len(), 1, "plain token");
+        assert_eq!(hits[0].offset, 0);
+        assert_eq!(hits[0].line, 1);
+
+        for clean in [
+            "\x1b[31merror\x1b[0m: build failed\\nsee log\\t\"quoted\"\\\\path",
+            "\x1b[32msk-learn-classifier\\n3f786850e387550fdab836ed7e6dc881de23001b",
+            r"C:\temp\notes\n550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                scan_credentials(clean).is_empty(),
+                "clean text with ANSI/escapes must not false-positive: {clean:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_ansi_and_json_escape_block_across_hook_mcp_and_cli() {
+        // cameronsjo/cadence-hooks#1773: Bash hook, MCP hook and `redact-scan`
+        // CLI all agree on plain, `ESC[31m` + token, `ESC[31m ` + token,
+        // literal `\n` + token, and clean text with ANSI/escapes.
+        let t = fake_ghp();
+        let rows: [(String, bool); 5] = [
+            (t.clone(), true),
+            (format!("\x1b[31m{t}"), true),
+            (format!("\x1b[31m {t}"), true),
+            (format!(r"log\n{t}"), true),
+            (
+                "\x1b[31merror\x1b[0m: build failed\\nuse sk-learn\\t\"ok\"".to_string(),
+                false,
+            ),
+        ];
+        with_terms_cleared(|| {
+            for (body, blocks) in &rows {
+                let (_dir, path) = scan_fixture(body);
+                let hook = run(&format!("gh pr comment 1 --body-file {path}"));
+                assert_eq!(
+                    hook.outcome == Outcome::Block,
+                    *blocks,
+                    "Bash hook verdict on {body:?}"
+                );
+                if *blocks {
+                    let msg = hook.message.as_deref().unwrap_or("");
+                    assert!(
+                        msg.contains("GitHub token") && !msg.contains(&t),
+                        "Bash hook message must name kind without token: {msg}"
+                    );
+                }
+                let mcp = run_mcp_call(
+                    "mcp__github__create_issue",
+                    serde_json::json!({"owner": "o", "repo": "r", "title": "t", "body": body}),
+                );
+                assert_eq!(
+                    mcp.outcome == Outcome::Block,
+                    *blocks,
+                    "MCP hook verdict on {body:?}"
+                );
+                let cli_blocks = run_scan(Some(path), Some("public".into()), false) == 1;
+                assert_eq!(cli_blocks, *blocks, "CLI verdict on {body:?}");
+            }
+        });
     }
 
     #[test]
