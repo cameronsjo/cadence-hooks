@@ -4545,9 +4545,153 @@ fn guardrails_identity_finding(settings_path: &Path, process_owners_set: bool) -
 /// [`run_prune`]) instead of the hooks.json scan above — dry-run by default
 /// (decision D4); `apply` actually removes and requires `prune` (a usage
 /// error, exit 2, otherwise).
+/// Build advisory findings for version/schema skew detected in the 7-day
+/// telemetry health snapshot (cameronsjo/cadence-hooks#1741).
+fn health_skew_findings(
+    snapshot: &cadence_hooks_metrics::health::HealthSnapshot,
+    metrics_dir: &Path,
+    channel: InstallChannel,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let upgrade = upgrade_remediation(channel);
+    let health_file = metrics_dir.join(cadence_hooks_metrics::health::HEALTH_LEDGER);
+
+    let stale = snapshot.stale_schema_ledgers();
+    if !stale.is_empty() {
+        let desc: Vec<String> = stale
+            .into_iter()
+            .map(|(ledger, v)| format!("{ledger}.jsonl dominant schemaVersion is {v}"))
+            .collect();
+        out.push(Finding {
+            severity: Severity::Warning,
+            blocker: Blocker::No,
+            plugin: "metrics".to_string(),
+            file: health_file.clone(),
+            line: None,
+            snippet: "schema-skew".to_string(),
+            diagnosis: format!(
+                "telemetry schema skew in last 7 days: {} (binary v{} expects schemaVersion {})",
+                desc.join(", "),
+                snapshot.binary_version,
+                cadence_hooks_metrics::common::TOKEN_RECORD_SCHEMA_VERSION,
+            ),
+            remediation: format!(
+                "upgrade stale binaries or plugins so every machine writes schemaVersion {}: {upgrade}",
+                cadence_hooks_metrics::common::TOKEN_RECORD_SCHEMA_VERSION,
+            ),
+        });
+    }
+
+    let vm = snapshot
+        .failopen_counts
+        .get("version_mismatch")
+        .copied()
+        .unwrap_or(0);
+    let sd = snapshot
+        .failopen_counts
+        .get("schema_drift")
+        .copied()
+        .unwrap_or(0);
+    if vm > 0 || sd > 0 {
+        out.push(Finding {
+            severity: Severity::Warning,
+            blocker: Blocker::No,
+            plugin: "metrics".to_string(),
+            file: metrics_dir.join("failopen.jsonl"),
+            line: None,
+            snippet: "version-schema-failopen".to_string(),
+            diagnosis: format!(
+                "failopen.jsonl recorded {vm} version_mismatch and {sd} schema_drift row(s) for binary v{} in the last 7 days",
+                snapshot.binary_version
+            ),
+            remediation: format!(
+                "sync binary and plugin versions: {upgrade} && claude plugin update cadence@workbench"
+            ),
+        });
+    }
+
+    if snapshot.unpriced_model_count > 0 {
+        out.push(Finding {
+            severity: Severity::Warning,
+            blocker: Blocker::No,
+            plugin: "metrics".to_string(),
+            file: health_file,
+            line: None,
+            snippet: "unpriced-models".to_string(),
+            diagnosis: format!(
+                "{} distinct unpriced model(s) seen in the last 7 days; cost rows for them report $0",
+                snapshot.unpriced_model_count
+            ),
+            remediation: format!(
+                "upgrade cadence-hooks to pick up the latest embedded price table: {upgrade}"
+            ),
+        });
+    }
+
+    out
+}
+
+/// Render `doctor`'s structured `--json` report (cameronsjo/cadence-hooks#1741).
+fn render_json_report(
+    scanned: &str,
+    findings: &[Finding],
+    health: Option<&cadence_hooks_metrics::health::HealthSnapshot>,
+) -> String {
+    let errors = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .count();
+    let warnings = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Warning)
+        .count();
+    let notes = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Note)
+        .count();
+    let status = if errors > 0 {
+        "error"
+    } else if warnings > 0 {
+        "warn"
+    } else {
+        "ok"
+    };
+    let rows: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|f| {
+            let sev = match f.severity {
+                Severity::Error => "error",
+                Severity::Warning => "warning",
+                Severity::Note => "note",
+            };
+            serde_json::json!({
+                "severity": sev,
+                "plugin": cadence_hooks_metrics::common::display_safe_bounded(&f.plugin, MAX_FINDING_FIELD_CHARS),
+                "file": cadence_hooks_metrics::common::display_safe_bounded(&f.file.display().to_string(), MAX_FINDING_FIELD_CHARS),
+                "line": f.line,
+                "snippet": cadence_hooks_metrics::common::display_safe_bounded(&f.snippet, MAX_FINDING_FIELD_CHARS),
+                "diagnosis": cadence_hooks_metrics::common::display_safe_bounded(&f.diagnosis, MAX_FINDING_FIELD_CHARS),
+                "fix": cadence_hooks_metrics::common::display_safe_bounded(&f.remediation, MAX_FINDING_FIELD_CHARS),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "binaryVersion": env!("CARGO_PKG_VERSION"),
+        "scanned": scanned,
+        "status": status,
+        "errors": errors,
+        "warnings": warnings,
+        "notes": notes,
+        "findings": rows,
+        "health": health,
+    })
+    .to_string()
+}
+
 pub fn run(
     root_override: Option<&Path>,
     quiet: bool,
+    json: bool,
     prune: bool,
     apply: bool,
     limits: PruneLimits,
@@ -4573,15 +4717,17 @@ pub fn run(
     // live machine's plugin cache, so it is as true under `--root` as without
     // it. Printed first because a bypassed session makes every finding below it
     // a statement about hooks that are not currently running.
-    if quiet {
-        crate::bypass_report::print_quiet_status();
-    } else {
-        crate::bypass_report::print_bypass_status();
-        // Reads the live machine's term source (`$HOME`), so it is gated off
-        // under `--root` like the other live-machine reads; it sits here, not
-        // with them, because it needs no plugin cache to be true.
-        if root_override.is_none() {
-            print_redaction_status();
+    if !json {
+        if quiet {
+            crate::bypass_report::print_quiet_status();
+        } else {
+            crate::bypass_report::print_bypass_status();
+            // Reads the live machine's term source (`$HOME`), so it is gated off
+            // under `--root` like the other live-machine reads; it sits here, not
+            // with them, because it needs no plugin cache to be true.
+            if root_override.is_none() {
+                print_redaction_status();
+            }
         }
     }
 
@@ -4683,10 +4829,25 @@ pub fn run(
     // Fail-open / sweep telemetry: same live-machine-only rationale as
     // staleness above — under `--root` this would read the dev machine's real
     // metrics dir, not the fixture.
+    let mut health_snapshot: Option<cadence_hooks_metrics::health::HealthSnapshot> = None;
     if root_override.is_none() {
         let metrics_dir = cadence_hooks_metrics::warn_stale::metrics_dir();
         let now = SystemTime::now();
+        let now_unix = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
         let window = Duration::from_secs(7 * 24 * 60 * 60);
+
+        let health = cadence_hooks_metrics::health::evaluate(
+            &metrics_dir,
+            env!("CARGO_PKG_VERSION"),
+            now_unix,
+        );
+        cadence_hooks_metrics::health::emit_daily_snapshot(&metrics_dir, &health, now_unix);
+        findings.extend(health_skew_findings(&health, &metrics_dir, channel));
+        health_snapshot = Some(health);
 
         findings.extend(failopen_findings_with_wiring(
             &metrics_dir,
@@ -4763,7 +4924,7 @@ pub fn run(
         ) {
             findings.extend(inert_permission_findings(&path));
         }
-        if !quiet {
+        if !quiet && !json {
             print_sweep_summary(&metrics_dir, window, now);
             print_platform_drift_status();
         }
@@ -4847,6 +5008,20 @@ pub fn run(
         of(Severity::Warning),
         of(Severity::Note),
     );
+
+    if json {
+        cadence_hooks_core::outln!(
+            "{}",
+            render_json_report(&scanned, &findings, health_snapshot.as_ref())
+        );
+        return if !errors.is_empty() {
+            2
+        } else if !warnings.is_empty() {
+            1
+        } else {
+            0
+        };
+    }
 
     if quiet {
         // Blockers only: wired hooks that are not running. Advisory findings
@@ -8287,7 +8462,10 @@ mod tests {
         let root = write_fixture(&[
             r#""${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh" guardrails guard-push-remote"#,
         ]);
-        assert_eq!(run(Some(root.path()), false, false, false, NO_LIMITS), 0);
+        assert_eq!(
+            run(Some(root.path()), false, false, false, false, NO_LIMITS),
+            0
+        );
     }
 
     #[test]
@@ -8295,7 +8473,10 @@ mod tests {
         let root = write_fixture(&[
             r#""${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh" cadence no-such-hook"#,
         ]);
-        assert_eq!(run(Some(root.path()), false, false, false, NO_LIMITS), 1);
+        assert_eq!(
+            run(Some(root.path()), false, false, false, false, NO_LIMITS),
+            1
+        );
     }
 
     #[test]
@@ -8303,7 +8484,10 @@ mod tests {
         let root = write_fixture(&[
             r#"'${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh' guardrails guard-push-remote"#,
         ]);
-        assert_eq!(run(Some(root.path()), false, false, false, NO_LIMITS), 2);
+        assert_eq!(
+            run(Some(root.path()), false, false, false, false, NO_LIMITS),
+            2
+        );
     }
 
     #[test]
@@ -8312,7 +8496,10 @@ mod tests {
             r#"'${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh' cadence no-such-hook"#,
         ]);
         // Single-quoted (Error) + unknown sub (Warning) → exit 2
-        assert_eq!(run(Some(root.path()), false, false, false, NO_LIMITS), 2);
+        assert_eq!(
+            run(Some(root.path()), false, false, false, false, NO_LIMITS),
+            2
+        );
     }
 
     #[test]
@@ -8322,7 +8509,10 @@ mod tests {
         ]);
         // Capture stdout is not trivial in unit tests; we verify exit code here.
         // The output assertion is covered by manually running the binary.
-        assert_eq!(run(Some(root.path()), true, false, false, NO_LIMITS), 0);
+        assert_eq!(
+            run(Some(root.path()), true, false, false, false, NO_LIMITS),
+            0
+        );
     }
 
     #[test]
@@ -8330,7 +8520,10 @@ mod tests {
         let root = write_fixture(&[
             r#"'${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh' guardrails guard-push-remote"#,
         ]);
-        assert_eq!(run(Some(root.path()), true, false, false, NO_LIMITS), 2);
+        assert_eq!(
+            run(Some(root.path()), true, false, false, false, NO_LIMITS),
+            2
+        );
     }
 
     #[test]
@@ -8338,7 +8531,10 @@ mod tests {
         let root = write_fixture(&[
             r#""${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh" guardrails guard-push-remote"#,
         ]);
-        assert_eq!(run(Some(root.path()), true, false, false, NO_LIMITS), 0);
+        assert_eq!(
+            run(Some(root.path()), true, false, false, false, NO_LIMITS),
+            0
+        );
     }
 
     // ── orphan_dirs ──────────────────────────────────────────────────────────
@@ -10183,5 +10379,51 @@ mod tests {
         assert!(findings[0].diagnosis.contains("git-safety [PreToolUse]"));
         assert!(findings[0].diagnosis.contains("p95 400ms > 300ms budget"));
         assert!(!findings[0].diagnosis.contains("start [SessionStart]"));
+    }
+
+    #[test]
+    fn health_skew_findings_and_json_report_cover_drift_and_clean_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let now: i64 = 1_796_256_000;
+        let ts = "2026-12-02T12:00:00Z";
+
+        // Clean ledgers -> no findings, JSON status "ok".
+        std::fs::write(
+            dir.path().join("sessions.jsonl"),
+            format!(r#"{{"schemaVersion":3,"ts":"{ts}","unpricedModels":[]}}"#),
+        )
+        .unwrap();
+        let clean = cadence_hooks_metrics::health::evaluate(dir.path(), "0.139.0", now);
+        let findings = health_skew_findings(&clean, dir.path(), InstallChannel::Homebrew);
+        assert!(findings.is_empty());
+        let json_ok: serde_json::Value =
+            serde_json::from_str(&render_json_report("1 plugin", &findings, Some(&clean))).unwrap();
+        assert_eq!(json_ok["status"], "ok");
+        assert_eq!(json_ok["health"]["status"], "ok");
+        assert_eq!(json_ok["warnings"], 0);
+
+        // Skewed schema + failopen + unpriced model -> 3 warnings, JSON status "warn".
+        std::fs::write(
+            dir.path().join("sessions.jsonl"),
+            format!(r#"{{"schemaVersion":2,"ts":"{ts}","unpricedModels":["future-x"]}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("failopen.jsonl"),
+            format!(
+                r#"{{"schemaVersion":2,"reason":"schema_drift","binaryVersion":"0.139.0","ts":"{ts}"}}"#
+            ),
+        )
+        .unwrap();
+        let skewed = cadence_hooks_metrics::health::evaluate(dir.path(), "0.139.0", now);
+        let findings = health_skew_findings(&skewed, dir.path(), InstallChannel::Homebrew);
+        assert_eq!(findings.len(), 3);
+        let json_warn: serde_json::Value =
+            serde_json::from_str(&render_json_report("1 plugin", &findings, Some(&skewed)))
+                .unwrap();
+        assert_eq!(json_warn["status"], "warn");
+        assert_eq!(json_warn["warnings"], 3);
+        assert_eq!(json_warn["health"]["status"], "warn");
+        assert_eq!(json_warn["health"]["unpricedModelCount"], 1);
     }
 }

@@ -20,6 +20,8 @@ pub mod block_verdict;
 pub mod compute_cost;
 /// Disclose at SessionStart when the guard suite has recently been failing open.
 pub mod failopen_disclose;
+/// Version/schema skew detection and daily `health.jsonl` snapshot.
+pub mod health;
 /// Per-session rollup of every hook's wall-clock time.
 pub mod hook_time;
 pub mod ledger_cat;

@@ -53,7 +53,7 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Telemetry and environment checks
-In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-day fail-open rows over threshold; slow hooks in session logs; hooks whose 7-day `sessions.jsonl` `hookTime` p95 exceeds the configurable budget (default 500ms tool, 1500ms `SessionStart`); ledgers >= 64 MiB; stale `metrics rotate` (>3 days); archives > 500 MiB; cloud-synced cwd or config dirs; and inert `Bash(...)` rows in `permissions.deny`/`ask` settings.
+In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-day fail-open rows over threshold; 7-day version/schema skew (stale `schemaVersion`, current-binary `version_mismatch`/`schema_drift`, or unpriced models); slow hooks; `hookTime` p95 over budget; ledgers >= 64 MiB; stale `metrics rotate` (>3 days); archives > 500 MiB; cloud-synced dirs; and inert `Bash(...)` permission rows. It SHALL emit at most one `health.jsonl` snapshot per 24h.
 
 #### Scenario: Hook p95 exceeds latency budget
 - **WHEN** `sessions.jsonl` in the last 7 days records a `PreToolUse` hook with `p95Ms` of 750ms (above the 500ms default budget)
@@ -141,3 +141,10 @@ With `--keep-newest` or `--older-than`, `doctor --prune --apply` SHALL decide pe
 #### Scenario: Force override
 - **WHEN** `doctor --prune --apply` runs with a live peer and `CADENCE_DOCTOR_PRUNE_FORCE=1`
 - **THEN** the orphaned directories are removed and the pinned install remains
+
+### Requirement: Structured JSON report
+`cadence-hooks doctor --json` SHALL print one JSON object containing `binaryVersion`, `scanned`, `status` (`ok`, `warn`, or `error`), counts (`errors`, `warnings`, `notes`), sanitized `findings`, and the `health` snapshot (or `null` under `--root`), with no human preamble on stdout, keeping the same exit codes (0, 1, 2).
+
+#### Scenario: JSON report with schema skew
+- **WHEN** `sessions.jsonl` has recent `schemaVersion: 2` rows and `cadence-hooks doctor --json` runs
+- **THEN** stdout is valid JSON with `status` `"warn"`, a `schema-skew` finding, and `health.status` `"warn"`

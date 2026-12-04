@@ -390,18 +390,21 @@ impl Check for WarnStale {
 
     fn run(&self, _input: &HookInput) -> CheckResult {
         let dir = metrics_dir();
-        let stale = run_warn_stale(
-            &dir,
-            &extra_watched_paths(),
-            stale_threshold(),
-            SystemTime::now(),
-        );
+        let now = SystemTime::now();
+        let stale = run_warn_stale(&dir, &extra_watched_paths(), stale_threshold(), now);
         let hidden = run_warn_hidden_legacy(
             std::env::var("CADENCE_METRICS_DIR").ok().as_deref(),
             &cadence_hooks_core::paths::claude_config_dir(),
             &dir,
         );
-        join_nudges(stale, hidden)
+        let now_unix = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let health =
+            crate::health::run_session_start_health(&dir, env!("CARGO_PKG_VERSION"), now_unix);
+        join_nudges(join_nudges(stale, hidden), health)
     }
 }
 
