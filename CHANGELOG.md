@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.140.0] - 2026-12-04
+
 ### Added
 
 - **`cadence-hooks doctor` reports telemetry health, supports `--json`, and `warn-stale` keeps a daily `health.jsonl` snapshot.** Over the last 7 days, `crates/metrics/src/health.rs` flags a writer still on old code (a `sessions.jsonl`, `commits.jsonl` or `subagents.jsonl` row below the current `schemaVersion` written after that ledger's newest current-version row, so a finished upgrade stays silent), `schema_drift` rows in `failopen.jsonl` on this binary's version, and `unpricedModels` entries the current price table still cannot price. `version_mismatch` stays with doctor's existing finding, which splits wired from hand-typed invocations. These health findings replace the `schema_drift` and `unpricedModels` doctor warnings from #1832, so each problem warns once and a model priced since its row was written no longer warns; #1832's zero-row and legacy-directory checks stay. `warn-stale` writes at most one snapshot per 24h (`state/health.last`), leaves `health.jsonl` out of its liveness check, judges health at most once per 24h (`state/health_warn.last`), and on a warning adds one line that names `cadence-hooks doctor`, which prints the upgrade command for the install channel. `doctor --json` prints one JSON object on every run, configuration errors and the `CADENCE_BYPASS`/`CADENCE_DISABLE` state included, and clap rejects it with `--quiet` or the prune flags. (#1741)
