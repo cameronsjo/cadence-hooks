@@ -7,13 +7,13 @@
 //! 2. Recent `*.jsonl` writes landing in the legacy `<config_dir>/metrics`
 //!    directory while the current `<config_dir>/cadence/metrics` directory is
 //!    active (excluding the migration compatibility symlink).
-//! 3. Non-empty `unpricedModels` entries in recent `sessions.jsonl` or
-//!    `subagents.jsonl` rows.
+//!
+//! Unpriced models are judged by [`crate::health`], which re-checks each
+//! listed model against the current price table (#1741).
 //!
 //! Every check is read-only and fails open on missing or unreadable paths
 //! (ADR-0001).
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -29,12 +29,6 @@ pub const CORE_LEDGERS: &[&str] = &[
     "subagents.jsonl",
 ];
 
-/// Ledgers carrying `unpricedModels` arrays checked by the pricing canary.
-const PRICED_LEDGERS: &[&str] = &["sessions.jsonl", "subagents.jsonl"];
-
-/// Cap on distinct unpriced model names reported in one finding.
-pub const MAX_UNPRICED_MODELS: usize = 10;
-
 /// Structured result of [`scan`].
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct LedgerCanaryReport {
@@ -44,20 +38,12 @@ pub struct LedgerCanaryReport {
     /// `*.jsonl` filenames in `legacy_dir` modified within the window while
     /// `metrics_dir` is active (and `legacy_dir` is not a symlink to it).
     pub legacy_recent_files: Vec<String>,
-    /// Distinct model ids (sorted, sanitized, capped at [`MAX_UNPRICED_MODELS`])
-    /// seen in non-empty `unpricedModels` arrays in the window.
-    pub unpriced_models: Vec<String>,
-    /// Total recent rows in `sessions.jsonl` / `subagents.jsonl` with a
-    /// non-empty `unpricedModels` array.
-    pub unpriced_rows: u64,
 }
 
 impl LedgerCanaryReport {
     /// True when no canary signal fired.
     pub fn is_clean(&self) -> bool {
-        self.zero_row_ledgers.is_empty()
-            && self.legacy_recent_files.is_empty()
-            && self.unpriced_models.is_empty()
+        self.zero_row_ledgers.is_empty() && self.legacy_recent_files.is_empty()
     }
 }
 
@@ -110,19 +96,6 @@ pub fn scan(
         report.legacy_recent_files = scan_legacy_recent_writes(metrics_dir, legacy, window, now);
     }
 
-    // 3. Non-empty `unpricedModels` in recent `sessions.jsonl` / `subagents.jsonl`.
-    let mut models = BTreeSet::new();
-    let mut unpriced_rows = 0u64;
-    for &name in PRICED_LEDGERS {
-        let path = metrics_dir.join(name);
-        let Some(contents) = common::read_ledger_since(&path, &cutoff) else {
-            continue;
-        };
-        collect_unpriced(&contents, &cutoff, &mut models, &mut unpriced_rows);
-    }
-    report.unpriced_models = models.into_iter().take(MAX_UNPRICED_MODELS).collect();
-    report.unpriced_rows = unpriced_rows;
-
     report
 }
 
@@ -136,44 +109,6 @@ fn count_rows_since(contents: &str, cutoff: &str) -> u64 {
                 .is_some_and(|ts| ts >= cutoff)
         })
         .count() as u64
-}
-
-fn collect_unpriced(
-    contents: &str,
-    cutoff: &str,
-    models: &mut BTreeSet<String>,
-    row_count: &mut u64,
-) {
-    for line in contents.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if !v
-            .get("ts")
-            .and_then(Value::as_str)
-            .is_some_and(|ts| ts >= cutoff)
-        {
-            continue;
-        }
-        let Some(arr) = v.get("unpricedModels").and_then(Value::as_array) else {
-            continue;
-        };
-        let mut found_in_row = false;
-        for item in arr {
-            if let Some(model) = item.as_str()
-                && !model.is_empty()
-            {
-                let safe = common::display_safe_bounded(model, 80);
-                if !safe.is_empty() {
-                    models.insert(safe);
-                    found_in_row = true;
-                }
-            }
-        }
-        if found_in_row {
-            *row_count += 1;
-        }
-    }
 }
 
 fn scan_legacy_recent_writes(
@@ -266,7 +201,6 @@ mod tests {
             report.zero_row_ledgers,
             vec!["commits.jsonl", "skills.jsonl"]
         );
-        assert!(report.unpriced_models.is_empty());
         assert!(report.legacy_recent_files.is_empty());
     }
 
@@ -282,32 +216,6 @@ mod tests {
 
         let report = scan(dir.path(), None, WEEK, SystemTime::now());
         assert!(report.zero_row_ledgers.is_empty());
-    }
-
-    #[test]
-    fn unpriced_models_collected_from_recent_sessions_and_subagents() {
-        let dir = tempfile::tempdir().unwrap();
-        let now = SystemTime::now();
-        let recent_ts = common::utc_timestamp();
-        write_file(
-            dir.path(),
-            "sessions.jsonl",
-            &format!(
-                "{{\"ts\":\"{recent_ts}\",\"unpricedModels\":[\"claude-new-1\"]}}\n\
-                 {{\"ts\":\"2020-01-01T00:00:00Z\",\"unpricedModels\":[\"ancient-model\"]}}\n"
-            ),
-        );
-        write_file(
-            dir.path(),
-            "subagents.jsonl",
-            &format!(
-                "{{\"ts\":\"{recent_ts}\",\"unpricedModels\":[\"claude-new-2\",\"claude-new-1\"]}}\n"
-            ),
-        );
-
-        let report = scan(dir.path(), None, WEEK, now);
-        assert_eq!(report.unpriced_models, vec!["claude-new-1", "claude-new-2"]);
-        assert_eq!(report.unpriced_rows, 2);
     }
 
     #[test]

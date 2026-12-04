@@ -206,6 +206,9 @@ enum Commands {
         /// One-line summary output; exit non-zero only on errors. For SessionStart preflight.
         #[arg(long)]
         quiet: bool,
+        /// Emit one JSON object (findings, bypass state, telemetry health snapshot) instead of text
+        #[arg(long, conflicts_with_all = ["quiet", "prune", "apply", "keep_newest", "older_than"])]
+        json: bool,
         /// List orphaned plugin-cache version dirs that would be removed (dry-run; no deletion)
         #[arg(long)]
         prune: bool,
@@ -1843,6 +1846,7 @@ fn main() {
         Commands::Doctor {
             root,
             quiet,
+            json,
             prune,
             apply,
             keep_newest,
@@ -1852,7 +1856,7 @@ fn main() {
                 keep_newest,
                 older_than_secs: older_than,
             };
-            process::exit(doctor::run(root.as_deref(), quiet, prune, apply, limits).into());
+            process::exit(doctor::run(root.as_deref(), quiet, json, prune, apply, limits).into());
         }
         Commands::MigrateConfig => {
             process::exit(migrate::run().into());
