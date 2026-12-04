@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`verify-pr-autoclose` no longer holds the turn after `gh pr merge`; the new `verify-pr-autoclose-wait` runs the merge flow in the background.** The sync hook keeps the create check and returns at once on a merge, before any `git` or `gh` call. `guardrails verify-pr-autoclose-wait` is meant for `asyncRewake` on `Bash(*gh pr merge*)`: it resolves the PR from the payload once, before the wait, checks the closing refs every 2 s with one `gh api graphql` call up to `GH_AUTOCLOSE_WAIT_SECONDS`, re-reads `CADENCE_BYPASS`/`CADENCE_DISABLE` before closing anything, and stops within 25 s. It exits 0 when there is nothing to say and exits 2 with PR and issue numbers on stderr, which wakes Claude, when it closed a straggler, could not close or read a ref, or ran out of time. A panic exits 0. Hooks listed in `registry::ASYNC_REWAKE_HOOKS` render a nudge as stderr with exit 2. Unwired until the cadence-guardrails entry lands; until then a merge gets no straggler close.
+
 ## [0.140.1] - 2026-12-04
 
 ### Fixed

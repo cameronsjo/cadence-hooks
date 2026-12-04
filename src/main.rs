@@ -435,8 +435,10 @@ enum GuardrailsCommands {
     WarnPrIssueLink,
     /// Nudge when `gh issue create` targets a repo other than the canonical issue tracker
     WarnIssueTracker,
-    /// Verify issue auto-close after PR create/merge; close stragglers
+    /// Warn about broken issue refs after gh pr create (the merge flow is verify-pr-autoclose-wait)
     VerifyPrAutoclose,
+    /// After gh pr merge, wait for issue auto-close and close stragglers (async, wakes Claude on exit 2)
+    VerifyPrAutocloseWait,
     /// Block uninvited 1Password vault enumeration (op item list)
     GuardOpVaultScan,
     /// Ask before docker rm removes a container (confirm tier: an identical retry passes once)
@@ -723,6 +725,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-pr-issue-link" => GuardrailsCommands::WarnPrIssueLink,
             "warn-issue-tracker" => GuardrailsCommands::WarnIssueTracker,
             "verify-pr-autoclose" => GuardrailsCommands::VerifyPrAutoclose,
+            "verify-pr-autoclose-wait" => GuardrailsCommands::VerifyPrAutocloseWait,
             "guard-op-vault-scan" => GuardrailsCommands::GuardOpVaultScan,
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
@@ -872,6 +875,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WarnPrIssueLink => "warn-pr-issue-link",
             GuardrailsCommands::WarnIssueTracker => "warn-issue-tracker",
             GuardrailsCommands::VerifyPrAutoclose => "verify-pr-autoclose",
+            GuardrailsCommands::VerifyPrAutocloseWait => "verify-pr-autoclose-wait",
             GuardrailsCommands::GuardOpVaultScan => "guard-op-vault-scan",
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
@@ -1116,6 +1120,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::VerifyPrAutoclose => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::verify_pr_autoclose::VerifyPrAutoclose),
+                post,
+            ),
+            GuardrailsCommands::VerifyPrAutocloseWait => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::verify_pr_autoclose::VerifyPrAutocloseWait),
                 post,
             ),
             GuardrailsCommands::GuardOpVaultScan => CheckPlan::new(

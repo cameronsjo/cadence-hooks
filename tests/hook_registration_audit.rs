@@ -321,6 +321,12 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails warn-shell-gate-traps",
         "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",
     ),
+    // asyncRewake wiring on `Bash(*gh pr merge*)` follows in a
+    // cadence-guardrails PR (plugins-and-mods perf plan, Task 3 step 7).
+    (
+        "guardrails verify-pr-autoclose-wait",
+        "plugins-and-mods perf plan Task 3: cadence-guardrails wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
