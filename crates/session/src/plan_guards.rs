@@ -160,13 +160,16 @@ pub fn run_lint_plan_shape(input: &HookInput) -> CheckResult {
         // plan guard judged nothing. Record it in `failopen.jsonl`.
         // No plan text and no `planFilePath` at all is the same miss
         // (#1277 gate-2 m-3).
-        log_unjudged(match input.plan_file_path() {
-            Some(path) => {
-                let root = cadence_hooks_core::paths::claude_config_dir().join("plans");
-                plan_store_miss(Path::new(path), &root)
-            }
-            None => "no-plan-text",
-        });
+        log_unjudged(
+            match input.plan_file_path() {
+                Some(path) => {
+                    let root = cadence_hooks_core::paths::claude_config_dir().join("plans");
+                    plan_store_miss(Path::new(path), &root)
+                }
+                None => "no-plan-text",
+            },
+            input.session_id(),
+        );
         return CheckResult::allow();
     };
     judge_plan_shape(&plan)
@@ -188,13 +191,14 @@ fn plan_store_miss(path: &Path, plan_store_root: &Path) -> &'static str {
 }
 
 /// Record a `lint-plan-shape` allow that judged nothing.
-fn log_unjudged(case: &str) {
+fn log_unjudged(case: &str, session_id: Option<&str>) {
     cadence_hooks_metrics::log_failopen(
         "unjudged",
         Some("session"),
         Some("lint-plan-shape"),
         env!("CARGO_PKG_VERSION"),
         Some(case),
+        session_id,
     );
 }
 

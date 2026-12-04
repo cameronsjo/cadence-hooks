@@ -115,6 +115,28 @@ impl Drop for PanicGuard {
     }
 }
 
+/// Sets `main::CURRENT_SESSION_ID` for as long as it is alive, restoring the
+/// previous value on drop (including unwind), so a panic row in
+/// `failopen.jsonl` records the active payload's `sessionId` (#1755).
+struct SessionIdGuard(Option<String>);
+
+impl SessionIdGuard {
+    fn arm(session_id: Option<&str>) -> Self {
+        let prev = crate::CURRENT_SESSION_ID
+            .with(|current| current.replace(session_id.map(str::to_string)));
+        SessionIdGuard(prev)
+    }
+}
+
+impl Drop for SessionIdGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        crate::CURRENT_SESSION_ID.with(|current| {
+            current.replace(previous);
+        });
+    }
+}
+
 /// A hook check and the event it reports under: one row of `main::check_plan`,
 /// the table both the standalone and the `group` dispatch read.
 pub struct CheckPlan {
@@ -221,6 +243,7 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                     Some(hook_name),
                     env!("CARGO_PKG_VERSION"),
                     Some(&e),
+                    None,
                 );
             }
             // Fail CLOSED only for an `apply_patch` body whose targets could not
@@ -256,6 +279,7 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
             input.tool_name.as_deref(),
             crate::registry::namespace_of(first),
             Some(first),
+            input.session_id(),
         );
     }
     // A payload whose operation-bearing field is present but unreadable (a
@@ -277,6 +301,7 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                 Some(hook_name),
                 env!("CARGO_PKG_VERSION"),
                 Some(&format!("wrong type: {fields}")),
+                input.session_id(),
             );
         }
         eprintln!("{}", unreadable_operation_message(&unreadable));
@@ -292,6 +317,7 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                     Some(hook_name),
                     env!("CARGO_PKG_VERSION"),
                     Some(&error),
+                    input.session_id(),
                 );
             }
             // The diagnostic names why normalization gave up without ever
@@ -375,11 +401,13 @@ fn decide_member(
     // decided arm and the panic arm so a future edit to the tail cannot land in
     // one and drift in the other. `enforced` is the only thing that differs: a
     // panic stopped nothing, so it always passes `false`.
+    let _session_guard = SessionIdGuard::arm(input.session_id());
     let emit_telemetry_tail = |enforced: bool| {
         log_deadline_degradation(
             hook_name,
             crate::registry::namespace_of(hook_name),
             enforced,
+            input.session_id(),
         );
         cadence_hooks_metrics::log_timing(
             hook_name,
@@ -647,7 +675,7 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
             continue;
         }
         let tx = tx.clone();
-        let shared = Arc::clone(&shared);
+        let thread_shared = Arc::clone(&shared);
         let hook = member.hook;
         let spawned = std::thread::Builder::new()
             .name(format!("group:{hook}"))
@@ -664,7 +692,7 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
                     cadence_hooks_core::deadline::arm();
                     #[cfg(debug_assertions)]
                     test_group_stall();
-                    let (input, expanded_inputs) = &*shared;
+                    let (input, expanded_inputs) = &*thread_shared;
                     let normalized = expanded_inputs
                         .as_deref()
                         .unwrap_or(std::slice::from_ref(input));
@@ -678,7 +706,7 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
         } else {
             // The thread never existed, so nothing will report for it. A
             // process launch for it would have failed the same way.
-            log_member_failopen("group_spawn", hook);
+            log_member_failopen("group_spawn", hook, shared.0.session_id());
             degraded.push(format!(
                 "cadence-hooks: '{hook}' could not start (no thread available) and did not \
                  run; see failopen.jsonl"
@@ -731,7 +759,7 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
             )),
             Some(MemberVerdict::Emit(result, _)) => decided.push(*result),
             None => {
-                log_member_failopen("group_deadline", hook);
+                log_member_failopen("group_deadline", hook, shared.0.session_id());
                 degraded.push(format!(
                     "cadence-hooks: '{hook}' did not finish within {} ms and did not block; \
                      see failopen.jsonl",
@@ -751,13 +779,14 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
 }
 
 /// A `failopen.jsonl` row for a group member that produced no decision.
-fn log_member_failopen(reason: &str, hook: &str) {
+fn log_member_failopen(reason: &str, hook: &str, session_id: Option<&str>) {
     cadence_hooks_metrics::log_failopen(
         reason,
         crate::registry::namespace_of(hook),
         Some(hook),
         env!("CARGO_PKG_VERSION"),
         None,
+        session_id,
     );
 }
 
@@ -1058,11 +1087,13 @@ pub fn run_logged_logger(
     match MetricsInput::from_stdin() {
         Ok(input) => {
             session_id = input.session_id.clone();
+            let _session_guard = SessionIdGuard::arm(session_id.as_deref());
             log_schema_drift(
                 &input.schema_drift,
                 input.tool_name.as_deref(),
                 namespace,
                 hook,
+                session_id.as_deref(),
             );
             // A panicking logger must not skip the timing write or the exit-0
             // below. Catch the unwind so the contract holds even on a buggy
@@ -1097,11 +1128,17 @@ pub fn run_logged_logger(
                 hook,
                 env!("CARGO_PKG_VERSION"),
                 Some(&e),
+                None,
             );
         }
     }
     // Loggers never block, so a deadline hit here is always a fail-open degradation.
-    log_deadline_degradation(hook.unwrap_or("unknown"), namespace, false);
+    log_deadline_degradation(
+        hook.unwrap_or("unknown"),
+        namespace,
+        false,
+        session_id.as_deref(),
+    );
     cadence_hooks_metrics::log_timing(
         hook.unwrap_or("unknown"),
         namespace,
@@ -1129,6 +1166,7 @@ fn log_schema_drift(
     tool_name: Option<&str>,
     namespace: Option<&str>,
     hook: Option<&str>,
+    session_id: Option<&str>,
 ) {
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if drift.is_empty() || LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1145,6 +1183,7 @@ fn log_schema_drift(
                 "{}: object did not match its typed shape",
                 entry.key
             )),
+            session_id,
             &[("toolName", tool), ("field", Some(entry.field))],
         );
     }
@@ -1185,7 +1224,12 @@ fn drift_tool_label(name: &str) -> &str {
 /// the final outcome, not just the sticky flag.
 ///
 /// Both writes are fully fail-open and never perturb the verdict or exit code.
-fn log_deadline_degradation(hook_name: &str, namespace: Option<&'static str>, enforced: bool) {
+fn log_deadline_degradation(
+    hook_name: &str,
+    namespace: Option<&'static str>,
+    enforced: bool,
+    session_id: Option<&str>,
+) {
     use cadence_hooks_core::deadline;
     let probe = deadline::hit_tool().unwrap_or("git");
     if deadline::suppressed_block() && !enforced {
@@ -1197,6 +1241,7 @@ fn log_deadline_degradation(hook_name: &str, namespace: Option<&'static str>, en
             // A deadline is a timeout, not a failure carrying a message —
             // `reason` already says everything there is to say.
             None,
+            session_id,
         );
         eprintln!(
             "cadence-hooks: {hook_name}: {probe} probe deadline exceeded; a fail-closed block was degraded to allow (see failopen.jsonl)"
@@ -1208,6 +1253,7 @@ fn log_deadline_degradation(hook_name: &str, namespace: Option<&'static str>, en
             Some(hook_name),
             env!("CARGO_PKG_VERSION"),
             None,
+            session_id,
         );
         eprintln!(
             "cadence-hooks: {hook_name}: {probe} probe deadline exceeded; {probe}-backed checks degraded to fail-open"
