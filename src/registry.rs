@@ -691,7 +691,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "log-skill",
-        description: "Log skill invocations (PostToolUse:Skill)",
+        description: "Log skill invocations (PostToolUse:Skill and UserPromptSubmit slash commands)",
         namespace: "metrics",
         events: &[],
         // Remote: writes ledgers under the Claude config dir, lost with the VM.

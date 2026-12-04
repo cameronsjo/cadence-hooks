@@ -249,7 +249,7 @@ exit 0. They never block a tool call (see
 | `log-session-start` | SessionStart | Stamp the session start timestamp, so `log-session` can compute `durationMs` at `SessionEnd`; the first SessionStart of each UTC day also runs `metrics rotate` for up to 2 s, failing open | self-disable |
 | `log-polish-nudge` | PostToolUse (Bash, `gh pr create`) | Record every nudged PR and whether `/polish` ran earlier this session, append to `polish_nudges.jsonl` | self-disable |
 | `log-ask-user-question` | PreToolUse (`AskUserQuestion`) | Record each call's stance (recommended / declared-no-rec / silent) and shape (multiSelect, question/option counts), append to `askuserquestion.jsonl` | self-disable |
-| `log-skill` | PostToolUse (`Skill`) | Append each Skill invocation to `skills.jsonl` | self-disable |
+| `log-skill` | PostToolUse (`Skill`), UserPromptSubmit | Append each Skill tool call and slash-command skill load (`source: "slash"`) to `skills.jsonl` | self-disable |
 | `warn-stale` | SessionStart | Warn when metrics telemetry has gone stale, or when legacy `<config dir>/metrics` history is hidden behind the new root (a nudge, never a block) | self-disable |
 
 `metrics grade` is a **CLI action, not a hook** — it has no `hooks.json` wiring,
