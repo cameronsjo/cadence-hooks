@@ -332,6 +332,47 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **WHEN** a Bash command prints an OSC 8 link whose URL holds a password or a `ghp_` token, an OSC 52 clipboard sequence holding a token, an OSC 0 title holding `password=<value>`, or `ESC(` directly followed by a `ghp_` token
 - **THEN** the hook masks the password, token or value whole
 
+### Requirement: Output masking reads redraws and lone escapes as boundaries
+`redact-secret-output` SHALL read a carriage return not followed by a line feed as a line start, because a progress line redraws from column 0. In the CSI-only pass it SHALL read every ESC that starts no CSI sequence as a blank, so a secret name right after a lone ESC starts a word. A `\r\n` pair SHALL stay one line end.
+
+#### Scenario: A secret after a carriage return
+- **WHEN** a Bash command prints `downloading...`, a carriage return, and `password: <value>`
+- **THEN** the hook masks `<value>`
+
+#### Scenario: A secret name right after a lone ESC
+- **WHEN** a Bash command prints `ESC token: <value>` with no blank after the ESC, `x ESCpassword=<value>`, or `ESC ESC password=<value>`
+- **THEN** the hook masks `<value>`
+
+#### Scenario: Progress output with no secret
+- **WHEN** a Bash command prints `progress 10%`, a carriage return, and `progress 20%`
+- **THEN** the hook leaves the output unchanged
+
+### Requirement: Output masking covers URL signatures and webhook URLs
+`redact-secret-output` SHALL mask the value of a `sig`, `signature`, `X-Amz-Signature`, `X-Goog-Signature` or `x-oss-signature` query parameter (any case) after `?`, `&` or `;`, the secret segment of a Slack (`hooks.slack.com/services/T…/B…/<secret>`) or Discord (`discord.com` or `discordapp.com` `/api/webhooks/<id>/<secret>`) webhook URL, and the whole value of a name ending in `webhook` plus `url` or `uri`. Scheme, host, ids and other parameters SHALL stay readable.
+
+#### Scenario: Presigned and SAS URLs
+- **WHEN** a Bash command prints `https://acct.blob.core.windows.net/c/f?sv=2022&sig=<value>`, or a URL with `X-Amz-Signature=<value>` or `X-Goog-Signature=<value>`
+- **THEN** the hook masks `<value>` and keeps the rest of the URL
+
+#### Scenario: Webhook URLs
+- **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, or `WEBHOOK_URL=https://example.com/hook/<value>`
+- **THEN** the hook masks `<value>`
+
+#### Scenario: Ordinary URLs and prose
+- **WHEN** a Bash command prints `https://x/y?page=2&sort=asc`, `?q=signature&page=2`, or `the signature is valid`
+- **THEN** the hook leaves the output unchanged
+
+### Requirement: Output masking covers XML-shaped secrets
+`redact-secret-output` SHALL mask the body of an XML element whose tag, namespace prefix dropped, is a secret name, and the `value` attribute of a tag whose `key` or `name` attribute is a secret name. Names SHALL be judged by the same secret-name classifier as the other forms, and values by its quoted-value rule, so placeholders, booleans, variable references and metadata-named elements stay readable.
+
+#### Scenario: Element and attribute secrets
+- **WHEN** a Bash command prints `<password>V</password>`, Maven's `<server><id>x</id><password>V</password></server>`, NuGet's `<add key="ClearTextPassword" value="V" />`, or `<property name="password" value="V"/>`
+- **THEN** the hook masks `V`
+
+#### Scenario: Ordinary XML
+- **WHEN** a Bash command prints `<user>name</user>`, `<Key>photos/a.jpg</Key>`, `<passwordFile>/etc/secret</passwordFile>`, or `<property name="password" value="${db.password}"/>`
+- **THEN** the hook leaves the output unchanged
+
 ### Requirement: Output masking escape and limits
 `redact-secret-output` SHALL pass output through unmasked when `CADENCE_ALLOW_SECRET_OUTPUT` is truthy (`1`, `true`, `yes`) in the hook's environment, recording a bypass row only when it would have masked something. It SHALL act on the Bash tool only, and a hook failure, a timeout, or a span it cannot map safely MUST leave the raw output in place (fail open).
 
