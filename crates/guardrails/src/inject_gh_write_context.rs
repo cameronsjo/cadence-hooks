@@ -453,4 +453,39 @@ mod tests {
             assert_eq!(outcome, want, "{label}");
         }
     }
+
+    #[test]
+    fn retargeted_body_by_selector_url_nudges_with_url_repo_before_dash_r() {
+        let repo = checkout();
+        // PR URL targets them/other while -R names cameronsjo/cadence (#1529):
+        // the bare-ref nudge must name them/other, not the ignored -R repo.
+        let r = in_checkout(
+            "gh pr review https://github.com/them/other/pull/1 -R cameronsjo/cadence --comment --body 'see #42'",
+            repo.path(),
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap_or_default();
+        assert!(msg.contains("them/other"), "expected URL repo: {msg}");
+        assert!(
+            !msg.contains("cameronsjo/cadence"),
+            "must not name ignored -R repo: {msg}"
+        );
+
+        // PR URL targets them/other with no -R at all: still nudges with URL repo.
+        let r = in_checkout(
+            "gh issue comment https://github.com/them/other/issues/5 --body 'see #42'",
+            repo.path(),
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap_or_default();
+        assert!(msg.contains("them/other"), "expected URL repo: {msg}");
+
+        // PR URL targets the checkout's own repo while -R names another repo:
+        // gh posts to the URL's repo (our own), so bare #42 resolves locally.
+        let r = in_checkout(
+            "gh pr review https://github.com/cameronsjo/cadence-hooks/pull/1 -R cameronsjo/cadence --comment --body 'see #42'",
+            repo.path(),
+        );
+        assert_eq!(r.outcome, Outcome::Allow);
+    }
 }
