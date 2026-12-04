@@ -4365,9 +4365,9 @@ fn nudges_config_findings(root: &Path) -> Vec<Finding> {
 ///
 /// Advisory only — a `Warning`, never an `Error`. An unset allowlist is a
 /// legitimate state on a machine that has not run `configure guardrails` yet;
-/// what makes it worth surfacing is that the failure it produces is a *block*
-/// on every push and gh write, which reads as a guard bug rather than as
-/// missing configuration.
+/// what makes it worth surfacing is that it blocks every `gh` write and leaves
+/// the push guard checking no `git push`, which reads as a guard bug rather
+/// than as missing configuration.
 ///
 /// Fails open on an unreadable or malformed settings file: this is a config
 /// health check, not a JSON validator, and a false finding about a file the
@@ -4418,7 +4418,7 @@ fn guardrails_identity_finding(settings_path: &Path, process_owners_set: bool) -
         ),
         (true, true) => format!(
             "only the retired `{}` key is set — this binary reads `{}`, so every \
-             `gh` write is blocked and no `git push` is checked",
+             `gh` write is blocked and the push guard checks no `git push`",
             crate::configure_guardrails::LEGACY_OWNERS_KEY,
             crate::configure_guardrails::OWNERS_KEY,
         ),
@@ -9485,7 +9485,9 @@ mod tests {
 
         assert!(
             finding.diagnosis.contains("is blocked")
-                && finding.diagnosis.contains("no `git push` is checked"),
+                && finding
+                    .diagnosis
+                    .contains("the push guard checks no `git push`"),
             "{}",
             finding.diagnosis
         );

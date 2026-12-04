@@ -58,6 +58,10 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** a term-source allow `pattern` matches the posted text as written but not its rendered form (`temp.acme` over `C:\temp\acme`, where `\t` renders as a tab)
 - **THEN** the match stays excused and the hook allows it
 
+#### Scenario: PR or issue URL selector overrides `-R` for destination allows
+- **WHEN** a term-source allow has `destinations = ["me/*"]` and the command is `gh pr review https://github.com/them/other/pull/1 --body <term> -R me/tool --comment`
+- **THEN** `redact-external-content` resolves the destination from the URL (`them/other`) rather than `-R` and exits 2
+
 ### Requirement: Identity allow entries scope to what they name
 A `pattern` allow entry SHALL excuse only term occurrences whose byte span falls inside a match of that pattern, never unrelated occurrences of the same term elsewhere in the text. A `path` allow entry SHALL match on normalized path-segment boundaries (splitting on `/` and `\`, collapsing `.` and `..`, and requiring a following segment when `path` ends with a separator), never as an arbitrary substring.
 
