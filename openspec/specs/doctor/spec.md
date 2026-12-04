@@ -53,7 +53,11 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Telemetry and environment checks
-In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; zero-row core ledgers when siblings wrote; recent writes in a separate legacy metrics directory; non-empty `unpricedModels` in recent session/subagent rows; fail-open telemetry (`panic`, `parse`, `version_mismatch`, `deadline`, `deadline_block_suppressed`, `schema_drift`); slow hooks; 64 MiB+ ledgers; overdue rotation; 500 MiB+ archives; cloud-synced paths; and inert `Bash(...)` permission rows.
+In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; zero-row core ledgers when siblings wrote; recent legacy metrics dir writes; non-empty `unpricedModels`; fail-open rows (including `schema_drift`); slow hooks and 7-day `hookTime` p95 budget breaches (500ms tool / 1500ms `SessionStart`); 64 MiB+ ledgers; overdue rotation; 500 MiB+ archives; cloud-synced paths; and inert `Bash(...)` permission rows.
+
+#### Scenario: Hook p95 exceeds latency budget
+- **WHEN** `sessions.jsonl` in the last 7 days records a `PreToolUse` hook with `p95Ms` of 750ms (above the 500ms default budget)
+- **THEN** `doctor` emits a non-blocking warning naming the hook, its event, p95, and budget, and stays silent when `sessions.jsonl` is absent or unreadable
 
 #### Scenario: Oversized ledger
 - **WHEN** a `*.jsonl` file in the metrics directory is 64 MiB
