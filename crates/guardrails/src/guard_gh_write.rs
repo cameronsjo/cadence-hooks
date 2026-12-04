@@ -11,12 +11,14 @@ use cadence_hooks_core::config::{
 };
 use cadence_hooks_core::display::{MAX_PATH_DISPLAY, sanitize_field};
 use cadence_hooks_core::nesting;
+#[cfg(test)]
+use cadence_hooks_core::shell::gh_selector_url_target as selector_url_target;
 use cadence_hooks_core::shell::{
     COMMAND_RUNNERS, CommandWordVariables, ExpansionWork, GhRepoFlag, TRANSPARENT, UnreadEval,
     carries_substitution, command_segments, command_segments_with_dirs_reading, command_word,
     contains_ignoring_ascii_case, gh_canonical_verb, gh_command_path, gh_repo_flags,
-    host_and_repo_from_url, may_spell_word, parse_gh_repo_value, parse_work_dir, requote_words,
-    split_segments, split_segments_with_ops, tokenize,
+    gh_selector_url_targets, host_and_repo_from_url, may_spell_word, parse_gh_repo_value,
+    parse_work_dir, requote_words, split_segments, split_segments_with_ops, tokenize,
 };
 use cadence_hooks_core::shell::{
     UNRESOLVABLE_DIR, apply_cd_target, executable_tokens, is_assignment_word,
@@ -2124,143 +2126,15 @@ fn gh_write_is_user_scoped(segment: &str) -> bool {
     at(1) == Some("gist") || (at(1) == Some("repo") && at(2) == Some("fork"))
 }
 
-/// The `gh pr` and `gh issue` write verbs whose argument may be a PR or issue
-/// URL, with the long flags and shorthand letters that take a value under
-/// each. Read from cli/cli `pkg/cmd/{pr,issue}/*` (trunk, 2026-10-24), and
-/// `--attach` from `attachments.AddFlag`; `-R` is the `pr`/`issue` group's
-/// own flag. A flag missing here is read as boolean, so a URL given as its
-/// value would be judged as the argument, and the value itself takes the
-/// argument's place: the real argument after it is never read, and the write
-/// is judged as before.
-const SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
-    (
-        "pr",
-        "merge",
-        &[
-            "--body",
-            "--body-file",
-            "--subject",
-            "--match-head-commit",
-            "--author-email",
-        ],
-        "bFtA",
-    ),
-    ("pr", "close", &["--comment"], "c"),
-    (
-        "pr",
-        "comment",
-        &["--body", "--body-file", "--attach"],
-        "bF",
-    ),
-    ("pr", "edit", EDIT_VALUE_FLAGS, "tbFBm"),
-    ("pr", "review", &["--body", "--body-file"], "bF"),
-    ("pr", "ready", &[], ""),
-    ("pr", "reopen", &["--comment"], "c"),
-    ("pr", "lock", &["--reason"], "r"),
-    ("pr", "unlock", &[], ""),
-    (
-        "issue",
-        "close",
-        &["--comment", "--reason", "--duplicate-of"],
-        "cr",
-    ),
-    (
-        "issue",
-        "comment",
-        &["--body", "--body-file", "--attach"],
-        "bF",
-    ),
-    ("issue", "edit", EDIT_VALUE_FLAGS, "tbFm"),
-    ("issue", "reopen", &["--comment"], "c"),
-    ("issue", "delete", &[], ""),
-    ("issue", "lock", &["--reason"], "r"),
-    ("issue", "unlock", &[], ""),
-    ("issue", "transfer", &[], ""),
-];
-
-/// Value-taking long flags of `gh pr edit` and `gh issue edit`, unioned: no
-/// name takes a value under one and not the other.
-const EDIT_VALUE_FLAGS: &[&str] = &[
-    "--title",
-    "--body",
-    "--body-file",
-    "--attach",
-    "--base",
-    "--milestone",
-    "--type",
-    "--parent",
-    "--add-reviewer",
-    "--remove-reviewer",
-    "--add-assignee",
-    "--remove-assignee",
-    "--add-label",
-    "--remove-label",
-    "--add-project",
-    "--remove-project",
-    "--add-sub-issue",
-    "--remove-sub-issue",
-    "--add-blocked-by",
-    "--remove-blocked-by",
-    "--add-blocking",
-    "--remove-blocking",
-];
-
-/// Every `(host, owner/repo)` a [`SELECTOR_VERBS`] write names by a PR or
+/// Every `(host, owner/repo)` a `gh pr` or `gh issue` write names by a PR or
 /// issue URL argument, which gh reads before `-R`, `GH_REPO` and the checkout
-/// (cadence-hooks#1529). Only the first argument is a selector, except under
-/// `gh issue edit`, which takes several. Empty when no argument is one.
+/// (cadence-hooks#1529). Delegates to [`gh_selector_url_targets`] in `core` so
+/// `guard-gh-write`, `redact-external-content`, and `inject-gh-write-context`
+/// agree on selector URL parsing.
 fn selector_url_targets(segment: &str) -> Vec<(String, String)> {
-    let Some(argv) = gh_argv(segment) else {
-        return Vec::new();
-    };
-    let path = gh_command_path(&argv, 2);
-    let Some(&(noun, verb, longs, shorts)) =
-        SELECTOR_VERBS.iter().find(|(n, v, ..)| path == [*n, *v])
-    else {
-        return Vec::new();
-    };
-    let mut args = Vec::new();
-    let mut i = 1;
-    while i < argv.len() {
-        let word = argv[i].as_str();
-        if word == "--" {
-            args.extend(&argv[i + 1..]);
-            break;
-        }
-        if word.starts_with("--") {
-            i += long_flag_stride(word, word == "--repo" || longs.contains(&word));
-            continue;
-        }
-        if let Some(cluster) = word.strip_prefix('-')
-            && !cluster.is_empty()
-        {
-            let shorts = format!("R{shorts}");
-            i += if cluster_consumes_next(cluster, &shorts) {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        args.push(&argv[i]);
-        i += 1;
-    }
-    // The first two words are the noun and the verb cobra found; any other
-    // reading of the flags is not gh's, so judge as before.
-    if args.len() < 2 || args[0] != noun || args[1] != verb {
-        return Vec::new();
-    }
-    let selectors = &args[2..];
-    let selectors = if verb == "edit" && noun == "issue" {
-        selectors
-    } else {
-        &selectors[..selectors.len().min(1)]
-    };
-    let issue_paths = noun == "issue" || matches!(verb, "lock" | "unlock");
-    selectors
-        .iter()
-        .filter_map(|word| selector_url_target(word, issue_paths))
-        .collect()
+    gh_argv(segment)
+        .map(|argv| gh_selector_url_targets(&argv))
+        .unwrap_or_default()
 }
 
 /// The fix on an unowned URL argument's block (cadence-hooks#1529).
@@ -2273,62 +2147,6 @@ const SELECTOR_URL_FIX: &str =
 /// cadence-hooks#1529 still stands in for the destination.
 fn selector_url_is_the_only_target(segment: &str) -> bool {
     gh_argv(segment).is_none_or(|argv| gh_command_path(&argv, 2) != ["issue", "transfer"])
-}
-
-/// The `(host, owner/repo)` of a PR URL, or with `issue_paths` an issue or PR
-/// URL, read as gh reads one (cli/cli `pr/shared.ParseURL` and the issue
-/// lookup's `tryParseIssueFromURL`): an `http`/`https` URL whose path starts
-/// `/OWNER/REPO/pull/N` (or `/issues/N`), the host lowercased less a leading
-/// `www.`. `None` for anything else, and for any URL Go may decode or reject
-/// differently (a `%` before any `?` or `#`, a backslash, whitespace,
-/// userinfo, an odd host), which is then judged as before. Go keeps the
-/// query as typed, so any `%` there is read. It decodes the fragment and
-/// rejects a `%` there that two hex digits do not follow; gh then reads no
-/// URL, so neither does this. A `$` may stand for the number.
-fn selector_url_target(word: &str, issue_paths: bool) -> Option<(String, String)> {
-    let before_query = word.split(['?', '#']).next().unwrap_or_default();
-    let fragment = word.split_once('#').map_or("", |(_, fragment)| fragment);
-    let bad_fragment_escape = fragment.split('%').skip(1).any(|after| {
-        !after
-            .as_bytes()
-            .get(..2)
-            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    });
-    if before_query.contains('%')
-        || bad_fragment_escape
-        || word.contains('\\')
-        || word.contains(|c: char| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    let (scheme, rest) = word.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
-        return None;
-    }
-    let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (authority, path) = rest.split_at(rest.find('/')?);
-    let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
-    let plain = |part: &str| {
-        !part.is_empty()
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if !plain(host) || !port.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut parts = path[1..].splitn(4, '/');
-    let (owner, repo, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    let kind_matches = kind == "pull" || (issue_paths && kind == "issues");
-    let numbered = number.starts_with(|c: char| c.is_ascii_digit() || c == '$');
-    if !plain(owner) || !plain(repo) || !kind_matches || !numbered {
-        return None;
-    }
-    let host = host
-        .strip_prefix("www.")
-        .unwrap_or(host)
-        .to_ascii_lowercase();
-    Some((host, format!("{owner}/{repo}")))
 }
 
 /// True when `segment` is `gh issue create` with `--web`/`-w`: gh opens the
