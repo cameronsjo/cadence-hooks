@@ -782,7 +782,9 @@ mod tests {
             }
             let input = close_attempt(HELD_CLOSE, Some("s1"), None, "t3");
             assert_eq!(guard.run_clean(&input).outcome, Outcome::Block);
-            let hits = parse_ledger("cameronsjo/cadence-ecosystem#354");
+            let hits: BTreeSet<_> = parse_ledger("cameronsjo/cadence-ecosystem#354")
+                .into_iter()
+                .collect();
             let action = confirm_action(&hits, HELD_CLOSE);
             assert!(cadence_hooks_core::confirm::backdate_for_tests(
                 &input,
