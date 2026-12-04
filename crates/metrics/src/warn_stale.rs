@@ -244,7 +244,12 @@ fn collect_watched(dir: &Path, extra: &[PathBuf], now: SystemTime) -> Vec<(Strin
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            // `health.jsonl` is written by this alarm's own SessionStart run
+            // (cameronsjo/cadence-hooks#1741), so it proves nothing about the
+            // collectors and would mask the whole-subsystem `Stale` verdict.
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && path.file_name().and_then(|n| n.to_str()) != Some(crate::health::HEALTH_LEDGER)
+            {
                 consider(&path);
             }
         }
@@ -582,6 +587,24 @@ mod tests {
         // The imperative names its actor (cameronsjo/cadence-hooks#358): an
         // actorless "run doctor" reads as status and is never actioned.
         assert!(msg.contains("Claude: run `cadence-hooks doctor`"), "{msg}");
+    }
+
+    // 1b. The alarm's own daily `health.jsonl` write is not liveness: stale
+    //     collectors beside a fresh snapshot still read as stale, and the
+    //     snapshot is never named as the fresh stream.
+    #[test]
+    fn fresh_health_snapshot_does_not_mask_stale_collectors() {
+        let tmp = TempDir::new().unwrap();
+        for name in ["commits.jsonl", "sessions.jsonl", "subagents.jsonl"] {
+            write_jsonl_aged(tmp.path(), name, 6);
+        }
+        write_jsonl(tmp.path(), crate::health::HEALTH_LEDGER);
+
+        let r = run_warn_stale(tmp.path(), NO_EXTRA, FOUR_DAYS, SystemTime::now());
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("stale"), "whole-subsystem verdict: {msg}");
+        assert!(!msg.contains("health.jsonl"), "{msg}");
     }
 
     // 2. A huge threshold makes a fresh file non-stale → silent.

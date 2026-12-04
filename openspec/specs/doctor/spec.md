@@ -53,7 +53,7 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Telemetry and environment checks
-In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-day fail-open rows over threshold; 7-day version/schema skew (stale `schemaVersion`, current-binary `version_mismatch`/`schema_drift`, or unpriced models); slow hooks; `hookTime` p95 over budget; ledgers >= 64 MiB; stale `metrics rotate` (>3 days); archives > 500 MiB; cloud-synced dirs; and inert `Bash(...)` permission rows. It SHALL emit at most one `health.jsonl` snapshot per 24h.
+In default mode without `--root`, `doctor` SHALL warn about: stale telemetry; 7-day fail-open rows over threshold; 7-day telemetry health (the metrics spec's verdict; `version_mismatch` stays with the fail-open check); slow hooks; `hookTime` p95 over budget; ledgers >= 64 MiB; stale `metrics rotate` (>3 days); archives > 500 MiB; cloud-synced dirs; and inert `Bash(...)` permission rows. It SHALL emit at most one `health.jsonl` snapshot per 24h.
 
 #### Scenario: Hook p95 exceeds latency budget
 - **WHEN** `sessions.jsonl` in the last 7 days records a `PreToolUse` hook with `p95Ms` of 750ms (above the 500ms default budget)
@@ -143,8 +143,23 @@ With `--keep-newest` or `--older-than`, `doctor --prune --apply` SHALL decide pe
 - **THEN** the orphaned directories are removed and the pinned install remains
 
 ### Requirement: Structured JSON report
-`cadence-hooks doctor --json` SHALL print one JSON object containing `binaryVersion`, `scanned`, `status` (`ok`, `warn`, or `error`), counts (`errors`, `warnings`, `notes`), sanitized `findings`, and the `health` snapshot (or `null` under `--root`), with no human preamble on stdout, keeping the same exit codes (0, 1, 2).
+`cadence-hooks doctor --json` SHALL print exactly one JSON object on stdout on every run, with no human preamble and the same exit codes (0, 1, 2), carrying `binaryVersion`, `scanned`, `status` (`ok`, `warn`, `error`), `errors`, `warnings`, `notes`, `bypass` (`bypassEngaged`, `disableSet`, `lines`), `error` (`null`, or `code` and `message` when a configuration error stopped the scan), sanitized `findings`, and `health` (`null` under `--root`).
 
 #### Scenario: JSON report with schema skew
-- **WHEN** `sessions.jsonl` has recent `schemaVersion: 2` rows and `cadence-hooks doctor --json` runs
+- **WHEN** `sessions.jsonl` has a current-version row followed by a later row at an older `schemaVersion` and `cadence-hooks doctor --json` runs
 - **THEN** stdout is valid JSON with `status` `"warn"`, a `schema-skew` finding, and `health.status` `"warn"`
+
+#### Scenario: Configuration error
+- **WHEN** `cadence-hooks doctor --json --root /nonexistent` runs
+- **THEN** stdout is one JSON object with `status` `"error"` and `error.code` `"root-missing"`, and the exit code is 2
+
+#### Scenario: Bypassed session
+- **WHEN** `CADENCE_BYPASS=1` is set and `cadence-hooks doctor --json` runs
+- **THEN** `bypass.bypassEngaged` is `true`
+
+### Requirement: JSON mode rejects text-only flags
+`--json` MUST be rejected as a usage error, exit 2 with nothing on stdout, alongside `--quiet`, `--prune`, `--apply`, `--keep-newest` or `--older-than`.
+
+#### Scenario: Text-only mode
+- **WHEN** `cadence-hooks doctor --json --prune` runs
+- **THEN** it exits 2 with a usage error and prints nothing on stdout

@@ -2,18 +2,27 @@
 //! (cameronsjo/cadence-hooks#1741).
 //!
 //! Checks three silent-drift signals over the trailing 7-day window:
-//! 1. Dominant `schemaVersion` written to `sessions.jsonl`, `commits.jsonl`,
-//!    and `subagents.jsonl` vs. `common::TOKEN_RECORD_SCHEMA_VERSION`.
-//! 2. `version_mismatch` and `schema_drift` rows in `failopen.jsonl` for the
-//!    currently installed `binaryVersion`.
-//! 3. Distinct `unpricedModels` seen across `sessions.jsonl`, `commits.jsonl`,
-//!    and `subagents.jsonl`.
+//! 1. A writer still on old code: a `sessions.jsonl`, `commits.jsonl` or
+//!    `subagents.jsonl` row whose `schemaVersion` is below
+//!    `common::TOKEN_RECORD_SCHEMA_VERSION` and whose `ts` is later than the
+//!    newest row at the expected version in the same ledger. Older rows written
+//!    before an upgrade never count, so a finished upgrade is silent.
+//! 2. `schema_drift` rows in `failopen.jsonl` for the installed
+//!    `binaryVersion`. `version_mismatch` rows are counted in the snapshot but
+//!    never raise its status: telling a wired skew from a hand-typed subcommand
+//!    needs the hooks.json wiring only `doctor` collects, so its existing
+//!    `version_mismatch` finding owns that signal.
+//! 3. Models listed in a row's `unpricedModels` that the current price table
+//!    still cannot price. Each name is re-checked, so an upgrade that ships the
+//!    price clears the warning at once.
 //!
 //! Emits at most one snapshot per 24h to `<metrics_dir>/health.jsonl` (strictly
-//! fail-open, `0600`, no symlink) and produces a single actionable SessionStart
-//! notice only when `status == "warn"` (completely silent when healthy).
+//! fail-open, `0600`, no symlink) and produces a single SessionStart notice
+//! naming `cadence-hooks doctor` only when `status == "warn"` (silent when
+//! healthy).
 
 use crate::common;
+use crate::prices::Prices;
 use cadence_hooks_core::CheckResult;
 use serde::Serialize;
 use serde_json::Value;
@@ -21,26 +30,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 
-/// Daily health snapshot ledger under `<metrics_dir>/`.
+/// Daily health snapshot ledger under `<metrics_dir>/`. `warn_stale` leaves it
+/// out of its liveness set: the snapshot is written by the alarm itself.
 pub const HEALTH_LEDGER: &str = "health.jsonl";
 /// Schema version of `health.jsonl` rows.
 pub const HEALTH_SCHEMA_VERSION: u32 = 1;
 /// State marker gating `health.jsonl` snapshot writes to at most once per 24h.
 pub const HEALTH_STATE_MARKER: &str = "health.last";
-/// State marker gating the SessionStart health warning to at most once per 24h.
+/// State marker gating the SessionStart health judgment (and so its warning)
+/// to at most once per 24h.
 pub const HEALTH_WARN_MARKER: &str = "health_warn.last";
 /// Rolling inspection window: 7 days.
 pub const WINDOW_SECS: i64 = 7 * 86_400;
 /// Minimum interval between daily health snapshots / SessionStart notices: 24h.
 pub const SNAPSHOT_INTERVAL_SECS: i64 = 86_400;
-/// Default upgrade command named in the single-line SessionStart notice.
-pub const DEFAULT_UPGRADE_CMD: &str = "brew update && brew upgrade cadence-hooks";
-/// Cap bytes read per ledger tail when evaluating health.
+/// Cap bytes read per ledger tail when evaluating health. A tail, not
+/// `common::read_ledger_since`: that reads the whole live file uncapped, and
+/// this runs on SessionStart. A window that starts in a rotated segment is
+/// judged on its live rows only (fail-open).
 const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
 /// Future timestamp slack (5 minutes) for benign clock jitter.
 const FUTURE_SLACK_SECS: i64 = 300;
 
-/// Ledgers checked for dominant `schemaVersion` and `unpricedModels`.
+/// Ledgers checked for stale-writer `schemaVersion` and `unpricedModels`.
 const TOKEN_LEDGERS: [(&str, &str); 3] = [
     ("sessions", "sessions.jsonl"),
     ("commits", "commits.jsonl"),
@@ -62,67 +74,85 @@ pub struct HealthSnapshot {
     pub schema_version: u32,
     pub ts: String,
     pub binary_version: String,
-    pub schema_versions_seen: BTreeMap<String, u32>,
+    /// Ledger name to the lowest `schemaVersion` written after that ledger's
+    /// newest expected-version row: a writer still running old code. Empty when
+    /// every writer is current.
+    pub stale_writer_schemas: BTreeMap<String, u32>,
     pub unpriced_model_count: u64,
     pub failopen_counts: BTreeMap<String, u64>,
     pub status: HealthStatus,
 }
 
 impl HealthSnapshot {
-    /// Ledgers whose dominant 7-day `schemaVersion` is strictly below the
-    /// binary's current `TOKEN_RECORD_SCHEMA_VERSION`.
-    pub fn stale_schema_ledgers(&self) -> Vec<(&str, u32)> {
-        self.schema_versions_seen
-            .iter()
-            .filter(|&(_, &v)| v < common::TOKEN_RECORD_SCHEMA_VERSION)
-            .map(|(k, &v)| (k.as_str(), v))
-            .collect()
+    /// `schema_drift` rows on this binary's version in the window.
+    pub fn schema_drift_count(&self) -> u64 {
+        self.failopen_counts
+            .get("schema_drift")
+            .copied()
+            .unwrap_or(0)
     }
 }
 
+/// Lowest `schemaVersion` below `expected` among `rows` (`(ts, version)`)
+/// written strictly after the newest row at `expected` or later. `None` when
+/// no row is at the expected version yet (nothing has written since the
+/// upgrade) or no older row follows it. Pure.
+fn stale_writer_version(rows: &[(i64, u32)], expected: u32) -> Option<u32> {
+    let newest_current = rows
+        .iter()
+        .filter(|&&(_, v)| v >= expected)
+        .map(|&(ts, _)| ts)
+        .max()?;
+    rows.iter()
+        .filter(|&&(ts, v)| v < expected && ts > newest_current)
+        .map(|&(_, v)| v)
+        .min()
+}
+
 /// Evaluate version/schema skew and telemetry health under `metrics_dir` for
-/// the trailing 7-day window ending at `now_unix`. Pure read-only inspection.
-pub fn evaluate(metrics_dir: &Path, binary_version: &str, now_unix: i64) -> HealthSnapshot {
+/// the trailing 7-day window ending at `now_unix`, pricing models against
+/// `prices`. Pure read-only inspection.
+pub fn evaluate(
+    metrics_dir: &Path,
+    binary_version: &str,
+    now_unix: i64,
+    prices: &Prices,
+) -> HealthSnapshot {
     let cutoff = now_unix.saturating_sub(WINDOW_SECS);
     let upper = now_unix.saturating_add(FUTURE_SLACK_SECS);
 
-    let mut schema_versions_seen: BTreeMap<String, u32> = BTreeMap::new();
+    let mut stale_writer_schemas: BTreeMap<String, u32> = BTreeMap::new();
     let mut unpriced_models: BTreeSet<String> = BTreeSet::new();
 
     for (name, file) in TOKEN_LEDGERS {
         let Some(text) = read_tail(&metrics_dir.join(file)) else {
             continue;
         };
-        let mut version_counts: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut versioned: Vec<(i64, u32)> = Vec::new();
         for line in text.lines() {
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if !row_in_window(&row, cutoff, upper) {
+            let Some(ts) = row_ts_in_window(&row, cutoff, upper) else {
                 continue;
-            }
+            };
             if let Some(v) = row
                 .get("schemaVersion")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
             {
-                *version_counts.entry(v).or_default() += 1;
+                versioned.push((ts, v));
             }
             if let Some(models) = row.get("unpricedModels").and_then(Value::as_array) {
                 for m in models.iter().filter_map(Value::as_str) {
-                    if !m.is_empty() {
+                    if !m.is_empty() && prices.get(m).is_none() {
                         unpriced_models.insert(m.to_string());
                     }
                 }
             }
         }
-        // Dominant schemaVersion: highest count; ties break toward the lowest
-        // version so stale rows are never hidden by a tie.
-        if let Some((&dominant, _)) = version_counts
-            .iter()
-            .max_by(|(v1, c1), (v2, c2)| c1.cmp(c2).then_with(|| v2.cmp(v1)))
-        {
-            schema_versions_seen.insert(name.to_string(), dominant);
+        if let Some(v) = stale_writer_version(&versioned, common::TOKEN_RECORD_SCHEMA_VERSION) {
+            stale_writer_schemas.insert(name.to_string(), v);
         }
     }
 
@@ -135,7 +165,7 @@ pub fn evaluate(metrics_dir: &Path, binary_version: &str, now_unix: i64) -> Heal
             let Ok(row) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
-            if !row_in_window(&row, cutoff, upper) {
+            if row_ts_in_window(&row, cutoff, upper).is_none() {
                 continue;
             }
             let row_ver = row
@@ -153,12 +183,11 @@ pub fn evaluate(metrics_dir: &Path, binary_version: &str, now_unix: i64) -> Heal
         }
     }
 
-    let has_stale_schema = schema_versions_seen
-        .values()
-        .any(|&v| v < common::TOKEN_RECORD_SCHEMA_VERSION);
-    let has_failopen = failopen_counts.values().any(|&c| c > 0);
     let unpriced_model_count = unpriced_models.len() as u64;
-    let status = if has_stale_schema || has_failopen || unpriced_model_count > 0 {
+    let schema_drift = failopen_counts.get("schema_drift").copied().unwrap_or(0);
+    // `version_mismatch` is deliberately not here: see the module doc.
+    let status = if !stale_writer_schemas.is_empty() || schema_drift > 0 || unpriced_model_count > 0
+    {
         HealthStatus::Warn
     } else {
         HealthStatus::Ok
@@ -172,7 +201,7 @@ pub fn evaluate(metrics_dir: &Path, binary_version: &str, now_unix: i64) -> Heal
         schema_version: HEALTH_SCHEMA_VERSION,
         ts,
         binary_version: binary_version.to_string(),
-        schema_versions_seen,
+        stale_writer_schemas,
         unpriced_model_count,
         failopen_counts,
         status,
@@ -210,37 +239,27 @@ pub fn emit_daily_snapshot(metrics_dir: &Path, snapshot: &HealthSnapshot, now_un
 }
 
 /// Build the single-line SessionStart notice for `snapshot`, or `None` when
-/// healthy (`HealthStatus::Ok`).
-pub fn session_start_notice(snapshot: &HealthSnapshot, upgrade_cmd: &str) -> Option<String> {
+/// healthy (`HealthStatus::Ok`). Names `cadence-hooks doctor` rather than an
+/// upgrade command: doctor resolves the install channel and prints the command
+/// that works for it.
+pub fn session_start_notice(snapshot: &HealthSnapshot) -> Option<String> {
     if snapshot.status == HealthStatus::Ok {
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
-    let stale = snapshot.stale_schema_ledgers();
-    if !stale.is_empty() {
-        let desc: Vec<String> = stale
-            .into_iter()
+    if !snapshot.stale_writer_schemas.is_empty() {
+        let desc: Vec<String> = snapshot
+            .stale_writer_schemas
+            .iter()
             .map(|(ledger, v)| format!("{ledger}=v{v}"))
             .collect();
         parts.push(format!(
-            "stale schema ({}; expected v{})",
+            "a writer still on old code ({}; expected v{})",
             desc.join(", "),
             common::TOKEN_RECORD_SCHEMA_VERSION
         ));
     }
-    let vm = snapshot
-        .failopen_counts
-        .get("version_mismatch")
-        .copied()
-        .unwrap_or(0);
-    let sd = snapshot
-        .failopen_counts
-        .get("schema_drift")
-        .copied()
-        .unwrap_or(0);
-    if vm > 0 {
-        parts.push(format!("{vm} version_mismatch"));
-    }
+    let sd = snapshot.schema_drift_count();
     if sd > 0 {
         parts.push(format!("{sd} schema_drift"));
     }
@@ -251,46 +270,54 @@ pub fn session_start_notice(snapshot: &HealthSnapshot, upgrade_cmd: &str) -> Opt
         ));
     }
     Some(format!(
-        "Telemetry health warning: {}. Run: `{upgrade_cmd}`",
+        "Telemetry health warning: {}. Claude: run `cadence-hooks doctor` and surface its \
+         metrics findings to the user in one line; doctor names the upgrade command for this \
+         install.",
         parts.join("; ")
     ))
 }
 
-/// SessionStart entrypoint: evaluates health, emits the daily `health.jsonl`
-/// snapshot (at most once per 24h), and returns a single-line nudge ONLY when
-/// `status == Warn` (gated once per 24h). Completely silent when healthy.
+/// SessionStart entrypoint: emits the daily `health.jsonl` snapshot (at most
+/// once per 24h) and judges health at most once per 24h, returning a
+/// single-line nudge ONLY when `status == Warn`. `HEALTH_WARN_MARKER` records
+/// the last judgment whatever its result, so a healthy machine also reads its
+/// ledgers once a day. Both markers are checked before any ledger is read, so
+/// a session with both gates closed costs two small reads.
 pub fn run_session_start_health(
     metrics_dir: &Path,
     binary_version: &str,
     now_unix: i64,
 ) -> CheckResult {
-    let snapshot = evaluate(metrics_dir, binary_version, now_unix);
-    emit_daily_snapshot(metrics_dir, &snapshot, now_unix);
-    let Some(notice) = session_start_notice(&snapshot, DEFAULT_UPGRADE_CMD) else {
-        return CheckResult::allow();
-    };
     let state_dir = metrics_dir.join("state");
     let warn_marker = state_dir.join(HEALTH_WARN_MARKER);
-    if marker_is_fresh(&warn_marker, now_unix) {
+    let snapshot_due = !marker_is_fresh(&state_dir.join(HEALTH_STATE_MARKER), now_unix);
+    let warn_due = !marker_is_fresh(&warn_marker, now_unix);
+    if !snapshot_due && !warn_due {
+        return CheckResult::allow();
+    }
+    let snapshot = evaluate(metrics_dir, binary_version, now_unix, &Prices::load(None));
+    if snapshot_due {
+        emit_daily_snapshot(metrics_dir, &snapshot, now_unix);
+    }
+    if !warn_due {
         return CheckResult::allow();
     }
     let _ = write_marker(&state_dir, &warn_marker, now_unix);
-    CheckResult::nudge(notice)
+    match session_start_notice(&snapshot) {
+        Some(notice) => CheckResult::nudge(notice),
+        None => CheckResult::allow(),
+    }
 }
 
-fn row_in_window(row: &Value, cutoff: i64, upper: i64) -> bool {
+/// The row's `ts` (or `endTs`) in Unix seconds when it falls in
+/// `[cutoff, upper]`.
+fn row_ts_in_window(row: &Value, cutoff: i64, upper: i64) -> Option<i64> {
     let ts_str = row
         .get("ts")
         .and_then(Value::as_str)
-        .or_else(|| row.get("endTs").and_then(Value::as_str));
-    let Some(ts_str) = ts_str else {
-        return false;
-    };
-    let Ok(ts) = ts_str.parse::<jiff::Timestamp>() else {
-        return false;
-    };
-    let sec = ts.as_second();
-    sec >= cutoff && sec <= upper
+        .or_else(|| row.get("endTs").and_then(Value::as_str))?;
+    let sec = ts_str.parse::<jiff::Timestamp>().ok()?.as_second();
+    (sec >= cutoff && sec <= upper).then_some(sec)
 }
 
 fn read_tail(path: &Path) -> Option<String> {
@@ -330,132 +357,256 @@ mod tests {
     const NOW: i64 = 1_796_256_000; // 2026-12-03T00:00:00Z
     const RECENT_TS: &str = "2026-12-02T12:00:00Z";
     const OLD_TS: &str = "2026-11-01T00:00:00Z";
+    const TWO_DAYS_AGO: &str = "2026-12-01T00:00:00Z";
+    const TODAY: &str = "2026-12-02T20:00:00Z";
+    const V: &str = "0.139.0";
+
+    fn row(schema: u32, ts: &str) -> String {
+        format!(r#"{{"schemaVersion":{schema},"ts":"{ts}","unpricedModels":[]}}"#)
+    }
+
+    fn write_rows(dir: &Path, file: &str, rows: &[String]) {
+        let mut text = rows.join("\n");
+        text.push('\n');
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+
+    fn eval(dir: &Path) -> HealthSnapshot {
+        evaluate(dir, V, NOW, &Prices::embedded())
+    }
+
+    fn cur() -> u32 {
+        common::TOKEN_RECORD_SCHEMA_VERSION
+    }
 
     #[test]
     fn healthy_ledgers_produce_ok_and_silent_session_start() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("sessions.jsonl"),
-            format!(r#"{{"schemaVersion":3,"ts":"{RECENT_TS}","unpricedModels":[]}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            tmp.path().join("commits.jsonl"),
-            format!(r#"{{"schemaVersion":3,"ts":"{RECENT_TS}","unpricedModels":[]}}"#),
-        )
-        .unwrap();
+        write_rows(tmp.path(), "sessions.jsonl", &[row(cur(), RECENT_TS)]);
+        write_rows(tmp.path(), "commits.jsonl", &[row(cur(), RECENT_TS)]);
 
-        let snap = evaluate(tmp.path(), "0.139.0", NOW);
+        let snap = eval(tmp.path());
         assert_eq!(snap.status, HealthStatus::Ok);
-        assert_eq!(snap.schema_versions_seen.get("sessions"), Some(&3));
-        assert_eq!(snap.schema_versions_seen.get("commits"), Some(&3));
+        assert!(snap.stale_writer_schemas.is_empty());
         assert_eq!(snap.unpriced_model_count, 0);
         assert_eq!(snap.failopen_counts.get("version_mismatch"), Some(&0));
         assert_eq!(snap.failopen_counts.get("schema_drift"), Some(&0));
 
-        let res = run_session_start_health(tmp.path(), "0.139.0", NOW);
+        let res = run_session_start_health(tmp.path(), V, NOW);
         assert_eq!(res.outcome, Outcome::Allow);
         assert!(res.message.is_none());
 
         // Daily snapshot written once, second call within 24h is a no-op.
         let health_path = tmp.path().join(HEALTH_LEDGER);
-        assert_eq!(
+        let count = || {
             std::fs::read_to_string(&health_path)
                 .unwrap()
                 .lines()
-                .count(),
-            1
-        );
+                .count()
+        };
+        assert_eq!(count(), 1);
         assert!(!emit_daily_snapshot(tmp.path(), &snap, NOW + 3600));
-        assert_eq!(
-            std::fs::read_to_string(&health_path)
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
+        assert_eq!(count(), 1);
         // After 24h, writes again.
         assert!(emit_daily_snapshot(
             tmp.path(),
             &snap,
             NOW + SNAPSHOT_INTERVAL_SECS
         ));
-        assert_eq!(
-            std::fs::read_to_string(&health_path)
-                .unwrap()
-                .lines()
-                .count(),
-            2
+        assert_eq!(count(), 2);
+    }
+
+    /// A finished upgrade never warns: older rows written before the bump are
+    /// outnumbering, but none follows the newest current-version row.
+    #[test]
+    fn finished_upgrade_with_older_rows_outnumbering_is_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = cur() - 1;
+        let mut rows: Vec<String> = (0..5).map(|_| row(old, TWO_DAYS_AGO)).collect();
+        rows.extend((0..2).map(|_| row(cur(), TODAY)));
+        write_rows(tmp.path(), "sessions.jsonl", &rows);
+
+        let snap = eval(tmp.path());
+        assert!(snap.stale_writer_schemas.is_empty(), "{snap:?}");
+        assert_eq!(snap.status, HealthStatus::Ok);
+        let res = run_session_start_health(tmp.path(), V, NOW);
+        assert_eq!(res.outcome, Outcome::Allow);
+    }
+
+    /// An older-schema row written after a current-version row is a writer
+    /// still running old code.
+    #[test]
+    fn older_schema_row_after_current_row_is_a_stale_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = cur() - 1;
+        write_rows(
+            tmp.path(),
+            "sessions.jsonl",
+            &[
+                row(cur(), TWO_DAYS_AGO),
+                row(cur(), RECENT_TS),
+                row(old, TODAY),
+            ],
         );
+        // Commits only ever wrote the old version: nothing to compare against.
+        write_rows(tmp.path(), "commits.jsonl", &[row(old, TODAY)]);
+
+        let snap = eval(tmp.path());
+        assert_eq!(snap.stale_writer_schemas.get("sessions"), Some(&old));
+        assert!(!snap.stale_writer_schemas.contains_key("commits"));
+        assert_eq!(snap.status, HealthStatus::Warn);
+        let msg = session_start_notice(&snap).unwrap();
+        assert!(msg.contains(&format!("sessions=v{old}")), "{msg}");
     }
 
     #[test]
-    fn stale_schema_failopen_and_unpriced_models_trigger_warn_and_single_line_notice() {
+    fn stale_writer_version_is_pure_over_order() {
+        assert_eq!(stale_writer_version(&[], 3), None);
+        assert_eq!(stale_writer_version(&[(1, 2), (2, 2)], 3), None);
+        assert_eq!(stale_writer_version(&[(1, 2), (2, 3)], 3), None);
+        assert_eq!(stale_writer_version(&[(2, 3), (2, 2)], 3), None);
+        assert_eq!(stale_writer_version(&[(2, 3), (3, 2), (4, 1)], 3), Some(1));
+        assert_eq!(stale_writer_version(&[(2, 4), (3, 3)], 3), None);
+    }
+
+    /// `version_mismatch` rows are counted but never raise the status: an
+    /// ad-hoc subcommand typo is doctor's Note, not an upgrade nudge.
+    #[test]
+    fn version_mismatch_rows_alone_stay_ok_and_silent() {
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("sessions.jsonl"),
-            format!(
-                "{}\n{}\n",
-                format_args!(
-                    r#"{{"schemaVersion":2,"ts":"{RECENT_TS}","unpricedModels":["claude-future-9"]}}"#
-                ),
-                format_args!(
-                    r#"{{"schemaVersion":2,"ts":"{RECENT_TS}","unpricedModels":["claude-future-9"]}}"#
-                ),
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            tmp.path().join("failopen.jsonl"),
-            format!(
-                "{}\n{}\n{}\n",
-                format_args!(
-                    r#"{{"schemaVersion":2,"reason":"version_mismatch","binaryVersion":"0.139.0","ts":"{RECENT_TS}"}}"#
-                ),
-                format_args!(
-                    r#"{{"schemaVersion":2,"reason":"schema_drift","binaryVersion":"0.139.0","ts":"{RECENT_TS}"}}"#
-                ),
-                // Different binary version and old row must be ignored.
-                format_args!(
-                    r#"{{"schemaVersion":2,"reason":"version_mismatch","binaryVersion":"0.138.0","ts":"{RECENT_TS}"}}"#
-                ),
-            ),
-        )
-        .unwrap();
-        // Old v1 row outside 7-day window must not taint commits.
-        std::fs::write(
-            tmp.path().join("commits.jsonl"),
-            format!(r#"{{"schemaVersion":1,"ts":"{OLD_TS}"}}"#),
-        )
-        .unwrap();
-
-        let snap = evaluate(tmp.path(), "0.139.0", NOW);
-        assert_eq!(snap.status, HealthStatus::Warn);
-        assert_eq!(snap.schema_versions_seen.get("sessions"), Some(&2));
-        assert!(!snap.schema_versions_seen.contains_key("commits"));
-        assert_eq!(snap.unpriced_model_count, 1);
+        write_rows(tmp.path(), "sessions.jsonl", &[row(cur(), RECENT_TS)]);
+        write_rows(
+            tmp.path(),
+            "failopen.jsonl",
+            &[format!(
+                r#"{{"schemaVersion":2,"reason":"version_mismatch","namespace":"lab","subcommand":"nosuch","binaryVersion":"{V}","ts":"{RECENT_TS}"}}"#
+            )],
+        );
+        let snap = eval(tmp.path());
         assert_eq!(snap.failopen_counts.get("version_mismatch"), Some(&1));
-        assert_eq!(snap.failopen_counts.get("schema_drift"), Some(&1));
+        assert_eq!(snap.status, HealthStatus::Ok);
+        assert!(session_start_notice(&snap).is_none());
+    }
 
-        let res = run_session_start_health(tmp.path(), "0.139.0", NOW);
+    /// A model the current table prices no longer counts, whatever the row
+    /// recorded when it was written.
+    #[test]
+    fn unpriced_models_are_rechecked_against_current_prices() {
+        let tmp = tempfile::tempdir().unwrap();
+        let priced = "claude-opus-4-7";
+        assert!(Prices::embedded().get(priced).is_some());
+        write_rows(
+            tmp.path(),
+            "sessions.jsonl",
+            &[format!(
+                r#"{{"schemaVersion":{},"ts":"{RECENT_TS}","unpricedModels":["{priced}"]}}"#,
+                cur()
+            )],
+        );
+        let snap = eval(tmp.path());
+        assert_eq!(snap.unpriced_model_count, 0);
+        assert_eq!(snap.status, HealthStatus::Ok);
+
+        write_rows(
+            tmp.path(),
+            "sessions.jsonl",
+            &[format!(
+                r#"{{"schemaVersion":{},"ts":"{RECENT_TS}","unpricedModels":["{priced}","claude-future-9"]}}"#,
+                cur()
+            )],
+        );
+        let snap = eval(tmp.path());
+        assert_eq!(snap.unpriced_model_count, 1);
+        assert_eq!(snap.status, HealthStatus::Warn);
+    }
+
+    #[test]
+    fn schema_drift_and_unpriced_models_trigger_single_line_notice_naming_doctor() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_rows(
+            tmp.path(),
+            "sessions.jsonl",
+            &[format!(
+                r#"{{"schemaVersion":{},"ts":"{RECENT_TS}","unpricedModels":["claude-future-9"]}}"#,
+                cur()
+            )],
+        );
+        write_rows(
+            tmp.path(),
+            "failopen.jsonl",
+            &[
+                format!(
+                    r#"{{"schemaVersion":2,"reason":"schema_drift","binaryVersion":"{V}","ts":"{RECENT_TS}"}}"#
+                ),
+                // Different binary version must be ignored.
+                format!(
+                    r#"{{"schemaVersion":2,"reason":"schema_drift","binaryVersion":"0.138.0","ts":"{RECENT_TS}"}}"#
+                ),
+            ],
+        );
+        // Old v1 row outside the 7-day window must not taint commits.
+        write_rows(tmp.path(), "commits.jsonl", &[row(1, OLD_TS)]);
+
+        let snap = eval(tmp.path());
+        assert_eq!(snap.status, HealthStatus::Warn);
+        assert!(snap.stale_writer_schemas.is_empty());
+        assert_eq!(snap.unpriced_model_count, 1);
+        assert_eq!(snap.schema_drift_count(), 1);
+
+        let res = run_session_start_health(tmp.path(), V, NOW);
         assert_eq!(res.outcome, Outcome::Nudge);
         let msg = res.message.unwrap();
         assert_eq!(msg.lines().count(), 1, "must be a single line: {msg}");
-        assert!(msg.contains("sessions=v2"), "{msg}");
-        assert!(msg.contains("1 version_mismatch"), "{msg}");
         assert!(msg.contains("1 schema_drift"), "{msg}");
         assert!(msg.contains("1 unpriced model(s)"), "{msg}");
-        assert!(msg.contains(DEFAULT_UPGRADE_CMD), "{msg}");
+        assert!(msg.contains("`cadence-hooks doctor`"), "{msg}");
+        assert!(!msg.contains("brew"), "no channel-blind command: {msg}");
 
         // Second SessionStart within 24h stays silent.
-        let second = run_session_start_health(tmp.path(), "0.139.0", NOW + 3600);
+        let second = run_session_start_health(tmp.path(), V, NOW + 3600);
         assert_eq!(second.outcome, Outcome::Allow);
+    }
+
+    /// A healthy judgment closes the daily gate too, so later sessions that
+    /// day read no ledger: a problem appearing within the 24h waits for the
+    /// next judgment.
+    #[test]
+    fn healthy_judgment_closes_the_daily_gate() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_rows(tmp.path(), "sessions.jsonl", &[row(cur(), RECENT_TS)]);
+        let first = run_session_start_health(tmp.path(), V, NOW);
+        assert_eq!(first.outcome, Outcome::Allow);
+        assert!(tmp.path().join("state").join(HEALTH_WARN_MARKER).is_file());
+
+        write_rows(
+            tmp.path(),
+            "failopen.jsonl",
+            &[format!(
+                r#"{{"schemaVersion":2,"reason":"schema_drift","binaryVersion":"{V}","ts":"{RECENT_TS}"}}"#
+            )],
+        );
+        let later = run_session_start_health(tmp.path(), V, NOW + 3600);
+        assert_eq!(later.outcome, Outcome::Allow);
+        let next_day = run_session_start_health(tmp.path(), V, NOW + SNAPSHOT_INTERVAL_SECS);
+        assert_eq!(next_day.outcome, Outcome::Nudge);
+    }
+
+    /// The warn gate being closed does not skip the daily snapshot.
+    #[test]
+    fn closed_warn_gate_still_writes_due_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_rows(tmp.path(), "sessions.jsonl", &[row(cur(), RECENT_TS)]);
+        let state = tmp.path().join("state");
+        write_marker(&state, &state.join(HEALTH_WARN_MARKER), NOW).unwrap();
+        let res = run_session_start_health(tmp.path(), V, NOW + 60);
+        assert_eq!(res.outcome, Outcome::Allow);
+        assert!(tmp.path().join(HEALTH_LEDGER).is_file());
     }
 
     #[test]
     fn empty_metrics_dir_stays_clean_and_silent() {
         let tmp = tempfile::tempdir().unwrap();
-        let res = run_session_start_health(tmp.path(), "0.139.0", NOW);
+        let res = run_session_start_health(tmp.path(), V, NOW);
         assert_eq!(res.outcome, Outcome::Allow);
         assert!(!tmp.path().join(HEALTH_LEDGER).exists());
     }

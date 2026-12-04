@@ -600,6 +600,35 @@ The hidden-legacy alarm SHALL fire at most once per UTC day, recorded in `state/
 - **WHEN** telemetry is stale and legacy history is hidden
 - **THEN** one nudge carries the staleness message and the hidden-legacy message
 
+### Requirement: Telemetry health verdict
+`warn-stale` SHALL judge telemetry health over the last 7 days as `warn` on: a `sessions.jsonl`, `commits.jsonl` or `subagents.jsonl` row below the binary's token-record `schemaVersion` whose `ts` is later than that ledger's newest current-version row; a `schema_drift` row in `failopen.jsonl` on this binary's version; or a row's `unpricedModels` entry the current price table cannot price. Older rows before the newest current-version row and `version_mismatch` rows MUST NOT raise the status.
+#### Scenario: Finished upgrade
+- **WHEN** `sessions.jsonl` holds five rows at the previous schema version from 2 days ago and two rows at the current version from today
+- **THEN** the status is `ok` and the hook adds no health line
+
+#### Scenario: Writer still on old code
+- **WHEN** `sessions.jsonl` holds a current-version row followed by a later row at the previous schema version
+- **THEN** the status is `warn` and the nudge line names `sessions` and `cadence-hooks doctor`
+
+#### Scenario: Price added by an upgrade
+- **WHEN** an older row lists a model under `unpricedModels` that the current price table prices
+- **THEN** that model does not count as unpriced
+
+#### Scenario: Hand-typed unknown subcommand
+- **WHEN** the only finding is a `version_mismatch` row on this binary's version
+- **THEN** the status is `ok`
+
+### Requirement: Telemetry health snapshot and notice
+`warn-stale` SHALL append at most one health snapshot row per 24h to `health.jsonl` (gated by `state/health.last`) once a token ledger or `failopen.jsonl` exists. It SHALL judge health at most once per 24h (gated by `state/health_warn.last`, written on every judgment) and on `warn` add one nudge line that names `cadence-hooks doctor` and no upgrade command. With both gates closed it MUST read no ledger. `health.jsonl` MUST NOT count toward the staleness verdicts, and errors MUST be silent.
+
+#### Scenario: Notice names doctor
+- **WHEN** the status is `warn` and no health line fired in the last 24h
+- **THEN** the nudge carries one line naming `cadence-hooks doctor` and no `brew` command
+
+#### Scenario: The health snapshot is not liveness
+- **WHEN** every collector was written 6 days ago and `health.jsonl` was written today
+- **THEN** the hook nudges `cadence-metrics telemetry is stale` and does not name `health.jsonl`
+
 ### Requirement: Sessions record what they produced
 A `sessions.jsonl` row SHALL carry `outcomes`, an object of counts read from the transcript `log-session` already scanned: `pushes`, `prsOpened`, `prsMerged`, `issuesFiled` and `filesWritten`. The row MUST NOT name any path, repo or title.
 

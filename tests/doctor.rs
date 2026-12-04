@@ -1702,3 +1702,56 @@ fn live_prune_dry(
         .env_remove("CADENCE_SESSION_STALE_MINUTES");
     cmd
 }
+
+/// `--json` prints one JSON object on a configuration error too: a JSON
+/// consumer never gets an empty stdout (cameronsjo/cadence-hooks#1741).
+#[test]
+fn doctor_json_missing_root_prints_error_object() {
+    let out = cadence_hooks()
+        .args([
+            "doctor",
+            "--json",
+            "--root",
+            "/nonexistent-cadence-doctor-root",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {:?}", out.stdout));
+    assert_eq!(v["status"], "error");
+    assert_eq!(v["error"]["code"], "root-missing");
+    assert!(v["bypass"].is_object());
+}
+
+/// `--json` with a clean `--root` scan prints one JSON object, exit 0.
+#[test]
+fn doctor_json_clean_root_prints_ok_object() {
+    let root = tempfile::tempdir().unwrap();
+    let out = cadence_hooks()
+        .args(["doctor", "--json", "--root"])
+        .arg(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "ok");
+    assert!(v["health"].is_null());
+}
+
+/// `--json` cannot be combined with a text-only mode: clap refuses it rather
+/// than printing the prune listing or the quiet line as text.
+#[test]
+fn doctor_json_conflicts_with_prune_and_quiet() {
+    for extra in [["--prune"], ["--quiet"]] {
+        let out = cadence_hooks()
+            .args(["doctor", "--json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{extra:?}");
+        assert!(out.stdout.is_empty(), "{extra:?}: {:?}", out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("cannot be used with"), "{extra:?}: {err}");
+    }
+}
