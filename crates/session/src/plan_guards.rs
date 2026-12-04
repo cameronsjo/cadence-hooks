@@ -1861,6 +1861,9 @@ mod tests {
         assert_eq!(res.outcome, cadence_hooks_core::Outcome::Allow);
     }
 
+    // Unix only: Windows forbids `"` and tab in file names, so the fixture
+    // cannot be created there.
+    #[cfg(unix)]
     #[test]
     fn git_ignored_matches_paths_git_would_quote() {
         // #1651 review: a path with `"` or a tab is C-quoted by plain
