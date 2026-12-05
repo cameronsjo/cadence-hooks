@@ -104,6 +104,8 @@ fn run_wait(env: &[(&str, &str)]) -> (Output, String) {
 
 /// Positive control for the stub: a straggler is closed and reported on
 /// stderr with exit 2, which wakes Claude.
+// Unix only: the stub `gh` is a `#!/bin/sh` script, which Windows cannot execute.
+#[cfg(unix)]
 #[test]
 fn a_straggler_close_exits_two_with_the_report_on_stderr() {
     let (out, calls) = run_wait(&[]);
