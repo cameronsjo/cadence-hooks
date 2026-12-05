@@ -54,11 +54,41 @@ pub fn sessions_dir(cwd: &str) -> Option<PathBuf> {
 /// --show-toplevel` prints it, so the registry key is the same for a symlinked
 /// cwd). Where `GitState` cannot place `cwd` the answer comes from git itself,
 /// as it always did, so an unusual layout still resolves.
+///
+/// The string must be byte-for-byte what git prints, because every per-checkout
+/// key (the registry dir, backstop files, the plan destination) is built on it
+/// and a binary upgrade must keep finding what the previous one wrote. On
+/// Windows `canonicalize` gives `\\?\C:\Users\…` while git gives
+/// `C:/Users/…`, so the in-process root goes through [`root_as_git_prints`];
+/// any shape that function does not map exactly also falls back to git.
 pub fn repo_root(cwd: &str) -> Option<PathBuf> {
-    match GitState::resolve(Path::new(cwd)) {
-        Some(state) => Some(state.repo_root),
-        None => git_command(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from),
+    let git_root = || git_command(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+    let Some(state) = GitState::resolve(Path::new(cwd)) else {
+        return git_root();
+    };
+    if !cfg!(windows) {
+        return Some(state.repo_root);
     }
+    match state.repo_root.to_str().and_then(root_as_git_prints) {
+        Some(root) => Some(PathBuf::from(root)),
+        None => git_root(),
+    }
+}
+
+/// A canonical Windows path as `git rev-parse --show-toplevel` prints it:
+/// the `\\?\` verbatim prefix dropped and every `\` turned into `/`, so
+/// `\\?\C:\Users\a\repo` becomes `C:/Users/a/repo`. Only a drive-letter
+/// path is mapped (with or without the prefix); a UNC share, a volume GUID or
+/// anything else returns `None`, and the caller asks git instead of guessing
+/// at its spelling. Pure, so the mapping is tested on every OS.
+fn root_as_git_prints(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = rest.as_bytes();
+    let drive_form = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive_form.then(|| rest.replace('\\', "/"))
 }
 
 /// The checked-out branch for a working directory: `None` for a detached HEAD
@@ -1798,6 +1828,41 @@ mod tests {
             sessions_dir(&real.to_string_lossy()),
             "a symlinked cwd and the real path share one registry"
         );
+    }
+
+    #[test]
+    fn a_verbatim_windows_root_is_spelled_as_git_prints_it() {
+        // What `canonicalize` returns on Windows, and what git printed for the
+        // same directory on the Windows runner.
+        assert_eq!(
+            root_as_git_prints(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpqQYmAq"),
+            Some("C:/Users/runneradmin/AppData/Local/Temp/.tmpqQYmAq".to_string())
+        );
+        assert_eq!(root_as_git_prints(r"\\?\C:\"), Some("C:/".to_string()));
+        assert_eq!(
+            root_as_git_prints(r"D:\work\repo"),
+            Some("D:/work/repo".to_string())
+        );
+        assert_eq!(
+            root_as_git_prints("C:/already/forward"),
+            Some("C:/already/forward".to_string())
+        );
+        // The key built on it matches the one built on git's output.
+        assert_eq!(
+            PathBuf::from(root_as_git_prints(r"\\?\C:\r").unwrap()).join(".claude"),
+            PathBuf::from("C:/r").join(".claude")
+        );
+        // Shapes whose git spelling is not certain go to git instead.
+        for other in [
+            r"\\?\UNC\server\share\repo",
+            r"\\server\share\repo",
+            r"\\?\Volume{0b1e2c3d-0000-0000-0000-000000000000}\repo",
+            "/home/a/repo",
+            "",
+            "C:",
+        ] {
+            assert_eq!(root_as_git_prints(other), None, "{other:?}");
+        }
     }
 
     #[test]

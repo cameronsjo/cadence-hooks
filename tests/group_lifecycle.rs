@@ -30,9 +30,20 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?} failed");
 }
 
+/// `canonicalize` (for long names on Windows, where the temp dir can be an
+/// 8.3 short path) without the `\\?\` verbatim prefix it adds there: the cwd
+/// Claude Code sends is the plain `C:\…` form, so that is what the hooks get.
+fn canonical_plain(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => canonical,
+    }
+}
+
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = canonical_plain(tmp.path());
     let repo = root.join("repo");
     for dir in ["repo", "metrics", "markers", "config"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -61,10 +72,14 @@ fn run(w: &World, args: &[&str], event: &str) -> Ran {
 }
 
 fn run_env(w: &World, args: &[&str], event: &str, env: &[(&str, &str)]) -> Ran {
-    let payload = format!(
-        r#"{{"session_id":"{SESSION}","hook_event_name":"{event}","source":"startup","cwd":"{}"}}"#,
-        w.repo.display()
-    );
+    // Built with serde so a Windows path's backslashes are escaped.
+    let payload = serde_json::json!({
+        "session_id": SESSION,
+        "hook_event_name": event,
+        "source": "startup",
+        "cwd": w.repo.to_str().expect("UTF-8 temp path"),
+    })
+    .to_string();
     let mut child = cadence_hooks()
         .args(args)
         .current_dir(&w.repo)
