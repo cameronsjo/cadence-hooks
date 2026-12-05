@@ -219,11 +219,11 @@ pub fn emit_daily_snapshot(metrics_dir: &Path, snapshot: &HealthSnapshot, now_un
     if !any_ledger {
         return false;
     }
-    let state_dir = metrics_dir.join("state");
-    let marker = state_dir.join(HEALTH_STATE_MARKER);
-    if marker_is_fresh(&marker, now_unix) {
+    if !snapshot_due(metrics_dir, now_unix) {
         return false;
     }
+    let state_dir = metrics_dir.join("state");
+    let marker = state_dir.join(HEALTH_STATE_MARKER);
     let Ok(mut line) = serde_json::to_string(snapshot) else {
         return false;
     };
@@ -236,6 +236,17 @@ pub fn emit_daily_snapshot(metrics_dir: &Path, snapshot: &HealthSnapshot, now_un
     }
     let _ = write_marker(&state_dir, &marker, now_unix);
     true
+}
+
+/// Whether [`emit_daily_snapshot`] would write a row now: no snapshot marker
+/// newer than 24h. A `false` here means emitting is a no-op, so a caller with
+/// no other use for the snapshot (`doctor --quiet`) can skip [`evaluate`],
+/// which reads up to four ledger tails.
+pub fn snapshot_due(metrics_dir: &Path, now_unix: i64) -> bool {
+    !marker_is_fresh(
+        &metrics_dir.join("state").join(HEALTH_STATE_MARKER),
+        now_unix,
+    )
 }
 
 /// Build the single-line SessionStart notice for `snapshot`, or `None` when
