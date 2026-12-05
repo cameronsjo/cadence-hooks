@@ -607,20 +607,21 @@ fn scan_hooks_json(
                 // deduped globally — knowing WHICH hook went inert is the
                 // actionable half; a bare "jq is missing" leaves the operator
                 // to find the silent no-op themselves.
-                findings.extend(missing_cli_findings(
-                    cmd,
-                    plugin,
-                    path,
-                    find_line_number(raw, cmd),
-                ));
+                //
+                // Both checks take the line as `None` and get it filled in
+                // only when they report: `find_line_number` scans the whole
+                // file, and almost every command reports nothing.
+                let mut per_command = missing_cli_findings(cmd, plugin, path, None);
 
                 // Check 0b: a command that may block on empty stdin (#616).
-                findings.extend(stdin_hang_findings(
-                    cmd,
-                    plugin,
-                    path,
-                    find_line_number(raw, cmd),
-                ));
+                per_command.extend(stdin_hang_findings(cmd, plugin, path, None));
+                if !per_command.is_empty() {
+                    let line = find_line_number(raw, cmd);
+                    for finding in &mut per_command {
+                        finding.line = line;
+                    }
+                }
+                findings.extend(per_command);
 
                 // Check 1: shell-expansion bug (Error).
                 if let Some(span) = detect_single_quoted_envvar(cmd) {
@@ -733,7 +734,11 @@ fn stdin_hang_findings(
     path: &Path,
     line: Option<usize>,
 ) -> Vec<Finding> {
-    stdin_hang_suspect(command)
+    thread_local! {
+        static SUSPECTS: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    memo_by_command(&SUSPECTS, command, stdin_hang_suspect)
         .map(|segment| Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
@@ -1483,41 +1488,85 @@ fn marketplace_source_kind(entry: &serde_json::Value) -> Option<&str> {
 /// Resolve `label` against `known_marketplaces.json` (and, for a
 /// github-sourced marketplace, that marketplace's own `marketplace.json`).
 /// See [`MarketplaceStatus`] for the fail-open contract.
+#[cfg(test)]
 fn marketplace_status(label: &str, known_marketplaces: &Path) -> MarketplaceStatus {
-    use MarketplaceStatus::{DirectorySourced, RemovedUpstream, Resolved};
+    MarketplaceIndex::load(known_marketplaces).status(label)
+}
 
-    let Some((plugin, marketplace)) = label.split_once('@') else {
-        return Resolved;
-    };
-    let Some(entries) = read_known_marketplaces(known_marketplaces) else {
-        return Resolved;
-    };
-    let Some(entry) = entries.get(marketplace) else {
-        return Resolved;
-    };
+/// What one marketplace says about its plugins, resolved once per run.
+enum MarketplaceEntry {
+    /// `"source": "directory"`: see [`MarketplaceStatus::DirectorySourced`].
+    Directory,
+    /// The plugin names its `marketplace.json` lists.
+    Listed(std::collections::HashSet<String>),
+    /// Any read or parse step failed: every plugin reads as resolved.
+    Unknown,
+}
 
-    if marketplace_source_kind(entry) == Some("directory") {
-        return DirectorySourced;
+/// `known_marketplaces.json` plus each referenced `marketplace.json`, each
+/// read and parsed at most once per `doctor` run. [`marketplace_status`] used
+/// to re-read both files for every install (twice per install per run), which
+/// with a few hundred installs was a large share of `doctor --quiet`'s time.
+/// Same answers, same fail-open steps: see [`MarketplaceStatus`].
+struct MarketplaceIndex {
+    known: Option<serde_json::Map<String, serde_json::Value>>,
+    resolved: std::cell::RefCell<std::collections::HashMap<String, MarketplaceEntry>>,
+}
+
+impl MarketplaceIndex {
+    fn load(known_marketplaces: &Path) -> Self {
+        Self {
+            known: read_known_marketplaces(known_marketplaces),
+            resolved: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
     }
 
-    let Some(install_location) = entry.get("installLocation").and_then(|v| v.as_str()) else {
-        return Resolved;
-    };
-    let marketplace_json = Path::new(install_location).join(".claude-plugin/marketplace.json");
-    let Ok(mp_content) = std::fs::read_to_string(&marketplace_json) else {
-        return Resolved;
-    };
-    let Ok(mp_json) = serde_json::from_str::<serde_json::Value>(&mp_content) else {
-        return Resolved;
-    };
-    let Some(plugins) = mp_json.get("plugins").and_then(|v| v.as_array()) else {
-        return Resolved;
-    };
+    fn read_entry(&self, marketplace: &str) -> MarketplaceEntry {
+        let Some(entry) = self.known.as_ref().and_then(|e| e.get(marketplace)) else {
+            return MarketplaceEntry::Unknown;
+        };
+        if marketplace_source_kind(entry) == Some("directory") {
+            return MarketplaceEntry::Directory;
+        }
+        let Some(install_location) = entry.get("installLocation").and_then(|v| v.as_str()) else {
+            return MarketplaceEntry::Unknown;
+        };
+        let marketplace_json = Path::new(install_location).join(".claude-plugin/marketplace.json");
+        let Ok(mp_content) = std::fs::read_to_string(&marketplace_json) else {
+            return MarketplaceEntry::Unknown;
+        };
+        let Ok(mp_json) = serde_json::from_str::<serde_json::Value>(&mp_content) else {
+            return MarketplaceEntry::Unknown;
+        };
+        let Some(plugins) = mp_json.get("plugins").and_then(|v| v.as_array()) else {
+            return MarketplaceEntry::Unknown;
+        };
+        MarketplaceEntry::Listed(
+            plugins
+                .iter()
+                .filter_map(|p| p.get("name").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
 
-    let present = plugins
-        .iter()
-        .any(|p| p.get("name").and_then(|v| v.as_str()) == Some(plugin));
-    if present { Resolved } else { RemovedUpstream }
+    fn status(&self, label: &str) -> MarketplaceStatus {
+        use MarketplaceStatus::{DirectorySourced, RemovedUpstream, Resolved};
+
+        let Some((plugin, marketplace)) = label.split_once('@') else {
+            return Resolved;
+        };
+        let mut resolved = self.resolved.borrow_mut();
+        let entry = resolved
+            .entry(marketplace.to_string())
+            .or_insert_with(|| self.read_entry(marketplace));
+        match entry {
+            MarketplaceEntry::Directory => DirectorySourced,
+            MarketplaceEntry::Unknown => Resolved,
+            MarketplaceEntry::Listed(names) if names.contains(plugin) => Resolved,
+            MarketplaceEntry::Listed(_) => RemovedUpstream,
+        }
+    }
 }
 
 /// A `Warning` when an installed plugin no longer appears in its
@@ -1567,26 +1616,24 @@ fn removed_upstream_finding(label: &str, install_dir: &Path, inert: bool) -> Fin
 fn manifest_scan_findings(
     installs: &[(String, PathBuf)],
     channel: InstallChannel,
-    known_marketplaces: &Path,
+    marketplaces: &MarketplaceIndex,
 ) -> Vec<Finding> {
     installs
         .iter()
-        .flat_map(
-            |(label, dir)| match marketplace_status(label, known_marketplaces) {
-                MarketplaceStatus::RemovedUpstream => {
-                    let mut findings = scan_plugin_dir(label, dir, channel, false);
-                    let blockers =
-                        |f: &Vec<Finding>| f.iter().filter(|x| is_session_start_blocker(x)).count();
-                    let inert =
-                        blockers(&scan_plugin_dir(label, dir, channel, true)) > blockers(&findings);
-                    findings.push(removed_upstream_finding(label, dir, inert));
-                    findings
-                }
-                MarketplaceStatus::DirectorySourced | MarketplaceStatus::Resolved => {
-                    scan_plugin_dir(label, dir, channel, true)
-                }
-            },
-        )
+        .flat_map(|(label, dir)| match marketplaces.status(label) {
+            MarketplaceStatus::RemovedUpstream => {
+                let mut findings = scan_plugin_dir(label, dir, channel, false);
+                let blockers =
+                    |f: &Vec<Finding>| f.iter().filter(|x| is_session_start_blocker(x)).count();
+                let inert =
+                    blockers(&scan_plugin_dir(label, dir, channel, true)) > blockers(&findings);
+                findings.push(removed_upstream_finding(label, dir, inert));
+                findings
+            }
+            MarketplaceStatus::DirectorySourced | MarketplaceStatus::Resolved => {
+                scan_plugin_dir(label, dir, channel, true)
+            }
+        })
         .collect()
 }
 
@@ -1990,15 +2037,61 @@ fn referenced_clis(command: &str) -> std::collections::BTreeSet<String> {
 /// Warning, not Error, and deliberately not fatal: this reads a *heuristic*
 /// command-word extraction over arbitrary bash, so a false positive is possible
 /// and must not be able to fail the run.
+/// Per-thread memo for a pure parse of one hook command. Every pinned version
+/// of a plugin carries the same commands, so one `doctor` run parses each
+/// distinct command string once instead of once per install.
+type CommandMemo<T> =
+    std::thread::LocalKey<std::cell::RefCell<std::collections::HashMap<String, T>>>;
+
+fn memo_by_command<T: Clone>(
+    memo: &'static CommandMemo<T>,
+    command: &str,
+    parse: impl FnOnce(&str) -> T,
+) -> T {
+    if let Some(hit) = memo.with(|m| m.borrow().get(command).cloned()) {
+        return hit;
+    }
+    let value = parse(command);
+    memo.with(|m| m.borrow_mut().insert(command.to_string(), value.clone()));
+    value
+}
+
+/// [`on_path`], remembered for the rest of this thread's run. One `doctor`
+/// run asks about the same few CLIs once per hook across every installed
+/// `hooks.json`, and each ask stats every `PATH` entry. Keyed on the `PATH`
+/// value too, so a caller that changes `PATH` gets a fresh answer.
+fn on_path_memo(name: &str) -> bool {
+    thread_local! {
+        static SEEN: std::cell::RefCell<
+            std::collections::HashMap<(std::ffi::OsString, String), bool>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (
+        std::env::var_os("PATH").unwrap_or_default(),
+        name.to_string(),
+    );
+    if let Some(hit) = SEEN.with(|seen| seen.borrow().get(&key).copied()) {
+        return hit;
+    }
+    let found = on_path(name);
+    SEEN.with(|seen| seen.borrow_mut().insert(key, found));
+    found
+}
+
 fn missing_cli_findings(
     command: &str,
     plugin: &str,
     path: &Path,
     line: Option<usize>,
 ) -> Vec<Finding> {
-    referenced_clis(command)
+    thread_local! {
+        static CLIS: std::cell::RefCell<
+            std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    memo_by_command(&CLIS, command, referenced_clis)
         .into_iter()
-        .filter(|name| !on_path(name))
+        .filter(|name| !on_path_memo(name))
         .map(|name| Finding {
             severity: Severity::Warning,
             blocker: Blocker::Yes,
@@ -2343,7 +2436,7 @@ fn failopen_findings(
     now: SystemTime,
     current_version: &str,
 ) -> Vec<Finding> {
-    failopen_findings_with_wiring(dir, window, now, current_version, None)
+    failopen_findings_with_wiring(dir, window, now, current_version, None, false)
 }
 
 /// Fail-open telemetry as doctor `Finding`s — up to 5 (one per `reason`), or
@@ -2377,21 +2470,29 @@ fn failopen_findings(
 /// machine's hooks can come from, or `None` when doctor could not collect it.
 /// It splits `version_mismatch` pairs into wired ones (a real skew) and ones no
 /// wiring names (a hand-typed guess at a subcommand name, #917).
+///
+/// `blockers_only` (`--quiet`) reads only `version_mismatch` rows: its
+/// finding is the only one here that can block, and the others are dropped
+/// from a quiet report anyway.
 fn failopen_findings_with_wiring(
     dir: &Path,
     window: Duration,
     now: SystemTime,
     current_version: &str,
     wiring: Option<&str>,
+    blockers_only: bool,
 ) -> Vec<Finding> {
     // One read of failopen.jsonl yields the per-reason counts plus the recency
-    // context for every reason whose finding shows one.
+    // context for every reason whose finding shows one. Under `--quiet` only
+    // the version_mismatch finding can block, so only its rows are read; the
+    // other reasons then count zero and their advisory findings drop out.
     let (counts, recency) = cadence_hooks_metrics::log_failopen::recent_failopen_report(
         dir,
         window,
         now,
         current_version,
         &["parse", "panic", "version_mismatch"],
+        blockers_only.then_some("version_mismatch"),
     );
     let days = window.as_secs() / 86_400;
     let mut findings = Vec::new();
@@ -3096,9 +3197,13 @@ fn orphan_findings(
     pinned: &[(String, PathBuf)],
     quiet: bool,
     cache_root: &Path,
-    known_marketplaces: &Path,
+    marketplaces: &MarketplaceIndex,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
+    // `installed_plugins.json` repeats one install dir across scopes, so the
+    // emptiness answer is looked up once per dir. Findings stay one per row.
+    let mut content_missing_by_dir: std::collections::HashMap<&Path, bool> =
+        std::collections::HashMap::new();
 
     for (label, install_path) in pinned {
         // A directory-sourced marketplace's plugin loads straight from its
@@ -3107,14 +3212,16 @@ fn orphan_findings(
         // bookkeeping only, and is EXPECTED to be missing/empty. Reporting
         // it as broken sends the operator toward a reinstall that fixes
         // nothing, because nothing is broken.
-        if marketplace_status(label, known_marketplaces) == MarketplaceStatus::DirectorySourced {
+        if marketplaces.status(label) == MarketplaceStatus::DirectorySourced {
             continue;
         }
 
-        let content_missing = match std::fs::read_dir(install_path) {
-            Ok(mut entries) => entries.next().is_none(),
-            Err(_) => true,
-        };
+        let content_missing = *content_missing_by_dir
+            .entry(install_path.as_path())
+            .or_insert_with(|| match std::fs::read_dir(install_path) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(_) => true,
+            });
         if content_missing {
             findings.push(Finding {
                 severity: Severity::Warning,
@@ -4753,6 +4860,37 @@ fn json_config_error(code: &str, message: &str) -> u8 {
     2
 }
 
+/// Per-check wall-clock profile for `doctor`, switched on by
+/// `CADENCE_DOCTOR_TIMINGS=1`. Each [`DoctorTimings::mark`] prints the time
+/// since the previous mark to **stderr**, so the `--quiet` stdout contract (and
+/// the SessionStart wiring, which discards stderr) is unchanged. Names and
+/// numbers only: no path, finding, or config text reaches this line.
+struct DoctorTimings {
+    enabled: bool,
+    last: std::time::Instant,
+}
+
+impl DoctorTimings {
+    fn from_env() -> Self {
+        Self {
+            enabled: std::env::var_os("CADENCE_DOCTOR_TIMINGS").is_some_and(|v| v == "1"),
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn mark(&mut self, check: &'static str) {
+        if !self.enabled {
+            return;
+        }
+        let now = std::time::Instant::now();
+        eprintln!(
+            "cadence-hooks doctor: timing {check} {}us",
+            now.duration_since(self.last).as_micros()
+        );
+        self.last = now;
+    }
+}
+
 /// Entry point for the `doctor` subcommand. Returns the process exit code.
 ///
 /// Exit codes (full report; `--quiet` below differs for warnings):
@@ -4825,6 +4963,8 @@ pub fn run(
         return run_prune(root_override, quiet, apply, limits);
     }
 
+    let mut timings = DoctorTimings::from_env();
+
     // Ahead of every scan, and outside the `root_override.is_none()` gate the
     // other status printers sit behind: this reads process environment, not the
     // live machine's plugin cache, so it is as true under `--root` as without
@@ -4844,6 +4984,8 @@ pub fn run(
         }
     }
 
+    timings.mark("status-banner");
+
     // Resolve the install channel once — it's process-invariant, so the scan
     // below shouldn't re-probe current_exe() per hook entry.
     let channel = install_channel();
@@ -4851,6 +4993,9 @@ pub fn run(
     // subcommands against. Only the manifest branch collects it; elsewhere it
     // stays `None` and the skew claim is made as before.
     let mut wiring: Option<String> = None;
+    // Built by the manifest branch and reused by the orphan check, so each
+    // marketplace file is parsed once per run.
+    let mut marketplaces: Option<MarketplaceIndex> = None;
     let (mut findings, scanned) = match root_override {
         Some(root) => {
             if !root.exists() {
@@ -4885,9 +5030,11 @@ pub fn run(
             match manifest_install_paths(&plugins.join("installed_plugins.json")) {
                 Some(installs) => {
                     let scanned = format!("{} installed plugin(s)", installs.len());
-                    let known_marketplaces = plugins.join("known_marketplaces.json");
-                    let mut findings =
-                        manifest_scan_findings(&installs, channel, &known_marketplaces);
+                    let index = MarketplaceIndex::load(&plugins.join("known_marketplaces.json"));
+                    timings.mark("manifest-read");
+                    let mut findings = manifest_scan_findings(&installs, channel, &index);
+                    marketplaces = Some(index);
+                    timings.mark("manifest-scan");
                     // Only reachable from the manifest branch: the enablement
                     // join needs the manifest's `<plugin>@<marketplace>` keys,
                     // which the recursive cache walk cannot reconstruct (its
@@ -4900,6 +5047,7 @@ pub fn run(
                         &mut findings,
                         &cadence_hooks_core::paths::claude_config_dir(),
                     );
+                    timings.mark("enabled-plugins");
                     // Project settings live at the repo root, not the cwd:
                     // `doctor` run from a subdirectory still reads them.
                     let project_root = std::env::current_dir().ok().map(|cwd| {
@@ -4936,10 +5084,20 @@ pub fn run(
         }
     };
 
+    timings.mark("hooks-scan");
+
     // Telemetry staleness is a live-machine signal, not a hooks.json scan, so it
     // belongs to default mode only. Under `--root` (the CI/fixture path) it would
     // read *this* dev machine's real metrics dir and taint a fixture-scoped run.
+    //
+    // `--quiet` reports blockers only, so it skips every check that cannot
+    // construct one. Each skipped region sits between `quiet-skip-begin` and
+    // `quiet-skip-end` markers, and `quiet_skipped_checks_construct_no_blockers`
+    // fails if a region calls a function that can build a `Blocker::Yes` or
+    // `Blocker::YesUpgrade`, or if `!quiet` gates anything outside one.
+    // quiet-skip-begin: staleness is advisory
     if root_override.is_none()
+        && !quiet
         && let Some(finding) = telemetry_finding(
             &cadence_hooks_metrics::warn_stale::metrics_dir(),
             &cadence_hooks_metrics::warn_stale::extra_watched_paths(),
@@ -4949,6 +5107,8 @@ pub fn run(
     {
         findings.push(finding);
     }
+    // quiet-skip-end
+    timings.mark("telemetry-staleness");
 
     // Fail-open / sweep telemetry: same live-machine-only rationale as
     // staleness above — under `--root` this would read the dev machine's real
@@ -4964,15 +5124,24 @@ pub fn run(
             .unwrap_or(0);
         let window = Duration::from_secs(7 * 24 * 60 * 60);
 
-        let health = cadence_hooks_metrics::health::evaluate(
-            &metrics_dir,
-            env!("CARGO_PKG_VERSION"),
-            now_unix,
-            &cadence_hooks_metrics::prices::Prices::load(None),
-        );
-        cadence_hooks_metrics::health::emit_daily_snapshot(&metrics_dir, &health, now_unix);
-        findings.extend(health_skew_findings(&health, &metrics_dir, channel));
-        health_snapshot = Some(health);
+        // Health findings are advisory. Under `--quiet` the ledgers are read
+        // only when the daily snapshot is due, so the snapshot side effect is
+        // the same as before and a day's later SessionStarts skip the read.
+        // quiet-skip-begin: health findings are advisory
+        if !quiet || cadence_hooks_metrics::health::snapshot_due(&metrics_dir, now_unix) {
+            let health = cadence_hooks_metrics::health::evaluate(
+                &metrics_dir,
+                env!("CARGO_PKG_VERSION"),
+                now_unix,
+                &cadence_hooks_metrics::prices::Prices::load(None),
+            );
+            timings.mark("health-evaluate");
+            cadence_hooks_metrics::health::emit_daily_snapshot(&metrics_dir, &health, now_unix);
+            timings.mark("health-snapshot");
+            findings.extend(health_skew_findings(&health, &metrics_dir, channel));
+            health_snapshot = Some(health);
+        }
+        // quiet-skip-end
 
         findings.extend(failopen_findings_with_wiring(
             &metrics_dir,
@@ -4980,91 +5149,106 @@ pub fn run(
             now,
             env!("CARGO_PKG_VERSION"),
             wiring.as_deref(),
+            quiet,
         ));
-        let legacy_metrics_dir = std::env::var("CADENCE_METRICS_DIR")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .is_none()
-            .then(|| cadence_hooks_core::paths::claude_config_dir().join("metrics"))
-            .filter(|legacy| *legacy != metrics_dir);
-        findings.extend(ledger_canary_findings(
-            &metrics_dir,
-            legacy_metrics_dir.as_deref(),
-            window,
-            now,
-        ));
-        findings.extend(hook_latency_findings(
-            &crate::hook_latency::projects_dir(),
-            window,
-            now,
-        ));
-        findings.extend(hook_time_budget_findings(
-            &metrics_dir,
-            window,
-            now,
-            cadence_hooks_metrics::hook_time::LatencyBudgets::from_env(),
-        ));
-        findings.extend(ledger_size_findings(
-            &metrics_dir,
-            LEDGER_SIZE_WARN_BYTES,
-            cadence_hooks_metrics::ledger_max_bytes(),
-            cfg!(unix),
-        ));
-        findings.extend(rotate_findings(
-            &metrics_dir,
-            now.duration_since(SystemTime::UNIX_EPOCH)
+        timings.mark("failopen");
+        // quiet-skip-begin: ledger, latency, sync, identity and permission findings are advisory
+        if !quiet {
+            let legacy_metrics_dir = std::env::var("CADENCE_METRICS_DIR")
                 .ok()
-                .and_then(|d| i64::try_from(d.as_secs()).ok())
-                .unwrap_or(0),
-            ARCHIVE_WARN_BYTES,
-        ));
-        // Names the CAUSE the deadline finding above can only tell the operator
-        // to go looking for (#278). Gated with the other live-machine reads:
-        // under `--root` these would report the dev machine's real dirs, not
-        // the fixture.
-        let mut sync_candidates: Vec<(&str, PathBuf)> = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            sync_candidates.push(("working directory", cwd));
+                .filter(|v| !v.is_empty())
+                .is_none()
+                .then(|| cadence_hooks_core::paths::claude_config_dir().join("metrics"))
+                .filter(|legacy| *legacy != metrics_dir);
+            findings.extend(ledger_canary_findings(
+                &metrics_dir,
+                legacy_metrics_dir.as_deref(),
+                window,
+                now,
+            ));
+            timings.mark("ledger-canary");
+            findings.extend(hook_latency_findings(
+                &crate::hook_latency::projects_dir(),
+                window,
+                now,
+            ));
+            timings.mark("hook-latency");
+            findings.extend(hook_time_budget_findings(
+                &metrics_dir,
+                window,
+                now,
+                cadence_hooks_metrics::hook_time::LatencyBudgets::from_env(),
+            ));
+            timings.mark("hook-time-budget");
+            findings.extend(ledger_size_findings(
+                &metrics_dir,
+                LEDGER_SIZE_WARN_BYTES,
+                cadence_hooks_metrics::ledger_max_bytes(),
+                cfg!(unix),
+            ));
+            timings.mark("ledger-size");
+            findings.extend(rotate_findings(
+                &metrics_dir,
+                now.duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|d| i64::try_from(d.as_secs()).ok())
+                    .unwrap_or(0),
+                ARCHIVE_WARN_BYTES,
+            ));
+            timings.mark("rotate");
+            // Names the CAUSE the deadline finding above can only tell the operator
+            // to go looking for (#278). Gated with the other live-machine reads:
+            // under `--root` these would report the dev machine's real dirs, not
+            // the fixture.
+            let mut sync_candidates: Vec<(&str, PathBuf)> = Vec::new();
+            if let Ok(cwd) = std::env::current_dir() {
+                sync_candidates.push(("working directory", cwd));
+            }
+            // Through the shared resolver, NOT a raw `CLAUDE_CONFIG_DIR` read —
+            // the same call `plugins_dir()` makes above. Most operators never set
+            // that variable, so reading it directly skipped the DEFAULT config dir
+            // entirely: `$HOME/.claude`. That default is exactly what Windows
+            // Known Folder Redirection parks inside OneDrive under corporate
+            // policy, which is the deployment this check exists to surface.
+            sync_candidates.push((
+                "Claude config dir",
+                cadence_hooks_core::paths::claude_config_dir(),
+            ));
+            findings.extend(cloud_sync_findings(&sync_candidates));
+            timings.mark("cloud-sync");
+            // Guardrails identity, from the USER settings.json — the same file
+            // `configure guardrails` writes. Live-machine read, so it is gated with
+            // the rest of this block; under `--root` there is no user config to
+            // inspect.
+            //
+            // The process-env half goes through the guards' own resolver
+            // (`env_allow_entries`), so doctor and the guards cannot disagree on
+            // what counts as "set" (#987).
+            let process_owners_set = !cadence_hooks_core::config::env_allow_entries(
+                crate::configure_guardrails::OWNERS_KEY,
+            )
+            .is_empty();
+            if let Some(finding) = guardrails_identity_finding(
+                &crate::configure_guardrails::user_settings_path(),
+                process_owners_set,
+            ) {
+                findings.push(finding);
+            }
+            let cwd = std::env::current_dir().ok();
+            for path in permission_settings_paths(
+                &cadence_hooks_core::paths::claude_config_dir(),
+                cwd.as_deref(),
+            ) {
+                findings.extend(inert_permission_findings(&path));
+            }
+            timings.mark("identity-and-permissions");
+            if !json {
+                print_sweep_summary(&metrics_dir, window, now);
+                print_platform_drift_status();
+                timings.mark("sweep-and-platform-drift");
+            }
         }
-        // Through the shared resolver, NOT a raw `CLAUDE_CONFIG_DIR` read —
-        // the same call `plugins_dir()` makes above. Most operators never set
-        // that variable, so reading it directly skipped the DEFAULT config dir
-        // entirely: `$HOME/.claude`. That default is exactly what Windows
-        // Known Folder Redirection parks inside OneDrive under corporate
-        // policy, which is the deployment this check exists to surface.
-        sync_candidates.push((
-            "Claude config dir",
-            cadence_hooks_core::paths::claude_config_dir(),
-        ));
-        findings.extend(cloud_sync_findings(&sync_candidates));
-        // Guardrails identity, from the USER settings.json — the same file
-        // `configure guardrails` writes. Live-machine read, so it is gated with
-        // the rest of this block; under `--root` there is no user config to
-        // inspect.
-        //
-        // The process-env half goes through the guards' own resolver
-        // (`env_allow_entries`), so doctor and the guards cannot disagree on
-        // what counts as "set" (#987).
-        let process_owners_set =
-            !cadence_hooks_core::config::env_allow_entries(crate::configure_guardrails::OWNERS_KEY)
-                .is_empty();
-        if let Some(finding) = guardrails_identity_finding(
-            &crate::configure_guardrails::user_settings_path(),
-            process_owners_set,
-        ) {
-            findings.push(finding);
-        }
-        let cwd = std::env::current_dir().ok();
-        for path in permission_settings_paths(
-            &cadence_hooks_core::paths::claude_config_dir(),
-            cwd.as_deref(),
-        ) {
-            findings.extend(inert_permission_findings(&path));
-        }
-        if !quiet && !json {
-            print_sweep_summary(&metrics_dir, window, now);
-            print_platform_drift_status();
-        }
+        // quiet-skip-end
     }
 
     // Plugin-cache health: orphaned/missing version dirs and canonical-remote
@@ -5078,45 +5262,56 @@ pub fn run(
                 &pinned,
                 quiet,
                 &plugins_cache_dir_from(&plugins),
-                &plugins.join("known_marketplaces.json"),
+                &marketplaces.take().unwrap_or_else(|| {
+                    MarketplaceIndex::load(&plugins.join("known_marketplaces.json"))
+                }),
             ));
         }
+        timings.mark("orphans");
 
-        findings.extend(rules_drift_finding(
-            &cadence_hooks_core::paths::claude_config_dir(),
-            &user_scope_installs(&plugins.join("installed_plugins.json"), "cadence"),
-        ));
-        findings.extend(rules_tree_drift_findings(
-            &cadence_hooks_core::paths::claude_config_dir(),
-            &|plugin| user_scope_installs(&plugins.join("installed_plugins.json"), plugin),
-        ));
+        // quiet-skip-begin: rules drift and remote drift are advisory
+        if !quiet {
+            findings.extend(rules_drift_finding(
+                &cadence_hooks_core::paths::claude_config_dir(),
+                &user_scope_installs(&plugins.join("installed_plugins.json"), "cadence"),
+            ));
+            findings.extend(rules_tree_drift_findings(
+                &cadence_hooks_core::paths::claude_config_dir(),
+                &|plugin| user_scope_installs(&plugins.join("installed_plugins.json"), plugin),
+            ));
+            timings.mark("rules-drift");
 
-        for (marketplace, install_dir, declared_repo) in
-            known_marketplace_sources(&plugins.join("known_marketplaces.json"))
-        {
-            if !install_dir.join(".git").exists() {
-                continue;
+            for (marketplace, install_dir, declared_repo) in
+                known_marketplace_sources(&plugins.join("known_marketplaces.json"))
+            {
+                if !install_dir.join(".git").exists() {
+                    continue;
+                }
+                let actual = cadence_hooks_core::shell::git_command(
+                    &install_dir.to_string_lossy(),
+                    &["remote", "get-url", "origin"],
+                );
+                if let Some(finding) = canonical_remote_finding(
+                    &marketplace,
+                    &install_dir,
+                    &declared_repo,
+                    actual.as_deref(),
+                ) {
+                    findings.push(finding);
+                }
             }
-            let actual = cadence_hooks_core::shell::git_command(
-                &install_dir.to_string_lossy(),
-                &["remote", "get-url", "origin"],
-            );
-            if let Some(finding) = canonical_remote_finding(
-                &marketplace,
-                &install_dir,
-                &declared_repo,
-                actual.as_deref(),
-            ) {
-                findings.push(finding);
-            }
+            timings.mark("canonical-remote");
         }
+        // quiet-skip-end
     }
 
     // Repo-local guard-config health: orphaned legacy files (ignored under the
     // #153 hard cut) and a malformed cadence.json. Repo-scoped, so default mode
     // only — under `--root` (the CI/fixture path) there is no "current repo" to
     // inspect, same live-machine-only rationale as the checks above.
+    // quiet-skip-begin: repo config findings are advisory
     if root_override.is_none()
+        && !quiet
         && let Ok(cwd) = std::env::current_dir()
         && let Some(repo_root) = cadence_hooks_core::paths::find_git_root(&cwd.to_string_lossy())
     {
@@ -5125,7 +5320,9 @@ pub fn run(
             findings.push(finding);
         }
         findings.extend(nudges_config_findings(&repo_root));
+        timings.mark("repo-config");
     }
+    // quiet-skip-end
 
     // Project-scope installs for other projects are not wired here: their
     // defects are advisory in this session. Live-machine read, so default mode
@@ -5135,6 +5332,7 @@ pub fn run(
     {
         let out_of_scope = out_of_scope_install_dirs(&plugins.join("installed_plugins.json"), &cwd);
         demote_out_of_scope_blockers(&mut findings, &out_of_scope);
+        timings.mark("out-of-scope-demote");
     }
 
     let of = |severity: Severity| -> Vec<&Finding> {
@@ -6663,6 +6861,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             Some(wiring),
+            false,
         );
         assert_eq!(findings.len(), 1, "one note, no warning");
         let f = &findings[0];
@@ -6688,6 +6887,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             Some(wiring),
+            false,
         );
         let warning = findings
             .iter()
@@ -6760,6 +6960,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             Some("run-cadence-hooks.sh z wired"),
+            false,
         );
         assert!(
             findings.iter().any(|f| f.severity == Severity::Warning),
@@ -6807,6 +7008,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             Some("nothing wired here"),
+            false,
         );
         assert!(
             findings.iter().any(|f| f.severity == Severity::Warning),
@@ -7567,7 +7769,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         let orphan_finding = findings
             .iter()
@@ -7602,7 +7804,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         let orphan_finding = findings
             .iter()
@@ -7633,7 +7835,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].diagnosis.contains("missing or empty"));
@@ -7653,7 +7855,7 @@ mod tests {
                 &pinned,
                 false,
                 tmp.path(),
-                &tmp.path().join("known_marketplaces.json"),
+                &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
             )
             .is_empty()
         );
@@ -7679,7 +7881,7 @@ mod tests {
             &pinned,
             true,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         assert_eq!(
             findings.len(),
@@ -7716,7 +7918,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
 
         assert!(
@@ -7749,7 +7951,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         let orphan_findings: Vec<_> = findings
             .iter()
@@ -7948,7 +8150,7 @@ mod tests {
         let findings = manifest_scan_findings(
             &installs,
             InstallChannel::Unknown,
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
 
         assert_eq!(
@@ -8008,7 +8210,7 @@ mod tests {
         let findings = manifest_scan_findings(
             &installs,
             InstallChannel::Unknown,
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
 
         assert_eq!(findings.len(), 1);
@@ -8056,7 +8258,7 @@ mod tests {
         let findings = manifest_scan_findings(
             &installs,
             InstallChannel::Unknown,
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
 
         assert_eq!(
@@ -8114,7 +8316,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         assert!(
             findings.is_empty(),
@@ -8139,7 +8341,7 @@ mod tests {
             &pinned,
             false,
             tmp.path(),
-            &tmp.path().join("known_marketplaces.json"),
+            &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].diagnosis.contains("missing or empty"));
@@ -8385,6 +8587,226 @@ mod tests {
         let h = upgrade_hint_short(InstallChannel::Cargo);
         assert!(h.contains("doctor"), "{h}");
         assert!(!h.contains("brew"), "{h}");
+    }
+
+    // ── --quiet skips only checks that cannot block ──────────────────────────
+
+    /// The non-test half of this file, split into `(fn name, body text)` by
+    /// each line that starts a `fn`. Comment lines are dropped so a doc
+    /// mention of `Blocker::Yes` is not read as a construction site.
+    fn non_test_fns() -> Vec<(String, String)> {
+        non_test_fns_of(include_str!("doctor.rs"))
+    }
+
+    /// The non-test half of `src`, with line endings normalized to `\n`. A
+    /// Windows checkout with `core.autocrlf=true` turns this file's own text
+    /// into CRLF, which would defeat every `\n`-keyed split below.
+    fn shipped_source(src: &str) -> String {
+        src.replace("\r\n", "\n")
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("split yields at least one part")
+            .to_string()
+    }
+
+    fn non_test_fns_of(src: &str) -> Vec<(String, String)> {
+        let shipped = shipped_source(src);
+        let mut fns: Vec<(String, String)> = Vec::new();
+        for line in shipped.lines() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            let decl = code
+                .strip_prefix("pub(crate) ")
+                .or_else(|| code.strip_prefix("pub "))
+                .unwrap_or(code);
+            if let Some(rest) = decl.strip_prefix("fn ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                fns.push((name, String::new()));
+                continue;
+            }
+            if let Some((_, body)) = fns.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        fns
+    }
+
+    fn calls(body: &str, name: &str) -> bool {
+        // `name(` is a call; `name,` and `name)` pass the function as a value
+        // (`.map(name)`, `apply(x, name)`), which can still build a blocker.
+        body.match_indices(name).any(|(i, _)| {
+            let starts_word = body[..i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let next = body[i + name.len()..].chars().next();
+            starts_word && matches!(next, Some('(' | ',' | ')'))
+        })
+    }
+
+    /// Functions that can put a `Blocker::Yes`/`YesUpgrade` into the
+    /// findings: those that construct one, and every function that calls one
+    /// of those, transitively. `run` itself is left out: it is the caller
+    /// whose skip regions are being judged.
+    fn blocking_fns(fns: &[(String, String)]) -> std::collections::BTreeSet<String> {
+        let mut blocking: std::collections::BTreeSet<String> = fns
+            .iter()
+            .filter(|(name, body)| {
+                // `Blocker::Yes` is also the prefix of `Blocker::YesUpgrade`.
+                name != "run" && body.contains("Blocker::Yes")
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        loop {
+            let before = blocking.len();
+            for (name, body) in fns {
+                if name != "run"
+                    && !blocking.contains(name)
+                    && blocking.iter().any(|b| calls(body, b))
+                {
+                    blocking.insert(name.clone());
+                }
+            }
+            if blocking.len() == before {
+                return blocking;
+            }
+        }
+    }
+
+    /// `run`'s body split into the code `--quiet` skips (between
+    /// `quiet-skip-begin` and `quiet-skip-end`) and the code it always runs.
+    fn run_regions(fns: &[(String, String)]) -> (String, String) {
+        run_regions_of(fns, include_str!("doctor.rs"))
+    }
+
+    fn run_regions_of(fns: &[(String, String)], src: &str) -> (String, String) {
+        let run_body = &fns
+            .iter()
+            .find(|(name, _)| name == "run")
+            .expect("doctor::run exists")
+            .1;
+        let (mut skipped, mut kept) = (String::new(), String::new());
+        let mut inside = false;
+        let shipped = shipped_source(src);
+        for line in shipped
+            .split("\npub fn run(")
+            .nth(1)
+            .expect("run is declared")
+            .lines()
+        {
+            let trimmed = line.trim();
+            if trimmed.starts_with("// quiet-skip-begin") {
+                assert!(!inside, "nested quiet-skip-begin");
+                inside = true;
+                continue;
+            }
+            if trimmed == "// quiet-skip-end" {
+                assert!(inside, "quiet-skip-end without a begin");
+                inside = false;
+                continue;
+            }
+            if line == "}" {
+                break;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            let target = if inside { &mut skipped } else { &mut kept };
+            target.push_str(line);
+            target.push('\n');
+        }
+        assert!(!inside, "unterminated quiet-skip region");
+        assert!(run_body.contains("quiet"), "run body was found");
+        (skipped, kept)
+    }
+
+    /// `doctor --quiet` may skip a check only when that check cannot build a
+    /// blocker: a skipped blocker would drop a SessionStart report. Fails when
+    /// a skip region calls a blocking function, when `!quiet` gates code
+    /// outside a declared region, or when a blocking function that takes
+    /// `quiet` returns early on it before its last blocker site.
+    #[test]
+    fn quiet_skipped_checks_construct_no_blockers() {
+        let fns = non_test_fns();
+        let blocking = blocking_fns(&fns);
+        // Self-check: the parser still finds today's blocker builders, so a
+        // layout change cannot hollow the assertions below.
+        for known in [
+            "judge_invocation",
+            "scan_hooks_json",
+            "manifest_scan_findings",
+            "unenabled_plugin_findings",
+            "missing_cli_findings",
+            "removed_upstream_finding",
+            "version_mismatch_finding",
+            "failopen_findings_with_wiring",
+            "orphan_findings",
+        ] {
+            assert!(blocking.contains(known), "{known} not seen as blocking");
+        }
+
+        let (skipped, kept) = run_regions(&fns);
+        assert!(
+            skipped.contains("telemetry_finding("),
+            "skip regions were found"
+        );
+        let skipped_blockers: Vec<&String> =
+            blocking.iter().filter(|b| calls(&skipped, b)).collect();
+        assert!(
+            skipped_blockers.is_empty(),
+            "--quiet skips a check that can build a blocker: {skipped_blockers:?}"
+        );
+        // `Blocker::Yes` is also the prefix of `Blocker::YesUpgrade`.
+        assert!(
+            !skipped.contains("Blocker::Yes"),
+            "a quiet-skip region in doctor::run builds a blocker inline"
+        );
+        assert!(
+            !kept.contains("!quiet"),
+            "`!quiet` gates code outside a quiet-skip region in doctor::run"
+        );
+
+        for (name, body) in fns.iter().filter(|(n, _)| blocking.contains(n)) {
+            let Some(first_quiet) = body.find("if quiet") else {
+                continue;
+            };
+            let last_site = ["Blocker::Yes", "Blocker::YesUpgrade"]
+                .iter()
+                .filter_map(|s| body.rfind(s))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                first_quiet > last_site,
+                "{name} returns on `quiet` before its last blocker site"
+            );
+        }
+    }
+
+    /// A CRLF checkout of this file must parse the same as an LF one: the
+    /// Windows CI runner failed the test above on CRLF text.
+    #[test]
+    fn quiet_skip_parsing_is_line_ending_agnostic() {
+        let lf = include_str!("doctor.rs").replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert_ne!(lf, crlf, "the CRLF copy must differ");
+        let (fns_lf, fns_crlf) = (non_test_fns_of(&lf), non_test_fns_of(&crlf));
+        assert_eq!(fns_lf, fns_crlf);
+        assert!(
+            !fns_crlf
+                .iter()
+                .any(|(n, _)| n == "quiet_skipped_checks_construct_no_blockers"),
+            "test module leaked into the shipped half of a CRLF copy"
+        );
+        assert_eq!(
+            run_regions_of(&fns_lf, &lf),
+            run_regions_of(&fns_crlf, &crlf)
+        );
     }
 
     // ── quiet_blocker_envelope (#306, #632) ─────────────────────────────────
