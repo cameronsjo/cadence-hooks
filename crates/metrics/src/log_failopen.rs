@@ -418,35 +418,73 @@ pub struct FailopenRecency {
     pub unpaired_on_current: bool,
 }
 
-/// The `failopen.jsonl` rows matching `reason` within the window — the single
-/// filter both counting and recency read, so their row sets are structurally
-/// the same rather than two prose-aligned re-implementations. Pure — operates
-/// on file contents, no I/O.
+/// The windowed `failopen.jsonl` rows (from [`parse_windowed`]) matching
+/// `reason` — the single filter both counting and recency read, so their row
+/// sets are structurally the same rather than two prose-aligned
+/// re-implementations. Pure, no I/O. Rows missing `reason` are skipped.
+fn windowed_rows<'a>(rows: &'a [Value], reason: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+    rows.iter()
+        .filter(move |v| v.get("reason").and_then(Value::as_str) == Some(reason))
+}
+
+/// Parse `failopen.jsonl` contents ONCE into the rows inside the window, for
+/// every [`windowed_rows`] reader to share. Each reason used to re-parse the
+/// whole file: one full JSON pass per counted reason plus one per recency
+/// reason, the largest cost of `doctor --quiet` at SessionStart. Pure —
+/// operates on file contents, no I/O.
 ///
 /// `ts` is compared lexicographically against `cutoff` — valid because both
 /// are the same fixed-width ISO 8601 (`%Y-%m-%dT%H:%M:%SZ`) shape, which sorts
-/// identically to chronological order. Unparsable rows and rows missing
-/// `reason` or `ts` are skipped.
-fn windowed_rows<'a>(
-    jsonl: &'a str,
-    cutoff: &'a str,
-    reason: &'a str,
-) -> impl Iterator<Item = Value> + 'a {
+/// identically to chronological order. Unparsable rows and rows missing `ts`
+/// are skipped.
+///
+/// `only_reason` keeps just that reason's rows. A line that holds neither
+/// the reason's literal text nor a `\` escape cannot decode to that reason,
+/// so it is skipped without being parsed.
+fn parse_windowed(jsonl: &str, cutoff: &str, only_reason: Option<&str>) -> Vec<Value> {
     jsonl
         .lines()
+        .filter(|line| may_be_windowed(line, cutoff))
+        .filter(|line| only_reason.is_none_or(|r| line.contains(r) || line.contains('\\')))
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(move |v| v.get("reason").and_then(Value::as_str) == Some(reason))
-        .filter(move |v| {
+        .filter(|v| {
             v.get("ts")
                 .and_then(Value::as_str)
                 .is_some_and(|ts| ts >= cutoff)
         })
+        .filter(|v| only_reason.is_none_or(|r| v.get("reason").and_then(Value::as_str) == Some(r)))
+        .collect()
+}
+
+/// Whether `line` can parse to a row whose top-level `ts` is a string at or
+/// after `cutoff`: the cheap test that lets [`parse_windowed`] skip the
+/// out-of-window majority of a ledger without parsing it. Exact for the rows it
+/// rejects. In a line with no `\` there are no escapes, so a string's bytes
+/// are its decoded value and a `"` always delimits a string; `"ts"` followed
+/// by `:` is then always a key. Rejected only when every `"ts"` key (nested
+/// ones included) holds a string before `cutoff` or no string at all, which
+/// the parsed filter would drop too. A line with a `\` is always kept.
+fn may_be_windowed(line: &str, cutoff: &str) -> bool {
+    if line.contains('\\') {
+        return true;
+    }
+    let ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    line.match_indices("\"ts\"").any(|(i, key)| {
+        let rest = line[i + key.len()..].trim_start_matches(ws);
+        let Some(rest) = rest.strip_prefix(':') else {
+            return false;
+        };
+        let Some(value) = rest.trim_start_matches(ws).strip_prefix('"') else {
+            return false;
+        };
+        value.split_once('"').is_some_and(|(ts, _)| ts >= cutoff)
+    })
 }
 
 /// Count [`windowed_rows`] for `reason`, optionally narrowing to an exact
 /// `binaryVersion` match (`version_filter`). Pure — no I/O.
-fn count_recent(jsonl: &str, cutoff: &str, reason: &str, version_filter: Option<&str>) -> u64 {
-    windowed_rows(jsonl, cutoff, reason)
+fn count_recent(rows: &[Value], reason: &str, version_filter: Option<&str>) -> u64 {
+    windowed_rows(rows, reason)
         .filter(|v| match version_filter {
             Some(want) => v.get("binaryVersion").and_then(Value::as_str) == Some(want),
             None => true,
@@ -477,21 +515,16 @@ fn window_cutoff(now: SystemTime, window: Duration) -> String {
 /// binary's own version means the skew didn't resolve, which is what's worth
 /// surfacing. `panic`/`parse` counts are NOT version-filtered — any occurrence
 /// on any version is worth counting.
-fn counts_from(contents: &str, cutoff: &str, current_version: &str) -> FailopenCounts {
+fn counts_from(rows: &[Value], current_version: &str) -> FailopenCounts {
     FailopenCounts {
-        panic: count_recent(contents, cutoff, "panic", None),
-        parse: count_recent(contents, cutoff, "parse", None),
-        version_mismatch: count_recent(contents, cutoff, "version_mismatch", Some(current_version)),
+        panic: count_recent(rows, "panic", None),
+        parse: count_recent(rows, "parse", None),
+        version_mismatch: count_recent(rows, "version_mismatch", Some(current_version)),
         // Deadline rows are environment-correlated (slow disk, load), not
         // version-correlated — count across versions, like panic/parse.
-        deadline: count_recent(contents, cutoff, "deadline", None),
-        deadline_block_suppressed: count_recent(
-            contents,
-            cutoff,
-            "deadline_block_suppressed",
-            None,
-        ),
-        schema_drift: count_recent(contents, cutoff, "schema_drift", None),
+        deadline: count_recent(rows, "deadline", None),
+        deadline_block_suppressed: count_recent(rows, "deadline_block_suppressed", None),
+        schema_drift: count_recent(rows, "schema_drift", None),
     }
 }
 
@@ -506,6 +539,11 @@ fn counts_from(contents: &str, cutoff: &str, current_version: &str) -> FailopenC
 /// asking for two reasons cannot mis-attribute one's recency to the other. A
 /// reason with no rows in the window is simply absent from the map.
 ///
+/// `only_reason: Some(r)` reads only `r`'s rows: every other count is zero
+/// and every other recency absent. `doctor --quiet` passes
+/// `Some("version_mismatch")`, the only reason whose finding can block, so it
+/// skips parsing the rest of the file.
+///
 /// Fail-open: a missing/unreadable file yields `(FailopenCounts::default(), an
 /// empty map)` rather than erroring. Doctor visibility only — never gates
 /// anything.
@@ -515,18 +553,19 @@ pub fn recent_failopen_report(
     now: SystemTime,
     current_version: &str,
     recency_reasons: &[&str],
+    only_reason: Option<&str>,
 ) -> (FailopenCounts, HashMap<String, FailopenRecency>) {
     let cutoff = window_cutoff(now, window);
     let Some(contents) = common::read_ledger_since_tail(&dir.join("failopen.jsonl"), &cutoff)
     else {
         return (FailopenCounts::default(), HashMap::new());
     };
-    let counts = counts_from(&contents, &cutoff, current_version);
+    let rows = parse_windowed(&contents, &cutoff, only_reason);
+    let counts = counts_from(&rows, current_version);
     let recency = recency_reasons
         .iter()
         .filter_map(|reason| {
-            recency_from(&contents, &cutoff, reason, current_version)
-                .map(|r| ((*reason).to_string(), r))
+            recency_from(&rows, reason, current_version).map(|r| ((*reason).to_string(), r))
         })
         .collect();
     (counts, recency)
@@ -545,13 +584,8 @@ fn sanitize_error(s: &str) -> String {
 /// counted set, not a parallel re-derivation — then reports the max-`ts` row's
 /// timestamp and version plus the current-version row count. `None` when no row
 /// matches.
-fn recency_from(
-    jsonl: &str,
-    cutoff: &str,
-    reason: &str,
-    current_version: &str,
-) -> Option<FailopenRecency> {
-    let rows: Vec<Value> = windowed_rows(jsonl, cutoff, reason).collect();
+fn recency_from(rows: &[Value], reason: &str, current_version: &str) -> Option<FailopenRecency> {
+    let rows: Vec<&Value> = windowed_rows(rows, reason).collect();
     let is_current =
         |v: &Value| v.get("binaryVersion").and_then(Value::as_str) == Some(current_version);
 
@@ -565,7 +599,7 @@ fn recency_from(
         let tb = b.get("ts").and_then(Value::as_str).unwrap_or("");
         ta.cmp(tb)
     };
-    let last = rows.iter().max_by(by_ts)?;
+    let last = rows.iter().copied().max_by(by_ts)?;
     // display_safe: these land verbatim in a terminal-printed doctor diagnosis.
     // The values are this binary's own `ts`/`binaryVersion`, so only a
     // hand-tampered failopen.jsonl could smuggle ANSI/control bytes through —
@@ -587,6 +621,7 @@ fn recency_from(
     let last_error = row_error(last);
     let last_current_error = rows
         .iter()
+        .copied()
         .filter(|v| is_current(v))
         .max_by(by_ts)
         .and_then(row_error);
@@ -1115,13 +1150,85 @@ mod tests {
         .join("\n")
     }
 
+    /// `only_reason` skips lines before parsing them, so it must keep every row
+    /// that decodes to the reason, an escaped spelling included, and give the
+    /// same count and recency as the full parse.
+    #[test]
+    fn only_reason_keeps_every_row_of_that_reason() {
+        let cutoff = "2026-07-01T00:00:00Z";
+        let jsonl = [
+            r#"{"reason":"version_mismatch","namespace":"a","subcommand":"b","binaryVersion":"1.0.0","ts":"2026-07-02T00:00:00Z"}"#,
+            r#"{"reason":"version_\u006dismatch","namespace":"c","subcommand":"d","binaryVersion":"1.0.0","ts":"2026-07-03T00:00:00Z"}"#,
+            r#"{"reason":"version_mismatch","binaryVersion":"1.0.0","ts":"2026-06-01T00:00:00Z"}"#,
+            r#"{"reason":"panic","binaryVersion":"1.0.0","ts":"2026-07-02T00:00:00Z"}"#,
+            r#"{"reason":"parse","error":"say \"version_mismatch\"","ts":"2026-07-02T00:00:00Z"}"#,
+        ]
+        .join("\n");
+        let all = parse_windowed(&jsonl, cutoff, None);
+        let only = parse_windowed(&jsonl, cutoff, Some("version_mismatch"));
+        assert_eq!(
+            only.len(),
+            2,
+            "both windowed version_mismatch rows, escaped one included"
+        );
+        assert_eq!(
+            count_recent(&only, "version_mismatch", Some("1.0.0")),
+            count_recent(&all, "version_mismatch", Some("1.0.0"))
+        );
+        assert_eq!(
+            recency_from(&only, "version_mismatch", "1.0.0"),
+            recency_from(&all, "version_mismatch", "1.0.0")
+        );
+        assert_eq!(count_recent(&only, "panic", None), 0);
+        assert_eq!(count_recent(&only, "parse", None), 0);
+    }
+
+    /// The pre-parse window test may only reject lines the parsed filter would
+    /// drop: a top-level string `ts` before the cutoff, or no string `ts`.
+    #[test]
+    fn may_be_windowed_rejects_only_rows_the_parse_would_drop() {
+        let cutoff = "2026-07-01T00:00:00Z";
+        for (line, keep) in [
+            (r#"{"ts":"2026-07-02T00:00:00Z"}"#, true),
+            (r#"{"ts":"2026-06-02T00:00:00Z"}"#, false),
+            (r#"{"ts" : "2026-07-02T00:00:00Z"}"#, true),
+            (r#"{"ts":5}"#, false),
+            (r#"{"reason":"panic"}"#, false),
+            // A nested newer ts keeps the line; the parse then judges it.
+            (
+                r#"{"ts":"2026-06-02T00:00:00Z","m":{"ts":"2026-07-02T00:00:00Z"}}"#,
+                true,
+            ),
+            // A backslash means escapes: always parsed.
+            (r#"{"\u0074s":"2026-07-02T00:00:00Z"}"#, true),
+            (r#"{"e":"a\"b","ts":"2026-06-02T00:00:00Z"}"#, true),
+            ("not json", false),
+        ] {
+            assert_eq!(may_be_windowed(line, cutoff), keep, "{line}");
+            let parsed_keeps = !parse_windowed(line, cutoff, None).is_empty();
+            assert!(
+                keep || !parsed_keeps,
+                "rejected a row the parse keeps: {line}"
+            );
+        }
+    }
+
     #[test]
     fn count_recent_filters_by_reason_and_window() {
         let jsonl = sample_jsonl();
         let cutoff = "2026-07-01T00:00:00Z";
-        assert_eq!(count_recent(&jsonl, cutoff, "panic", None), 1);
-        assert_eq!(count_recent(&jsonl, cutoff, "parse", None), 2);
-        assert_eq!(count_recent("", cutoff, "panic", None), 0);
+        assert_eq!(
+            count_recent(&parse_windowed(&jsonl, cutoff, None), "panic", None),
+            1
+        );
+        assert_eq!(
+            count_recent(&parse_windowed(&jsonl, cutoff, None), "parse", None),
+            2
+        );
+        assert_eq!(
+            count_recent(&parse_windowed("", cutoff, None), "panic", None),
+            0
+        );
     }
 
     #[test]
@@ -1129,24 +1236,47 @@ mod tests {
         let jsonl = sample_jsonl();
         let cutoff = "2026-07-01T00:00:00Z";
         assert_eq!(
-            count_recent(&jsonl, cutoff, "version_mismatch", Some("1.0.0")),
+            count_recent(
+                &parse_windowed(&jsonl, cutoff, None),
+                "version_mismatch",
+                Some("1.0.0")
+            ),
             1
         );
         assert_eq!(
-            count_recent(&jsonl, cutoff, "version_mismatch", Some("0.9.0")),
+            count_recent(
+                &parse_windowed(&jsonl, cutoff, None),
+                "version_mismatch",
+                Some("0.9.0")
+            ),
             1
         );
         assert_eq!(
-            count_recent(&jsonl, cutoff, "version_mismatch", Some("2.0.0")),
+            count_recent(
+                &parse_windowed(&jsonl, cutoff, None),
+                "version_mismatch",
+                Some("2.0.0")
+            ),
             0
         );
-        assert_eq!(count_recent(&jsonl, cutoff, "version_mismatch", None), 2);
+        assert_eq!(
+            count_recent(
+                &parse_windowed(&jsonl, cutoff, None),
+                "version_mismatch",
+                None
+            ),
+            2
+        );
     }
 
     #[test]
     fn count_recent_garbage_lines_skipped_not_panicking() {
         assert_eq!(
-            count_recent("not json\n{}\n", "2026-01-01T00:00:00Z", "panic", None),
+            count_recent(
+                &parse_windowed("not json\n{}\n", "2026-01-01T00:00:00Z", None),
+                "panic",
+                None
+            ),
             0
         );
     }
@@ -1162,6 +1292,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             &["parse"],
+            None,
         );
         assert_eq!(counts, FailopenCounts::default());
         assert!(recency.is_empty());
@@ -1190,6 +1321,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             &[],
+            None,
         );
         assert_eq!((counts.panic, counts.parse), (1, 1));
     }
@@ -1239,6 +1371,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             &["parse"],
+            None,
         );
         assert_eq!(
             counts,
@@ -1271,8 +1404,12 @@ mod tests {
             .map(|r| r + "\n")
             .collect();
 
-        let r = recency_from(&rows, "2026-07-01T00:00:00Z", "version_mismatch", "1.0.0")
-            .expect("rows are in window");
+        let r = recency_from(
+            &parse_windowed(&rows, "2026-07-01T00:00:00Z", None),
+            "version_mismatch",
+            "1.0.0",
+        )
+        .expect("rows are in window");
         assert_eq!(
             r.subcommands,
             vec!["ns sub0", "ns sub1", "ns sub2", "ns sub3"],
@@ -1292,8 +1429,12 @@ mod tests {
             "\n",
         );
 
-        let r = recency_from(rows, "2026-07-01T00:00:00Z", "version_mismatch", "1.0.0")
-            .expect("rows are in window");
+        let r = recency_from(
+            &parse_windowed(rows, "2026-07-01T00:00:00Z", None),
+            "version_mismatch",
+            "1.0.0",
+        )
+        .expect("rows are in window");
         assert_eq!(r.subcommands, vec!["ns live"]);
     }
 
@@ -1311,8 +1452,12 @@ mod tests {
             "\n",
         );
 
-        let r = recency_from(rows, "2026-07-01T00:00:00Z", "version_mismatch", "1.0.0")
-            .expect("rows are in window");
+        let r = recency_from(
+            &parse_windowed(rows, "2026-07-01T00:00:00Z", None),
+            "version_mismatch",
+            "1.0.0",
+        )
+        .expect("rows are in window");
         assert_eq!(r.subcommands, vec!["ns real"]);
     }
 
@@ -1325,8 +1470,12 @@ mod tests {
             "\n",
         );
 
-        let r =
-            recency_from(rows, "2026-07-01T00:00:00Z", "parse", "1.0.0").expect("row is in window");
+        let r = recency_from(
+            &parse_windowed(rows, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "1.0.0",
+        )
+        .expect("row is in window");
         assert!(r.subcommands.is_empty());
         assert!(r.unpaired_on_current, "the pairless row is flagged");
     }
@@ -1339,8 +1488,12 @@ mod tests {
             r#"{"reason":"version_mismatch","namespace":"ns","subcommand":null,"binaryVersion":"0.9.0","ts":"2026-07-25T00:00:00Z"}"#,
             "\n",
         );
-        let r = recency_from(rows, "2026-07-01T00:00:00Z", "version_mismatch", "1.0.0")
-            .expect("rows are in window");
+        let r = recency_from(
+            &parse_windowed(rows, "2026-07-01T00:00:00Z", None),
+            "version_mismatch",
+            "1.0.0",
+        )
+        .expect("rows are in window");
         assert!(
             !r.unpaired_on_current,
             "an older version's pairless row does not count"
@@ -1368,8 +1521,18 @@ mod tests {
             })
             .collect();
 
-        let b = recency_from(&burst.join("\n"), "2026-07-01T00:00:00Z", "parse", "0.67.0").unwrap();
-        let d = recency_from(&drip.join("\n"), "2026-07-01T00:00:00Z", "parse", "0.67.0").unwrap();
+        let b = recency_from(
+            &parse_windowed(&burst.join("\n"), "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.67.0",
+        )
+        .unwrap();
+        let d = recency_from(
+            &parse_windowed(&drip.join("\n"), "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.67.0",
+        )
+        .unwrap();
 
         assert_eq!(b.on_current_version, 12, "same total");
         assert_eq!(d.on_current_version, 12, "same total");
@@ -1387,7 +1550,12 @@ mod tests {
             r#"{"reason":"parse","binaryVersion":"0.67.0","ts":"2026-07-19T01:00:00Z"}"#,
         ]
         .join("\n");
-        let r = recency_from(&jsonl, "2026-07-01T00:00:00Z", "parse", "0.67.0").unwrap();
+        let r = recency_from(
+            &parse_windowed(&jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.67.0",
+        )
+        .unwrap();
         assert_eq!(r.distinct_days, 1);
     }
 
@@ -1399,7 +1567,12 @@ mod tests {
             r#"{"reason":"parse","binaryVersion":"0.66.0","ts":"2026-07-19T00:00:00Z"}"#,
         ]
         .join("\n");
-        let recency = recency_from(&jsonl, "2026-07-01T00:00:00Z", "parse", "0.66.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(&jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.66.0",
+        )
+        .unwrap();
         // Max-ts row is the 0.61.0 one at 20:51, even though it is not last in
         // file order — recency picks by timestamp, not position.
         assert_eq!(recency.last_ts, "2026-07-20T20:51:00Z");
@@ -1414,7 +1587,12 @@ mod tests {
             r#"{"reason":"parse","binaryVersion":"0.61.0","ts":"2026-07-20T20:51:00Z"}"#,
         ]
         .join("\n");
-        let recency = recency_from(&jsonl, "2026-07-01T00:00:00Z", "parse", "0.66.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(&jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.66.0",
+        )
+        .unwrap();
         assert_eq!(recency.on_current_version, 0);
         assert_eq!(recency.last_version, "0.61.0");
     }
@@ -1428,26 +1606,50 @@ mod tests {
             r#"{"reason":"parse","binaryVersion":"0.62.0","ts":"2026-07-20T20:51:00Z"}"#,
         ]
         .join("\n");
-        let recency = recency_from(&jsonl, "2026-07-01T00:00:00Z", "parse", "0.66.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(&jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.66.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_version, "0.62.0");
     }
 
     #[test]
     fn recency_from_no_matching_rows_is_none() {
         let jsonl = r#"{"reason":"panic","binaryVersion":"1.0.0","ts":"2026-07-20T00:00:00Z"}"#;
-        assert!(recency_from(jsonl, "2026-07-01T00:00:00Z", "parse", "1.0.0").is_none());
+        assert!(
+            recency_from(
+                &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+                "parse",
+                "1.0.0"
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn recency_from_excludes_rows_outside_window() {
         let jsonl = r#"{"reason":"parse","binaryVersion":"1.0.0","ts":"2000-01-01T00:00:00Z"}"#;
-        assert!(recency_from(jsonl, "2026-07-01T00:00:00Z", "parse", "1.0.0").is_none());
+        assert!(
+            recency_from(
+                &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+                "parse",
+                "1.0.0"
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn recency_from_missing_binary_version_reports_unknown() {
         let jsonl = r#"{"reason":"parse","ts":"2026-07-20T20:51:00Z"}"#;
-        let recency = recency_from(jsonl, "2026-07-01T00:00:00Z", "parse", "0.66.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.66.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_version, "unknown");
         assert_eq!(recency.on_current_version, 0);
     }
@@ -1459,7 +1661,12 @@ mod tests {
             r#"{"schemaVersion":2,"reason":"parse","binaryVersion":"0.68.0","error":"Failed to parse hook JSON: expected value at line 1 column 1","ts":"2026-07-20T20:51:00Z"}"#,
         ]
         .join("\n");
-        let recency = recency_from(&jsonl, "2026-07-01T00:00:00Z", "parse", "0.68.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(&jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.68.0",
+        )
+        .unwrap();
         // The error comes off the max-ts row, not the first or last in file order.
         assert_eq!(
             recency.last_error.as_deref(),
@@ -1478,7 +1685,12 @@ mod tests {
             r#"{"schemaVersion":2,"reason":"panic","binaryVersion":"0.9.0","error":"fixed panic","ts":"2026-07-20T00:00:00Z"}"#,
         ]
         .join("\n");
-        let recency = recency_from(&jsonl, "2026-07-01T00:00:00Z", "panic", "1.0.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(&jsonl, "2026-07-01T00:00:00Z", None),
+            "panic",
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_error.as_deref(), Some("fixed panic"));
         assert_eq!(recency.last_current_error.as_deref(), Some("current panic"));
     }
@@ -1486,7 +1698,12 @@ mod tests {
     #[test]
     fn recency_from_last_current_error_is_none_without_a_current_row() {
         let jsonl = r#"{"schemaVersion":2,"reason":"panic","binaryVersion":"0.9.0","error":"fixed panic","ts":"2026-07-20T00:00:00Z"}"#;
-        let recency = recency_from(jsonl, "2026-07-01T00:00:00Z", "panic", "1.0.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+            "panic",
+            "1.0.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_current_error, None);
     }
 
@@ -1496,7 +1713,12 @@ mod tests {
         // the `error` field. Reading one must yield `None` and keep every other
         // field working — a v1 ledger is not a migration event.
         let v1 = r#"{"schemaVersion":1,"reason":"parse","namespace":"cadence","subcommand":"heartbeat","binaryVersion":"0.61.0","ts":"2026-07-20T20:51:00Z"}"#;
-        let recency = recency_from(v1, "2026-07-01T00:00:00Z", "parse", "0.66.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(v1, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.66.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_error, None);
         assert_eq!(recency.last_ts, "2026-07-20T20:51:00Z");
         assert_eq!(recency.last_version, "0.61.0");
@@ -1507,7 +1729,12 @@ mod tests {
         // A v2 row from a site with nothing to report (the deadline pair) reads
         // the same as a v1 row — both mean "no diagnostic here".
         let jsonl = r#"{"schemaVersion":2,"reason":"deadline","binaryVersion":"0.68.0","error":null,"ts":"2026-07-20T20:51:00Z"}"#;
-        let recency = recency_from(jsonl, "2026-07-01T00:00:00Z", "deadline", "0.68.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+            "deadline",
+            "0.68.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_error, None);
     }
 
@@ -1516,7 +1743,12 @@ mod tests {
         // Sanitizing on write covers rows this binary produced; a hand-edited
         // ledger can still hold anything, so the read side strips too.
         let jsonl = r#"{"reason":"panic","binaryVersion":"0.68.0","error":"boom\u001b[31mX","ts":"2026-07-20T20:51:00Z"}"#;
-        let recency = recency_from(jsonl, "2026-07-01T00:00:00Z", "panic", "0.68.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+            "panic",
+            "0.68.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_error.as_deref(), Some("boom[31mX"));
     }
 
@@ -1527,7 +1759,12 @@ mod tests {
         // tail as plain text rather than a terminal color command.
         let jsonl =
             r#"{"reason":"parse","binaryVersion":"0.61.0\u001b[31mX","ts":"2026-07-20T20:51:00Z"}"#;
-        let recency = recency_from(jsonl, "2026-07-01T00:00:00Z", "parse", "0.66.0").unwrap();
+        let recency = recency_from(
+            &parse_windowed(jsonl, "2026-07-01T00:00:00Z", None),
+            "parse",
+            "0.66.0",
+        )
+        .unwrap();
         assert_eq!(recency.last_version, "0.61.0[31mX");
     }
 
@@ -1550,6 +1787,7 @@ mod tests {
             SystemTime::now(),
             "0.66.0",
             &["parse"],
+            None,
         );
         let recency = recency.get("parse").expect("parse recency present");
         assert_eq!(recency.last_version, "0.61.0");
@@ -1589,6 +1827,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             &["parse", "panic"],
+            None,
         );
         assert_eq!(recency.len(), 2);
         assert_eq!(recency["parse"].last_error.as_deref(), Some("bad stdin"));
@@ -1614,6 +1853,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             &["parse", "panic"],
+            None,
         );
         assert!(recency.contains_key("parse"));
         assert!(!recency.contains_key("panic"));
@@ -1630,6 +1870,7 @@ mod tests {
             SystemTime::now(),
             "1.0.0",
             &["parse"],
+            None,
         );
         assert_eq!(counts, FailopenCounts::default());
         assert!(recency.is_empty());

@@ -175,7 +175,8 @@ pub fn failopen_disclosure_line(
     // correlated). Passing this crate's own version keeps the call honest
     // without affecting either count. No recency reasons: the line needs
     // counts only.
-    let (counts, _) = recent_failopen_report(dir, window, now, env!("CARGO_PKG_VERSION"), &[]);
+    let (counts, _) =
+        recent_failopen_report(dir, window, now, env!("CARGO_PKG_VERSION"), &[], None);
     let tier = tier_for(&counts, min)?;
 
     crate::common::claim_daily_alarm(dir, MARKER_FILE, tier_token(tier))
