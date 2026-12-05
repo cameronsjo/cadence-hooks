@@ -393,6 +393,11 @@ impl Check for WarnStale {
         "warn-stale"
     }
 
+    // Stats and reads the metrics ledgers: its own thread in a `group`.
+    fn spawns_subprocesses(&self) -> bool {
+        true
+    }
+
     fn run(&self, _input: &HookInput) -> CheckResult {
         let dir = metrics_dir();
         let now = SystemTime::now();

@@ -142,17 +142,65 @@ impl Drop for SessionIdGuard {
 pub struct CheckPlan {
     check: Box<dyn Check + Send>,
     event: HookEvent,
+    /// A [`Logger`] wrapped by [`LoggerMember`]: it never decides, so it gets
+    /// a logger's rows (timing only, event `logger`), not a check's.
+    logger: bool,
 }
 
 impl CheckPlan {
     /// A check that always reports under `event`.
     pub fn new(check: Box<dyn Check + Send>, event: HookEvent) -> Self {
-        Self { check, event }
+        Self {
+            check,
+            event,
+            logger: false,
+        }
+    }
+
+    /// A logger that can join a `group`. `event` only picks the envelope a
+    /// group falls back to when the payload's event is not modelled (SessionEnd
+    /// has no `HookEvent`); a logger never emits anything of its own.
+    pub fn logger(logger: Box<dyn Logger + Send>, event: HookEvent) -> Self {
+        Self {
+            check: Box::new(LoggerMember(logger)),
+            event,
+            logger: true,
+        }
     }
 
     /// The event this check is wired on.
     pub fn event(&self) -> HookEvent {
         self.event
+    }
+}
+
+/// A [`Logger`] run as a group member. A group parses one [`HookInput`], so
+/// this hands the logger the fields of it that a [`MetricsInput`] shares. Only
+/// loggers that read nothing beyond these (`log-session-start`, `end`,
+/// `backstop-record`) may join a group; `main::group_logger_plan` is the list.
+struct LoggerMember(Box<dyn Logger + Send>);
+
+impl Check for LoggerMember {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn run(&self, input: &HookInput) -> CheckResult {
+        self.0.run(&MetricsInput {
+            session_id: input.session_id.clone(),
+            transcript_path: input.transcript_path.clone(),
+            hook_event_name: input.hook_event_name.clone(),
+            cwd: input.cwd.clone(),
+            source: input.source.clone(),
+            model: input.model.clone(),
+            ..Default::default()
+        });
+        CheckResult::allow()
+    }
+
+    // Loggers spawn git (heartbeat, backstop) and write state files.
+    fn spawns_subprocesses(&self) -> bool {
+        true
     }
 }
 
@@ -392,6 +440,9 @@ fn decide_member(
     started: Instant,
 ) -> MemberVerdict {
     let event = plan.event;
+    if plan.logger {
+        return decide_logger_member(plan, hook_name, input, started);
+    }
     // A panicking check must not skip the telemetry writes or reach the user as
     // a hard exit. `PANIC_GUARDED` tells the global panic hook (src/main.rs) to
     // *return* instead of calling `process::exit` — a panic hook runs before
@@ -513,6 +564,39 @@ fn decide_member(
     }
 }
 
+/// Run a logger member the way [`run_logged_logger`] runs a standalone one: a
+/// panic is caught (the panic hook already wrote its row), a deadline hit is a
+/// fail-open degradation, and the only audit row is the timing row, under the
+/// event name `logger`. A logger never decides, so it never emits.
+fn decide_logger_member(
+    plan: &CheckPlan,
+    hook_name: &str,
+    input: &HookInput,
+    started: Instant,
+) -> MemberVerdict {
+    let _session_guard = SessionIdGuard::arm(input.session_id());
+    let ran = {
+        let _guard = PanicGuard::arm();
+        catch_unwind(AssertUnwindSafe(|| {
+            test_panic_trigger();
+            plan.check.run(input)
+        }))
+    };
+    let namespace = crate::registry::namespace_of(hook_name);
+    log_deadline_degradation(hook_name, namespace, false, input.session_id());
+    cadence_hooks_metrics::log_timing(
+        hook_name,
+        namespace,
+        "logger",
+        started.elapsed().as_millis(),
+        input.session_id(),
+    );
+    match ran {
+        Ok(_) => MemberVerdict::Silent,
+        Err(_) => MemberVerdict::Panicked,
+    }
+}
+
 /// The repo's `nudges` config, resolved from the payload's `cwd` (else the
 /// target file's directory). Empty — suppress nothing — when there is no repo,
 /// no file, or a malformed one (cameronsjo/cadence-hooks#216; `doctor` reports
@@ -571,6 +655,9 @@ fn apply_nudge_config(
 pub struct GroupMember {
     pub hook: &'static str,
     pub plan: CheckPlan,
+    /// The one `hook_event_name` this member runs on, for a lifecycle logger
+    /// ([`crate::group::lifecycle_event`]); `None` runs on any event.
+    pub only_on: Option<&'static str>,
 }
 
 /// Slack on top of a member's git budget before `group` stops waiting: the
@@ -648,6 +735,23 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
     guard_interactive_terminal("group", members.first().map(|m| m.plan.event), None);
     let names: Vec<&'static str> = members.iter().map(|m| m.hook).collect();
     let (input, expanded_inputs) = parse_or_exit(&names);
+    let mut degraded = notices;
+    let payload_event = input.hook_event_name.as_deref();
+    let members: Vec<GroupMember> = members
+        .into_iter()
+        .filter(|m| {
+            let runs = crate::group::runs_on(m.only_on, payload_event);
+            if let (false, Some(wanted)) = (runs, m.only_on) {
+                degraded.push(crate::group::wrong_event_notice(
+                    m.hook,
+                    wanted,
+                    payload_event,
+                ));
+            }
+            runs
+        })
+        .collect();
+    let names: Vec<&'static str> = members.iter().map(|m| m.hook).collect();
     let event = input
         .hook_event_name
         .as_deref()
@@ -659,7 +763,6 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
         });
     let shared = Arc::new((input, expanded_inputs));
     let mut verdicts: Vec<Option<MemberVerdict>> = names.iter().map(|_| None).collect();
-    let mut degraded = notices;
 
     // Debug-build stall trigger forces threaded execution so deadline tests
     // can observe group_deadline fail-open behavior on any member.

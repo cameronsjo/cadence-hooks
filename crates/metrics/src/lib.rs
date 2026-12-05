@@ -87,7 +87,7 @@ pub mod warn_stale;
 pub use common::{
     DEFAULT_LEDGER_MAX_BYTES, LEDGER_MAX_BYTES_ENV, is_ledger_segment, ledger_max_bytes,
     ledger_segment_path, ledger_segments, metrics_dir, open_ledger, read_ledger,
-    read_ledger_recent, read_ledger_since,
+    read_ledger_recent, read_ledger_since, read_ledger_since_tail,
 };
 
 pub use log_askuserquestion::LogAskUserQuestion;

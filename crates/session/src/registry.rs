@@ -8,6 +8,7 @@
 //! files are swept on each beat and, as a baseline, on `session start`.
 
 use crate::identity::{self, SessionRecord};
+use cadence_hooks_core::gitstate::GitState;
 use cadence_hooks_core::shell::git_command;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,13 +45,60 @@ pub fn stale_minutes() -> u64 {
 /// `<repo-root>/.claude/sessions`. Returns `None` when `cwd` is not inside a
 /// git repository — the registry is per-checkout by design.
 pub fn sessions_dir(cwd: &str) -> Option<PathBuf> {
-    let root = git_command(cwd, &["rev-parse", "--show-toplevel"])?;
-    Some(PathBuf::from(root).join(".claude").join("sessions"))
+    Some(repo_root(cwd)?.join(".claude").join("sessions"))
 }
 
 /// The repo root for a working directory, when inside a git repository.
+///
+/// Read in process from [`GitState`] (canonical, as `git rev-parse
+/// --show-toplevel` prints it, so the registry key is the same for a symlinked
+/// cwd). Where `GitState` cannot place `cwd` the answer comes from git itself,
+/// as it always did, so an unusual layout still resolves.
+///
+/// The string must be byte-for-byte what git prints, because every per-checkout
+/// key (the registry dir, backstop files, the plan destination) is built on it
+/// and a binary upgrade must keep finding what the previous one wrote. On
+/// Windows `canonicalize` gives `\\?\C:\Users\…` while git gives
+/// `C:/Users/…`, so the in-process root goes through [`root_as_git_prints`];
+/// any shape that function does not map exactly also falls back to git.
 pub fn repo_root(cwd: &str) -> Option<PathBuf> {
-    git_command(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+    let git_root = || git_command(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+    let Some(state) = GitState::resolve(Path::new(cwd)) else {
+        return git_root();
+    };
+    if !cfg!(windows) {
+        return Some(state.repo_root);
+    }
+    match state.repo_root.to_str().and_then(root_as_git_prints) {
+        Some(root) => Some(PathBuf::from(root)),
+        None => git_root(),
+    }
+}
+
+/// A canonical Windows path as `git rev-parse --show-toplevel` prints it:
+/// the `\\?\` verbatim prefix dropped and every `\` turned into `/`, so
+/// `\\?\C:\Users\a\repo` becomes `C:/Users/a/repo`. Only a drive-letter
+/// path is mapped (with or without the prefix); a UNC share, a volume GUID or
+/// anything else returns `None`, and the caller asks git instead of guessing
+/// at its spelling. Pure, so the mapping is tested on every OS.
+fn root_as_git_prints(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = rest.as_bytes();
+    let drive_form = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    drive_form.then(|| rest.replace('\\', "/"))
+}
+
+/// The checked-out branch for a working directory: `None` for a detached HEAD
+/// or outside a repository, like `git branch --show-current`. Same in-process
+/// read and git fallback as [`repo_root`].
+pub fn current_branch(cwd: &str) -> Option<String> {
+    match GitState::resolve(Path::new(cwd)) {
+        Some(state) => state.branch,
+        None => git_command(cwd, &["branch", "--show-current"]),
+    }
 }
 
 /// The repo root a per-checkout registry directory belongs to — the inverse of
@@ -1666,5 +1714,164 @@ mod tests {
         // default path is what matters — env parsing is exercised by the
         // filter/parse chain which is simple enough to verify by reading.
         assert_eq!(DEFAULT_STALE_MINUTES, 30);
+    }
+
+    // --- in-process repo root / branch (no git spawn) ---
+
+    fn git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}",
+            dir.display()
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn committed_repo(dir: &Path) {
+        git_ok(dir, &["init", "-q", "-b", "main"]);
+        git_ok(dir, &["config", "user.email", "t@t"]);
+        git_ok(dir, &["config", "user.name", "t"]);
+        git_ok(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    }
+
+    /// The in-process answers must equal git's own, for every shape the
+    /// registry key and the recorded branch depend on.
+    fn assert_matches_git(cwd: &Path) {
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        let git_root = git_ok(cwd, &["rev-parse", "--show-toplevel"]);
+        assert_eq!(
+            repo_root(&cwd_str),
+            Some(PathBuf::from(&git_root)),
+            "repo_root from {cwd_str}"
+        );
+        assert_eq!(
+            sessions_dir(&cwd_str),
+            Some(PathBuf::from(&git_root).join(".claude").join("sessions")),
+            "registry dir key from {cwd_str}"
+        );
+        let git_branch = git_ok(cwd, &["branch", "--show-current"]);
+        assert_eq!(
+            current_branch(&cwd_str),
+            (!git_branch.is_empty()).then_some(git_branch),
+            "branch from {cwd_str}"
+        );
+    }
+
+    #[test]
+    fn in_process_root_and_branch_match_git_in_a_primary_checkout_subdir() {
+        let tmp = TempDir::new().unwrap();
+        committed_repo(tmp.path());
+        let sub = tmp.path().join("a").join("b");
+        fs::create_dir_all(&sub).unwrap();
+        assert_matches_git(tmp.path());
+        assert_matches_git(&sub);
+    }
+
+    #[test]
+    fn in_process_root_and_branch_match_git_in_a_linked_worktree() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("primary");
+        fs::create_dir_all(&primary).unwrap();
+        committed_repo(&primary);
+        let wt = tmp.path().join("wt");
+        git_ok(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/x",
+                &wt.to_string_lossy(),
+            ],
+        );
+        assert_matches_git(&wt);
+        assert_eq!(
+            current_branch(&wt.to_string_lossy()).as_deref(),
+            Some("feat/x")
+        );
+        assert_ne!(
+            sessions_dir(&wt.to_string_lossy()),
+            sessions_dir(&primary.to_string_lossy()),
+            "a linked worktree keeps its own registry"
+        );
+    }
+
+    #[test]
+    fn in_process_branch_is_none_on_a_detached_head() {
+        let tmp = TempDir::new().unwrap();
+        committed_repo(tmp.path());
+        git_ok(tmp.path(), &["checkout", "-q", "--detach"]);
+        assert_matches_git(tmp.path());
+        assert_eq!(current_branch(&tmp.path().to_string_lossy()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_process_registry_key_is_unchanged_for_a_symlinked_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        committed_repo(&real);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_matches_git(&link);
+        assert_matches_git(&link.join("sub"));
+        assert_eq!(
+            sessions_dir(&link.to_string_lossy()),
+            sessions_dir(&real.to_string_lossy()),
+            "a symlinked cwd and the real path share one registry"
+        );
+    }
+
+    #[test]
+    fn a_verbatim_windows_root_is_spelled_as_git_prints_it() {
+        // What `canonicalize` returns on Windows, and what git printed for the
+        // same directory on the Windows runner.
+        assert_eq!(
+            root_as_git_prints(r"\\?\C:\Users\runneradmin\AppData\Local\Temp\.tmpqQYmAq"),
+            Some("C:/Users/runneradmin/AppData/Local/Temp/.tmpqQYmAq".to_string())
+        );
+        assert_eq!(root_as_git_prints(r"\\?\C:\"), Some("C:/".to_string()));
+        assert_eq!(
+            root_as_git_prints(r"D:\work\repo"),
+            Some("D:/work/repo".to_string())
+        );
+        assert_eq!(
+            root_as_git_prints("C:/already/forward"),
+            Some("C:/already/forward".to_string())
+        );
+        // The key built on it matches the one built on git's output.
+        assert_eq!(
+            PathBuf::from(root_as_git_prints(r"\\?\C:\r").unwrap()).join(".claude"),
+            PathBuf::from("C:/r").join(".claude")
+        );
+        // Shapes whose git spelling is not certain go to git instead.
+        for other in [
+            r"\\?\UNC\server\share\repo",
+            r"\\server\share\repo",
+            r"\\?\Volume{0b1e2c3d-0000-0000-0000-000000000000}\repo",
+            "/home/a/repo",
+            "",
+            "C:",
+        ] {
+            assert_eq!(root_as_git_prints(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn in_process_root_is_none_outside_a_repository_like_git() {
+        let tmp = TempDir::new().unwrap();
+        // The tempdir can sit inside a repo on some CI layouts; only assert
+        // the agreement with git, whatever git says.
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let git_says = git_command(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+        assert_eq!(repo_root(&cwd), git_says);
     }
 }

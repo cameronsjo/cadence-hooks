@@ -161,6 +161,14 @@ pub fn failopen_disclosure_line(
     now: SystemTime,
     min: u64,
 ) -> Option<String> {
+    // Today's top tier is already claimed, so skip the ledger read. The one
+    // line this can drop: the suppressed-block rows age out of the 24h window
+    // later the same day while deadline rows remain, and the degraded line
+    // would have spoken. The not-enforcing line already spoke today, so
+    // nothing new is lost.
+    if crate::common::daily_alarm_seen(dir, MARKER_FILE, tier_token(Tier::NotEnforcing)) {
+        return None;
+    }
     // The `current_version` argument only narrows `version_mismatch`, which
     // this disclosure never reads — the deadline pair is counted across
     // versions by design (it is environment-correlated, not version-
@@ -331,6 +339,37 @@ mod tests {
             "top tier is unmissable: {msg}"
         );
         assert!(msg.contains("failopen.jsonl"), "where to look: {msg}");
+    }
+
+    /// With today's top tier claimed the ledger is not read, so rows that would
+    /// otherwise speak as the lower tier stay silent. The control run (no
+    /// marker) proves the same rows do speak, so the silence is the skip.
+    #[test]
+    fn a_claimed_top_tier_skips_the_ledger_read() {
+        let tmp = TempDir::new().unwrap();
+        write_rows(tmp.path(), "deadline", 3);
+        let marker = marker_path(tmp.path());
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(
+            &marker,
+            format!(
+                "{} {}",
+                crate::common::today_utc(),
+                tier_token(Tier::NotEnforcing)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            failopen_disclosure_line(tmp.path(), DAY, SystemTime::now(), 3),
+            None,
+            "top tier already claimed today"
+        );
+
+        std::fs::remove_file(&marker).unwrap();
+        assert!(
+            failopen_disclosure_line(tmp.path(), DAY, SystemTime::now(), 3).is_some(),
+            "control: the same rows speak when the marker is absent"
+        );
     }
 
     #[test]
