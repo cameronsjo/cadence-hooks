@@ -17,7 +17,10 @@
 //! hook.
 
 use crate::dispatch::{self, GroupMember};
-use crate::{check_plan, hook_name, is_known_cli_action, parse_plain_hook_command};
+use crate::{
+    CadenceCommands, Commands, check_plan, group_logger_plan, hook_name, is_known_cli_action,
+    parse_plain_hook_command,
+};
 use cadence_hooks_core::HookEvent;
 use cadence_hooks_core::bypass::{self, BypassState};
 
@@ -27,27 +30,73 @@ pub(crate) enum Rejected {
     /// Not `<namespace>/<hook>`, or no such hook in this build (likely a
     /// plugin that expects a newer binary).
     Unknown,
-    /// A logger, a CLI action, or a SessionStart check: `group` runs only
-    /// tool-event checks, which take no arguments and report one fixed event.
+    /// A logger outside the lifecycle set, a CLI action, or a check on an
+    /// event `group` does not run (tool events and SessionStart only).
     NotAToolCheck,
+    /// `=<value>` on a member that takes no option.
+    NoOption,
     /// Listed twice.
     Duplicate,
+    /// In [`bypass::BYPASS_EXEMPT_HOOKS`]: it must run during a
+    /// `CADENCE_BYPASS`, and `main`'s bypass gate exits before a group
+    /// resolves anything, so inside a group it would go silent exactly when
+    /// it has something to report.
+    BypassExempt,
+}
+
+/// The one option a member can carry, as `<namespace>/<hook>=<value>`: the
+/// path a hooks.json entry passes as a flag when it runs the hook on its own.
+/// `cadence/platform-drift=<path>` is `platform-drift --baseline <path>`.
+fn with_option(cmd: Commands, value: &str) -> Result<Commands, Rejected> {
+    match cmd {
+        Commands::Cadence(CadenceCommands::PlatformDrift { .. }) => {
+            Ok(Commands::Cadence(CadenceCommands::PlatformDrift {
+                baseline: Some(value.to_string()),
+            }))
+        }
+        Commands::Cadence(CadenceCommands::GuardHeldClose { .. }) => {
+            Ok(Commands::Cadence(CadenceCommands::GuardHeldClose {
+                ledger: Some(value.to_string()),
+            }))
+        }
+        _ => Err(Rejected::NoOption),
+    }
 }
 
 /// Resolve `spec` to its canonical name and check, or say why not.
+///
+/// A member is a PreToolUse or PostToolUse check, a SessionStart check, or one
+/// of the lifecycle loggers ([`group_logger_plan`]).
 pub(crate) fn resolve(spec: &str) -> Result<(&'static str, dispatch::CheckPlan), Rejected> {
-    let (namespace, hook) = spec.split_once('/').ok_or(Rejected::Unknown)?;
+    let (path, option) = match spec.split_once('=') {
+        Some((_, "")) => return Err(Rejected::Unknown),
+        Some((path, value)) => (path, Some(value)),
+        None => (spec, None),
+    };
+    let (namespace, hook) = path.split_once('/').ok_or(Rejected::Unknown)?;
     if namespace.is_empty() || hook.is_empty() || hook.contains('/') {
         return Err(Rejected::Unknown);
     }
-    let cmd = match parse_plain_hook_command(namespace, hook) {
+    let mut cmd = match parse_plain_hook_command(namespace, hook) {
         Some(cmd) => cmd,
         None if is_known_cli_action(namespace, hook) => return Err(Rejected::NotAToolCheck),
         None => return Err(Rejected::Unknown),
     };
+    if let Some(value) = option {
+        cmd = with_option(cmd, value)?;
+    }
     let name = hook_name(&cmd).ok_or(Rejected::NotAToolCheck)?;
+    if bypass::is_bypass_exempt_hook(name) {
+        return Err(Rejected::BypassExempt);
+    }
+    if let Some(plan) = group_logger_plan(&cmd) {
+        return Ok((name, plan));
+    }
     let plan = check_plan(&cmd).ok_or(Rejected::NotAToolCheck)?;
-    if !matches!(plan.event(), HookEvent::PreToolUse | HookEvent::PostToolUse) {
+    if !matches!(
+        plan.event(),
+        HookEvent::PreToolUse | HookEvent::PostToolUse | HookEvent::SessionStart
+    ) {
         return Err(Rejected::NotAToolCheck);
     }
     Ok((name, plan))
@@ -111,7 +160,11 @@ pub(crate) fn run(specs: &[String]) -> ! {
         if crate::registry::remote_gate(name, is_remote).is_some() {
             continue;
         }
-        members.push(GroupMember { hook: name, plan });
+        members.push(GroupMember {
+            hook: name,
+            plan,
+            only_on: lifecycle_event(name),
+        });
     }
     dispatch::run_logged_group(members, notices);
 }
@@ -125,13 +178,66 @@ fn rejection_notice(spec: &str, why: &Rejected) -> String {
              the other members still ran."
         ),
         Rejected::NotAToolCheck => format!(
-            "cadence-hooks: group member '{spec}' is not a tool-event check, so it \
-             cannot run in a group; wire it as its own hook."
+            "cadence-hooks: group member '{spec}' is not a tool-event or SessionStart \
+             check or a lifecycle logger, so it cannot run in a group; wire it as its \
+             own hook."
+        ),
+        Rejected::NoOption => format!(
+            "cadence-hooks: group member '{spec}' takes no `=<value>` option; it was \
+             not run."
         ),
         Rejected::Duplicate => {
             format!("cadence-hooks: group member '{spec}' is listed twice; it ran once.")
         }
+        Rejected::BypassExempt => format!(
+            "cadence-hooks: group member '{spec}' must keep running under CADENCE_BYPASS, \
+             which a group does not, so it was not run; wire it as its own hook."
+        ),
     }
+}
+
+/// The rejection notices for bypass-exempt members, for `main`'s
+/// `CADENCE_BYPASS` gate to print before it exits: the gate stops the group
+/// before [`run`] resolves anything, and this is the one rejection that matters
+/// most during a bypass (the member it names is the bypass report).
+pub(crate) fn bypass_gate_notices<I: IntoIterator<Item = String>>(specs: I) -> Vec<String> {
+    specs
+        .into_iter()
+        .filter(|spec| resolve(spec).err() == Some(Rejected::BypassExempt))
+        .map(|spec| rejection_notice(&spec, &Rejected::BypassExempt))
+        .collect()
+}
+
+/// The `hook_event_name` a lifecycle logger belongs to, or `None` for every
+/// other member. A group runs every member whatever the payload's event, which
+/// is right for a check (a standalone run of it would too) but not for these:
+/// `session/end` wired into a PreToolUse group would deregister the session on
+/// every tool call. [`dispatch::run_logged_group`] skips a member whose event
+/// this names when the payload carries a different one.
+pub(crate) fn lifecycle_event(name: &str) -> Option<&'static str> {
+    match name {
+        "log-session-start" => Some("SessionStart"),
+        "end" | "backstop-record" => Some("SessionEnd"),
+        _ => None,
+    }
+}
+
+/// Whether a member pinned to `only_on` runs for a payload whose
+/// `hook_event_name` is `payload_event`. An unpinned member always runs; a
+/// pinned one runs only on its own event, so a payload with no event name
+/// does not run it.
+pub(crate) fn runs_on(only_on: Option<&str>, payload_event: Option<&str>) -> bool {
+    only_on.is_none_or(|wanted| payload_event == Some(wanted))
+}
+
+/// The notice for a lifecycle logger skipped because the payload's event is
+/// not its own.
+pub(crate) fn wrong_event_notice(hook: &str, wanted: &str, payload_event: Option<&str>) -> String {
+    let got = payload_event.unwrap_or("no hook_event_name");
+    format!(
+        "cadence-hooks: group member '{hook}' is a {wanted} logger and this payload is \
+         {got}, so it was not run; wire it in a {wanted} group."
+    )
 }
 
 #[cfg(test)]
@@ -165,13 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_loggers_cli_actions_and_session_checks() {
+    fn rejects_other_loggers_and_cli_actions() {
         for spec in [
             "metrics/snapshot",
+            "metrics/log-commit",
             "metrics/grade",
             "guardrails/dismiss-main-branch-warn",
-            "session/start",
-            "cadence/platform-drift",
+            "session/declare",
         ] {
             assert_eq!(
                 resolve(spec).err(),
@@ -179,6 +285,109 @@ mod tests {
                 "{spec} must not join a group"
             );
         }
+    }
+
+    #[test]
+    fn resolves_session_start_checks_and_lifecycle_loggers() {
+        for (spec, name) in [
+            ("session/start", "start"),
+            ("session/backstop-warn", "backstop-warn"),
+            ("cadence/platform-drift", "platform-drift"),
+            ("metrics/warn-stale", "warn-stale"),
+            ("metrics/log-session-start", "log-session-start"),
+            ("session/end", "end"),
+            ("session/backstop-record", "backstop-record"),
+        ] {
+            let (resolved, _) = resolve(spec)
+                .unwrap_or_else(|e| panic!("{spec} should resolve for a group, got {e:?}"));
+            assert_eq!(resolved, name, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_member_option_reaches_the_check_and_only_where_one_exists() {
+        let (name, _) = resolve("cadence/platform-drift=/some/dir/platform-baseline.json")
+            .expect("platform-drift takes a baseline path");
+        assert_eq!(name, "platform-drift");
+        assert_eq!(
+            resolve("session/start=/x").err(),
+            Some(Rejected::NoOption),
+            "a member with no option refuses one"
+        );
+        assert_eq!(
+            resolve("cadence/platform-drift=").err(),
+            Some(Rejected::Unknown),
+            "an empty value is not a path"
+        );
+    }
+
+    /// The path in `=<path>` is the one `--baseline <path>` carries: a drifted
+    /// baseline file nudges through the group exactly as it does standalone.
+    #[test]
+    fn a_member_baseline_option_is_the_standalone_baseline_flag() {
+        let via_group = crate::parse_plain_hook_command("cadence", "platform-drift")
+            .and_then(|cmd| with_option(cmd, "/p.json").ok());
+        match via_group {
+            Some(Commands::Cadence(CadenceCommands::PlatformDrift { baseline })) => {
+                assert_eq!(baseline.as_deref(), Some("/p.json"));
+            }
+            _ => panic!("platform-drift did not take the baseline"),
+        }
+    }
+
+    #[test]
+    fn rejects_every_bypass_exempt_hook() {
+        assert!(!bypass::BYPASS_EXEMPT_HOOKS.is_empty());
+        for hook in crate::registry::HOOKS {
+            if !bypass::BYPASS_EXEMPT_HOOKS.contains(&hook.name) {
+                continue;
+            }
+            let spec = format!("{}/{}", hook.namespace, hook.name);
+            assert_eq!(
+                resolve(&spec).err(),
+                Some(Rejected::BypassExempt),
+                "{spec} must not join a group"
+            );
+            assert_eq!(bypass_gate_notices([spec.clone()]).len(), 1, "{spec}");
+        }
+        assert!(bypass_gate_notices(["cadence/terminology".to_string()]).is_empty());
+    }
+
+    /// Each lifecycle logger is pinned to the event its registry entry names,
+    /// and no check is pinned.
+    #[test]
+    fn lifecycle_loggers_are_pinned_to_their_event() {
+        for spec in [
+            "metrics/log-session-start",
+            "session/end",
+            "session/backstop-record",
+        ] {
+            let (name, _) = resolve(spec).expect("resolves");
+            let wanted = lifecycle_event(name).unwrap_or_else(|| panic!("{spec} is not pinned"));
+            let entry = crate::registry::HOOKS
+                .iter()
+                .find(|h| h.name == name)
+                .expect("registered");
+            assert!(
+                entry.description.ends_with(&format!("({wanted})")),
+                "{spec}: {} vs {wanted}",
+                entry.description
+            );
+        }
+        for spec in ["session/start", "cadence/terminology", "metrics/warn-stale"] {
+            let (name, _) = resolve(spec).expect("resolves");
+            assert_eq!(lifecycle_event(name), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_member_runs_only_on_its_own_event() {
+        assert!(runs_on(None, Some("PreToolUse")));
+        assert!(runs_on(None, None));
+        assert!(runs_on(Some("SessionEnd"), Some("SessionEnd")));
+        assert!(!runs_on(Some("SessionEnd"), Some("PreToolUse")));
+        assert!(!runs_on(Some("SessionEnd"), Some("SessionStart")));
+        assert!(!runs_on(Some("SessionEnd"), None));
     }
 
     /// Every registered PreToolUse/PostToolUse hook that is a check resolves.

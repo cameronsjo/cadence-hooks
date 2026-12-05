@@ -311,6 +311,12 @@ impl Check for BackstopWarn {
         "backstop-warn"
     }
 
+    // Runs `git status`, `stash list` and a worktree scan: its own thread in a
+    // `group`, beside `session start`.
+    fn spawns_subprocesses(&self) -> bool {
+        true
+    }
+
     fn run(&self, input: &HookInput) -> CheckResult {
         if suppressed() {
             // The `backstop-record` logger half has no `CheckResult` to carry

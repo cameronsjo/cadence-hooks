@@ -35,11 +35,15 @@ Each finding SHALL print as `<level> [<plugin>] <file>[:line]: <diagnosis>` foll
 - **THEN** the printed finding contains neither character
 
 ### Requirement: Group entries judged per member
-A `cadence-hooks group ...` entry SHALL be judged member by member, so one stale member is reported by name. A member that is not in `<namespace>/<hook>` form, is not a tool-event check, is split or joined by quoting, or a flag on the group entry, MUST each be reported as a finding that counts as a wired hook not running.
+A `cadence-hooks group ...` entry SHALL be judged member by member, so one stale member is reported by name. A member that is not in `<namespace>/<hook>` form (optionally `=<value>`, the value quoted or not), is not a tool-event or SessionStart check or a lifecycle logger, is split or joined by quoting, or a flag on the group entry, MUST each be reported as a finding that counts as a wired hook not running.
 
 #### Scenario: One stale group member
 - **WHEN** a group entry lists `cadence/git-safety cadence/no-such-hook`
 - **THEN** only `no-such-hook` is reported and `git-safety` is not
+
+#### Scenario: Lifecycle group with a quoted option
+- **WHEN** a group entry lists `cadence/platform-drift="${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json" session/start`
+- **THEN** no finding is reported
 
 ### Requirement: Plugin and cache health checks
 In default mode without `--root`, `doctor` SHALL warn about: an installed hook-shipping plugin with no `enabledPlugins` entry (an explicit `false` stays silent); a plugin removed from its marketplace (in place of a skew warning for it); a pinned cache directory that is missing or empty; orphaned cache version directories; deployed cadence rules that differ from the pinned copy; and a marketplace checkout whose `origin` differs from its declared source.
@@ -179,3 +183,21 @@ With `--keep-newest` or `--older-than`, `doctor --prune --apply` SHALL decide pe
 #### Scenario: Text-only mode
 - **WHEN** `cadence-hooks doctor --json --prune` runs
 - **THEN** it exits 2 with a usage error and prints nothing on stdout
+
+### Requirement: Quiet preflight skips advisory checks
+`doctor --quiet` SHALL skip every check that cannot produce a blocker, and MUST still run every check that can, so its stdout, its exit status and the blockers it counts are the same as when every check runs. It SHALL read the health ledgers only when the daily `health.jsonl` snapshot is due, so the snapshot is written exactly as it would be otherwise.
+
+#### Scenario: Advisory checks under --quiet
+- **WHEN** `doctor --quiet` runs on a machine with stale telemetry, cloud-synced directories and a drifted marketplace remote
+- **THEN** none of those checks runs, no `git` subprocess starts, and stdout and the exit status are those of the blocker checks alone
+
+#### Scenario: Snapshot still due
+- **WHEN** `doctor --quiet` runs and no `health.jsonl` snapshot was written in the last 24 hours
+- **THEN** the health ledgers are read and the snapshot is written
+
+### Requirement: Per-check timing profile
+With `CADENCE_DOCTOR_TIMINGS=1`, `doctor` SHALL print one line per check to stderr, `cadence-hooks doctor: timing <check> <N>us`, holding only the check name and its wall-clock microseconds. Any other value, or the variable unset, MUST print nothing extra. Stdout and the exit status MUST NOT change.
+
+#### Scenario: Profiling a quiet run
+- **WHEN** `CADENCE_DOCTOR_TIMINGS=1 cadence-hooks doctor --quiet` runs with no blockers
+- **THEN** stdout is empty, the exit status is 0, and stderr has one timing line per check that ran

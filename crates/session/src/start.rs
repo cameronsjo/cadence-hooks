@@ -36,7 +36,6 @@
 
 use crate::identity::{self, SessionRecord};
 use crate::registry::{self, Peer};
-use cadence_hooks_core::shell::git_command;
 use cadence_hooks_core::worktree::would_block_here;
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use std::path::Path;
@@ -47,6 +46,12 @@ pub struct Start;
 impl Check for Start {
     fn name(&self) -> &str {
         "start"
+    }
+
+    // Reads git state and writes the registry: its own thread in a `group`, so
+    // a slow peer sweep cannot hold up the other SessionStart members.
+    fn spawns_subprocesses(&self) -> bool {
+        true
     }
 
     fn run(&self, input: &HookInput) -> CheckResult {
@@ -74,7 +79,7 @@ impl Check for Start {
         if let Some(root) = registry::repo_root(cwd) {
             registry::ensure_git_excluded(&root);
         }
-        let branch = git_command(cwd, &["branch", "--show-current"]);
+        let branch = registry::current_branch(cwd);
         let stale_secs = registry::stale_minutes() * 60;
         run_start(
             input,
@@ -483,6 +488,39 @@ const LINKED_WORKTREE_SURFACING_THRESHOLD: usize = 5;
 /// worktrees stays well inside the SessionStart deadline budget.
 const MAX_WORKTREE_ANCESTOR_PROBES: usize = 16;
 
+/// How many of `branches` are merged into `def_ref` (an ancestor of it), from
+/// one `git for-each-ref --merged` over exactly those branches. Replaces one
+/// `merge-base --is-ancestor` spawn per branch. A ref git cannot resolve, a
+/// timeout, a spawn failure or truncated output counts none, as a failed probe
+/// counted none.
+fn count_merged_branches(common_dir: &Path, def_ref: &str, branches: &[String]) -> usize {
+    if branches.is_empty() {
+        return 0;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(common_dir)
+        .args(["for-each-ref", "--format=%(refname)"])
+        .arg(format!("--merged={def_ref}"))
+        .args(branches.iter().map(|br| format!("refs/heads/{br}")));
+    match cadence_hooks_core::shell::run_git_bounded(&mut cmd) {
+        cadence_hooks_core::shell::GitSpawn::Completed(output) if output.status.success() => {
+            let listed: std::collections::HashSet<&str> = std::str::from_utf8(&output.stdout)
+                .unwrap_or_default()
+                .lines()
+                .collect();
+            branches
+                .iter()
+                .filter(|br| listed.contains(format!("refs/heads/{br}").as_str()))
+                .count()
+        }
+        cadence_hooks_core::shell::GitSpawn::Completed(_)
+        | cadence_hooks_core::shell::GitSpawn::Truncated(_)
+        | cadence_hooks_core::shell::GitSpawn::SpawnFailed
+        | cadence_hooks_core::shell::GitSpawn::TimedOut => 0,
+    }
+}
+
 /// Zero-network stale-worktree visibility line for `cwd`'s repo, or `None`
 /// when there are no prunable/merged linked worktrees and total linked
 /// worktrees stay below [`LINKED_WORKTREE_SURFACING_THRESHOLD`]. Fail-open on
@@ -511,9 +549,9 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
 
     let mut total_linked: usize = 0;
     let mut prunable: usize = 0;
-    let mut merged: usize = 0;
-    let mut ancestor_probes: usize = 0;
-    let mut probes_aborted = false;
+    // Branches of the first `MAX_WORKTREE_ANCESTOR_PROBES` eligible linked
+    // worktrees; one `for-each-ref` after the loop says which are merged.
+    let mut merge_candidates: Vec<String> = Vec::new();
     // Git guarantees the first record of `git worktree list --porcelain` is the
     // main worktree (primary checkout); relying on position avoids Windows
     // `\\?\` / POSIX symlink path mismatches and works for `--separate-git-dir`.
@@ -535,32 +573,12 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
                     if cur_prunable {
                         prunable += 1;
                     } else if !cur_locked
-                        && !probes_aborted
-                        && ancestor_probes < MAX_WORKTREE_ANCESTOR_PROBES
-                        && let (Some(br), Some(def_ref)) = (&cur_branch, &default_ref)
+                        && merge_candidates.len() < MAX_WORKTREE_ANCESTOR_PROBES
+                        && default_ref.is_some()
+                        && let Some(br) = &cur_branch
                         && state.default_branch.as_deref() != Some(br.as_str())
                     {
-                        ancestor_probes += 1;
-                        let mut mb = std::process::Command::new("git");
-                        mb.arg("-C").arg(&common_dir).args([
-                            "merge-base",
-                            "--is-ancestor",
-                            &format!("refs/heads/{br}"),
-                            def_ref,
-                        ]);
-                        match cadence_hooks_core::shell::run_git_bounded(&mut mb) {
-                            cadence_hooks_core::shell::GitSpawn::Completed(out)
-                                if out.status.success() =>
-                            {
-                                merged += 1;
-                            }
-                            cadence_hooks_core::shell::GitSpawn::TimedOut
-                            | cadence_hooks_core::shell::GitSpawn::SpawnFailed => {
-                                probes_aborted = true;
-                            }
-                            cadence_hooks_core::shell::GitSpawn::Completed(_)
-                            | cadence_hooks_core::shell::GitSpawn::Truncated(_) => {}
-                        }
+                        merge_candidates.push(br.clone());
                     }
                 }
             }
@@ -584,6 +602,10 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
             cur_prunable = true;
         }
     }
+
+    let merged = default_ref.as_deref().map_or(0, |def_ref| {
+        count_merged_branches(&common_dir, def_ref, &merge_candidates)
+    });
 
     if prunable > 0 || merged > 0 {
         let mut details = Vec::new();
@@ -1471,6 +1493,65 @@ mod tests {
         assert!(
             line.contains("2 linked total"),
             "expected 2 linked total in: {line}"
+        );
+    }
+
+    fn add_worktree(primary: &Path, dir: &Path, name: &str, unmerged: bool) {
+        let wt = dir.join(name);
+        git_in(
+            primary,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("feat/{name}"),
+                &wt.to_string_lossy(),
+                "origin/main",
+            ],
+        );
+        if unmerged {
+            std::fs::write(wt.join("f.txt"), format!("{name}\n")).unwrap();
+            git_in(&wt, &["add", "f.txt"]);
+            git_in(&wt, &["commit", "-q", "-m", "unmerged"]);
+        }
+    }
+
+    #[test]
+    fn stale_worktrees_line_counts_only_the_merged_branches() {
+        let dir = scratch("stale-wt-mixed");
+        let (primary, _bare) = repo_with_origin(dir.path());
+        add_worktree(&primary, dir.path(), "merged-a", false);
+        add_worktree(&primary, dir.path(), "merged-b", false);
+        add_worktree(&primary, dir.path(), "ahead", true);
+
+        let line = stale_worktrees_line(&primary.to_string_lossy())
+            .expect("merged worktrees should emit a Worktrees line");
+        assert!(line.contains("2 merged"), "expected 2 merged in: {line}");
+        assert!(
+            line.contains("3 linked total"),
+            "expected 3 linked total in: {line}"
+        );
+    }
+
+    #[test]
+    fn stale_worktrees_line_keeps_the_probe_cap() {
+        let dir = scratch("stale-wt-cap");
+        let (primary, _bare) = repo_with_origin(dir.path());
+        let total = MAX_WORKTREE_ANCESTOR_PROBES + 2;
+        for i in 0..total {
+            add_worktree(&primary, dir.path(), &format!("m{i}"), false);
+        }
+
+        let line = stale_worktrees_line(&primary.to_string_lossy())
+            .expect("merged worktrees should emit a Worktrees line");
+        assert!(
+            line.contains(&format!("{MAX_WORKTREE_ANCESTOR_PROBES} merged")),
+            "only the first {MAX_WORKTREE_ANCESTOR_PROBES} eligible worktrees are checked: {line}"
+        );
+        assert!(
+            line.contains(&format!("{total} linked total")),
+            "every linked worktree still counts toward the total: {line}"
         );
     }
 
