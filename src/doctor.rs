@@ -313,6 +313,14 @@ fn judge_group_member(token: &str, channel: InstallChannel) -> Option<SkewDiagno
             ),
             remediation: "wire it as its own hooks.json entry".to_string(),
         }),
+        Err(crate::group::Rejected::AsyncRewake) => Some(SkewDiagnosis {
+            blocker: Blocker::Yes,
+            diagnosis: format!(
+                "group member '{unquoted}' is an asyncRewake hook; a group runs it in the \
+                 foreground and never wakes Claude with its report, so a group run skips it"
+            ),
+            remediation: "wire it as its own hooks.json entry with asyncRewake: true".to_string(),
+        }),
         Err(_) => match unquoted.split_once('/') {
             Some((ns, sub)) => judge_invocation(ns, sub, channel),
             None => Some(SkewDiagnosis {
@@ -7276,6 +7284,22 @@ mod tests {
         assert!(
             findings[0].contains("guardrails/enforcement-status")
                 && findings[0].contains("CADENCE_BYPASS"),
+            "{}",
+            findings[0]
+        );
+    }
+
+    /// An asyncRewake hook in a group would hold the group for its wait and
+    /// never wake Claude, so doctor flags it as wiring.
+    #[test]
+    fn an_async_rewake_group_member_is_flagged() {
+        let findings = group_findings(
+            "cadence-hooks group guardrails/verify-pr-autoclose-wait guardrails/verify-pr-autoclose",
+        );
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(
+            findings[0].contains("guardrails/verify-pr-autoclose-wait")
+                && findings[0].contains("asyncRewake"),
             "{}",
             findings[0]
         );

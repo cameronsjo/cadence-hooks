@@ -6,7 +6,7 @@
 
 - `verify-pr-autoclose` keeps the create check and returns at once on a merge, before any `git` or `gh` call.
 - New `verify-pr-autoclose-wait` (PostToolUse, meant for `asyncRewake` on `Bash(*gh pr merge*)`) runs the merge flow from the same payload. It resolves the PR once, before the wait, polls the refs every 2 s with one `gh api graphql` call, and re-checks `CADENCE_BYPASS`/`CADENCE_DISABLE` before closing anything. It exits 0 when there is nothing to say, and exits 2 with PR and issue numbers on stderr when it closed a straggler, could not close or read a ref, or ran out of its 25 s flow budget. A panic exits 0.
-- The dispatcher renders an async-rewake hook's nudge as stderr with exit 2 (no feedback footer), listed in `registry::ASYNC_REWAKE_HOOKS`.
+- The dispatcher renders an async-rewake hook's nudge as stderr with exit 2 (no feedback footer), listed in `registry::ASYNC_REWAKE_HOOKS`. `group` refuses such a hook as a member, and `doctor` flags it, because a group runs members in the foreground and never wakes Claude.
 - Wiring lands in a later cadence-guardrails PR; the hook is listed in the audit's `PENDING_WIRING_HOOKS` until then.
 
 ## Impact

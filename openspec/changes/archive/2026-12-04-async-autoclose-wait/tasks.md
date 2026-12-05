@@ -5,3 +5,4 @@
 - [x] 1.3 Report closed, still-open, unreadable and timed-out refs by number only
 - [x] 1.4 Register the hook, render async-rewake output as stderr with exit 2, list it as pending wiring
 - [x] 1.5 Tests: instruction-like body yields numbers only, a branch switch mid-wait keeps the PR, a bypass seen before the close closes nothing
+- [x] 1.6 `group` refuses an asyncRewake member with a notice, and `doctor` flags it as wiring
