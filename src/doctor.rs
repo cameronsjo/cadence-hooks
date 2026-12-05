@@ -8627,12 +8627,15 @@ mod tests {
     }
 
     fn calls(body: &str, name: &str) -> bool {
-        let needle = format!("{name}(");
-        body.match_indices(&needle).any(|(i, _)| {
-            body[..i]
+        // `name(` is a call; `name,` and `name)` pass the function as a value
+        // (`.map(name)`, `apply(x, name)`), which can still build a blocker.
+        body.match_indices(name).any(|(i, _)| {
+            let starts_word = body[..i]
                 .chars()
                 .next_back()
-                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let next = body[i + name.len()..].chars().next();
+            starts_word && matches!(next, Some('(' | ',' | ')'))
         })
     }
 
@@ -8745,6 +8748,11 @@ mod tests {
         assert!(
             skipped_blockers.is_empty(),
             "--quiet skips a check that can build a blocker: {skipped_blockers:?}"
+        );
+        // `Blocker::Yes` is also the prefix of `Blocker::YesUpgrade`.
+        assert!(
+            !skipped.contains("Blocker::Yes"),
+            "a quiet-skip region in doctor::run builds a blocker inline"
         );
         assert!(
             !kept.contains("!quiet"),
