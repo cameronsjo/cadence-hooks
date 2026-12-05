@@ -35,7 +35,7 @@ Each finding SHALL print as `<level> [<plugin>] <file>[:line]: <diagnosis>` foll
 - **THEN** the printed finding contains neither character
 
 ### Requirement: Group entries judged per member
-A `cadence-hooks group ...` entry SHALL be judged member by member, so one stale member is reported by name. A member that is not in `<namespace>/<hook>` form (optionally `=<value>`, the value quoted or not), is not a tool-event or SessionStart check or a lifecycle logger, is split or joined by quoting, or a flag on the group entry, MUST each be reported as a finding that counts as a wired hook not running.
+A `cadence-hooks group ...` entry SHALL be judged member by member, so one stale member is reported by name. A member that is not in `<namespace>/<hook>` form (optionally `=<value>`, the value quoted or not), is not a tool-event or SessionStart check or a lifecycle logger, is an `asyncRewake` hook, is split or joined by quoting, or a flag on the group entry, MUST each be reported as a finding that counts as a wired hook not running.
 
 #### Scenario: One stale group member
 - **WHEN** a group entry lists `cadence/git-safety cadence/no-such-hook`

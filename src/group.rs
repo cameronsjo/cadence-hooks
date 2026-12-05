@@ -42,6 +42,11 @@ pub(crate) enum Rejected {
     /// resolves anything, so inside a group it would go silent exactly when
     /// it has something to report.
     BypassExempt,
+    /// In [`crate::registry::ASYNC_REWAKE_HOOKS`]: it must be wired on its own
+    /// with `asyncRewake: true`. A group runs its members synchronously and
+    /// never renders the exit-2 stderr that wakes Claude, so inside a group it
+    /// would hold the group for its whole wait and its report would wake no one.
+    AsyncRewake,
 }
 
 /// The one option a member can carry, as `<namespace>/<hook>=<value>`: the
@@ -88,6 +93,9 @@ pub(crate) fn resolve(spec: &str) -> Result<(&'static str, dispatch::CheckPlan),
     let name = hook_name(&cmd).ok_or(Rejected::NotAToolCheck)?;
     if bypass::is_bypass_exempt_hook(name) {
         return Err(Rejected::BypassExempt);
+    }
+    if crate::registry::is_async_rewake(name) {
+        return Err(Rejected::AsyncRewake);
     }
     if let Some(plan) = group_logger_plan(&cmd) {
         return Ok((name, plan));
@@ -192,6 +200,11 @@ fn rejection_notice(spec: &str, why: &Rejected) -> String {
         Rejected::BypassExempt => format!(
             "cadence-hooks: group member '{spec}' must keep running under CADENCE_BYPASS, \
              which a group does not, so it was not run; wire it as its own hook."
+        ),
+        Rejected::AsyncRewake => format!(
+            "cadence-hooks: group member '{spec}' is an asyncRewake hook, which a group \
+             would run in the foreground without waking Claude, so it was not run; wire it \
+             as its own hook with `asyncRewake: true`."
         ),
     }
 }
@@ -353,6 +366,29 @@ mod tests {
         assert!(bypass_gate_notices(["cadence/terminology".to_string()]).is_empty());
     }
 
+    /// An asyncRewake hook only works wired on its own: a group would run its
+    /// wait in the foreground and never wake Claude with its report.
+    #[test]
+    fn rejects_every_async_rewake_hook() {
+        assert_eq!(
+            resolve("guardrails/verify-pr-autoclose-wait").err(),
+            Some(Rejected::AsyncRewake)
+        );
+        assert!(!crate::registry::ASYNC_REWAKE_HOOKS.is_empty());
+        for hook in crate::registry::HOOKS {
+            if !crate::registry::is_async_rewake(hook.name) {
+                continue;
+            }
+            let spec = format!("{}/{}", hook.namespace, hook.name);
+            assert_eq!(
+                resolve(&spec).err(),
+                Some(Rejected::AsyncRewake),
+                "{spec} must not join a group"
+            );
+        }
+        assert!(resolve("guardrails/verify-pr-autoclose").is_ok());
+    }
+
     /// Each lifecycle logger is pinned to the event its registry entry names,
     /// and no check is pinned.
     #[test]
@@ -390,7 +426,8 @@ mod tests {
         assert!(!runs_on(Some("SessionEnd"), None));
     }
 
-    /// Every registered PreToolUse/PostToolUse hook that is a check resolves.
+    /// Every registered PreToolUse/PostToolUse hook that is a check resolves,
+    /// except the asyncRewake hooks, which must be wired on their own.
     /// This is what keeps `check_plan` complete: a check arm left in `main`'s
     /// match instead would fail here.
     #[test]
@@ -401,6 +438,7 @@ mod tests {
                 hook.event(),
                 Some(HookEvent::PreToolUse | HookEvent::PostToolUse)
             ) || loggers.contains(&hook.name)
+                || crate::registry::is_async_rewake(hook.name)
             {
                 continue;
             }
