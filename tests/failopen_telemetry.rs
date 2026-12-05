@@ -91,6 +91,36 @@ fn unknown_subcommand_writes_version_mismatch_row() {
     assert_eq!(row["error"], "InvalidSubcommand");
 }
 
+/// An unknown subcommand wired into a plugin fires on every hook call; the
+/// ledger keeps one row per (version, namespace, subcommand) per day.
+#[test]
+fn repeated_unknown_subcommand_writes_one_version_mismatch_row_per_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |ns: &str, sub: &str| {
+        let out = cadence_hooks()
+            .args([ns, sub])
+            .env("CADENCE_METRICS_DIR", tmp.path())
+            .output()
+            .expect("failed to execute binary");
+        // Dropping the row never changes the exit code or the stderr notice.
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand"));
+    };
+    for _ in 0..3 {
+        run("future-plugin", "some-hook");
+    }
+    assert_eq!(failopen_rows(tmp.path()).len(), 1, "same pair: one row");
+    // The marker lives beside the ledger it rate-limits, not in the config dir.
+    let markers = std::fs::read_dir(tmp.path().join("state"))
+        .expect("the claim writes under <metrics_dir>/state")
+        .count();
+    assert_eq!(markers, 1, "one marker for the one pair");
+    run("future-plugin", "other-hook");
+    let rows = failopen_rows(tmp.path());
+    assert_eq!(rows.len(), 2, "a second pair gets its own row: {rows:?}");
+    assert_eq!(rows[1]["subcommand"], "other-hook");
+}
+
 #[test]
 fn malformed_stdin_on_a_check_writes_parse_row() {
     let tmp = tempfile::tempdir().unwrap();
