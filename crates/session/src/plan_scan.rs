@@ -684,26 +684,16 @@ fn in_flight_plans_in(repo_root: &Path, rel_dir: &str) -> Vec<InFlightPlan> {
         .collect()
 }
 
+/// Every matching plan across the repo's scanned plans folders, and whether
+/// the file cap dropped any candidate. Test-only: production goes through
+/// [`scan_in_flight_plans_in_dirs`], which keeps each folder's matches apart.
 #[cfg(test)]
 fn matching_plans(repo_root: &Path) -> (Vec<(String, PlanFacts)>, bool) {
-    let rel_dirs = crate::persist_plan::scan_plans_dirs(repo_root);
-    matching_plans_in_dirs(repo_root, &rel_dirs)
-}
-
-/// Every matching plan as `(slug, facts)` among the capped candidates across
-/// all scanned plans folders (`rel_dirs`), in `list_markdown_files` order, and
-/// whether the file cap dropped any candidate. Empty on missing or unreadable
-/// directories (fail-open).
-#[cfg(test)]
-fn matching_plans_in_dirs(
-    repo_root: &Path,
-    rel_dirs: &[String],
-) -> (Vec<(String, PlanFacts)>, bool) {
     let mut all = Vec::new();
     let mut any_capped = false;
-    for rel_dir in rel_dirs {
+    for rel_dir in crate::persist_plan::scan_plans_dirs(repo_root) {
         let (matches, capped) =
-            matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, rel_dir));
+            matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, &rel_dir));
         all.extend(matches);
         any_capped |= capped;
     }

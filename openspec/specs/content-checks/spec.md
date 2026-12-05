@@ -143,7 +143,6 @@ After a Write or Edit, `rules security-patterns` SHALL scan the resulting docume
 - **WHEN** a Write to `notes.txt` contains `pickle.loads`
 - **THEN** the hook exits 0 with no output
 
-
 #### Scenario: Suppressed live-memory nudge
 - **WHEN** `.claude/cadence.json` sets `"nudges": {"warn-live-memory-write": {"suppress": true}}` and a direct write to live auto-memory would nudge
 - **THEN** the hook exits 0 with no output

@@ -8002,6 +8002,61 @@ mod tests {
         }
     }
 
+    /// Point the primary's repo settings at `Meta/plans` as its plans folder.
+    fn configure_plans_dir(primary: &Path) {
+        std::fs::create_dir_all(primary.join(".claude")).unwrap();
+        std::fs::write(
+            primary.join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn configured_plans_folder_edit_exempt_in_primary() {
+        // cadence-hooks#1842: the Edit/Write arm gives the repo's
+        // CADENCE_PLANS_DIR folder the docs/plans carve-out, including a
+        // file in a subfolder that does not exist yet.
+        let scratch = scratch("carveout-configured");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        let file = primary.join("Meta/plans/2026-12-01-p.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let r = run_enforce(&edit_in(&primary, &file), &cfg(false, false));
+        assert_eq!(
+            r.outcome,
+            Outcome::Block,
+            "control: no setting, no carve-out"
+        );
+        configure_plans_dir(&primary);
+        for f in [file, primary.join("Meta/plans/new/2026-12-01-q.md")] {
+            let r = run_enforce(&edit_in(&primary, &f), &cfg(false, false));
+            assert_eq!(r.outcome, Outcome::Allow, "carve-out for {}", f.display());
+        }
+        let other = primary.join("src.rs");
+        let r = run_enforce(&edit_in(&primary, &other), &cfg(false, false));
+        assert_eq!(r.outcome, Outcome::Block, "outside the folder still blocks");
+    }
+
+    #[test]
+    fn configured_plans_folder_mutation_does_not_nudge_in_primary() {
+        // cadence-hooks#1842: the subprocess-mutation arm shares the
+        // carve-out, so appending to a tracked plan there stays silent.
+        let scratch = scratch("mut-configured-plans");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        std::fs::create_dir_all(primary.join("Meta/plans")).unwrap();
+        std::fs::write(primary.join("Meta/plans/p.md"), "- [ ] a\n").unwrap();
+        git_in(&primary, &["add", "Meta/plans/p.md"]);
+        git_in(&primary, &["commit", "-q", "-m", "add plan"]);
+        let run = || {
+            let mut input = make_bash("echo '- [x] a' >> Meta/plans/p.md");
+            input.cwd = Some(primary.to_string_lossy().into_owned());
+            run_enforce(&input, &cfg(false, false)).outcome
+        };
+        assert_eq!(run(), Outcome::Nudge, "control: no setting, nudges");
+        configure_plans_dir(&primary);
+        assert_eq!(run(), Outcome::Allow, "configured plans folder is exempt");
+    }
+
     #[test]
     fn snooze_marker_exempts_primary_and_attributes_dismissal() {
         let scratch = scratch("snooze");

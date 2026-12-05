@@ -229,17 +229,6 @@ On PreModelSwitch, `session plan-driver` SHALL answer `ask` when the session's i
 - **WHEN** the repo's `.claude/settings.json` `env` block sets `CADENCE_PLANS_DIR` to `Meta/docs/plans` and one blocked plan is there
 - **THEN** the start nudge contains `1 in-flight plan in Meta/docs/plans/ (1 blocked)` and no `docs/plans/` folder is created
 
-### Requirement: Session-start tick advice follows git
-The `session start` plans block SHALL close by telling the reader to tick the plan in the commit that lands the work. When a listed plan sits in a configured plans folder that git ignores, the block MUST NOT give that folder's plans the commit advice, and SHALL name the folder as gitignored. `docs/plans/` is not probed, so a repo with no configured folder spawns no extra git process.
-
-#### Scenario: Plans folder is gitignored
-- **WHEN** `CADENCE_PLANS_DIR` is a gitignored `.claude/plans` holding the only in-flight plan
-- **THEN** the start nudge contains `.claude/plans/ is gitignored` and not `in the commit`
-
-#### Scenario: Gitignored folder beside docs/plans
-- **WHEN** a gitignored `.claude/plans` and `docs/plans/` each hold an in-flight plan
-- **THEN** the start nudge keeps `Tick the plan in the commit that lands the work.` and adds `Plans in .claude/plans/ are gitignored`
-
 ### Requirement: Plans CLI action
 `session plans` SHALL list every in-flight and blocked plan in the repo's plans folder (the one `session start` scans) with its next step, branch, and PR, with no cap on file count. It SHALL exit 0 for any complete answer, including none, and exit 2 outside a git repository or when an entry could not be listed or read, naming the root or each failed entry on stderr while printing what it found. It MUST work under `CADENCE_BYPASS=1`.
 
@@ -318,3 +307,14 @@ When an approved plan has a visible `Estimate: <number> <unit>` line, its `plan-
 #### Scenario: No estimate
 - **WHEN** an approved plan has no `Estimate:` line
 - **THEN** its row has no `estimate_minutes`
+
+### Requirement: Session-start tick advice follows git
+The `session start` plans block SHALL close by telling the reader to tick the plan in the commit that lands the work. When a listed plan sits in a configured plans folder that git ignores, the block MUST NOT give that folder's plans the commit advice, and SHALL name the folder as gitignored. `docs/plans/` is not probed, so a repo with no configured folder spawns no extra git process.
+
+#### Scenario: Plans folder is gitignored
+- **WHEN** `CADENCE_PLANS_DIR` is a gitignored `.claude/plans` holding the only in-flight plan
+- **THEN** the start nudge contains `.claude/plans/ is gitignored` and not `in the commit`
+
+#### Scenario: Gitignored folder beside docs/plans
+- **WHEN** a gitignored `.claude/plans` and `docs/plans/` each hold an in-flight plan
+- **THEN** the start nudge keeps `Tick the plan in the commit that lands the work.` and adds `Plans in .claude/plans/ are gitignored`

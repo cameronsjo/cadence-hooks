@@ -100,6 +100,10 @@ A commit target the guard does read MUST still block from a primary even when th
 - **WHEN** the repo settings set `CADENCE_PLANS_DIR` to `Meta/plans` and an Edit writes `Meta/plans/2026-12-01-x.md` in the primary checkout
 - **THEN** the hook exits 0
 
+#### Scenario: Configured plans folder that links to the checkout root
+- **WHEN** `CADENCE_PLANS_DIR` names an in-repo symlink to `.` or to `.git`, and an Edit writes `src/x.rs` in the primary checkout
+- **THEN** the hook exits 2: the value names no plans folder, so nothing is exempt
+
 #### Scenario: Foreign artifact drop
 - **WHEN** a session in repo A writes a note into a vault repo's primary checkout
 - **THEN** the hook exits 0

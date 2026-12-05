@@ -1061,7 +1061,7 @@ pub(crate) const DEFAULT_PLANS_DIR: &str = "docs/plans";
 /// the checkout root, read from the repo's `.claude/settings*.json` `env`
 /// block through [`cadence_hooks_core::config::repo_env_flag`]. An empty value
 /// opts the repo out, the same as `CADENCE_NO_PERSIST_PLAN`.
-const PLANS_DIR_KEY: &str = "CADENCE_PLANS_DIR";
+use cadence_hooks_core::plans_dir::PLANS_DIR_KEY;
 
 /// Process-sourced inputs to [`resolve_destination`] (cadence-hooks#1021),
 /// gathered once by [`DestinationEnv::from_process`] so the resolver itself
@@ -1277,19 +1277,6 @@ fn user_scoped(env: &DestinationEnv, reason: &'static str) -> Resolved {
     }
 }
 
-/// The checkout root of `cwd` when it is a LINKED worktree of the same
-/// repository as `root_repo` (same git common dir). `None` otherwise. A `cwd`
-/// in a different repository is not evidence of anything.
-fn linked_worktree_of(cwd: &Path, root_repo: &Path) -> Option<PathBuf> {
-    use cadence_hooks_core::gitstate::GitState;
-    let here = GitState::resolve(cwd)?;
-    if !here.is_linked() {
-        return None;
-    }
-    let root = GitState::resolve(root_repo)?;
-    (here.git_common_dir == root.git_common_dir).then_some(here.repo_root)
-}
-
 /// Is every remote of `repo` owned (cadence-hooks#1014)? A repo with no
 /// remotes is local-only and owned by definition — **a deliberate design
 /// decision, not the vacuous truth of `all()` over empty output going
@@ -1359,46 +1346,6 @@ fn qualify_entries(entries: &[AllowEntry], env: &DestinationEnv) -> Vec<AllowEnt
         .collect()
 }
 
-/// Is `relative` a plain relative path, made only of ordinary components with
-/// at least one of them? Absolute paths, `..`, and an empty or `.`-only value
-/// are refused before anything touches the filesystem. So is any `\\`, on
-/// every platform: it is a separator on Windows and a literal elsewhere, so a
-/// value that means one path on one machine means another on the next. A
-/// `.git` component (any case) is refused too: plans never go in git's own
-/// directory. Every component is also held to [`is_plain_path_name`]'s
-/// charset (cadence-hooks#1254): the value comes from a repo's committed
-/// settings, the hook creates the directory, and the path is echoed into the
-/// nudge, so a newline or other control byte in it is prompt injection.
-fn is_plain_relative(relative: &str) -> bool {
-    use std::path::Component;
-    if relative.contains('\\') {
-        return false;
-    }
-    let path = Path::new(relative);
-    let mut normal = 0;
-    for component in path.components() {
-        match component {
-            Component::Normal(name) if name.eq_ignore_ascii_case(".git") => return false,
-            Component::Normal(name) if !name.to_str().is_some_and(is_plain_path_name) => {
-                return false;
-            }
-            Component::Normal(_) => normal += 1,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
-        }
-    }
-    normal > 0
-}
-
-/// One path component a plans dir or an adopted plan file may use: non-empty
-/// and made only of `[A-Za-z0-9._-]` (cadence-hooks#1254).
-fn is_plain_path_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 /// The plans directory, relative to `repo_root`, that a READER scans: the
 /// repo's `CADENCE_PLANS_DIR` when it passes the same [`is_plain_relative`]
 /// gate the writer applies and does not resolve outside the checkout, else
@@ -1428,48 +1375,18 @@ pub(crate) fn scan_plans_dir(repo_root: &Path) -> String {
     scan_plans_dir_with(repo_root, session_root.as_deref())
 }
 
-/// [`scan_plans_dir`] with the session root passed in, for tests.
+#[cfg(test)]
+use cadence_hooks_core::plans_dir::MAX_SCAN_PLANS_DIR_BYTES;
+use cadence_hooks_core::plans_dir::{is_plain_path_name, is_plain_relative, linked_worktree_of};
+
+/// [`scan_plans_dir`] with the session root passed in, for tests. The value
+/// is resolved and checked by
+/// [`cadence_hooks_core::plans_dir::configured_plans_dir`], the one validator
+/// the readers and the plans-folder carve-outs share (cadence-hooks#1842).
 fn scan_plans_dir_with(repo_root: &Path, session_root: Option<&Path>) -> String {
-    let session_root = session_root.filter(|p| p.is_absolute());
-    // The writer reads the target checkout's settings, then the session
-    // root's (an untracked settings.local.json lives only where it was
-    // written). Mirror that for a linked worktree of the session's repo, so
-    // a reader there looks where the writer wrote. Resolved only when the
-    // repo's own settings don't answer.
-    std::iter::once(repo_root.to_path_buf())
-        .chain(std::iter::from_fn({
-            let mut done = false;
-            move || {
-                if std::mem::replace(&mut done, true) {
-                    return None;
-                }
-                session_root
-                    .and_then(|v| crate::registry::repo_root(&v.to_string_lossy()))
-                    .filter(|session| linked_worktree_of(repo_root, session).is_some())
-            }
-        }))
-        .find_map(|d| cadence_hooks_core::config::repo_env_flag(&d, PLANS_DIR_KEY))
-        .filter(|rel| is_plain_relative(rel))
-        .map(|rel| {
-            Path::new(&rel)
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(name) => name.to_str(),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        })
-        .filter(|rel| rel.len() <= MAX_SCAN_PLANS_DIR_BYTES)
-        .and_then(|rel| real_folder_in_checkout(repo_root, &rel))
+    cadence_hooks_core::plans_dir::configured_plans_dir(repo_root, session_root)
         .unwrap_or_else(|| DEFAULT_PLANS_DIR.to_string())
 }
-
-/// The longest configured plans folder a reader accepts, in bytes. The name
-/// is repo-authored and lands in SessionStart context, which is kept to short
-/// lines, so a longer value falls back to `docs/plans` (the same 120 bytes
-/// `identity::MAX_FIELD_DISPLAY` allows any other repo-authored field).
-const MAX_SCAN_PLANS_DIR_BYTES: usize = 120;
 
 /// `repo_root` joined with a `/`-separated folder from [`scan_plans_dirs`],
 /// one component at a time so the path uses the platform's separator.
@@ -1515,45 +1432,6 @@ pub(crate) fn scan_plans_dirs(repo_root: &Path) -> Vec<String> {
 /// messages add: `docs/plans`, or `Meta/docs/plans/ and docs/plans`.
 pub(crate) fn plans_dirs_label(dirs: &[String]) -> String {
     dirs.join("/ and ")
-}
-
-/// `<root>/<relative>` as the folder's real path relative to `root`, the
-/// path the writer saves under and git tracks: the nearest existing ancestor
-/// is resolved (symlinks, letter case) and the parts that don't exist yet are
-/// kept as written. `None` when it resolves outside `root`, or when the real
-/// path is over the length cap or uses a character other than the setting's
-/// charset plus a space (a vault folder like `Second Brain` is common, and
-/// the writer saves there). Nothing is created.
-fn real_folder_in_checkout(root: &Path, relative: &str) -> Option<String> {
-    let canonical_root = root.canonicalize().ok()?;
-    let target = root.join(relative);
-    // `symlink_metadata`, not `exists`: a broken in-repo link counts as
-    // existing, so its canonicalize fails and the setting is refused rather
-    // than read through the link later.
-    let existing = target
-        .ancestors()
-        .find(|a| std::fs::symlink_metadata(a).is_ok())?;
-    let missing = target.strip_prefix(existing).ok()?.to_path_buf();
-    let real = existing.canonicalize().ok()?.join(missing);
-    let rel = real.strip_prefix(&canonical_root).ok()?;
-    let joined = rel
-        .components()
-        .map(|c| match c {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()?
-        .join("/");
-    let printable = joined.split('/').all(|part| {
-        !part.is_empty()
-            && part.trim() == part
-            && part != ".."
-            && !part.eq_ignore_ascii_case(".git")
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ' '))
-    });
-    (printable && joined.len() <= MAX_SCAN_PLANS_DIR_BYTES).then_some(joined)
 }
 
 /// Resolve `<root>/<relative>` (default [`DEFAULT_PLANS_DIR`]), creating it if

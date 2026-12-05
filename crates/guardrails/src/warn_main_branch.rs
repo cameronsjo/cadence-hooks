@@ -987,6 +987,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn configured_plans_folder_edit_on_main_stays_silent() {
+        // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR folder gets the
+        // docs/plans carve-out. The control edit in the same folder, before
+        // the setting exists, nudges.
+        let (tmp, _root) = init_repo_on_main();
+        let plans = tmp.path().join("Meta").join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let file = plans.join("2026-12-01-x.md");
+        let control = edit_input_at(&file, tmp.path(), "warn-1842-control");
+        assert_eq!(
+            WarnMainBranch.run_with_env_allow(&control, None).outcome,
+            Outcome::Nudge,
+            "without the setting the folder is ordinary"
+        );
+        let claude = tmp.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join("settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        let input = edit_input_at(&file, tmp.path(), "warn-1842-configured");
+        assert_eq!(
+            WarnMainBranch.run_with_env_allow(&input, None).outcome,
+            Outcome::Allow,
+            "an edit in the configured plans folder is exempt"
+        );
+    }
+
     // --- GitState resolution parity (replaced two `git -C` spawns) ---
     //
     // Each case pins the verdict AND the marker key the old git spawns
