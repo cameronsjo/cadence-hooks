@@ -8595,11 +8595,22 @@ mod tests {
     /// each line that starts a `fn`. Comment lines are dropped so a doc
     /// mention of `Blocker::Yes` is not read as a construction site.
     fn non_test_fns() -> Vec<(String, String)> {
-        let src = include_str!("doctor.rs");
-        let shipped = src
+        non_test_fns_of(include_str!("doctor.rs"))
+    }
+
+    /// The non-test half of `src`, with line endings normalized to `\n`. A
+    /// Windows checkout with `core.autocrlf=true` turns this file's own text
+    /// into CRLF, which would defeat every `\n`-keyed split below.
+    fn shipped_source(src: &str) -> String {
+        src.replace("\r\n", "\n")
             .split("#[cfg(test)]\nmod tests {")
             .next()
-            .expect("split yields at least one part");
+            .expect("split yields at least one part")
+            .to_string()
+    }
+
+    fn non_test_fns_of(src: &str) -> Vec<(String, String)> {
+        let shipped = shipped_source(src);
         let mut fns: Vec<(String, String)> = Vec::new();
         for line in shipped.lines() {
             let code = line.trim_start();
@@ -8671,6 +8682,10 @@ mod tests {
     /// `run`'s body split into the code `--quiet` skips (between
     /// `quiet-skip-begin` and `quiet-skip-end`) and the code it always runs.
     fn run_regions(fns: &[(String, String)]) -> (String, String) {
+        run_regions_of(fns, include_str!("doctor.rs"))
+    }
+
+    fn run_regions_of(fns: &[(String, String)], src: &str) -> (String, String) {
         let run_body = &fns
             .iter()
             .find(|(name, _)| name == "run")
@@ -8678,10 +8693,8 @@ mod tests {
             .1;
         let (mut skipped, mut kept) = (String::new(), String::new());
         let mut inside = false;
-        for line in include_str!("doctor.rs")
-            .split("#[cfg(test)]\nmod tests {")
-            .next()
-            .unwrap()
+        let shipped = shipped_source(src);
+        for line in shipped
             .split("\npub fn run(")
             .nth(1)
             .expect("run is declared")
@@ -8773,6 +8786,27 @@ mod tests {
                 "{name} returns on `quiet` before its last blocker site"
             );
         }
+    }
+
+    /// A CRLF checkout of this file must parse the same as an LF one: the
+    /// Windows CI runner failed the test above on CRLF text.
+    #[test]
+    fn quiet_skip_parsing_is_line_ending_agnostic() {
+        let lf = include_str!("doctor.rs").replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        assert_ne!(lf, crlf, "the CRLF copy must differ");
+        let (fns_lf, fns_crlf) = (non_test_fns_of(&lf), non_test_fns_of(&crlf));
+        assert_eq!(fns_lf, fns_crlf);
+        assert!(
+            !fns_crlf
+                .iter()
+                .any(|(n, _)| n == "quiet_skipped_checks_construct_no_blockers"),
+            "test module leaked into the shipped half of a CRLF copy"
+        );
+        assert_eq!(
+            run_regions_of(&fns_lf, &lf),
+            run_regions_of(&fns_crlf, &crlf)
+        );
     }
 
     // ── quiet_blocker_envelope (#306, #632) ─────────────────────────────────
