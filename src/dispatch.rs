@@ -238,8 +238,20 @@ pub fn run_logged_plan(plan: CheckPlan, hook: Option<&str>) -> ! {
     let normalized_inputs = expanded_inputs
         .as_deref()
         .unwrap_or(std::slice::from_ref(&input));
+    let rewake = crate::registry::is_async_rewake(hook_name);
     match decide_member(&plan, hook_name, &input, normalized_inputs, started) {
         MemberVerdict::Silent => process::exit(Outcome::Allow.code()),
+        // An async-rewake hook wakes Claude on exit 2 and on nothing else, so
+        // its own fault exits 0: the panic row is already written, and a
+        // fault must never wake Claude.
+        MemberVerdict::Panicked if rewake => process::exit(0),
+        MemberVerdict::Emit(result, _) if rewake => {
+            let (stderr, code) = rewake_output(&result);
+            if let Some(err) = stderr {
+                eprint!("{err}");
+            }
+            process::exit(code)
+        }
         // Exit 1, not 0. Neither code blocks — `Outcome::code` maps every
         // non-Block outcome to 0 — so the *user's* operation proceeds
         // either way, and this arm does not need 0 to fail open. What 1
@@ -254,6 +266,31 @@ pub fn run_logged_plan(plan: CheckPlan, hook: Option<&str>) -> ! {
         // it keeps the louder exit.
         MemberVerdict::Panicked => process::exit(1),
         MemberVerdict::Emit(result, event) => emit_and_exit(&result, event),
+    }
+}
+
+/// What an async-rewake hook ([`crate::registry::ASYNC_REWAKE_HOOKS`]) writes
+/// and exits with: a message (a nudge, or a block) goes to stderr, clamped to
+/// one hook's budget, with exit 2, which Claude Code turns into a reminder
+/// that wakes Claude. No message is a silent exit 0. The feedback footer is
+/// left off: this is a report, not a guard refusing something.
+fn rewake_output(result: &CheckResult) -> (Option<String>, i32) {
+    let message = result
+        .message
+        .as_deref()
+        .filter(|m| !m.is_empty() && matches!(result.outcome, Outcome::Nudge | Outcome::Block));
+    match message {
+        Some(msg) => {
+            let mut text = cadence_hooks_core::display::clamp_hook_output(
+                msg,
+                cadence_hooks_core::display::HOOK_OUTPUT_BUDGET_UTF16 - 1,
+                None,
+            )
+            .into_owned();
+            text.push('\n');
+            (Some(text), 2)
+        }
+        None => (None, 0),
     }
 }
 
@@ -1370,6 +1407,23 @@ fn log_deadline_degradation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewake_output_puts_a_message_on_stderr_with_exit_two() {
+        let (stderr, code) = rewake_output(&CheckResult::nudge("closed 1 straggler"));
+        assert_eq!((stderr.as_deref(), code), (Some("closed 1 straggler\n"), 2));
+        let (stderr, code) = rewake_output(&CheckResult::allow());
+        assert_eq!((stderr, code), (None, 0));
+        let (stderr, code) = rewake_output(&CheckResult::nudge(""));
+        assert_eq!((stderr, code), (None, 0), "an empty message wakes nobody");
+        let long = "x".repeat(cadence_hooks_core::display::HOOK_OUTPUT_BUDGET_UTF16 * 2);
+        let (stderr, _) = rewake_output(&CheckResult::nudge(long));
+        assert!(
+            stderr.is_some_and(|s| cadence_hooks_core::display::utf16_len(&s)
+                <= cadence_hooks_core::display::HOOK_OUTPUT_BUDGET_UTF16),
+            "clamped to one hook's budget"
+        );
+    }
 
     #[test]
     fn drift_tool_label_keeps_plain_names_and_folds_the_rest() {

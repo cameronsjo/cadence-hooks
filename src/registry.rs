@@ -436,12 +436,24 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "verify-pr-autoclose",
-        description: "Verify and repair issue auto-close after PR create/merge",
+        description: "Warn about broken issue refs after gh pr create",
         namespace: "guardrails",
         events: &[HookEvent::PostToolUse],
         // Remote: read-only guard or nudge over the command or repo.
         remote: RemotePolicy::Run,
         suppressible: true,
+    },
+    HookEntry {
+        name: "verify-pr-autoclose-wait",
+        description: "After gh pr merge, wait for issue auto-close and close stragglers (asyncRewake)",
+        namespace: "guardrails",
+        events: &[HookEvent::PostToolUse],
+        // Remote: same calls as the sync half; closes only origin's issues.
+        remote: RemotePolicy::Run,
+        // Not suppressible: its message reports issues it already closed (or
+        // failed to close). Silencing it would hide a side effect that has
+        // already happened, not a suggestion.
+        suppressible: false,
     },
     HookEntry {
         name: "guard-sops-decrypt",
@@ -856,6 +868,17 @@ pub fn is_suppressible(hook: &str) -> bool {
     HOOKS.iter().any(|h| h.name == hook && h.suppressible)
 }
 
+/// Hooks wired `asyncRewake`: they run in the background, and Claude Code
+/// wakes Claude with their stderr only on exit 2 (exit 0 is silent). The
+/// standalone dispatch renders such a hook's nudge as stderr with exit 2, and
+/// exits 0 when the check panics, so a fault in the hook never wakes Claude.
+pub const ASYNC_REWAKE_HOOKS: &[&str] = &["verify-pr-autoclose-wait"];
+
+/// Whether `hook` is in [`ASYNC_REWAKE_HOOKS`].
+pub fn is_async_rewake(hook: &str) -> bool {
+    ASYNC_REWAKE_HOOKS.contains(&hook)
+}
+
 /// The registry entry for `<namespace> <subcommand>`, if one exists.
 pub fn entry(namespace: &str, subcommand: &str) -> Option<&'static HookEntry> {
     HOOKS
@@ -1122,6 +1145,21 @@ mod tests {
     #[test]
     fn namespace_of_returns_none_for_nonexistent() {
         assert_eq!(namespace_of("nonexistent"), None);
+    }
+
+    /// An async-rewake name that matched no hook would leave that hook's
+    /// messages on stdout, where an `asyncRewake` hook is never heard.
+    #[test]
+    fn every_async_rewake_hook_is_a_registered_post_tool_use_hook() {
+        for name in ASYNC_REWAKE_HOOKS {
+            let hook = HOOKS
+                .iter()
+                .find(|h| h.name == *name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(hook.event(), Some(HookEvent::PostToolUse), "{name}");
+        }
+        assert!(is_async_rewake("verify-pr-autoclose-wait"));
+        assert!(!is_async_rewake("verify-pr-autoclose"));
     }
 
     #[test]
