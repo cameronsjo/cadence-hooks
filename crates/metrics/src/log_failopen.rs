@@ -7,6 +7,7 @@
 
 use crate::common;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -100,6 +101,81 @@ fn build_failopen_record_with(
     record
 }
 
+/// The `reason` of the clap version-skew row, the one reason rate-limited at the
+/// writer.
+const VERSION_MISMATCH_REASON: &str = "version_mismatch";
+
+/// Marker file name for one version pair: `failopen-version-mismatch-<16 hex>`,
+/// the digest of (binary version, namespace, subcommand). Hashed because the
+/// namespace and subcommand are argv text, which is not safe as a file name.
+/// Pure.
+fn version_mismatch_marker(
+    binary_version: &str,
+    namespace: Option<&str>,
+    subcommand: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        binary_version,
+        namespace.unwrap_or(""),
+        subcommand.unwrap_or(""),
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("failopen-version-mismatch-{hex}")
+}
+
+/// True when this is the first `version_mismatch` for the version pair
+/// (binary version, namespace, subcommand) today in UTC, so the caller should
+/// write its row. A pair keeps one row per day: an unknown subcommand wired into
+/// a plugin fires on every hook call, and 11,028 of ~14.6k `failopen.jsonl`
+/// rows were this one reason. A different pair, or the same pair on a later
+/// day, still gets its row, so `doctor` still sees every pair.
+///
+/// Check, append, then claim (see [`write_version_mismatch_once`]): this
+/// claims the slot at once, so it is for tests and callers that need no append
+/// ordering.
+///
+/// Fail-open (ADR-0001): an unwritable marker answers `true`, so the row is
+/// written rather than lost.
+#[cfg(test)]
+fn claim_version_mismatch(
+    dir: &Path,
+    binary_version: &str,
+    namespace: Option<&str>,
+    subcommand: Option<&str>,
+) -> bool {
+    let marker = version_mismatch_marker(binary_version, namespace, subcommand);
+    common::claim_daily_alarm(dir, &marker, "seen")
+}
+
+/// Run `append` for a `version_mismatch` row unless the pair already has one
+/// today, and claim the day's slot only when `append` reports success. A failed
+/// append (disk full, unwritable ledger) leaves the pair unclaimed, so the next
+/// call retries instead of staying silent until the next UTC day. Two
+/// concurrent first calls can both pass the check and write two rows; that is
+/// accepted, since the limit is a best-effort rate limit and a duplicate row
+/// beats a lost one. A marker write failure is swallowed (ADR-0001): the row is
+/// already written.
+fn write_version_mismatch_once(
+    dir: &Path,
+    binary_version: &str,
+    namespace: Option<&str>,
+    subcommand: Option<&str>,
+    append: impl FnOnce() -> bool,
+) {
+    let marker = version_mismatch_marker(binary_version, namespace, subcommand);
+    if common::daily_alarm_seen(dir, &marker, "seen") {
+        return;
+    }
+    if append() {
+        common::record_daily_alarm(dir, &marker, "seen");
+    }
+}
+
 /// Append one fail-open event to `<metrics_dir>/failopen.jsonl`.
 ///
 /// `reason` names the degradation (`"panic"` | `"parse"` | `"version_mismatch"`),
@@ -121,6 +197,11 @@ fn build_failopen_record_with(
 /// (which quotes the offending value), and `panic_row_error` in the binary
 /// keeps only compile-time `&str` panic messages and withholds formatted
 /// `String` ones.
+///
+/// A `version_mismatch` row is written once per (binary version, namespace,
+/// subcommand) per UTC day; repeats the same day are dropped. The day's slot is
+/// claimed only after the row is appended, so a failed append is retried by the
+/// next call. Concurrent first calls may both write a row.
 ///
 /// Fully fail-open (ADR-0001): a missing dir it can't create, or a failed open
 /// / write, degrades to a no-op — the caller's exit path is untouched.
@@ -168,17 +249,30 @@ pub fn log_failopen_with(
     );
 
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("failopen.jsonl");
-
-    if let Ok(mut file) = common::open_ledger(&path) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
+    let append = || {
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let path = dir.join("failopen.jsonl");
+        match common::open_ledger(&path) {
+            Ok(mut file) => {
+                // One `write_all` of the record + newline, so a concurrent append
+                // from another session can't interleave a record with its
+                // trailing newline.
+                let mut line = record.to_string();
+                line.push('\n');
+                file.write_all(line.as_bytes()).is_ok()
+            }
+            Err(_) => false,
+        }
+    };
+    // `version_mismatch` repeats on every call of an unknown subcommand, so it
+    // keeps one row per version pair per UTC day, claimed only after the row
+    // lands (see [`write_version_mismatch_once`]).
+    if reason == VERSION_MISMATCH_REASON {
+        write_version_mismatch_once(&dir, binary_version, namespace, subcommand, append);
+    } else {
+        append();
     }
 }
 
@@ -620,6 +714,106 @@ mod tests {
         assert!(tool.starts_with("Bash"), "{tool:?}");
     }
     use crate::common::ENV_LOCK;
+
+    #[test]
+    fn version_mismatch_keeps_one_row_per_pair_per_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = |v, ns, sub| claim_version_mismatch(dir.path(), v, Some(ns), Some(sub));
+        assert!(claim("1.0.0", "lab", "nosuch"), "first sighting writes");
+        assert!(
+            !claim("1.0.0", "lab", "nosuch"),
+            "same pair, same day, dropped"
+        );
+        assert!(claim("1.0.0", "lab", "other"), "another subcommand writes");
+        assert!(
+            claim("1.0.0", "other", "nosuch"),
+            "another namespace writes"
+        );
+        assert!(
+            claim("1.1.0", "lab", "nosuch"),
+            "another binary version writes"
+        );
+        assert!(
+            !claim("1.0.0", "lab", "nosuch"),
+            "the first pair is still held"
+        );
+    }
+
+    #[test]
+    fn version_mismatch_failed_append_leaves_the_pair_unclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let run = |ok: bool| {
+            write_version_mismatch_once(dir.path(), "1.0.0", Some("lab"), Some("nosuch"), || {
+                attempts.set(attempts.get() + 1);
+                ok
+            });
+        };
+        run(false);
+        run(true);
+        assert_eq!(attempts.get(), 2, "a failed append is retried");
+        run(true);
+        assert_eq!(attempts.get(), 2, "a landed row holds the pair for the day");
+    }
+
+    #[test]
+    fn version_mismatch_pair_with_no_names_is_one_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(claim_version_mismatch(dir.path(), "1.0.0", None, None));
+        assert!(!claim_version_mismatch(dir.path(), "1.0.0", None, None));
+    }
+
+    #[test]
+    fn version_mismatch_speaks_again_on_a_later_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = version_mismatch_marker("1.0.0", Some("lab"), Some("nosuch"));
+        std::fs::create_dir_all(dir.path().join("state")).unwrap();
+        std::fs::write(dir.path().join("state").join(&name), "2000-01-01 seen").unwrap();
+        assert!(claim_version_mismatch(
+            dir.path(),
+            "1.0.0",
+            Some("lab"),
+            Some("nosuch")
+        ));
+        assert!(!claim_version_mismatch(
+            dir.path(),
+            "1.0.0",
+            Some("lab"),
+            Some("nosuch")
+        ));
+    }
+
+    #[test]
+    fn version_mismatch_marker_is_a_safe_file_name() {
+        let name = version_mismatch_marker("1.0.0", Some("../../etc"), Some("a/b\0"));
+        assert!(
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "{name}"
+        );
+        assert_ne!(
+            name,
+            version_mismatch_marker("1.0.0", Some("../../etc"), Some("a/b"))
+        );
+    }
+
+    #[test]
+    fn version_mismatch_writes_when_the_marker_cannot_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        // `state` is a file, so no marker can be created: the row must still go out.
+        std::fs::write(dir.path().join("state"), "").unwrap();
+        assert!(claim_version_mismatch(
+            dir.path(),
+            "1.0.0",
+            Some("a"),
+            Some("b")
+        ));
+        assert!(claim_version_mismatch(
+            dir.path(),
+            "1.0.0",
+            Some("a"),
+            Some("b")
+        ));
+    }
 
     // --- record shape ---
 
