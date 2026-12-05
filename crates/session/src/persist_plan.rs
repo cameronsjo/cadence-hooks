@@ -1055,7 +1055,7 @@ fn current_branch(cwd: &str) -> Option<String> {
 }
 
 /// The plans directory used when a repo declares no `CADENCE_PLANS_DIR`.
-const DEFAULT_PLANS_DIR: &str = "docs/plans";
+pub(crate) const DEFAULT_PLANS_DIR: &str = "docs/plans";
 
 /// The per-repo destination key (cadence-hooks#1021, #560): a path RELATIVE to
 /// the checkout root, read from the repo's `.claude/settings*.json` `env`

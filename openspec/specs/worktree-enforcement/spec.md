@@ -90,10 +90,14 @@ A commit target the guard does read MUST still block from a primary even when th
 - **THEN** the hook exits 0 and a bypass `used` row is recorded
 
 ### Requirement: Path and repo carve-outs
-`enforce-worktree` SHALL allow when the repo root is under a temp directory (`/tmp`, `/private/tmp`, `$TMPDIR`); the edited file is inside a `.claude/` directory, under `docs/plans/`, or untracked and gitignored; the repository has no commit on any ref; or the edited file is in a different repository than the session's.
+`enforce-worktree` SHALL allow when the repo root is under a temp directory (`/tmp`, `/private/tmp`, `$TMPDIR`); the edited file is inside a `.claude/` directory, under `docs/plans/` or the repo's `CADENCE_PLANS_DIR` folder, or untracked and gitignored; the repository has no commit on any ref; or the edited file is in a different repository than the session's.
 
 #### Scenario: Plan doc on main
 - **WHEN** an Edit writes `docs/plans/2026-10-20-x.md` in the primary checkout
+- **THEN** the hook exits 0
+
+#### Scenario: Plan in the configured plans folder on main
+- **WHEN** the repo settings set `CADENCE_PLANS_DIR` to `Meta/plans` and an Edit writes `Meta/plans/2026-12-01-x.md` in the primary checkout
 - **THEN** the hook exits 0
 
 #### Scenario: Foreign artifact drop
@@ -141,7 +145,7 @@ Both `dismiss-enforce-worktree` and `dismiss-main-branch-warn` SHALL default `--
 - **THEN** it exits 1 and writes no marker
 
 ### Requirement: Main-branch nudge
-`warn-main-branch` SHALL nudge (exit 0, never block) once per session per repo on a file edit while the repo's branch is `main` or `master`, with a message beginning `You're editing files directly on '<branch>'.` that names the dismiss command and `CADENCE_ALLOW_MAIN`. It MUST stay silent for edits inside a `.claude/` directory or under `docs/plans/`, on other branches, outside a repository, when `CADENCE_ALLOW_MAIN` is truthy, and while snoozed.
+`warn-main-branch` SHALL nudge (exit 0, never block) once per session per repo on a file edit while the repo's branch is `main` or `master`, with a message beginning `You're editing files directly on '<branch>'.` that names the dismiss command and `CADENCE_ALLOW_MAIN`. It MUST stay silent for edits inside a `.claude/` directory, under `docs/plans/` or under the repo's `CADENCE_PLANS_DIR` folder, on other branches, outside a repository, when `CADENCE_ALLOW_MAIN` is truthy, and while snoozed.
 
 #### Scenario: First edit on main
 - **WHEN** a session's first Edit lands in a repo on `main`

@@ -394,6 +394,78 @@ pub fn is_plan_doc_dir(dir: &Path) -> bool {
         .any(|w| w[0].as_os_str() == "docs" && w[1].as_os_str() == "plans")
 }
 
+/// The repo settings key naming a repo's own plans folder (cameronsjo/cadence#2153).
+const PLANS_DIR_KEY: &str = "CADENCE_PLANS_DIR";
+
+/// `dir` made canonical, plus the canonical plans folder the repo holding it
+/// names in `CADENCE_PLANS_DIR`. `None` when `dir` is in no repo, the repo
+/// names no folder, or the value is not a plain relative path inside the
+/// checkout (only `[A-Za-z0-9._-]` components, no `..`, no `.git`), the same
+/// narrow shape the plan readers accept (cadence-hooks#1842).
+///
+/// A `dir` that does not exist yet is resolved through its nearest existing
+/// ancestor, so a new folder under the plans folder still counts. Reads two
+/// small settings files and resolves git state from the filesystem; it spawns
+/// nothing.
+pub fn configured_plans_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (base, tail) = dir.ancestors().find_map(|a| {
+        let canon = std::fs::canonicalize(a).ok()?;
+        Some((canon, dir.strip_prefix(a).ok()?.to_path_buf()))
+    })?;
+    if !tail.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let state = crate::gitstate::GitState::resolve(&base)?;
+    let root = state.repo_root;
+    let value = crate::config::repo_env_flag(&root, PLANS_DIR_KEY)?;
+    let mut plans = root.clone();
+    let mut named = 0;
+    for c in Path::new(&value).components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                let name = name.to_str()?;
+                let plain = !name.is_empty()
+                    && !name.eq_ignore_ascii_case(".git")
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+                if !plain {
+                    return None;
+                }
+                plans.push(name);
+                named += 1;
+            }
+            _ => return None,
+        }
+    }
+    if named == 0 {
+        return None;
+    }
+    // A folder that exists is compared by its real path, so a symlinked or
+    // differently cased spelling matches; one that resolves outside the
+    // checkout names no plans folder.
+    let plans = match std::fs::canonicalize(&plans) {
+        Ok(real) if real.starts_with(&root) => real,
+        Ok(_) => return None,
+        Err(_) => plans,
+    };
+    Some((base.join(tail), plans))
+}
+
+/// Returns true if `dir` is the plans folder its repo names in
+/// `CADENCE_PLANS_DIR`, or inside it: the configured-folder twin of
+/// [`is_plan_doc_dir`] (cadence-hooks#1842). See [`configured_plans_dir`].
+pub fn is_configured_plans_dir(dir: &Path) -> bool {
+    configured_plans_dir(dir).is_some_and(|(dir, plans)| dir.starts_with(plans))
+}
+
+/// [`is_plan_doc_dir`] or [`is_configured_plans_dir`]: the lexical
+/// `docs/plans` test first, so the settings read runs only when it misses.
+pub fn is_any_plans_dir(dir: &Path) -> bool {
+    is_plan_doc_dir(dir) || is_configured_plans_dir(dir)
+}
+
 /// Marker sub-path (relative to a git common dir) recording an active
 /// `dismiss-enforce-worktree` snooze. The common dir already ends in `.git`,
 /// so this resolves on disk to `.git/cadence-hooks/enforce-worktree-snoozed-until`.
@@ -479,7 +551,7 @@ pub fn should_block(
 /// **not** cover the `git commit` arm's broader cross-repo-target scope,
 /// which has no cwd-only analog.
 pub fn would_block_here(dir: &Path) -> bool {
-    if is_claude_managed_dir(dir) || is_plan_doc_dir(dir) {
+    if is_claude_managed_dir(dir) || is_any_plans_dir(dir) {
         return false;
     }
     let Some(state) = crate::gitstate::GitState::resolve(dir) else {
@@ -923,6 +995,38 @@ mod tests {
     }
 
     // --- is_claude_managed_dir / is_plan_doc_dir ---
+
+    #[test]
+    fn configured_plans_folder_is_a_plans_dir() {
+        // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR gets the
+        // docs/plans carve-out, including a not-yet-created subfolder.
+        let scratch = scratch("configured-plans");
+        crate::git_fixtures::init_repo(scratch.path());
+        let root = scratch.path();
+        let plans = root.join("Meta").join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let other = root.join("src");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!is_any_plans_dir(&plans), "no setting, no carve-out");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude").join("settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        assert!(is_any_plans_dir(&plans));
+        assert!(is_any_plans_dir(&plans.join("new-sub")));
+        assert!(!is_any_plans_dir(&other));
+        assert!(!is_any_plans_dir(&root.join("Meta")));
+        for bad in ["../Meta/plans", "", ".", "Meta/.git", "/abs/plans"] {
+            std::fs::write(
+                root.join(".claude").join("settings.json"),
+                format!(r#"{{"env":{{"CADENCE_PLANS_DIR":"{bad}"}}}}"#),
+            )
+            .unwrap();
+            assert!(!is_configured_plans_dir(&plans), "{bad:?}");
+        }
+    }
 
     #[test]
     fn claude_worktree_dir_is_managed() {

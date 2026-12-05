@@ -194,7 +194,7 @@ use cadence_hooks_core::shell::{
 // Carve-out predicates and `git_dir_for_input` come straight from
 // `core::worktree` — no longer borrowed from `warn_main_branch` (cadence-hooks#164).
 use cadence_hooks_core::worktree::{
-    git_dir_for_input, is_claude_managed_dir, is_plan_doc_dir, is_primary_checkout, is_temp_root,
+    git_dir_for_input, is_any_plans_dir, is_claude_managed_dir, is_primary_checkout, is_temp_root,
     is_truthy, should_block,
 };
 use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookInput, Outcome};
@@ -5228,7 +5228,7 @@ fn mutation_nudge(
         // Checked on the containing dir, matching the Edit arm (which checks the
         // file's `git_dir_for_input` parent), so a `.claude/`-component path is
         // still caught.
-        if is_claude_managed_dir(&assess_path) || is_plan_doc_dir(&assess_path) {
+        if is_claude_managed_dir(&assess_path) || is_any_plans_dir(&assess_path) {
             continue;
         }
         // A redirect/verb target may name a file in a not-yet-created subtree;
@@ -5349,7 +5349,7 @@ fn run_enforce_with(input: &HookInput, cfg: &EnvConfig, probe: &mut GitProbe) ->
             // the carve-out is for. Checked on the lexical target path, before
             // the ancestor ascent, so a new file under `.claude/` or
             // `docs/plans/` is still exempt even when its dir doesn't exist yet.
-            if is_claude_managed_dir(&target_dir) || is_plan_doc_dir(&target_dir) {
+            if is_claude_managed_dir(&target_dir) || is_any_plans_dir(&target_dir) {
                 return CheckResult::allow();
             }
             // A Write may name a file in a not-yet-created subtree, whose parent

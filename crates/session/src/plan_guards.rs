@@ -558,7 +558,10 @@ fn plans_for_current_branch(repo_root: &Path) -> Vec<InFlightPlan> {
 /// `\`, or a control byte is never C-quoted and still matches (#1651). No
 /// output, a failed spawn, or a timeout reads as "none ignored", so the
 /// guards keep their old behavior when git can't answer.
-fn git_ignored<'a>(repo_root: &str, rel_paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+pub(crate) fn git_ignored<'a>(
+    repo_root: &str,
+    rel_paths: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
     use cadence_hooks_core::shell::{GitSpawn, run_git_bounded_input};
 
     let mut payload = Vec::new();
@@ -1863,6 +1866,51 @@ mod tests {
         let input = bash_input("s-1651", tmp.path(), "gh pr ready 42", "");
         let res = run_warn_plan_ready_flip(&input);
         assert_eq!(res.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn guards_name_the_docs_plans_plan_beside_a_gitignored_folder_plan() {
+        // cadence-hooks#1842: a docs/plans plan sharing the branch with a plan
+        // in a gitignored CADENCE_PLANS_DIR still draws both guards. The
+        // ignored plan is dropped before a plan is chosen, so it neither
+        // shadows the committed one nor makes the pair read as ambiguous.
+        let tmp = repo_with_plan_and_origin();
+        fs::write(tmp.path().join(".gitignore"), ".claude/plans/\n").unwrap();
+        fs::create_dir_all(tmp.path().join(".claude/plans")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":".claude/plans"}}"#,
+        )
+        .unwrap();
+        // Sorts ahead of the docs/plans plan in scan order.
+        fs::write(
+            tmp.path().join(".claude/plans/2026-01-01-local.md"),
+            "---\nstatus: in-flight\nbranch: main\n---\n\n# Local\n\n- [ ] step\n",
+        )
+        .unwrap();
+        commit_all(tmp.path(), "settings");
+        for i in 0..3 {
+            fs::write(tmp.path().join(format!("w{i}.txt")), "x").unwrap();
+            commit_all(tmp.path(), "work");
+        }
+
+        let tick = run_nudge_plan_tick(&bash_input(
+            "s-1842-tick",
+            tmp.path(),
+            "git commit -m work",
+            "[main abc1234] work\n",
+        ));
+        assert_eq!(tick.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = tick.message.unwrap_or_default();
+        assert!(msg.contains("docs/plans/2026-09-20-work.md"), "{msg}");
+        assert!(!msg.contains("2026-01-01-local.md"), "{msg}");
+
+        let flip =
+            run_warn_plan_ready_flip(&bash_input("s-1842-flip", tmp.path(), "gh pr ready", ""));
+        assert_eq!(flip.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = flip.message.unwrap_or_default();
+        assert!(msg.contains("docs/plans/2026-09-20-work.md"), "{msg}");
+        assert!(!msg.contains("2026-01-01-local.md"), "{msg}");
     }
 
     // Unix only: Windows forbids `"` and tab in file names, so the fixture
