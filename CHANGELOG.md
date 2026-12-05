@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`session start` runs about twice as fast, and `cadence-hooks group` takes SessionStart and SessionEnd hooks.** `session start` reads the repo root and branch from the checkout's git files instead of three `git` spawns (the registry directory is unchanged, symlinked cwd included), counts merged linked worktrees with one `git for-each-ref --merged` over the same 16-branch cap instead of one `merge-base` per worktree, and for the guard fail-open line skips `failopen.jsonl` when today's `not-enforcing` marker is claimed and otherwise reads the live ledger from its end back to the 24-hour window (a 16 MiB ledger: p50 926 ms to 262 ms; empty-state bench: p90 406 ms to 182 ms, both under machine load). `group` now runs `session/start`, `session/backstop-warn`, `cadence/platform-drift` and `metrics/warn-stale`, and the lifecycle loggers `metrics/log-session-start`, `session/end` and `session/backstop-record`; a member's one path option is `<ns>/<hook>=<value>` (`cadence/platform-drift=<baseline.json>`), and `doctor` and the registration audit read that form. Decisions and output are unchanged. The cadence wiring that collapses these hooks into groups follows this release.
+
 ## [0.140.1] - 2026-12-04
 
 ### Fixed

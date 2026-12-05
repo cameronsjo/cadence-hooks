@@ -35,11 +35,15 @@ Each finding SHALL print as `<level> [<plugin>] <file>[:line]: <diagnosis>` foll
 - **THEN** the printed finding contains neither character
 
 ### Requirement: Group entries judged per member
-A `cadence-hooks group ...` entry SHALL be judged member by member, so one stale member is reported by name. A member that is not in `<namespace>/<hook>` form, is not a tool-event check, is split or joined by quoting, or a flag on the group entry, MUST each be reported as a finding that counts as a wired hook not running.
+A `cadence-hooks group ...` entry SHALL be judged member by member, so one stale member is reported by name. A member that is not in `<namespace>/<hook>` form (optionally `=<value>`, the value quoted or not), is not a tool-event or SessionStart check or a lifecycle logger, is split or joined by quoting, or a flag on the group entry, MUST each be reported as a finding that counts as a wired hook not running.
 
 #### Scenario: One stale group member
 - **WHEN** a group entry lists `cadence/git-safety cadence/no-such-hook`
 - **THEN** only `no-such-hook` is reported and `git-safety` is not
+
+#### Scenario: Lifecycle group with a quoted option
+- **WHEN** a group entry lists `cadence/platform-drift="${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json" session/start`
+- **THEN** no finding is reported
 
 ### Requirement: Plugin and cache health checks
 In default mode without `--root`, `doctor` SHALL warn about: an installed hook-shipping plugin with no `enabledPlugins` entry (an explicit `false` stays silent); a plugin removed from its marketplace (in place of a skew warning for it); a pinned cache directory that is missing or empty; orphaned cache version directories; deployed cadence rules that differ from the pinned copy; and a marketplace checkout whose `origin` differs from its declared source.

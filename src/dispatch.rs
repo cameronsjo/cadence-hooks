@@ -142,17 +142,65 @@ impl Drop for SessionIdGuard {
 pub struct CheckPlan {
     check: Box<dyn Check + Send>,
     event: HookEvent,
+    /// A [`Logger`] wrapped by [`LoggerMember`]: it never decides, so it gets
+    /// a logger's rows (timing only, event `logger`), not a check's.
+    logger: bool,
 }
 
 impl CheckPlan {
     /// A check that always reports under `event`.
     pub fn new(check: Box<dyn Check + Send>, event: HookEvent) -> Self {
-        Self { check, event }
+        Self {
+            check,
+            event,
+            logger: false,
+        }
+    }
+
+    /// A logger that can join a `group`. `event` only picks the envelope a
+    /// group falls back to when the payload's event is not modelled (SessionEnd
+    /// has no `HookEvent`); a logger never emits anything of its own.
+    pub fn logger(logger: Box<dyn Logger + Send>, event: HookEvent) -> Self {
+        Self {
+            check: Box::new(LoggerMember(logger)),
+            event,
+            logger: true,
+        }
     }
 
     /// The event this check is wired on.
     pub fn event(&self) -> HookEvent {
         self.event
+    }
+}
+
+/// A [`Logger`] run as a group member. A group parses one [`HookInput`], so
+/// this hands the logger the fields of it that a [`MetricsInput`] shares. Only
+/// loggers that read nothing beyond these (`log-session-start`, `end`,
+/// `backstop-record`) may join a group; `main::group_logger_plan` is the list.
+struct LoggerMember(Box<dyn Logger + Send>);
+
+impl Check for LoggerMember {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn run(&self, input: &HookInput) -> CheckResult {
+        self.0.run(&MetricsInput {
+            session_id: input.session_id.clone(),
+            transcript_path: input.transcript_path.clone(),
+            hook_event_name: input.hook_event_name.clone(),
+            cwd: input.cwd.clone(),
+            source: input.source.clone(),
+            model: input.model.clone(),
+            ..Default::default()
+        });
+        CheckResult::allow()
+    }
+
+    // Loggers spawn git (heartbeat, backstop) and write state files.
+    fn spawns_subprocesses(&self) -> bool {
+        true
     }
 }
 
@@ -392,6 +440,9 @@ fn decide_member(
     started: Instant,
 ) -> MemberVerdict {
     let event = plan.event;
+    if plan.logger {
+        return decide_logger_member(plan, hook_name, input, started);
+    }
     // A panicking check must not skip the telemetry writes or reach the user as
     // a hard exit. `PANIC_GUARDED` tells the global panic hook (src/main.rs) to
     // *return* instead of calling `process::exit` — a panic hook runs before
@@ -510,6 +561,39 @@ fn decide_member(
             }
             MemberVerdict::Emit(Box::new(result), event)
         }
+    }
+}
+
+/// Run a logger member the way [`run_logged_logger`] runs a standalone one: a
+/// panic is caught (the panic hook already wrote its row), a deadline hit is a
+/// fail-open degradation, and the only audit row is the timing row, under the
+/// event name `logger`. A logger never decides, so it never emits.
+fn decide_logger_member(
+    plan: &CheckPlan,
+    hook_name: &str,
+    input: &HookInput,
+    started: Instant,
+) -> MemberVerdict {
+    let _session_guard = SessionIdGuard::arm(input.session_id());
+    let ran = {
+        let _guard = PanicGuard::arm();
+        catch_unwind(AssertUnwindSafe(|| {
+            test_panic_trigger();
+            plan.check.run(input)
+        }))
+    };
+    let namespace = crate::registry::namespace_of(hook_name);
+    log_deadline_degradation(hook_name, namespace, false, input.session_id());
+    cadence_hooks_metrics::log_timing(
+        hook_name,
+        namespace,
+        "logger",
+        started.elapsed().as_millis(),
+        input.session_id(),
+    );
+    match ran {
+        Ok(_) => MemberVerdict::Silent,
+        Err(_) => MemberVerdict::Panicked,
     }
 }
 

@@ -316,6 +316,80 @@ pub fn read_ledger_since(path: &Path, since: &str) -> Option<String> {
     )
 }
 
+/// Read size the tail reader starts at, doubled until it reaches a row older
+/// than the window.
+const TAIL_START_BYTES: u64 = 64 * 1024;
+
+/// The part of the live ledger at `path` that can hold a row at or after
+/// `since`, read from the end of the file instead of from the start.
+///
+/// Rows are appended with the writer's own clock, so `ts` never decreases down
+/// the file (barring a backward clock step), and the rows inside a window are a
+/// suffix. This reads a block from the end, drops its first line (it may start
+/// mid-row), and stops once that first complete line is older than `since`;
+/// otherwise it doubles the block. A row with no readable `ts` never stops the
+/// walk. The result starts at a line boundary, and the caller still filters
+/// rows by `ts`. Bytes that are not UTF-8 make the read `None`, as
+/// `read_to_string` does for a whole file.
+fn read_live_tail_since(path: &Path, since: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut window = TAIL_START_BYTES;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
+        Read::take(&mut file, len - start)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if start == 0 {
+            return String::from_utf8(buf).ok();
+        }
+        // `start > 0`: the first line may be cut, so the rows begin after the
+        // first newline. No newline at all means one row longer than the
+        // window; widen.
+        if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let rows = &buf[nl + 1..];
+            let first_ts = rows
+                .split(|&b| b == b'\n')
+                .next()
+                .and_then(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+                .and_then(|row| row.get("ts").and_then(|v| v.as_str().map(str::to_owned)));
+            if first_ts.is_some_and(|ts| ts.as_str() < since) {
+                return String::from_utf8(rows.to_vec()).ok();
+            }
+        }
+        window = window.saturating_mul(2);
+    }
+}
+
+/// [`read_ledger_since`] with the live file read from its end
+/// ([`read_live_tail_since`]), so a 16 MiB ledger costs a read the size of the
+/// window rather than the file. Use where the caller counts rows inside a
+/// window and nothing else.
+pub fn read_ledger_since_tail(path: &Path, since: &str) -> Option<String> {
+    let since_stamp = compact_stamp(since);
+    let mut all: Option<String> = None;
+    let segments = stamped_segments(path);
+    let old = segments
+        .iter()
+        .filter(|(stamp, _)| *stamp >= since_stamp)
+        .filter_map(|(_, p)| read_joined(std::iter::once(p.as_path())));
+    for part in old.chain(read_live_tail_since(path, since)) {
+        let joined = all.get_or_insert_with(String::new);
+        if !joined.is_empty() && !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined.push_str(&part);
+    }
+    all
+}
+
 /// The newest rotated segment, then the live file: the recent rows a
 /// per-session lookup needs, at a bounded cost (at most about twice the cap).
 pub fn read_ledger_recent(path: &Path) -> Option<String> {
@@ -866,18 +940,25 @@ pub fn today_utc() -> String {
 /// error is swallowed. Both fail toward *speaking* — a repeated alarm beats a
 /// missed one.
 pub fn claim_daily_alarm(dir: &Path, filename: &str, verdict: &str) -> bool {
-    let marker = dir.join("state").join(filename);
-    let token = format!("{} {}", today_utc(), verdict);
-    if let Ok(existing) = std::fs::read_to_string(&marker)
-        && existing.trim() == token
-    {
+    if daily_alarm_claimed(dir, filename, verdict) {
         return false;
     }
+    let marker = dir.join("state").join(filename);
+    let token = format!("{} {}", today_utc(), verdict);
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&marker, &token);
     true
+}
+
+/// Whether today's slot for `verdict` is already recorded in the marker
+/// `claim_daily_alarm` writes. Read-only: lets a caller skip the work that
+/// would decide whether to speak once the answer is known to be "no".
+pub fn daily_alarm_claimed(dir: &Path, filename: &str, verdict: &str) -> bool {
+    let marker = dir.join("state").join(filename);
+    let token = format!("{} {}", today_utc(), verdict);
+    std::fs::read_to_string(&marker).is_ok_and(|existing| existing.trim() == token)
 }
 
 /// Strip display-affecting characters from a file-sourced string before it is
@@ -1045,6 +1126,136 @@ pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    // --- bounded live-ledger tail read ---
+
+    fn ts_row(ts: &str, n: usize) -> String {
+        format!(
+            "{{\"reason\":\"deadline\",\"ts\":\"{ts}\",\"pad\":\"{}\"}}\n",
+            "x".repeat(n)
+        )
+    }
+
+    #[test]
+    fn tail_read_returns_only_the_window_of_a_large_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("failopen.jsonl");
+        let mut body = String::new();
+        // ~3 MiB of old rows, then 20 rows inside the window.
+        for _ in 0..30_000 {
+            body.push_str(&ts_row("2026-01-01T00:00:00Z", 80));
+        }
+        for i in 0..20 {
+            body.push_str(&ts_row(&format!("2026-12-01T00:00:{i:02}Z"), 80));
+        }
+        std::fs::write(&live, &body).unwrap();
+
+        let got = read_ledger_since_tail(&live, "2026-06-01T00:00:00Z").expect("readable");
+        let full = read_ledger_since(&live, "2026-06-01T00:00:00Z").expect("readable");
+        let inside = |s: &str| s.lines().filter(|l| l.contains("2026-12-01")).count();
+        assert_eq!(inside(&got), 20, "every in-window row is returned");
+        assert_eq!(
+            inside(&got),
+            inside(&full),
+            "same in-window rows as the full read"
+        );
+        assert!(
+            got.len() < body.len() / 10,
+            "the old rows are not read: {} of {} bytes",
+            got.len(),
+            body.len()
+        );
+        assert!(
+            got.lines()
+                .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok()),
+            "the result starts on a row boundary"
+        );
+    }
+
+    #[test]
+    fn tail_read_returns_the_whole_file_when_every_row_is_in_the_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("failopen.jsonl");
+        let mut body = String::new();
+        for i in 0..2_000 {
+            body.push_str(&ts_row(
+                &format!("2026-12-01T00:{:02}:{:02}Z", i / 60 % 60, i % 60),
+                80,
+            ));
+        }
+        std::fs::write(&live, &body).unwrap();
+        let got = read_ledger_since_tail(&live, "2026-06-01T00:00:00Z").expect("readable");
+        assert_eq!(got.lines().count(), 2_000);
+    }
+
+    #[test]
+    fn tail_read_keeps_walking_past_a_row_with_no_readable_ts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("failopen.jsonl");
+        let mut body = String::new();
+        body.push_str(&ts_row("2026-01-01T00:00:00Z", 100_000));
+        // Junk at the first complete line a 64 KiB block would land on.
+        for _ in 0..1_000 {
+            body.push_str("not json\n");
+        }
+        for i in 0..5 {
+            body.push_str(&ts_row(&format!("2026-12-01T00:00:{i:02}Z"), 10));
+        }
+        std::fs::write(&live, &body).unwrap();
+        let got = read_ledger_since_tail(&live, "2026-06-01T00:00:00Z").expect("readable");
+        assert_eq!(got.lines().filter(|l| l.contains("2026-12-01")).count(), 5);
+    }
+
+    #[test]
+    fn tail_read_of_a_missing_or_non_file_ledger_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_ledger_since_tail(&tmp.path().join("nope.jsonl"), "2026-01-01T00:00:00Z"),
+            None
+        );
+        let dir_as_ledger = tmp.path().join("d.jsonl");
+        std::fs::create_dir(&dir_as_ledger).unwrap();
+        assert_eq!(
+            read_ledger_since_tail(&dir_as_ledger, "2026-01-01T00:00:00Z"),
+            None
+        );
+    }
+
+    #[test]
+    fn tail_read_still_reads_a_recent_segment_and_skips_an_old_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("failopen.jsonl");
+        std::fs::write(&live, ts_row("2026-12-02T00:00:00Z", 5)).unwrap();
+        std::fs::write(
+            ledger_segment_path(&live, "20261201T000000Z", 0),
+            ts_row("2026-11-30T00:00:00Z", 5),
+        )
+        .unwrap();
+        std::fs::write(
+            ledger_segment_path(&live, "20250101T000000Z", 0),
+            ts_row("2025-01-01T00:00:00Z", 5),
+        )
+        .unwrap();
+        let got = read_ledger_since_tail(&live, "2026-11-01T00:00:00Z").expect("readable");
+        assert_eq!(
+            got.lines().count(),
+            2,
+            "recent segment + live, not the old segment"
+        );
+    }
+
+    #[test]
+    fn daily_alarm_claimed_reads_without_claiming() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!daily_alarm_claimed(tmp.path(), "m.date", "v"));
+        assert!(
+            !tmp.path().join("state").join("m.date").exists(),
+            "a read writes nothing"
+        );
+        assert!(claim_daily_alarm(tmp.path(), "m.date", "v"));
+        assert!(daily_alarm_claimed(tmp.path(), "m.date", "v"));
+        assert!(!daily_alarm_claimed(tmp.path(), "m.date", "other"));
+    }
+
     use super::*;
 
     #[test]

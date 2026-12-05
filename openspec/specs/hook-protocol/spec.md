@@ -211,7 +211,7 @@ On Unix the binary SHALL restore the default SIGPIPE disposition before writing 
 - **THEN** one line prints, no panic message appears, and `failopen.jsonl` gains no row
 
 ### Requirement: Group membership
-`cadence-hooks group <ns>/<hook>...` SHALL run each listed check against one stdin payload in one process, each member on its own thread with its own git budget, panic guard, `CADENCE_DISABLE` resolution, remote policy and audit rows. Only PreToolUse and PostToolUse checks MAY join. An unknown member, a logger, a CLI action, a multi-event or session-event hook, or a duplicate MUST be skipped with a notice while the others run.
+`cadence-hooks group <ns>/<hook>...` SHALL run each listed check against one stdin payload in one process, each member on its own thread with its own git budget, panic guard, `CADENCE_DISABLE`, remote policy and audit rows. PreToolUse, PostToolUse and SessionStart checks MAY join, and so MAY the loggers `log-session-start`, `end` and `backstop-record`, which never block or emit. An unknown member, another logger, a CLI action, or a duplicate MUST be skipped with a notice while the others run.
 
 #### Scenario: Bad members do not stop the rest
 - **WHEN** `group cadence/git-safety cadence/nope metrics/snapshot` receives `ls`
@@ -224,6 +224,25 @@ On Unix the binary SHALL restore the default SIGPIPE disposition before writing 
 #### Scenario: Malformed payload
 - **WHEN** a group of two members receives a payload that is not JSON
 - **THEN** it exits 0 and writes one `parse` row per member
+
+#### Scenario: SessionStart group
+- **WHEN** `group cadence/platform-drift=<baseline> session/start metrics/log-session-start` receives a SessionStart payload for a repo
+- **THEN** the session is registered, `state/<session_id>.start` is written, and one envelope carries the drift nudge and the start disclosures a separate run of each would print
+
+#### Scenario: SessionEnd group
+- **WHEN** `group session/end session/backstop-record` receives a SessionEnd payload
+- **THEN** the session's registry record is removed and nothing is printed
+
+### Requirement: Group member option
+A group member MAY carry its one path option as `<ns>/<hook>=<value>`: `cadence/platform-drift=<path>` is `--baseline <path>` and `cadence/guard-held-close=<path>` is `--ledger <path>`. The same `=<value>` on any other member MUST skip that member with a notice.
+
+#### Scenario: Baseline through a group
+- **WHEN** a group lists `cadence/platform-drift=<drifted baseline>`
+- **THEN** it nudges as `platform-drift --baseline <drifted baseline>` does
+
+#### Scenario: Option on a member that takes none
+- **WHEN** a group lists `session/start=/x`
+- **THEN** that member is skipped with a notice and the others run
 
 ### Requirement: Group results merge like separate processes
 A group SHALL merge member verdicts as separate processes would: any block exits 2 with every blocker's message, then nudges and notices, on stderr; otherwise one exit-0 envelope carries every ask reason and every nudge; notices alone exit 1 on stderr. On PostToolUse an output rewrite SHALL survive a sibling block. After the git budget plus one second (9 s with the budget disabled) the group MUST emit what was decided, failing open for any member still running.

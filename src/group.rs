@@ -17,7 +17,10 @@
 //! hook.
 
 use crate::dispatch::{self, GroupMember};
-use crate::{check_plan, hook_name, is_known_cli_action, parse_plain_hook_command};
+use crate::{
+    CadenceCommands, Commands, check_plan, group_logger_plan, hook_name, is_known_cli_action,
+    parse_plain_hook_command,
+};
 use cadence_hooks_core::HookEvent;
 use cadence_hooks_core::bypass::{self, BypassState};
 
@@ -27,27 +30,65 @@ pub(crate) enum Rejected {
     /// Not `<namespace>/<hook>`, or no such hook in this build (likely a
     /// plugin that expects a newer binary).
     Unknown,
-    /// A logger, a CLI action, or a SessionStart check: `group` runs only
-    /// tool-event checks, which take no arguments and report one fixed event.
+    /// A logger outside the lifecycle set, a CLI action, or a check on an
+    /// event `group` does not run (tool events and SessionStart only).
     NotAToolCheck,
+    /// `=<value>` on a member that takes no option.
+    NoOption,
     /// Listed twice.
     Duplicate,
 }
 
+/// The one option a member can carry, as `<namespace>/<hook>=<value>`: the
+/// path a hooks.json entry passes as a flag when it runs the hook on its own.
+/// `cadence/platform-drift=<path>` is `platform-drift --baseline <path>`.
+fn with_option(cmd: Commands, value: &str) -> Result<Commands, Rejected> {
+    match cmd {
+        Commands::Cadence(CadenceCommands::PlatformDrift { .. }) => {
+            Ok(Commands::Cadence(CadenceCommands::PlatformDrift {
+                baseline: Some(value.to_string()),
+            }))
+        }
+        Commands::Cadence(CadenceCommands::GuardHeldClose { .. }) => {
+            Ok(Commands::Cadence(CadenceCommands::GuardHeldClose {
+                ledger: Some(value.to_string()),
+            }))
+        }
+        _ => Err(Rejected::NoOption),
+    }
+}
+
 /// Resolve `spec` to its canonical name and check, or say why not.
+///
+/// A member is a PreToolUse or PostToolUse check, a SessionStart check, or one
+/// of the lifecycle loggers ([`group_logger_plan`]).
 pub(crate) fn resolve(spec: &str) -> Result<(&'static str, dispatch::CheckPlan), Rejected> {
-    let (namespace, hook) = spec.split_once('/').ok_or(Rejected::Unknown)?;
+    let (path, option) = match spec.split_once('=') {
+        Some((_, "")) => return Err(Rejected::Unknown),
+        Some((path, value)) => (path, Some(value)),
+        None => (spec, None),
+    };
+    let (namespace, hook) = path.split_once('/').ok_or(Rejected::Unknown)?;
     if namespace.is_empty() || hook.is_empty() || hook.contains('/') {
         return Err(Rejected::Unknown);
     }
-    let cmd = match parse_plain_hook_command(namespace, hook) {
+    let mut cmd = match parse_plain_hook_command(namespace, hook) {
         Some(cmd) => cmd,
         None if is_known_cli_action(namespace, hook) => return Err(Rejected::NotAToolCheck),
         None => return Err(Rejected::Unknown),
     };
+    if let Some(value) = option {
+        cmd = with_option(cmd, value)?;
+    }
     let name = hook_name(&cmd).ok_or(Rejected::NotAToolCheck)?;
+    if let Some(plan) = group_logger_plan(&cmd) {
+        return Ok((name, plan));
+    }
     let plan = check_plan(&cmd).ok_or(Rejected::NotAToolCheck)?;
-    if !matches!(plan.event(), HookEvent::PreToolUse | HookEvent::PostToolUse) {
+    if !matches!(
+        plan.event(),
+        HookEvent::PreToolUse | HookEvent::PostToolUse | HookEvent::SessionStart
+    ) {
         return Err(Rejected::NotAToolCheck);
     }
     Ok((name, plan))
@@ -125,8 +166,13 @@ fn rejection_notice(spec: &str, why: &Rejected) -> String {
              the other members still ran."
         ),
         Rejected::NotAToolCheck => format!(
-            "cadence-hooks: group member '{spec}' is not a tool-event check, so it \
-             cannot run in a group; wire it as its own hook."
+            "cadence-hooks: group member '{spec}' is not a tool-event or SessionStart \
+             check or a lifecycle logger, so it cannot run in a group; wire it as its \
+             own hook."
+        ),
+        Rejected::NoOption => format!(
+            "cadence-hooks: group member '{spec}' takes no `=<value>` option; it was \
+             not run."
         ),
         Rejected::Duplicate => {
             format!("cadence-hooks: group member '{spec}' is listed twice; it ran once.")
@@ -165,19 +211,67 @@ mod tests {
     }
 
     #[test]
-    fn rejects_loggers_cli_actions_and_session_checks() {
+    fn rejects_other_loggers_and_cli_actions() {
         for spec in [
             "metrics/snapshot",
+            "metrics/log-commit",
             "metrics/grade",
             "guardrails/dismiss-main-branch-warn",
-            "session/start",
-            "cadence/platform-drift",
+            "session/declare",
         ] {
             assert_eq!(
                 resolve(spec).err(),
                 Some(Rejected::NotAToolCheck),
                 "{spec} must not join a group"
             );
+        }
+    }
+
+    #[test]
+    fn resolves_session_start_checks_and_lifecycle_loggers() {
+        for (spec, name) in [
+            ("session/start", "start"),
+            ("session/backstop-warn", "backstop-warn"),
+            ("cadence/platform-drift", "platform-drift"),
+            ("metrics/warn-stale", "warn-stale"),
+            ("metrics/log-session-start", "log-session-start"),
+            ("session/end", "end"),
+            ("session/backstop-record", "backstop-record"),
+        ] {
+            let (resolved, _) = resolve(spec)
+                .unwrap_or_else(|e| panic!("{spec} should resolve for a group, got {e:?}"));
+            assert_eq!(resolved, name, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_member_option_reaches_the_check_and_only_where_one_exists() {
+        let (name, _) = resolve("cadence/platform-drift=/some/dir/platform-baseline.json")
+            .expect("platform-drift takes a baseline path");
+        assert_eq!(name, "platform-drift");
+        assert_eq!(
+            resolve("session/start=/x").err(),
+            Some(Rejected::NoOption),
+            "a member with no option refuses one"
+        );
+        assert_eq!(
+            resolve("cadence/platform-drift=").err(),
+            Some(Rejected::Unknown),
+            "an empty value is not a path"
+        );
+    }
+
+    /// The path in `=<path>` is the one `--baseline <path>` carries: a drifted
+    /// baseline file nudges through the group exactly as it does standalone.
+    #[test]
+    fn a_member_baseline_option_is_the_standalone_baseline_flag() {
+        let via_group = crate::parse_plain_hook_command("cadence", "platform-drift")
+            .and_then(|cmd| with_option(cmd, "/p.json").ok());
+        match via_group {
+            Some(Commands::Cadence(CadenceCommands::PlatformDrift { baseline })) => {
+                assert_eq!(baseline.as_deref(), Some("/p.json"));
+            }
+            _ => panic!("platform-drift did not take the baseline"),
         }
     }
 

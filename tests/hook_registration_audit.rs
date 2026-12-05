@@ -947,6 +947,9 @@ fn extract_dispatches(command: &str) -> Vec<String> {
                     .starts_with(['>', '<']))
         })
         .filter(|t| !t.starts_with('-'))
+        // `ns/hook="${CLAUDE_PLUGIN_ROOT}/x.json"`: the `=<value>` option is not
+        // part of the member's identity.
+        .map(|member| member.split_once('=').map_or(member, |(name, _)| name))
         .map(|member| match member.split_once('/') {
             Some((ns, sub)) => format!("{ns} {sub}"),
             None => format!("group {member}"),
@@ -969,6 +972,13 @@ fn extract_dispatches_expands_group_members() {
     assert_eq!(
         extract_dispatches("x/run-cadence-hooks.sh group bogus"),
         vec!["group bogus"]
+    );
+    assert_eq!(
+        extract_dispatches(
+            r#"x/run-cadence-hooks.sh group cadence/platform-drift="${CLAUDE_PLUGIN_ROOT}/config/b.json" session/start"#
+        ),
+        vec!["cadence platform-drift", "session start"],
+        "a member's =<value> option is not part of its identity"
     );
     assert_eq!(
         extract_dispatches("x/run-cadence-hooks.sh group cadence/terminology 2>/dev/null || true"),

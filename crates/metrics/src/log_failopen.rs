@@ -423,7 +423,8 @@ pub fn recent_failopen_report(
     recency_reasons: &[&str],
 ) -> (FailopenCounts, HashMap<String, FailopenRecency>) {
     let cutoff = window_cutoff(now, window);
-    let Some(contents) = common::read_ledger_since(&dir.join("failopen.jsonl"), &cutoff) else {
+    let Some(contents) = common::read_ledger_since_tail(&dir.join("failopen.jsonl"), &cutoff)
+    else {
         return (FailopenCounts::default(), HashMap::new());
     };
     let counts = counts_from(&contents, &cutoff, current_version);

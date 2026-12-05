@@ -170,7 +170,11 @@ enum Commands {
     ///
     /// For hooks.json wiring: one `group` entry replaces one entry per check,
     /// which saves a process launch per check on every matching tool call.
-    /// Every member must be a PreToolUse or PostToolUse check on the same event.
+    /// Every member must be a PreToolUse, PostToolUse or SessionStart check, or one of
+    /// the lifecycle loggers (metrics/log-session-start, session/end,
+    /// session/backstop-record). Put the members of one event in one group.
+    /// A member that takes one path option passes it as `<namespace>/<hook>=<value>`
+    /// (cadence/platform-drift=<baseline.json>).
     Group {
         /// Checks to run, in order, as <namespace>/<hook> (e.g. cadence/terminology)
         #[arg(required = true, value_name = "NAMESPACE/HOOK")]
@@ -956,6 +960,31 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         | Commands::Doctor { .. }
         | Commands::MigrateConfig => None,
     }
+}
+
+/// Loggers that may join a `group`, as plans. Only those whose `run` reads no
+/// more than [`HookInput`] carries (session id, cwd, transcript path, event
+/// name, source, model): the lifecycle loggers. Any other logger stays its own
+/// process, and `group` says so.
+fn group_logger_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
+    use dispatch::CheckPlan;
+    Some(match cmd {
+        Commands::Metrics(MetricsCommands::LogSessionStart) => CheckPlan::logger(
+            Box::new(cadence_hooks_metrics::LogSessionStart),
+            HookEvent::SessionStart,
+        ),
+        // SessionEnd has no `HookEvent`; the plan's event is only the envelope
+        // fallback, and a logger group never emits one.
+        Commands::Session(SessionCommands::End) => CheckPlan::logger(
+            Box::new(cadence_hooks_session::end::End),
+            HookEvent::SessionStart,
+        ),
+        Commands::Session(SessionCommands::BackstopRecord) => CheckPlan::logger(
+            Box::new(cadence_hooks_session::backstop::BackstopRecord),
+            HookEvent::SessionStart,
+        ),
+        _ => return None,
+    })
 }
 
 /// The check a hook subcommand runs, and the event it reports under.

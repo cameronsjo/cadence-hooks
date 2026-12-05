@@ -256,7 +256,22 @@ fn group_members(command: &str) -> Option<Vec<String>> {
 /// [`crate::group::resolve`], the same resolution a group run uses, so doctor
 /// cannot pass a member the binary then refuses.
 fn judge_group_member(token: &str, channel: InstallChannel) -> Option<SkewDiagnosis> {
-    let unquoted = token.trim_matches(|c| c == '\'' || c == '"');
+    // `<namespace>/<hook>=<value>` carries the member's one path option, and the
+    // value is what a hooks.json entry quotes (`="${CLAUDE_PLUGIN_ROOT}/x.json"`).
+    // Judge the name part on its own and the value's quoting on its own.
+    let (name_part, option_part) = match token.split_once('=') {
+        Some((name, value)) if !token.starts_with('-') => (name, Some(value)),
+        _ => (token, None),
+    };
+    let option_unquoted = option_part.map(|v| v.trim_matches(|c| c == '\'' || c == '"'));
+    let unquoted_name = name_part.trim_matches(|c| c == '\'' || c == '"');
+    let unquoted_owned = match option_unquoted {
+        Some(value) => format!("{unquoted_name}={value}"),
+        None => unquoted_name.to_string(),
+    };
+    let unquoted = unquoted_owned.as_str();
+    let value_quoting_unbalanced =
+        option_part.is_some_and(|v| v.starts_with(['\'', '"']) != v.ends_with(['\'', '"']));
     if token.starts_with('-') {
         return Some(SkewDiagnosis {
             blocker: Blocker::Yes,
@@ -267,8 +282,9 @@ fn judge_group_member(token: &str, channel: InstallChannel) -> Option<SkewDiagno
             remediation: "remove the flag from the group entry".to_string(),
         });
     }
-    if unquoted.contains(char::is_whitespace)
-        || token.starts_with(['\'', '"']) != token.ends_with(['\'', '"'])
+    if unquoted_name.contains(char::is_whitespace)
+        || value_quoting_unbalanced
+        || (option_part.is_none() && token.starts_with(['\'', '"']) != token.ends_with(['\'', '"']))
     {
         return Some(SkewDiagnosis {
             blocker: Blocker::Yes,
@@ -284,8 +300,8 @@ fn judge_group_member(token: &str, channel: InstallChannel) -> Option<SkewDiagno
         Err(crate::group::Rejected::NotAToolCheck) => Some(SkewDiagnosis {
             blocker: Blocker::Yes,
             diagnosis: format!(
-                "group member '{unquoted}' is not a tool-event check (a logger, a CLI \
-                 action, or a SessionStart hook), so a group run skips it"
+                "group member '{unquoted}' is not a tool-event or SessionStart check or a \
+                 lifecycle logger (a CLI action, or another logger), so a group run skips it"
             ),
             remediation: "wire it as its own hooks.json entry".to_string(),
         }),
@@ -6997,6 +7013,28 @@ mod tests {
     }
 
     #[test]
+    fn a_lifecycle_group_with_a_quoted_baseline_option_has_no_findings() {
+        assert!(
+            group_findings(
+                r#"cadence-hooks group cadence/platform-drift="${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json" session/start session/backstop-warn"#
+            )
+            .is_empty()
+        );
+        assert!(
+            group_findings("cadence-hooks group session/end session/backstop-record").is_empty()
+        );
+        assert!(
+            group_findings("cadence-hooks group metrics/warn-stale metrics/log-session-start")
+                .is_empty()
+        );
+        // An unbalanced quote on the value is still a quoting problem.
+        let findings = group_findings(
+            r#"cadence-hooks group cadence/platform-drift="/x/b.json session/start"#,
+        );
+        assert!(!findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
     fn group_member_problems_are_each_reported() {
         let findings = group_findings(
             r#"cadence-hooks group cadence/terminology cadence/retired-hook bogus metrics/log-commit --fast "cadence/git-safety cadence/env-vars""#,
@@ -7012,11 +7050,7 @@ mod tests {
             "{}",
             findings[1]
         );
-        assert!(
-            findings[2].contains("not a tool-event check"),
-            "{}",
-            findings[2]
-        );
+        assert!(findings[2].contains("lifecycle logger"), "{}", findings[2]);
         assert!(findings[3].contains("takes no flags"), "{}", findings[3]);
         assert!(findings[4].contains("quoting"), "{}", findings[4]);
         assert!(findings[5].contains("quoting"), "{}", findings[5]);
