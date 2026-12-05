@@ -166,7 +166,7 @@ pub fn failopen_disclosure_line(
     // later the same day while deadline rows remain, and the degraded line
     // would have spoken. The not-enforcing line already spoke today, so
     // nothing new is lost.
-    if crate::common::daily_alarm_claimed(dir, MARKER_FILE, tier_token(Tier::NotEnforcing)) {
+    if crate::common::daily_alarm_seen(dir, MARKER_FILE, tier_token(Tier::NotEnforcing)) {
         return None;
     }
     // The `current_version` argument only narrows `version_mismatch`, which

@@ -940,25 +940,32 @@ pub fn today_utc() -> String {
 /// error is swallowed. Both fail toward *speaking* — a repeated alarm beats a
 /// missed one.
 pub fn claim_daily_alarm(dir: &Path, filename: &str, verdict: &str) -> bool {
-    if daily_alarm_claimed(dir, filename, verdict) {
+    if daily_alarm_seen(dir, filename, verdict) {
         return false;
     }
+    record_daily_alarm(dir, filename, verdict);
+    true
+}
+
+/// True when today's marker already names `verdict`: the read half of
+/// [`claim_daily_alarm`], for a caller that must write the marker only after
+/// its own work succeeded (pair with [`record_daily_alarm`]). An unreadable
+/// marker counts as absent (fail-open).
+pub fn daily_alarm_seen(dir: &Path, filename: &str, verdict: &str) -> bool {
+    let token = format!("{} {}", today_utc(), verdict);
+    std::fs::read_to_string(dir.join("state").join(filename))
+        .is_ok_and(|existing| existing.trim() == token)
+}
+
+/// Write today's marker for `verdict`: the write half of [`claim_daily_alarm`].
+/// A write error is swallowed (fail-open).
+pub fn record_daily_alarm(dir: &Path, filename: &str, verdict: &str) {
     let marker = dir.join("state").join(filename);
     let token = format!("{} {}", today_utc(), verdict);
     if let Some(parent) = marker.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&marker, &token);
-    true
-}
-
-/// Whether today's slot for `verdict` is already recorded in the marker
-/// `claim_daily_alarm` writes. Read-only: lets a caller skip the work that
-/// would decide whether to speak once the answer is known to be "no".
-pub fn daily_alarm_claimed(dir: &Path, filename: &str, verdict: &str) -> bool {
-    let marker = dir.join("state").join(filename);
-    let token = format!("{} {}", today_utc(), verdict);
-    std::fs::read_to_string(&marker).is_ok_and(|existing| existing.trim() == token)
 }
 
 /// Strip display-affecting characters from a file-sourced string before it is
@@ -1244,16 +1251,16 @@ mod tests {
     }
 
     #[test]
-    fn daily_alarm_claimed_reads_without_claiming() {
+    fn daily_alarm_seen_reads_without_claiming() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(!daily_alarm_claimed(tmp.path(), "m.date", "v"));
+        assert!(!daily_alarm_seen(tmp.path(), "m.date", "v"));
         assert!(
             !tmp.path().join("state").join("m.date").exists(),
             "a read writes nothing"
         );
         assert!(claim_daily_alarm(tmp.path(), "m.date", "v"));
-        assert!(daily_alarm_claimed(tmp.path(), "m.date", "v"));
-        assert!(!daily_alarm_claimed(tmp.path(), "m.date", "other"));
+        assert!(daily_alarm_seen(tmp.path(), "m.date", "v"));
+        assert!(!daily_alarm_seen(tmp.path(), "m.date", "other"));
     }
 
     use super::*;
