@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`failopen.jsonl` keeps one `version_mismatch` row per version pair per day.** An unknown subcommand wired into a plugin wrote a row on every hook call (11,028 of about 14.6k rows on one machine). The row now goes out once per (binary version, namespace, subcommand) per UTC day, tracked by a marker in `state/`; `doctor` still sees every pair, and the exit code and stderr notice do not change. The metrics spec and the `log_timing.rs` docs now say `hooks.jsonl` lists only runs over the slow-hook threshold. (cameronsjo/cadence#2315)
+
 ## [0.140.1] - 2026-12-04
 
 ### Fixed
