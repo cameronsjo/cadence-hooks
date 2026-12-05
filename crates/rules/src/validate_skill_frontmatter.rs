@@ -271,7 +271,8 @@ fn classify_path(path: &str) -> FileType {
         FileType::Agent
     } else if is_markdown && is_definition_of("agents", prefix, &segments) {
         FileType::ProjectAgent
-    } else if is_markdown && is_plan_path(&segments) {
+    } else if is_markdown && (is_plan_path(&segments) || is_configured_plan_path(prefix, &segments))
+    {
         FileType::Plan
     } else {
         FileType::Other
@@ -301,6 +302,19 @@ fn is_plan_path(segments: &[&str]) -> bool {
     n >= 3
         && segments[n - 2].eq_ignore_ascii_case("plans")
         && segments[n - 3].eq_ignore_ascii_case("docs")
+}
+
+/// A direct child of the plans folder the repo names in `CADENCE_PLANS_DIR`
+/// (cadence-hooks#1842): the configured-folder twin of [`is_plan_path`].
+/// Resolved from the filesystem and the repo's settings; any path that
+/// cannot be resolved is not a plan.
+fn is_configured_plan_path(prefix: &str, segments: &[&str]) -> bool {
+    let Some((_, parent)) = segments.split_last() else {
+        return false;
+    };
+    let dir = std::path::Path::new(prefix).join(parent.join("/"));
+    cadence_hooks_core::worktree::configured_plans_dir(&dir)
+        .is_some_and(|(dir, plans)| dir == plans)
 }
 
 fn extract_frontmatter(content: &str) -> Option<Vec<(String, String)>> {
@@ -2665,6 +2679,40 @@ mod tests {
         assert_eq!(classify_path("/repo/docs/plans/x.md"), FileType::Plan);
         assert_eq!(classify_path("/repo/docs/plans/sub/x.md"), FileType::Other);
         assert_eq!(classify_path("/repo/plans/x.md"), FileType::Other);
+    }
+
+    #[test]
+    fn direct_children_of_the_configured_plans_folder_are_plans() {
+        // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR is a plans folder
+        // too, judged like docs/plans; its subfolders are not.
+        let dir = tempfile::tempdir().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::create_dir_all(dir.path().join("Meta/plans/sub")).unwrap();
+        let plan = as_hook_path(&dir.path().join("Meta/plans/2026-11-01-x.md"));
+        let nested = as_hook_path(&dir.path().join("Meta/plans/sub/x.md"));
+        // No setting yet: an ordinary folder.
+        assert_eq!(classify_path(&plan), FileType::Other);
+        std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        std::fs::write(
+            dir.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_path(&plan), FileType::Plan);
+        assert_eq!(classify_path(&nested), FileType::Other);
+        // A value that climbs out of the checkout names no plans folder.
+        std::fs::write(
+            dir.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"../Meta/plans"}}"#,
+        )
+        .unwrap();
+        assert_eq!(classify_path(&plan), FileType::Other);
     }
 
     // ---- delta review (N1-N9, I1) ----

@@ -194,7 +194,7 @@ use cadence_hooks_core::shell::{
 // Carve-out predicates and `git_dir_for_input` come straight from
 // `core::worktree` — no longer borrowed from `warn_main_branch` (cadence-hooks#164).
 use cadence_hooks_core::worktree::{
-    git_dir_for_input, is_claude_managed_dir, is_plan_doc_dir, is_primary_checkout, is_temp_root,
+    git_dir_for_input, is_any_plans_dir, is_claude_managed_dir, is_primary_checkout, is_temp_root,
     is_truthy, should_block,
 };
 use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookInput, Outcome};
@@ -5228,7 +5228,7 @@ fn mutation_nudge(
         // Checked on the containing dir, matching the Edit arm (which checks the
         // file's `git_dir_for_input` parent), so a `.claude/`-component path is
         // still caught.
-        if is_claude_managed_dir(&assess_path) || is_plan_doc_dir(&assess_path) {
+        if is_claude_managed_dir(&assess_path) || is_any_plans_dir(&assess_path) {
             continue;
         }
         // A redirect/verb target may name a file in a not-yet-created subtree;
@@ -5349,7 +5349,7 @@ fn run_enforce_with(input: &HookInput, cfg: &EnvConfig, probe: &mut GitProbe) ->
             // the carve-out is for. Checked on the lexical target path, before
             // the ancestor ascent, so a new file under `.claude/` or
             // `docs/plans/` is still exempt even when its dir doesn't exist yet.
-            if is_claude_managed_dir(&target_dir) || is_plan_doc_dir(&target_dir) {
+            if is_claude_managed_dir(&target_dir) || is_any_plans_dir(&target_dir) {
                 return CheckResult::allow();
             }
             // A Write may name a file in a not-yet-created subtree, whose parent
@@ -8000,6 +8000,61 @@ mod tests {
             let r = run_enforce(&input, &cfg(false, false));
             assert_eq!(r.outcome, Outcome::Allow, "carve-out for {sub}");
         }
+    }
+
+    /// Point the primary's repo settings at `Meta/plans` as its plans folder.
+    fn configure_plans_dir(primary: &Path) {
+        std::fs::create_dir_all(primary.join(".claude")).unwrap();
+        std::fs::write(
+            primary.join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn configured_plans_folder_edit_exempt_in_primary() {
+        // cadence-hooks#1842: the Edit/Write arm gives the repo's
+        // CADENCE_PLANS_DIR folder the docs/plans carve-out, including a
+        // file in a subfolder that does not exist yet.
+        let scratch = scratch("carveout-configured");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        let file = primary.join("Meta/plans/2026-12-01-p.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let r = run_enforce(&edit_in(&primary, &file), &cfg(false, false));
+        assert_eq!(
+            r.outcome,
+            Outcome::Block,
+            "control: no setting, no carve-out"
+        );
+        configure_plans_dir(&primary);
+        for f in [file, primary.join("Meta/plans/new/2026-12-01-q.md")] {
+            let r = run_enforce(&edit_in(&primary, &f), &cfg(false, false));
+            assert_eq!(r.outcome, Outcome::Allow, "carve-out for {}", f.display());
+        }
+        let other = primary.join("src.rs");
+        let r = run_enforce(&edit_in(&primary, &other), &cfg(false, false));
+        assert_eq!(r.outcome, Outcome::Block, "outside the folder still blocks");
+    }
+
+    #[test]
+    fn configured_plans_folder_mutation_does_not_nudge_in_primary() {
+        // cadence-hooks#1842: the subprocess-mutation arm shares the
+        // carve-out, so appending to a tracked plan there stays silent.
+        let scratch = scratch("mut-configured-plans");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        std::fs::create_dir_all(primary.join("Meta/plans")).unwrap();
+        std::fs::write(primary.join("Meta/plans/p.md"), "- [ ] a\n").unwrap();
+        git_in(&primary, &["add", "Meta/plans/p.md"]);
+        git_in(&primary, &["commit", "-q", "-m", "add plan"]);
+        let run = || {
+            let mut input = make_bash("echo '- [x] a' >> Meta/plans/p.md");
+            input.cwd = Some(primary.to_string_lossy().into_owned());
+            run_enforce(&input, &cfg(false, false)).outcome
+        };
+        assert_eq!(run(), Outcome::Nudge, "control: no setting, nudges");
+        configure_plans_dir(&primary);
+        assert_eq!(run(), Outcome::Allow, "configured plans folder is exempt");
     }
 
     #[test]

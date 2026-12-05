@@ -394,6 +394,44 @@ pub fn is_plan_doc_dir(dir: &Path) -> bool {
         .any(|w| w[0].as_os_str() == "docs" && w[1].as_os_str() == "plans")
 }
 
+/// `dir` made canonical, plus the canonical plans folder the repo holding it
+/// names in `CADENCE_PLANS_DIR`. `None` when `dir` is in no repo or the repo
+/// names no folder the plan readers would accept: the value goes through
+/// [`crate::plans_dir::configured_plans_dir`], the same validator the readers
+/// use (cadence-hooks#1842), so the folder exempted here is the folder they
+/// scan.
+///
+/// A `dir` that does not exist yet is resolved through its nearest existing
+/// ancestor, so a new folder under the plans folder still counts. Reads small
+/// settings files and resolves git state from the filesystem; it spawns
+/// nothing.
+pub fn configured_plans_dir(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (base, tail) = dir.ancestors().find_map(|a| {
+        let canon = std::fs::canonicalize(a).ok()?;
+        Some((canon, dir.strip_prefix(a).ok()?.to_path_buf()))
+    })?;
+    if !tail.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let root = crate::gitstate::GitState::resolve(&base)?.repo_root;
+    let rel = crate::plans_dir::configured_plans_dir_from_env(&root)?;
+    let plans = rel.split('/').fold(root, |p, c| p.join(c));
+    Some((base.join(tail), plans))
+}
+
+/// Returns true if `dir` is the plans folder its repo names in
+/// `CADENCE_PLANS_DIR`, or inside it: the configured-folder twin of
+/// [`is_plan_doc_dir`] (cadence-hooks#1842). See [`configured_plans_dir`].
+pub fn is_configured_plans_dir(dir: &Path) -> bool {
+    configured_plans_dir(dir).is_some_and(|(dir, plans)| dir.starts_with(plans))
+}
+
+/// [`is_plan_doc_dir`] or [`is_configured_plans_dir`]: the lexical
+/// `docs/plans` test first, so the settings read runs only when it misses.
+pub fn is_any_plans_dir(dir: &Path) -> bool {
+    is_plan_doc_dir(dir) || is_configured_plans_dir(dir)
+}
+
 /// Marker sub-path (relative to a git common dir) recording an active
 /// `dismiss-enforce-worktree` snooze. The common dir already ends in `.git`,
 /// so this resolves on disk to `.git/cadence-hooks/enforce-worktree-snoozed-until`.
@@ -479,7 +517,7 @@ pub fn should_block(
 /// **not** cover the `git commit` arm's broader cross-repo-target scope,
 /// which has no cwd-only analog.
 pub fn would_block_here(dir: &Path) -> bool {
-    if is_claude_managed_dir(dir) || is_plan_doc_dir(dir) {
+    if is_claude_managed_dir(dir) || is_any_plans_dir(dir) {
         return false;
     }
     let Some(state) = crate::gitstate::GitState::resolve(dir) else {
@@ -924,6 +962,84 @@ mod tests {
 
     // --- is_claude_managed_dir / is_plan_doc_dir ---
 
+    /// cadence-hooks#1842 review: a configured folder that is an in-repo
+    /// symlink to the checkout root or to `.git` names no plans folder, so it
+    /// cannot exempt the whole repo or `.git/hooks`.
+    #[cfg(unix)]
+    #[test]
+    fn configured_plans_folder_symlinked_to_root_or_git_is_refused() {
+        let scratch = scratch("configured-plans-links");
+        crate::git_fixtures::init_repo(scratch.path());
+        let root = scratch.path();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(".", root.join("rootlink")).unwrap();
+        std::os::unix::fs::symlink(".git", root.join("gitlink")).unwrap();
+        for (value, inside) in [
+            ("rootlink", root.join("src")),
+            ("gitlink", root.join(".git").join("hooks")),
+        ] {
+            std::fs::write(
+                root.join(".claude").join("settings.json"),
+                format!(r#"{{"env":{{"CADENCE_PLANS_DIR":"{value}"}}}}"#),
+            )
+            .unwrap();
+            assert!(!is_any_plans_dir(&inside), "{value}: {}", inside.display());
+            assert!(!is_any_plans_dir(&root.join(value)), "{value}");
+        }
+        // Control: a symlink to a real in-repo folder resolves to that folder.
+        std::fs::create_dir_all(root.join("Meta").join("plans")).unwrap();
+        std::os::unix::fs::symlink("Meta/plans", root.join("planlink")).unwrap();
+        std::fs::write(
+            root.join(".claude").join("settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"planlink"}}"#,
+        )
+        .unwrap();
+        assert!(is_any_plans_dir(&root.join("Meta").join("plans")));
+        assert!(!is_any_plans_dir(&root.join("src")));
+    }
+
+    #[test]
+    fn configured_plans_folder_is_a_plans_dir() {
+        // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR gets the
+        // docs/plans carve-out, including a not-yet-created subfolder.
+        let scratch = scratch("configured-plans");
+        crate::git_fixtures::init_repo(scratch.path());
+        let root = scratch.path();
+        let plans = root.join("Meta").join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let other = root.join("src");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!is_any_plans_dir(&plans), "no setting, no carve-out");
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude").join("settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        assert!(is_any_plans_dir(&plans));
+        assert!(is_any_plans_dir(&plans.join("new-sub")));
+        assert!(!is_any_plans_dir(&other));
+        assert!(!is_any_plans_dir(&root.join("Meta")));
+        let long = "a".repeat(crate::plans_dir::MAX_SCAN_PLANS_DIR_BYTES + 1);
+        for bad in [
+            "../Meta/plans",
+            "",
+            ".",
+            "Meta/.git",
+            "/abs/plans",
+            r"Meta\plans",
+            long.as_str(),
+        ] {
+            std::fs::write(
+                root.join(".claude").join("settings.json"),
+                serde_json::json!({"env": {"CADENCE_PLANS_DIR": bad}}).to_string(),
+            )
+            .unwrap();
+            assert!(!is_configured_plans_dir(&plans), "{bad:?}");
+        }
+    }
+
     #[test]
     fn claude_worktree_dir_is_managed() {
         assert!(is_claude_managed_dir(Path::new(
@@ -1080,6 +1196,45 @@ mod tests {
             }
         }
         assert!(result, "primary checkout blocks with no env exemption");
+    }
+
+    #[test]
+    fn configured_plans_folder_would_not_block() {
+        // cadence-hooks#1842: would_block_here takes the configured plans
+        // folder carve-out; another folder in the same primary still blocks.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let scratch = scratch("would-block-configured-plans");
+        crate::git_fixtures::init_repo(scratch.path());
+        let plans = scratch.path().join("Meta").join("plans");
+        let other = scratch.path().join("src");
+        std::fs::create_dir_all(&plans).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(scratch.path().join(".claude")).unwrap();
+        std::fs::write(
+            scratch.path().join(".claude").join("settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        let prev_allow = std::env::var("CADENCE_ALLOW_MAIN").ok();
+        let prev_kill = std::env::var("CADENCE_NO_ENFORCE_WORKTREE").ok();
+        // SAFETY: serialized via ENV_LOCK, as in primary_checkout_would_block.
+        unsafe {
+            std::env::remove_var("CADENCE_ALLOW_MAIN");
+            std::env::remove_var("CADENCE_NO_ENFORCE_WORKTREE");
+        }
+        let (in_plans, in_other) = (would_block_here(&plans), would_block_here(&other));
+        unsafe {
+            match prev_allow {
+                Some(v) => std::env::set_var("CADENCE_ALLOW_MAIN", v),
+                None => std::env::remove_var("CADENCE_ALLOW_MAIN"),
+            }
+            match prev_kill {
+                Some(v) => std::env::set_var("CADENCE_NO_ENFORCE_WORKTREE", v),
+                None => std::env::remove_var("CADENCE_NO_ENFORCE_WORKTREE"),
+            }
+        }
+        assert!(in_other, "control: another folder in the primary blocks");
+        assert!(!in_plans, "the configured plans folder does not");
     }
 
     #[test]

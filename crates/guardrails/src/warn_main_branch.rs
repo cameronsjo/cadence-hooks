@@ -21,12 +21,12 @@ use crate::dismiss_main_branch_warn;
 use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookInput, Outcome};
 use std::path::{Path, PathBuf};
 
-// `git_dir_for_input`, `is_claude_managed_dir`, and `is_plan_doc_dir` all live
+// `git_dir_for_input`, `is_claude_managed_dir`, and `is_any_plans_dir` all live
 // in `cadence_hooks_core::worktree` now, so `warn-main-branch` and
 // `enforce-worktree` each import the single core definition rather than
 // `enforce` borrowing this guard's copy (`git_dir_for_input` relocated in
 // cadence-hooks#164; the carve-out predicates in #236).
-use cadence_hooks_core::worktree::{git_dir_for_input, is_claude_managed_dir, is_plan_doc_dir};
+use cadence_hooks_core::worktree::{git_dir_for_input, is_any_plans_dir, is_claude_managed_dir};
 
 /// Returns true if the branch name is a default branch (`main` or `master`).
 fn is_default_branch(branch: &str) -> bool {
@@ -316,7 +316,7 @@ impl WarnMainBranch {
         // work, and plan docs under `docs/plans/` are mandated on the default
         // branch — never the branch-worthy product change this warns about. Skip
         // the warning (and the git-state walk below) entirely. (issues #33, #35, #226)
-        if is_claude_managed_dir(&dir) || is_plan_doc_dir(&dir) {
+        if is_claude_managed_dir(&dir) || is_any_plans_dir(&dir) {
             return CheckResult::allow();
         }
 
@@ -367,6 +367,7 @@ impl WarnMainBranch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cadence_hooks_core::worktree::is_plan_doc_dir;
     use std::process::Command;
 
     #[test]
@@ -983,6 +984,36 @@ mod tests {
         assert!(
             r.bypass.is_none(),
             "a by-design allow-main is a bare allow, not a bypass"
+        );
+    }
+
+    #[test]
+    fn configured_plans_folder_edit_on_main_stays_silent() {
+        // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR folder gets the
+        // docs/plans carve-out. The control edit in the same folder, before
+        // the setting exists, nudges.
+        let (tmp, _root) = init_repo_on_main();
+        let plans = tmp.path().join("Meta").join("plans");
+        std::fs::create_dir_all(&plans).unwrap();
+        let file = plans.join("2026-12-01-x.md");
+        let control = edit_input_at(&file, tmp.path(), "warn-1842-control");
+        assert_eq!(
+            WarnMainBranch.run_with_env_allow(&control, None).outcome,
+            Outcome::Nudge,
+            "without the setting the folder is ordinary"
+        );
+        let claude = tmp.path().join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join("settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        let input = edit_input_at(&file, tmp.path(), "warn-1842-configured");
+        assert_eq!(
+            WarnMainBranch.run_with_env_allow(&input, None).outcome,
+            Outcome::Allow,
+            "an edit in the configured plans folder is exempt"
         );
     }
 
