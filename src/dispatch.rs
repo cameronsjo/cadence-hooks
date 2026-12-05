@@ -655,6 +655,9 @@ fn apply_nudge_config(
 pub struct GroupMember {
     pub hook: &'static str,
     pub plan: CheckPlan,
+    /// The one `hook_event_name` this member runs on, for a lifecycle logger
+    /// ([`crate::group::lifecycle_event`]); `None` runs on any event.
+    pub only_on: Option<&'static str>,
 }
 
 /// Slack on top of a member's git budget before `group` stops waiting: the
@@ -732,6 +735,23 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
     guard_interactive_terminal("group", members.first().map(|m| m.plan.event), None);
     let names: Vec<&'static str> = members.iter().map(|m| m.hook).collect();
     let (input, expanded_inputs) = parse_or_exit(&names);
+    let mut degraded = notices;
+    let payload_event = input.hook_event_name.as_deref();
+    let members: Vec<GroupMember> = members
+        .into_iter()
+        .filter(|m| {
+            let runs = crate::group::runs_on(m.only_on, payload_event);
+            if let (false, Some(wanted)) = (runs, m.only_on) {
+                degraded.push(crate::group::wrong_event_notice(
+                    m.hook,
+                    wanted,
+                    payload_event,
+                ));
+            }
+            runs
+        })
+        .collect();
+    let names: Vec<&'static str> = members.iter().map(|m| m.hook).collect();
     let event = input
         .hook_event_name
         .as_deref()
@@ -743,7 +763,6 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
         });
     let shared = Arc::new((input, expanded_inputs));
     let mut verdicts: Vec<Option<MemberVerdict>> = names.iter().map(|_| None).collect();
-    let mut degraded = notices;
 
     // Debug-build stall trigger forces threaded execution so deadline tests
     // can observe group_deadline fail-open behavior on any member.

@@ -1551,6 +1551,14 @@ fn main() {
             "CADENCE_BYPASS=1",
             argv_hook_label(&argv).as_deref(),
         );
+        // A group stops here before it resolves its members, so a
+        // bypass-exempt member wired into one would go silent with no trace.
+        // Name it, so the lost bypass report is not lost quietly.
+        if argv.first().map(String::as_str) == Some("group") {
+            for notice in group::bypass_gate_notices(std::env::args().skip(2)) {
+                eprintln!("{notice}");
+            }
+        }
         eprintln!("⚠️  cadence-hooks: all enforcement bypassed (CADENCE_BYPASS=1)");
         process::exit(0);
     }

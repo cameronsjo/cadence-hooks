@@ -305,6 +305,14 @@ fn judge_group_member(token: &str, channel: InstallChannel) -> Option<SkewDiagno
             ),
             remediation: "wire it as its own hooks.json entry".to_string(),
         }),
+        Err(crate::group::Rejected::BypassExempt) => Some(SkewDiagnosis {
+            blocker: Blocker::Yes,
+            diagnosis: format!(
+                "group member '{unquoted}' must keep running under CADENCE_BYPASS, but a \
+                 group stops at the bypass before its members run, so a group run skips it"
+            ),
+            remediation: "wire it as its own hooks.json entry".to_string(),
+        }),
         Err(_) => match unquoted.split_once('/') {
             Some((ns, sub)) => judge_invocation(ns, sub, channel),
             None => Some(SkewDiagnosis {
@@ -7054,6 +7062,21 @@ mod tests {
         assert!(findings[3].contains("takes no flags"), "{}", findings[3]);
         assert!(findings[4].contains("quoting"), "{}", findings[4]);
         assert!(findings[5].contains("quoting"), "{}", findings[5]);
+    }
+
+    /// A bypass-exempt hook in a group goes silent under CADENCE_BYPASS (the
+    /// gate exits before the group runs), so doctor flags it as wiring.
+    #[test]
+    fn a_bypass_exempt_group_member_is_flagged() {
+        let findings =
+            group_findings("cadence-hooks group guardrails/enforcement-status session/start");
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(
+            findings[0].contains("guardrails/enforcement-status")
+                && findings[0].contains("CADENCE_BYPASS"),
+            "{}",
+            findings[0]
+        );
     }
 
     // ── extract_invocation table tests ──────────────────────────────────────

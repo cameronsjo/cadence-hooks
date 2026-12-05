@@ -57,6 +57,10 @@ struct Ran {
 }
 
 fn run(w: &World, args: &[&str], event: &str) -> Ran {
+    run_env(w, args, event, &[])
+}
+
+fn run_env(w: &World, args: &[&str], event: &str, env: &[(&str, &str)]) -> Ran {
     let payload = format!(
         r#"{{"session_id":"{SESSION}","hook_event_name":"{event}","source":"startup","cwd":"{}"}}"#,
         w.repo.display()
@@ -67,6 +71,7 @@ fn run(w: &World, args: &[&str], event: &str) -> Ran {
         .env("CADENCE_METRICS_DIR", &w.metrics)
         .env("CADENCE_MARKER_DIR", &w.markers)
         .env("CLAUDE_CONFIG_DIR", &w.config)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -212,6 +217,69 @@ fn a_logger_that_cannot_group_is_skipped_and_the_others_run() {
         context(&ran).contains("metrics/log-commit"),
         "{}",
         ran.stdout
+    );
+    assert!(registry_file(&w).is_file(), "session/start still ran");
+}
+
+/// `session/end` wired into a PreToolUse group is skipped with a notice and
+/// leaves the session registered.
+#[test]
+fn a_lifecycle_logger_off_its_event_is_skipped() {
+    let w = world();
+    run(&w, &["session", "start"], "SessionStart");
+    assert!(registry_file(&w).is_file());
+
+    let ran = run(
+        &w,
+        &["group", "session/end", "session/backstop-record"],
+        "PreToolUse",
+    );
+    // Notices with nothing else to say go to stderr as a non-blocking warning
+    // (exit 1), as for any group whose only output is a rejected member.
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    let said = format!("{}{}", ran.stdout, ran.stderr);
+    for hook in ["'end'", "'backstop-record'"] {
+        assert!(
+            said.contains(hook) && said.contains("SessionEnd logger"),
+            "{hook} skip notice missing: {said}"
+        );
+    }
+    assert!(
+        registry_file(&w).is_file(),
+        "session/end must not deregister on a PreToolUse payload"
+    );
+}
+
+/// `guardrails/enforcement-status` reports the bypass, so it cannot sit in a
+/// group, which the bypass gate stops before any member runs: the member is
+/// named under CADENCE_BYPASS=1 instead of going silent, and is rejected
+/// with the same notice when no bypass is set.
+#[test]
+fn a_bypass_exempt_member_is_rejected_and_named_under_bypass() {
+    let w = world();
+    let args = ["group", "guardrails/enforcement-status", "session/start"];
+
+    let bypassed = run_env(&w, &args, "SessionStart", &[("CADENCE_BYPASS", "1")]);
+    assert_eq!(bypassed.code, Some(0), "{}", bypassed.stderr);
+    assert!(
+        bypassed.stderr.contains(
+            "group member 'guardrails/enforcement-status' must keep running under CADENCE_BYPASS"
+        ),
+        "stderr: {}",
+        bypassed.stderr
+    );
+    assert!(
+        !registry_file(&w).exists(),
+        "the bypass still stops the rest of the group"
+    );
+
+    let plain = run(&w, &args, "SessionStart");
+    assert_eq!(plain.code, Some(0), "{}", plain.stderr);
+    assert!(
+        context(&plain).contains("'guardrails/enforcement-status' must keep running"),
+        "stdout: {} stderr: {}",
+        plain.stdout,
+        plain.stderr
     );
     assert!(registry_file(&w).is_file(), "session/start still ran");
 }

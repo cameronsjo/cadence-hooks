@@ -325,7 +325,9 @@ const TAIL_START_BYTES: u64 = 64 * 1024;
 ///
 /// Rows are appended with the writer's own clock, so `ts` never decreases down
 /// the file (barring a backward clock step), and the rows inside a window are a
-/// suffix. This reads a block from the end, drops its first line (it may start
+/// suffix. A backward step breaks that order: an in-window row written before
+/// the step can sit above an older row the walk stops at, and is missed. That
+/// is accepted here; the readers are daily disclosures, not counts. This reads a block from the end, drops its first line (it may start
 /// mid-row), and stops once that first complete line is older than `since`;
 /// otherwise it doubles the block. A row with no readable `ts` never stops the
 /// walk. The result starts at a line boundary, and the caller still filters
