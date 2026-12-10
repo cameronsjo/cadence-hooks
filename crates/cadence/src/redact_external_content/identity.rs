@@ -37,7 +37,7 @@
 
 use regex::{Regex, RegexSet};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Enforcement posture, read from the file's top-level `mode`.
 ///
@@ -74,6 +74,19 @@ pub(crate) enum Mode {
 /// with no resolvable destination (a Write/Edit, an MCP call, a commit whose origin cannot
 /// be read, a command posting to several repos) never satisfies a
 /// destination-scoped entry: unknown means the term stays blocked.
+///
+/// `scratch_cwd` excuses a prose draft in the harness's per-user scratch
+/// tree (`/private/tmp/claude-<uid>/…`) when the session that writes it works
+/// in or under the named directory. A draft there has no project segment in
+/// its path, so a `path` allow for the project can never fire on it. The
+/// value is an absolute directory or one under `~/`, matched as an anchored
+/// prefix of the session's canonical working directory: `~/Projects/team`
+/// covers `~/Projects/team/repo`, never `~/other/team`. It stands alone: an
+/// entry that also sets `path`, `pattern` or `destinations` is reported by
+/// `--validate-config` and excuses nothing through `scratch_cwd`. Every other
+/// surface (a file outside the scratch tree, a post, a commit message, an MCP
+/// call) ignores it, and the post that later publishes the draft is scanned
+/// against its own destination.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct AllowEntry {
     #[serde(default)]
@@ -82,6 +95,22 @@ pub(crate) struct AllowEntry {
     pub pattern: Option<String>,
     #[serde(default)]
     pub destinations: Vec<String>,
+    #[serde(default)]
+    pub scratch_cwd: Option<String>,
+}
+
+impl AllowEntry {
+    /// The `scratch_cwd` clause, when set and non-empty.
+    fn scratch_root(&self) -> Option<&str> {
+        self.scratch_cwd.as_deref().filter(|s| !s.trim().is_empty())
+    }
+
+    /// Does the entry carry any clause besides `scratch_cwd`?
+    fn has_other_clauses(&self) -> bool {
+        self.path.as_deref().is_some_and(|p| !p.is_empty())
+            || self.pattern.as_deref().is_some_and(|p| !p.is_empty())
+            || !self.destinations.is_empty()
+    }
 }
 
 /// One deny-list term with its explicit, stable id.
@@ -145,6 +174,10 @@ fn compile_allows(allows: &[AllowEntry]) -> Vec<Option<Regex>> {
     allows
         .iter()
         .map(|a| {
+            // A `scratch_cwd` entry stands alone; its `pattern` excuses nothing.
+            if a.scratch_root().is_some() {
+                return None;
+            }
             a.pattern
                 .as_deref()
                 .filter(|p| !p.is_empty())
@@ -525,6 +558,17 @@ pub(crate) fn validate(list: &IdentityList) -> Vec<String> {
                     ));
                 }
             }
+            if let Some(root) = a.scratch_root() {
+                if a.has_other_clauses() {
+                    errors.push(format!(
+                        "{owner} allow[{i}].scratch_cwd must stand alone: move `path`, `pattern` \
+                         and `destinations` to their own entry"
+                    ));
+                }
+                if let Err(why) = scratch_root_shape(root) {
+                    errors.push(format!("{owner} allow[{i}].scratch_cwd {root:?} {why}"));
+                }
+            }
         }
     };
     for t in &list.terms {
@@ -678,7 +722,12 @@ fn excuses_whole_text(
     entry: &AllowEntry,
     file_path: Option<&str>,
     destination: Option<&str>,
+    scratch_cwd: Option<&Path>,
 ) -> bool {
+    if let Some(root) = entry.scratch_root() {
+        return !entry.has_other_clauses()
+            && scratch_cwd.is_some_and(|cwd| scratch_root_admits(root, cwd));
+    }
     if !destination_admits(&entry.destinations, destination) {
         return false;
     }
@@ -689,6 +738,51 @@ fn excuses_whole_text(
         return !entry.destinations.is_empty();
     }
     path.is_some_and(|p| file_path.is_some_and(|fp| path_matches(fp, p)))
+}
+
+/// Why a `scratch_cwd` value can never match, or `Ok` for one that can: an
+/// absolute directory or one under `~/`, with no `..`, and narrower than the
+/// filesystem root or the home directory itself.
+fn scratch_root_shape(root: &str) -> Result<(), &'static str> {
+    let root = root.trim();
+    let rest = if let Some(rest) = root.strip_prefix("~/") {
+        rest
+    } else if root.starts_with('/') {
+        root
+    } else {
+        return Err("must be an absolute path or start with `~/`");
+    };
+    let segments: Vec<&str> = rest
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segments.contains(&"..") {
+        return Err("must not contain `..`");
+    }
+    if segments.is_empty() {
+        return Err("must name a directory below the filesystem root or home directory");
+    }
+    Ok(())
+}
+
+/// Resolve a `scratch_cwd` value to a canonical directory. `None` when the
+/// value has the wrong shape, `~/` has no account home, or the directory does
+/// not resolve: each excuses nothing.
+fn resolve_scratch_root(root: &str) -> Option<PathBuf> {
+    scratch_root_shape(root).ok()?;
+    let root = root.trim();
+    let path = match root.strip_prefix("~/") {
+        Some(rest) => account_home()?.join(rest),
+        None => PathBuf::from(root),
+    };
+    path.canonicalize().ok()
+}
+
+/// Is the canonical session working directory `cwd` the `scratch_cwd`
+/// directory or inside it? Component-wise, so `/a/team` never admits
+/// `/a/team2`.
+fn scratch_root_admits(root: &str, cwd: &Path) -> bool {
+    resolve_scratch_root(root).is_some_and(|r| cwd.starts_with(&r))
 }
 
 fn span_in_raw(m: regex::Match<'_>, map: &[usize]) -> Option<(usize, usize)> {
@@ -729,18 +823,31 @@ pub(crate) fn scan_identity(
     file_path: Option<&str>,
     destination: Option<&str>,
 ) -> Vec<IdentityHit> {
+    scan_identity_in(text, list, file_path, destination, None)
+}
+
+/// [`scan_identity`] for a draft in the harness scratch tree: `scratch_cwd`
+/// is the writing session's canonical working directory, which lets the term
+/// source's `scratch_cwd` allows apply. Only the Write/Edit surface passes
+/// one, and only for a draft that qualifies (`context::scratch_draft_cwd`).
+pub(crate) fn scan_identity_in(
+    text: &str,
+    list: &IdentityList,
+    file_path: Option<&str>,
+    destination: Option<&str>,
+    scratch_cwd: Option<&Path>,
+) -> Vec<IdentityHit> {
     if !list.is_armed() {
         return Vec::new();
     }
-    let mut hits = scan_terms(text, None, list, file_path, destination);
+    let scope = Scope {
+        file_path,
+        destination,
+        scratch_cwd,
+    };
+    let mut hits = scan_terms(text, None, list, &scope);
     if let Some((view, map)) = crate::text_view::scan_view(text) {
-        hits.extend(scan_terms(
-            text,
-            Some((&view, &map)),
-            list,
-            file_path,
-            destination,
-        ));
+        hits.extend(scan_terms(text, Some((&view, &map)), list, &scope));
         let mut seen = std::collections::HashSet::new();
         hits.retain(|h| seen.insert((h.id.clone(), h.offset)));
     }
@@ -755,13 +862,25 @@ pub(crate) fn scan_identity(
 /// a match is excused when covered in the view or (mapped back to `raw`) in
 /// `raw`, so an allow written against the text as posted keeps covering that
 /// occurrence without excusing unrelated occurrences elsewhere in the body.
+/// What a scan knows about where its text sits and goes, for the allows.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    file_path: Option<&'a str>,
+    destination: Option<&'a str>,
+    scratch_cwd: Option<&'a Path>,
+}
+
 fn scan_terms(
     raw: &str,
     view: Option<(&str, &[usize])>,
     list: &IdentityList,
-    file_path: Option<&str>,
-    destination: Option<&str>,
+    scope: &Scope<'_>,
 ) -> Vec<IdentityHit> {
+    let Scope {
+        file_path,
+        destination,
+        scratch_cwd,
+    } = *scope;
     let text = view.map_or(raw, |(v, _)| v);
     let map = view.map(|(_, m)| m);
     let compiled = list.compiled();
@@ -779,7 +898,7 @@ fn scan_terms(
         // A whole-text allow (matching `path` or destination-only) skips the term.
         if allows
             .clone()
-            .any(|(a, _)| excuses_whole_text(a, file_path, destination))
+            .any(|(a, _)| excuses_whole_text(a, file_path, destination, scratch_cwd))
         {
             return;
         }
@@ -1453,5 +1572,54 @@ mod tests {
                 "allow_path={allow_path:?} file_path={file_path:?}"
             );
         }
+    }
+
+    #[test]
+    fn validate_names_a_scratch_cwd_that_can_never_match() {
+        let list: IdentityList = toml::from_str(
+            r#"
+version = 1
+[[terms]]
+id = "T1"
+term = "acmecorp"
+[[terms.allow]]
+scratch_cwd = "team/repo"
+[[terms.allow]]
+scratch_cwd = "/a/../b"
+[[terms.allow]]
+scratch_cwd = "/"
+[[terms.allow]]
+scratch_cwd = "~/"
+[[terms.allow]]
+scratch_cwd = "/a/team"
+destinations = ["o/*"]
+[[terms.allow]]
+scratch_cwd = "/a/team"
+[[terms.allow]]
+scratch_cwd = "~/Projects/team"
+"#,
+        )
+        .unwrap();
+        let errors = validate(&list);
+        for (i, want) in [
+            (0, "absolute path or start with `~/`"),
+            (1, "must not contain `..`"),
+            (2, "below the filesystem root"),
+            (3, "below the filesystem root"),
+            (4, "must stand alone"),
+        ] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.contains(&format!("allow[{i}]")) && e.contains(want)),
+                "allow[{i}] wants {want:?}; got {errors:#?}"
+            );
+        }
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("allow[5]") || e.contains("allow[6]")),
+            "the well-formed entries are reported: {errors:#?}"
+        );
     }
 }
