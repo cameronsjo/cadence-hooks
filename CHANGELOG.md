@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.142.0] - 2026-12-11
+
+### Security
+
+- **`serde_json` moves from 1.0.149 to 1.0.157 in `Cargo.lock`.** This clears RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (stack overflow when parsing untrusted input into a `Value`, unvalidated `RawValue` from a map, and a non-UTF-8 error message), which failed the `cargo audit` Security workflow.
+
 ## [0.141.0] - 2026-12-06
 
 ### Added

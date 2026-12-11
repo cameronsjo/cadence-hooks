@@ -193,7 +193,7 @@ checksum = "ade8366b8bd5ba243f0a58f036cc0ca8a2f069cff1a2351ef1cac6b083e16fc0"
 
 [[package]]
 name = "cadence-hooks"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-cadence",
  "cadence-hooks-core",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-cadence"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-core",
  "glob",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-core"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "brush-parser",
  "glob",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-guardrails"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-cadence",
  "cadence-hooks-core",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-metrics"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-core",
  "cadence-hooks-rules",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-obsidian"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-core",
  "regex",
@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-rules"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-core",
  "pulldown-cmark",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-hooks-session"
-version = "0.141.0"
+version = "0.142.0"
 dependencies = [
  "cadence-hooks-core",
  "cadence-hooks-guardrails",
@@ -962,9 +962,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
