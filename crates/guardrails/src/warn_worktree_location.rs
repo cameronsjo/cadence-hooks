@@ -17,7 +17,8 @@
 //!
 //! **Silent** (fail open, ADR-0001) whenever the target cannot be read for
 //! certain: an add after a `cd`/`pushd`/`popd` in the command, a `$VAR`, `~`, glob
-//! or quoting in the path or a `-C` value, an option the parse does not know,
+//! or escape in the path or a `-C` value (plain quotes are removed by the
+//! tokenizer, so `"../x"` reads as `../x`), an option the parse does not know,
 //! `--git-dir`/`--work-tree` or a `GIT_DIR=`-style prefix, a relative payload
 //! `cwd`, no repo, or a common dir not named `.git` (a bare repo, a submodule,
 //! `--separate-git-dir`). Also silent when the owning repo sets
@@ -217,18 +218,31 @@ fn enclosing_worktree(target: &Path, home: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The nudge text (pinned by test). `nested` names the worktree the target
-/// would land inside, when that is the problem.
-fn warn_message(target: &Path, primary: &Path, nested: Option<&Path>) -> String {
+/// Where a misplaced target sits relative to the worktree home.
+#[derive(Debug, PartialEq, Eq)]
+enum Misplaced {
+    /// Not under `<primary>/.claude/worktrees/` at all.
+    Outside,
+    /// The home directory itself, with no slug below it.
+    HomeItself,
+    /// Below the home, but inside an existing worktree there.
+    Nested(PathBuf),
+}
+
+/// The nudge text (pinned by test).
+fn warn_message(target: &Path, primary: &Path, misplaced: &Misplaced) -> String {
     let shown = |p: &Path| sanitize_field(&p.display().to_string(), MAX_PATH_DISPLAY);
     let target = shown(target);
     let primary = shown(primary);
-    let place = match nested {
-        Some(worktree) => format!(
+    let place = match misplaced {
+        Misplaced::Outside => format!("is outside {primary}/.claude/worktrees/"),
+        Misplaced::HomeItself => {
+            format!("is {primary}/.claude/worktrees itself, not a <slug> below it")
+        }
+        Misplaced::Nested(worktree) => format!(
             "is inside the linked worktree {}, not directly in {primary}/.claude/worktrees/",
             shown(worktree)
         ),
-        None => format!("is outside {primary}/.claude/worktrees/"),
     };
     format!(
         "`git worktree add` target {target} {place} (git-workflow rule). Use \
@@ -239,7 +253,7 @@ fn warn_message(target: &Path, primary: &Path, nested: Option<&Path>) -> String 
 
 /// The verdict for one add run from `cwd`: the nudge text, or `None`.
 fn assess(add: &WorktreeAdd, cwd: &Path) -> Option<String> {
-    let (base, target) = locate(add, cwd)?;
+    let (base, _) = locate(add, cwd)?;
     if !base.is_dir() {
         return None;
     }
@@ -247,14 +261,21 @@ fn assess(add: &WorktreeAdd, cwd: &Path) -> Option<String> {
     if is_truthy(repo_env_flag(&primary, ALLOW_ELSEWHERE_KEY).as_deref()) {
         return None;
     }
-    let target = canonicalize_lenient(&target)?;
+    // Resolve the directory git runs in before folding the path's `..`: the
+    // kernel resolves `..` against the real directory, not a symlinked spelling.
+    let real_base = std::fs::canonicalize(&base).ok()?;
+    let target = canonicalize_lenient(&lexical_normalize(&real_base.join(&add.path)))?;
     // The home canonicalized too, so a symlinked `.claude` or
     // `.claude/worktrees` still counts as the home.
     let home = canonicalize_lenient(&primary.join(".claude").join("worktrees"))?;
-    if !in_worktree_home(&target, &home) {
-        return Some(warn_message(&target, &primary, None));
-    }
-    enclosing_worktree(&target, &home).map(|wt| warn_message(&target, &primary, Some(&wt)))
+    let misplaced = if target == home {
+        Misplaced::HomeItself
+    } else if !in_worktree_home(&target, &home) {
+        Misplaced::Outside
+    } else {
+        Misplaced::Nested(enclosing_worktree(&target, &home)?)
+    };
+    Some(warn_message(&target, &primary, &misplaced))
 }
 
 /// Nudges on a `git worktree add` outside `<primary>/.claude/worktrees/`.
@@ -493,7 +514,6 @@ mod tests {
             "git worktree add ../sib",
             "git worktree add /tmp/wt-x -b x",
             "git worktree add wt/x",
-            "git worktree add .claude/worktrees",
             "git worktree add .claude/x",
         ] {
             assert_warns(command, &f.primary);
@@ -619,6 +639,44 @@ mod tests {
         let canonical_tmp = std::fs::canonicalize(f.tmp.path()).unwrap();
         assert!(
             msg.contains(&format!("target {}/x ", canonical_tmp.display())),
+            "{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quoted_paths_are_read_like_plain_ones() {
+        let f = fixture();
+        assert_warns("git worktree add \"../sib\" -b x", &f.primary);
+        assert_silent("git worktree add '.claude/worktrees/x' -b x", &f.primary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_home_itself_gets_its_own_wording() {
+        let f = fixture();
+        let msg = assert_warns("git worktree add .claude/worktrees", &f.primary);
+        assert!(
+            msg.contains(&format!(
+                "is {}/.claude/worktrees itself, not a <slug> below it",
+                f.primary.display()
+            )),
+            "{msg}"
+        );
+    }
+
+    /// From a symlinked cwd, `..` is the real parent, as the kernel reads it.
+    #[cfg(unix)]
+    #[test]
+    fn dot_dot_from_a_symlinked_cwd_names_the_real_parent() {
+        let f = fixture();
+        let links = f.tmp.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink(&f.primary, links.join("repo")).unwrap();
+        let msg = assert_warns("git worktree add ../sib", &links.join("repo"));
+        let real_parent = f.primary.parent().unwrap();
+        assert!(
+            msg.contains(&format!("target {}/sib ", real_parent.display())),
             "{msg}"
         );
     }

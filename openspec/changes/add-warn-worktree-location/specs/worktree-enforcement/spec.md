@@ -27,7 +27,11 @@ The nudge text SHALL be, with `<resolved>` the canonical target and `<primary>` 
 - **THEN** the text names `/src/repo/.claude/worktrees/<slug>` and `CADENCE_ALLOW_WORKTREE_ELSEWHERE=true in /src/repo/.claude/settings.json`
 
 ### Requirement: Worktree location nudge fails open
-The nudge SHALL stay silent when the target cannot be read for certain: an add after a `cd`, `pushd` or `popd` in the command, a path or `-C` value holding an expansion, `~`, glob or quoting, an option the parse does not know, `--git-dir`/`--work-tree` or a `GIT_DIR=`, `GIT_WORK_TREE=` or `GIT_COMMON_DIR=` prefix, no payload `cwd` or a relative one, a `-C` directory that does not exist, no repository, or a git common dir not named `.git`.
+The nudge SHALL stay silent when the target cannot be read for certain: an add after a `cd`, `pushd` or `popd` in the command, a path or `-C` value holding an expansion, `~`, glob or backslash escape, an option the parse does not know, `--git-dir`/`--work-tree` or a `GIT_DIR=`, `GIT_WORK_TREE=` or `GIT_COMMON_DIR=` prefix, no payload `cwd` or a relative one, a `-C` directory that does not exist, no repository, or a git common dir not named `.git`.
+
+#### Scenario: Quoted path
+- **WHEN** the command is `git worktree add "../repo-wt-x"` from the primary
+- **THEN** the quotes are removed first and the hook nudges as for `../repo-wt-x`
 
 #### Scenario: Directory change first
 - **WHEN** the command is `cd .. && git worktree add repo-wt-x`
@@ -38,7 +42,7 @@ The nudge SHALL stay silent when the target cannot be read for certain: an add a
 - **THEN** the add is judged and the hook nudges
 
 ### Requirement: Nested worktree nudge
-A target inside `<primary>/.claude/worktrees/` that sits below an existing worktree there (a directory between the home and the target holds a `.git` entry) SHALL nudge with the text naming that worktree: `is inside the linked worktree <worktree>, not directly in <primary>/.claude/worktrees/` in place of `is outside <primary>/.claude/worktrees/`.
+A target inside `<primary>/.claude/worktrees/` that sits below an existing worktree there (a directory between the home and the target holds a `.git` entry) SHALL nudge with the text naming that worktree: `is inside the linked worktree <worktree>, not directly in <primary>/.claude/worktrees/` in place of `is outside <primary>/.claude/worktrees/`. A target that is the home directory itself SHALL say `is <primary>/.claude/worktrees itself, not a <slug> below it` there.
 
 #### Scenario: Same command from inside a worktree
 - **WHEN** the cwd is `<primary>/.claude/worktrees/a` and the command is `git worktree add .claude/worktrees/b -b b`
