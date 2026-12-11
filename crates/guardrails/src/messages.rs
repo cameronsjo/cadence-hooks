@@ -11,9 +11,10 @@ use cadence_hooks_core::display::{MAX_PATH_DISPLAY, mask_url_userinfo, sanitize_
 /// The worktree-creation recipe: `enforce_worktree`'s block message, its
 /// subprocess-mutation nudge, and `warn_branch_base`'s worktree-first nudge
 /// all point here. Includes its own code-span backticks so callers just
-/// interpolate it inline.
+/// interpolate it inline. Names the one worktree home under the primary
+/// checkout, the path `warn-worktree-location` checks for.
 pub const WORKTREE_CREATE_RECIPE: &str =
-    "`git worktree add .claude/worktrees/<slug> -b feat/<slug>` (or EnterWorktree)";
+    "`git worktree add <primary>/.claude/worktrees/<slug> -b feat/<slug>` (or EnterWorktree)";
 
 /// The longest host name DNS allows.
 const MAX_HOST_NAME: usize = 253;

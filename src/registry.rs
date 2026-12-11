@@ -537,6 +537,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
+        name: "warn-worktree-location",
+        description: "Warn when `git worktree add` targets a path outside <primary>/.claude/worktrees/; silenced per repo by CADENCE_ALLOW_WORKTREE_ELSEWHERE",
+        namespace: "guardrails",
+        events: &[HookEvent::PreToolUse],
+        // Remote: read-only nudge over the command and the repo's files.
+        remote: RemotePolicy::Run,
+        suppressible: true,
+    },
+    HookEntry {
         name: "warn-entry-posture",
         description: "Warn on a session's first write in a linked worktree whose branch has no upstream or no open PR",
         namespace: "guardrails",
@@ -983,6 +992,11 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         ),
         ("guardrails", "warn-chezmoi-apply") => Some(
             r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"chezmoi apply --dry-run"}}"#,
+        ),
+        // warn-worktree-location reads only a `git worktree add`; `try` puts
+        // its own cwd in the payload, so the verdict follows that checkout.
+        ("guardrails", "warn-worktree-location") => Some(
+            r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"git worktree add ../sample-wt -b sample"}}"#,
         ),
         ("guardrails", "warn-entry-posture") => Some(
             r#"{"session_id":"test","tool_name":"Edit","cwd":"/tmp","tool_input":{"file_path":"/tmp/x.rs"}}"#,

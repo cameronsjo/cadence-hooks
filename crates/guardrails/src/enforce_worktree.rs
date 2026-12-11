@@ -204,7 +204,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-mod commit_gaps;
+pub(crate) mod commit_gaps;
 
 /// Environment inputs resolved once per invocation, injected into the
 /// assessment so tests can pin them without touching process env.
@@ -7232,11 +7232,50 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Block, "primary checkout must block");
         let msg = r.message.unwrap();
         assert!(msg.contains("worktree"), "fix named in message: {msg}");
+        assert!(
+            msg.contains("<primary>/.claude/worktrees/<slug>"),
+            "the one worktree home named in message: {msg}"
+        );
 
         let file = wt.join("src.rs");
         let input = edit_in(&wt, &file);
         let r = run_enforce(&input, &cfg(false, false));
         assert_eq!(r.outcome, Outcome::Allow, "linked worktree must pass");
+    }
+
+    /// `CADENCE_ALLOW_WORKTREE_ELSEWHERE` is `warn-worktree-location`'s switch
+    /// alone: set in the repo's settings it exempts nothing here, for an Edit
+    /// or a commit. The control (`CADENCE_ALLOW_MAIN` in the same file) proves
+    /// the file is read.
+    #[test]
+    fn worktree_elsewhere_switch_does_not_exempt_the_primary() {
+        let scratch = scratch("elsewhere-switch");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        let settings = primary.join(".claude").join("settings.json");
+        std::fs::create_dir_all(primary.join(".claude")).unwrap();
+        let edit = edit_in(&primary, &primary.join("src.rs"));
+        let mut commit = make_bash("git commit -m x");
+        commit.cwd = Some(primary.to_string_lossy().into_owned());
+
+        std::fs::write(
+            &settings,
+            r#"{"env":{"CADENCE_ALLOW_WORKTREE_ELSEWHERE":"true"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            run_enforce(&edit, &cfg(false, false)).outcome,
+            Outcome::Block
+        );
+        assert_eq!(
+            run_enforce(&commit, &cfg(false, false)).outcome,
+            Outcome::Block
+        );
+
+        std::fs::write(&settings, r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#).unwrap();
+        assert_eq!(
+            run_enforce(&edit, &cfg(false, false)).outcome,
+            Outcome::Allow
+        );
     }
 
     // --- confirm tier (cameronsjo/cadence-hooks#1658) ---

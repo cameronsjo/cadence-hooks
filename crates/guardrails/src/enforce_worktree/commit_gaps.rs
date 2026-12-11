@@ -118,7 +118,7 @@ fn scan_script(script: &str, depth: usize, cwd: &str, out: &mut Creations) {
 }
 
 /// A path word the guard can read literally: no expansion, glob or escape.
-fn literal(word: &str) -> bool {
+pub(crate) fn literal(word: &str) -> bool {
     !word.is_empty()
         && !word.contains(['$', '`', '~', '*', '?', '[', '{', '\\', '"', '\''])
         && !word.contains(CARVED)
@@ -185,7 +185,7 @@ fn note_git(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) 
             }
             _ => Vec::new(),
         },
-        _ => positional.first().cloned().into_iter().collect(),
+        _ => worktree_add_path(rest).into_iter().collect(),
     };
     for path in paths {
         // A `git init` with no path already carries an absolute pwd.
@@ -303,6 +303,15 @@ const CLONE: GitVerb = GitVerb {
         "-6",
     ],
 };
+
+/// The path operand of one `git worktree add` (its words after `add`,
+/// unescaped), as written: the first operand once the known options are
+/// read. `None` when an option is not known (it could swallow the path) or no
+/// path is given. Shared with `warn_worktree_location`, so the two readers of
+/// `worktree add` cannot disagree about which word is the path.
+pub(crate) fn worktree_add_path(args: &[String]) -> Option<String> {
+    WORKTREE_ADD.positionals(args)?.into_iter().next()
+}
 
 const WORKTREE_ADD: GitVerb = GitVerb {
     name: "worktree",

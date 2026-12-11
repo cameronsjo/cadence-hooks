@@ -327,6 +327,12 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails verify-pr-autoclose-wait",
         "plugins-and-mods perf plan Task 3: cadence-guardrails wiring PR",
     ),
+    // PreToolUse Bash wiring follows in a cadence-guardrails PR after release
+    // (cadence-ecosystem plan 2026-12-11-one-worktree-home, Task 3).
+    (
+        "guardrails warn-worktree-location",
+        "one-worktree-home plan Task 3: cadence-guardrails wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
