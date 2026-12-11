@@ -306,8 +306,12 @@ impl Check for WarnWorktreeLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Used only by the #[cfg(unix)] fixture tests below; unused imports fail Windows clippy.
+    #[cfg(unix)]
     use cadence_hooks_core::Outcome;
+    #[cfg(unix)]
     use cadence_hooks_core::git_fixtures::{git_in, init_repo};
+    #[cfg(unix)]
     use cadence_hooks_core::test_builders::make_bash_with_cwd;
 
     // --- the parse (pure) ---
