@@ -10,8 +10,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`guardrails warn-worktree-location` nudges when `git worktree add` makes a worktree outside `<primary>/.claude/worktrees/`, and the worktree recipes in `enforce-worktree`, `warn-branch-base` and `warn-subagent-worktree` name that home.** The advisory resolves the path from the payload `cwd` and `-C` only, finds the primary checkout from the git common dir on disk, stays silent on anything it cannot read for certain, and is silenced per repo by `CADENCE_ALLOW_WORKTREE_ELSEWHERE` in `.claude/settings.json` env, which no other check reads; it is unwired until the cadence-guardrails entry lands.
 
-## [0.142.0] - 2026-12-11
-
 ### Security
 
 - **`serde_json` moves from 1.0.149 to 1.0.157 in `Cargo.lock`.** This clears RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659 (stack overflow when parsing untrusted input into a `Value`, unvalidated `RawValue` from a map, and a non-UTF-8 error message), which failed the `cargo audit` Security workflow.
