@@ -16,7 +16,7 @@
 //! `/tmp` and `/private/tmp` agree.
 //!
 //! **Silent** (fail open, ADR-0001) whenever the target cannot be read for
-//! certain: a `cd`/`pushd`/`popd` anywhere in the command, a `$VAR`, `~`, glob
+//! certain: an add after a `cd`/`pushd`/`popd` in the command, a `$VAR`, `~`, glob
 //! or quoting in the path or a `-C` value, an option the parse does not know,
 //! `--git-dir`/`--work-tree` or a `GIT_DIR=`-style prefix, a relative payload
 //! `cwd`, no repo, or a common dir not named `.git` (a bare repo, a submodule,
@@ -24,6 +24,10 @@
 //! [`ALLOW_ELSEWHERE_KEY`] truthy in its `.claude/settings.json` or
 //! `settings.local.json` env (`~/.dotfiles` keeps `~/.dotfiles-wt/` on
 //! purpose). Only this check reads that key.
+//!
+//! An add typed from inside a home worktree that would nest in it
+//! (`.claude/worktrees/b` from `<home>/a`) gets its own wording. The home is
+//! canonicalized too, so a symlinked `.claude` still counts.
 //!
 //! Advisory only and stateless: every misplaced add gets its nudge.
 
@@ -117,13 +121,14 @@ fn read_segment(segment: &str) -> Segment {
     }
 }
 
-/// Pure: every readable `git worktree add` in `command`, or none at all when
-/// any segment changes directory.
+/// Pure: every readable `git worktree add` in `command` up to the first
+/// directory change. Adds before it run in the payload `cwd`; nothing after
+/// it is read.
 fn worktree_adds(command: &str) -> Vec<WorktreeAdd> {
     let mut adds = Vec::new();
     for (segment, _) in split_segments_with_ops(command) {
         match read_segment(&segment) {
-            Segment::ChangesDir => return Vec::new(),
+            Segment::ChangesDir => break,
             Segment::Add(add) => adds.push(add),
             Segment::Other => {}
         }
@@ -194,21 +199,41 @@ fn primary_checkout(dir: &Path) -> Option<PathBuf> {
     common.parent().map(Path::to_path_buf)
 }
 
-/// Pure: is `target` inside `<primary>/.claude/worktrees/`? Both canonical.
-fn in_worktree_home(target: &Path, primary: &Path) -> bool {
-    let home = primary.join(".claude").join("worktrees");
-    target != home && target.starts_with(&home)
+/// Pure: is `target` inside the worktree home `home`? Both canonical.
+fn in_worktree_home(target: &Path, home: &Path) -> bool {
+    target != home && target.starts_with(home)
 }
 
-/// The nudge text (pinned by test).
-fn warn_message(target: &Path, primary: &Path) -> String {
-    let target = sanitize_field(&target.display().to_string(), MAX_PATH_DISPLAY);
-    let primary = sanitize_field(&primary.display().to_string(), MAX_PATH_DISPLAY);
+/// The existing worktree (a directory holding a `.git` entry) between `home`
+/// and `target`, if any: `git worktree add .claude/worktrees/b` typed from
+/// inside `<home>/a` nests `b` in worktree `a`. A slug with a slash
+/// (`feat/x`) passes through plain directories and stays in the home.
+fn enclosing_worktree(target: &Path, home: &Path) -> Option<PathBuf> {
+    target
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != home && dir.starts_with(home))
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// The nudge text (pinned by test). `nested` names the worktree the target
+/// would land inside, when that is the problem.
+fn warn_message(target: &Path, primary: &Path, nested: Option<&Path>) -> String {
+    let shown = |p: &Path| sanitize_field(&p.display().to_string(), MAX_PATH_DISPLAY);
+    let target = shown(target);
+    let primary = shown(primary);
+    let place = match nested {
+        Some(worktree) => format!(
+            "is inside the linked worktree {}, not directly in {primary}/.claude/worktrees/",
+            shown(worktree)
+        ),
+        None => format!("is outside {primary}/.claude/worktrees/"),
+    };
     format!(
-        "`git worktree add` target {target} is outside {primary}/.claude/worktrees/ \
-         (git-workflow rule). Use {primary}/.claude/worktrees/<slug>. If this repo keeps \
-         worktrees elsewhere on purpose, set {ALLOW_ELSEWHERE_KEY}=true in \
-         {primary}/.claude/settings.json env."
+        "`git worktree add` target {target} {place} (git-workflow rule). Use \
+         {primary}/.claude/worktrees/<slug>. If this repo keeps worktrees elsewhere on purpose, \
+         set {ALLOW_ELSEWHERE_KEY}=true in {primary}/.claude/settings.json env."
     )
 }
 
@@ -223,7 +248,13 @@ fn assess(add: &WorktreeAdd, cwd: &Path) -> Option<String> {
         return None;
     }
     let target = canonicalize_lenient(&target)?;
-    (!in_worktree_home(&target, &primary)).then(|| warn_message(&target, &primary))
+    // The home canonicalized too, so a symlinked `.claude` or
+    // `.claude/worktrees` still counts as the home.
+    let home = canonicalize_lenient(&primary.join(".claude").join("worktrees"))?;
+    if !in_worktree_home(&target, &home) {
+        return Some(warn_message(&target, &primary, None));
+    }
+    enclosing_worktree(&target, &home).map(|wt| warn_message(&target, &primary, Some(&wt)))
 }
 
 /// Nudges on a `git worktree add` outside `<primary>/.claude/worktrees/`.
@@ -308,7 +339,6 @@ mod tests {
     fn unreadable_commands_read_as_nothing() {
         for command in [
             "cd /r && git worktree add ../x",
-            "git worktree add ../x && cd ../x",
             "pushd /r; git worktree add ../x",
             "git worktree add --frobnicate ../x",
             "git --git-dir=/r/.git worktree add ../x",
@@ -321,6 +351,14 @@ mod tests {
         ] {
             assert!(worktree_adds(command).is_empty(), "{command}");
         }
+    }
+
+    #[test]
+    fn adds_before_a_directory_change_are_still_read() {
+        assert_eq!(
+            worktree_adds("git worktree add ../x -b x && cd ../x && git worktree add ../y"),
+            [add(&[], "../x")]
+        );
     }
 
     #[test]
@@ -348,7 +386,7 @@ mod tests {
 
     #[test]
     fn home_is_a_strict_prefix_by_component() {
-        let p = Path::new("/r");
+        let p = Path::new("/r/.claude/worktrees");
         assert!(in_worktree_home(Path::new("/r/.claude/worktrees/x"), p));
         assert!(in_worktree_home(
             Path::new("/r/.claude/worktrees/feat/x"),
@@ -518,6 +556,19 @@ mod tests {
         );
         assert_silent("git worktree add ../b -b b", &inside);
 
+        // The same command typed from inside `a` nests `b` in worktree `a`.
+        let nested = assert_warns("git worktree add .claude/worktrees/b -b b", &inside);
+        assert!(
+            nested.contains(&format!(
+                "is inside the linked worktree {}, not directly in {p}/.claude/worktrees/",
+                inside.display()
+            )),
+            "{nested}"
+        );
+        assert_warns("git worktree add wt/x", &inside);
+        // A slug with a slash passes through a plain directory: still home.
+        assert_silent("git worktree add ../feat/x -b feat/x", &inside);
+
         // A linked worktree outside the home: `.claude/worktrees/x` relative to
         // it is not the primary's home, and the message names the primary.
         let sibling = f.primary.parent().unwrap().join("repo-wt-s");
@@ -570,6 +621,18 @@ mod tests {
             msg.contains(&format!("target {}/x ", canonical_tmp.display())),
             "{msg}"
         );
+    }
+
+    /// A `.claude` moved elsewhere and linked back is still the home.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_claude_dir_is_still_the_home() {
+        let f = fixture();
+        let real = f.tmp.path().join("claude-elsewhere");
+        std::fs::create_dir_all(real.join("worktrees")).unwrap();
+        std::os::unix::fs::symlink(&real, f.primary.join(".claude")).unwrap();
+        assert_silent("git worktree add .claude/worktrees/x -b x", &f.primary);
+        assert_warns("git worktree add ../x -b x", &f.primary);
     }
 
     #[cfg(target_os = "macos")]
