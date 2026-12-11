@@ -876,6 +876,29 @@ mod tests {
         cadence_hooks_core::markers::write_marker(&sidecar, &meta.to_json()).unwrap();
     }
 
+    /// `CADENCE_ALLOW_WORKTREE_ELSEWHERE` belongs to `warn-worktree-location`
+    /// alone and silences nothing here; `CADENCE_ALLOW_MAIN` in the same file
+    /// is the control that proves the file is read.
+    #[test]
+    fn worktree_elsewhere_switch_does_not_silence_the_nudge() {
+        let (tmp, _root) = init_repo_on_main();
+        let settings = tmp.path().join(".claude").join("settings.json");
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"env":{"CADENCE_ALLOW_WORKTREE_ELSEWHERE":"true"}}"#,
+        )
+        .unwrap();
+        let input = edit_input_in(tmp.path(), "elsewhere-switch-a");
+        let r = WarnMainBranch.run_with_env_allow(&input, None);
+        assert_eq!(r.outcome, Outcome::Nudge, "{:?}", r.message);
+
+        std::fs::write(&settings, r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#).unwrap();
+        let input = edit_input_in(tmp.path(), "elsewhere-switch-b");
+        let r = WarnMainBranch.run_with_env_allow(&input, None);
+        assert_eq!(r.outcome, Outcome::Allow, "control: {:?}", r.message);
+    }
+
     #[test]
     fn snooze_suppressed_nudge_attributes_dismissal() {
         let (tmp, root) = init_repo_on_main();

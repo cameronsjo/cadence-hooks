@@ -255,6 +255,8 @@ pub mod warn_subagent_worktree;
 pub mod warn_unreviewed_ready_flip;
 /// Warn about untracked files during git commit operations.
 pub mod warn_untracked;
+/// Warn when `git worktree add` targets a path outside `<primary>/.claude/worktrees/`.
+pub mod warn_worktree_location;
 /// After `gh pr create`, have forgectl watch the new PR for this session.
 pub mod watch_created_pr;
 

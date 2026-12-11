@@ -462,6 +462,8 @@ enum GuardrailsCommands {
     WarnUnreviewedReadyFlip,
     /// Warn when `chezmoi apply` would overwrite locally drifted files
     WarnChezmoiApply,
+    /// Warn when `git worktree add` targets a path outside <primary>/.claude/worktrees/
+    WarnWorktreeLocation,
     /// Warn on a session's first write in a worktree with no upstream or no open PR
     WarnEntryPosture,
     /// Warn on gh pr ready/merge when the PR body was never edited since the branch gained commits
@@ -739,6 +741,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "watch-created-pr" => GuardrailsCommands::WatchCreatedPr,
             "warn-unreviewed-ready-flip" => GuardrailsCommands::WarnUnreviewedReadyFlip,
             "warn-chezmoi-apply" => GuardrailsCommands::WarnChezmoiApply,
+            "warn-worktree-location" => GuardrailsCommands::WarnWorktreeLocation,
             "warn-entry-posture" => GuardrailsCommands::WarnEntryPosture,
             "warn-stale-pr-body" => GuardrailsCommands::WarnStalePrBody,
             "guard-browser-device" => GuardrailsCommands::GuardBrowserDevice,
@@ -889,6 +892,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WatchCreatedPr => "watch-created-pr",
             GuardrailsCommands::WarnUnreviewedReadyFlip => "warn-unreviewed-ready-flip",
             GuardrailsCommands::WarnChezmoiApply => "warn-chezmoi-apply",
+            GuardrailsCommands::WarnWorktreeLocation => "warn-worktree-location",
             GuardrailsCommands::WarnEntryPosture => "warn-entry-posture",
             GuardrailsCommands::WarnStalePrBody => "warn-stale-pr-body",
             GuardrailsCommands::GuardBrowserDevice => "guard-browser-device",
@@ -1191,6 +1195,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnChezmoiApply => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_chezmoi_apply::WarnChezmoiApply),
+                pre,
+            ),
+            GuardrailsCommands::WarnWorktreeLocation => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_worktree_location::WarnWorktreeLocation),
                 pre,
             ),
             GuardrailsCommands::WarnEntryPosture => CheckPlan::new(

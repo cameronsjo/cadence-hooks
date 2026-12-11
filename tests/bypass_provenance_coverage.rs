@@ -66,6 +66,12 @@ const RECORDING: &[(&str, &[&str])] = &[
 /// Switches that look like escape hatches but are not bypasses, with why.
 const NOT_A_BYPASS: &[(&str, &str)] = &[
     (
+        "CADENCE_ALLOW_WORKTREE_ELSEWHERE",
+        "per-repo switch that turns off an advisory nudge that never blocks \
+         (warn_worktree_location.rs); a repo that keeps worktrees elsewhere by design \
+         is not bypassing anything",
+    ),
+    (
         "CADENCE_NO_CONTEXT_NUDGE",
         "turns off an advisory nudge that never blocks (context_nudge.rs)",
     ),

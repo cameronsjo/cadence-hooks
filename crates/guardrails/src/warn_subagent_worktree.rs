@@ -104,8 +104,9 @@ fn is_allowed_value(value: Option<&str>) -> bool {
 /// Known false-positive shape (cadence-hooks#371): this check can only see
 /// structural signals (`isolation`, cwd, sibling-worktree count) — the actual
 /// dispatch prompt text isn't in the hook payload, so a dispatch whose prompt
-/// itself instructs the agent to `git -C <path> worktree add ...` and operate
-/// exclusively via that explicit path (the `orchestrating-issue-slates`
+/// itself instructs the agent to
+/// `git -C <primary> worktree add <primary>/.claude/worktrees/<slug> ...` and
+/// operate exclusively via that explicit path (the `orchestrating-issue-slates`
 /// pattern) still nudges even though the work lands exactly where intended.
 /// The message names this case explicitly so an operator can recognize and
 /// disregard it, rather than the warning training "ignore this" broadly.
@@ -113,8 +114,8 @@ fn warn_message() -> String {
     "Subagent dispatched from the main checkout while a sibling worktree exists — subagents \
      inherit this session's cwd, so the work lands in main, not the worktree. Known false \
      positive: if the dispatch prompt itself has the agent create and operate on its own \
-     explicit worktree (`git -C <repo> worktree add ...`, then `git -C <path>` throughout), \
-     disregard this nudge. To isolate otherwise: dispatch from inside the worktree, or pass \
+     explicit worktree (`git -C <primary> worktree add <primary>/.claude/worktrees/<slug> ...`, \
+     then `git -C <path>` throughout), disregard this nudge. To isolate otherwise: dispatch from inside the worktree, or pass \
      isolation: \"worktree\". Silence for this repo: CADENCE_ALLOW_SUBAGENT_FROM_MAIN=true in \
      .claude/settings.json"
         .to_string()
@@ -284,6 +285,10 @@ mod tests {
         assert!(
             msg.to_lowercase().contains("git -c"),
             "message should describe the explicit-worktree pattern concretely: {msg}"
+        );
+        assert!(
+            msg.contains("<primary>/.claude/worktrees/<slug>"),
+            "message should name the one worktree home: {msg}"
         );
     }
 
