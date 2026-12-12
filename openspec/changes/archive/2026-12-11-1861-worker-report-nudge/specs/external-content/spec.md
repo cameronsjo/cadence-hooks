@@ -22,7 +22,7 @@ A worker report SHALL be a file whose name matches `^report(-[A-Za-z0-9._-]{1,64
 
 #### Scenario: Worker report nudge
 - **WHEN** a Write to `<system temp root>/herdr-worker-<name>.<rand>/report.md` introduces an identity term
-- **THEN** the hook exits 0 with a nudge naming the term, saying the write was not blocked, and saying to post the file only by passing its own path to `--body-file`
+- **THEN** the hook exits 0 with a nudge naming the term, saying the write was not blocked, and saying to post the file only by passing its own path to `--body-file`, which is scanned at post time when under 1 MiB
 
 #### Scenario: Brief or other file in a worker directory
 - **WHEN** a Write to `brief.md` or `pr-body.md` in a `herdr-worker-*` directory introduces an identity term

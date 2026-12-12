@@ -2408,10 +2408,12 @@ fn build_identity_message(hits: &[identity::IdentityHit], verdict: IdentityVerdi
     }
     if let IdentityVerdict::WorkerReport(dir) = verdict {
         // The write went through, so the one thing to say is how this file
-        // must not leave: the post-time scan reads a `--body-file` path only.
+        // must not leave: the post-time scan reads a `--body-file` path only, and
+        // only under its 1 MiB cap (a larger file fails open).
         out.push_str(&format!(
             "This file is local worker scratch ({}). Do not post it or paste it into a post. To \
-             post it, pass its own path (--body-file <path>), which is scanned at post time; \
+             post it, pass its own path (--body-file <path>), which is scanned at post time \
+             when under 1 MiB; \
              --body-file - fed by < file, $(cat …), cat … |, copy-paste, and sending it to \
              another worker or pane are not scanned.",
             // Control characters stripped, but not capped like a snippet: a
@@ -8358,7 +8360,8 @@ destinations = ["me/*", "them/exact"]
                     msg.contains(&format!(
                         "This file is local worker scratch ({shown}). Do not post it or paste \
                          it into a post. To post it, pass its own path (--body-file <path>), \
-                         which is scanned at post time; --body-file - fed by < file, $(cat …), \
+                         which is scanned at post time when under 1 MiB; --body-file - fed by \
+                         < file, $(cat …), \
                          cat … |, copy-paste, and sending it to another worker or pane are not \
                          scanned."
                     )),
