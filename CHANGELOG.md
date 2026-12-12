@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`redact-external-content` nudges instead of blocking on an identity term in a chief-of-staff worker report** (`report.md` or `report-*.md` in a `herdr-worker-*` dir directly in a system temp root), and logs a `worker-scratch` bypass row with the term ids and count; briefs keep the block, and a block inside a work tree now names the operator's term-source `path` allow (#1861).
+
 ## [0.142.0] - 2026-12-11
 
 ### Added

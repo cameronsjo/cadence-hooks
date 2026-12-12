@@ -124,6 +124,24 @@ ceiling. The tiers, narrow to wide: `owned-internal`, `private-external`,
 A malformed field is dropped and named in the nudge; the rest of the section
 still applies. A missing, unreadable or invalid file applies no tuning.
 
+## Identity terms on file writes
+
+On `Write` and `Edit`, `redact-external-content` scans the text the edit adds for terms from `~/.config/cadence/redaction.toml`. Code and config proven local (a home dotfile, `~/.config`, `~/.local`, `~/.cache` or a system temp dir, outside every repo, sync tree and remote mount) are not scanned. A prose draft (`.md`, a bare `body`) is scanned even there, because a later `--body "$(cat F)"` or `cat F | … --body-file -` post reads it with no post-time scan. A file inside a work tree is always scanned: a commit's file content is never scanned at post time.
+
+**Worker reports nudge instead of blocking** (cameronsjo/cadence-hooks#1861). A chief-of-staff worker writes `report.md` (or `report-<name>.md`) into its own brief dir, made by `mktemp -d "${TMPDIR:-/tmp}/herdr-worker-<name>.XXXXXXXX"`, and the orchestrator reads it with `Read`. A term in such a file is written, and the nudge names it and says to post the file only through `--body-file`, which the post-time scan reads. Each nudge writes a `bypasses.jsonl` row (kind `worker_scratch`, mechanism `worker-scratch`, the term ids and hit count). The rule holds only when the file is provably local, its resolved directory's name starts with `herdr-worker-`, and that directory sits directly in a system temp root: `/tmp`, `/private/tmp`, or on macOS `/var/folders/<a>/<b>/T`. A `TMPDIR` anywhere else (a sandbox's `/private/tmp/claude-<uid>/…`, `/run/user/<uid>`) puts the brief dir outside those roots, so its reports keep blocking. Briefs (`brief.md`, `common.md`) and every other file name in a worker dir keep the block: a Codex worker sends its brief to its own model provider. `CADENCE_ALLOW_SENSITIVE_TERMS` wins over this rule.
+
+**A never-published private repo.** A file in a work tree blocks on a term, and the block says the operator can allow the repo. That is the operator's decision; agents cannot edit the term source.
+
+1. Decide whether the repo will ever be published. Check `gh repo view <owner>/<repo> --json visibility` reads `PRIVATE`, and that `git remote -v` names no public remote (no public fork, no mirror). When in doubt, keep the block: an allow lets every file in the repo carry the term, and a later publish ships it.
+2. In your own terminal, add a `path` allow under each term the repo needs, naming the checkout with a trailing `/` (a path allow matches whole path segments):
+
+   ```toml
+   [[terms.allow]]
+   path = "/Users/you/Projects/private-notes/"
+   ```
+
+3. Run `cadence-hooks cadence redact-scan --validate-config`; it exits 0 when the file is valid.
+
 ## Environment Variables
 
 All cadence-hooks config lives under the `CADENCE_*` prefix. `OBSIDIAN_VAULT` is
@@ -457,6 +475,6 @@ Read a ledger's whole history, archives included, with `cadence-hooks metrics ca
 
 Every guard bypass — a `dismiss-*` snooze being **armed**, and an operation later **riding through** an active dismissal or env switch — is recorded to `<metrics_dir>/bypasses.jsonl`, one JSON line per event. `CADENCE_ALLOW_MAIN` stays set for the whole session, so its `used` row (and `CADENCE_NO_ENFORCE_WORKTREE`'s) is written once per session, guard, mechanism, working-directory repo, and agent; every other env switch and every dismissal use is still a row. This answers *who / why / how long / which guard* for the times a guardrail was stepped outside of, which the denial log (`denials.jsonl`) can't see because a bypass is an allow.
 
-Each line carries `event` (`armed` | `used`), the `hook` (guard) and `mechanism` (`dismiss-enforce-worktree`, `CADENCE_ALLOW_MAIN`, `confirm-retry`, …), the `kind` (`dismissal` | `env_switch` | `confirmed`), the `sessionId`, the repo **basename**, the user-authored `reason`, and the expiry. Following the denial log's **privacy-by-construction** contract, it never records a command, file path, or edited content — only which guard was bypassed, how, and why.
+Each line carries `event` (`armed` | `used`), the `hook` (guard) and `mechanism` (`dismiss-enforce-worktree`, `CADENCE_ALLOW_MAIN`, `confirm-retry`, …), the `kind` (`dismissal` | `env_switch` | `confirmed` | `worker_scratch`), the `sessionId`, the repo **basename**, the user-authored `reason`, and the expiry. Following the denial log's **privacy-by-construction** contract, it never records a command, file path, or edited content — only which guard was bypassed, how, and why. A `worker_scratch` row's `reason` is written by the guard: the matched term ids and the hit count, never the matched text.
 
 Writes are fully fail-open (ADR-0001): an unwritable metrics dir degrades to a no-op and never perturbs the operation or its exit code. The log lives under the metrics directory (`CADENCE_METRICS_DIR`, else `<config_dir>/metrics`).
