@@ -273,6 +273,10 @@ pub(super) fn scratch_counts_as_system_temp(dir: &Path) -> bool {
 /// in a system temp root); keep the two prefixes in step.
 const WORKER_DIR_PREFIX: &str = "herdr-worker-";
 
+/// The longest suffix in a `report-<suffix>.md` name, as forgectl's report
+/// pattern allows.
+const REPORT_SUFFIX_MAX: usize = 64;
+
 /// Is `dir` itself a system temp root: `/tmp`, `/private/tmp`, or on macOS
 /// exactly `/var/folders/<a>/<b>/T` or `/private/var/folders/<a>/<b>/T`?
 ///
@@ -307,7 +311,9 @@ pub(super) fn is_system_temp_root(dir: &Path) -> bool {
 ///
 /// 1. [`is_provably_local`] holds (absolute, no `..`, every symlink resolves,
 ///    no repo, sync tree or remote mount above it, one hard link);
-/// 2. the file name is `report.md` or `report-<something>.md`. A brief
+/// 2. the file name matches forgectl's report convention,
+///    `^report(-[A-Za-z0-9._-]{1,64})?\.md$` (forgectl
+///    `internal/workerwatch/reports.go`). A brief
 ///    (`brief.md`, `common.md`) is not: a Codex worker sends it to its own
 ///    provider, and the guard cannot tell a Codex brief from a Claude one;
 /// 3. its parent directory's name starts with `herdr-worker-`;
@@ -332,7 +338,12 @@ fn worker_report_dir_in(file_path: Option<&str>, roots: &LocalRoots) -> Option<P
         || name
             .strip_prefix("report-")
             .and_then(|rest| rest.strip_suffix(".md"))
-            .is_some_and(|mid| !mid.is_empty());
+            .is_some_and(|mid| {
+                (1..=REPORT_SUFFIX_MAX).contains(&mid.len())
+                    && mid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            });
     if !is_report {
         return None;
     }

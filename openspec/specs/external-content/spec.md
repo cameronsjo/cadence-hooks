@@ -423,11 +423,11 @@ When the identity tier blocks, its message SHALL say that this call did not run 
 - **THEN** the hook does not block and stderr carries no line about other tool calls in the same message
 
 ### Requirement: Worker reports nudge on identity hits
-A worker report SHALL be a file named `report.md` or `report-<name>.md`, provably local, whose resolved path sits directly in a directory named `herdr-worker-<suffix>` that sits directly in a system temp root (`/tmp`, `/private/tmp`, or on macOS `/var/folders/<a>/<b>/T`). A prose draft of any other name in such a directory, briefs included, MUST still block. `CADENCE_ALLOW_SENSITIVE_TERMS` MUST take precedence over this nudge.
+A worker report SHALL be a file whose name matches `^report(-[A-Za-z0-9._-]{1,64})?\.md$`, provably local, whose resolved path sits directly in a directory named `herdr-worker-<suffix>` that sits directly in a system temp root (`/tmp`, `/private/tmp`, or on macOS `/var/folders/<a>/<b>/T`). A prose draft of any other name in such a directory, briefs included, MUST still block. `CADENCE_ALLOW_SENSITIVE_TERMS` MUST take precedence over this nudge.
 
 #### Scenario: Worker report nudge
 - **WHEN** a Write to `<system temp root>/herdr-worker-<name>.<rand>/report.md` introduces an identity term
-- **THEN** the hook exits 0 with a nudge naming the term and `--body-file`, saying the write was not blocked
+- **THEN** the hook exits 0 with a nudge naming the term, saying the write was not blocked, and saying to post the file only by passing its own path to `--body-file`
 
 #### Scenario: Brief or other file in a worker directory
 - **WHEN** a Write to `brief.md` or `pr-body.md` in a `herdr-worker-*` directory introduces an identity term

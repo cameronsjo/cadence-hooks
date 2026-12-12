@@ -2408,10 +2408,12 @@ fn build_identity_message(hits: &[identity::IdentityHit], verdict: IdentityVerdi
     }
     if let IdentityVerdict::WorkerReport(dir) = verdict {
         // The write went through, so the one thing to say is how this file
-        // must not leave: the post-time scan reads `--body-file` only.
+        // must not leave: the post-time scan reads a `--body-file` path only.
         out.push_str(&format!(
-            "This file is local worker scratch ({}). Do not post it or paste it into a post: \
-             --body-file is scanned at post time; $(cat …), cat … | and copy-paste are not.",
+            "This file is local worker scratch ({}). Do not post it or paste it into a post. To \
+             post it, pass its own path (--body-file <path>), which is scanned at post time; \
+             --body-file - fed by < file, $(cat …), cat … |, copy-paste, and sending it to \
+             another worker or pane are not scanned.",
             // Control characters stripped, but not capped like a snippet: a
             // cut path would point at the wrong place.
             dir.display()
@@ -8334,6 +8336,10 @@ destinations = ["me/*", "them/exact"]
                     term_write(&worker.path().join("report-2.md")),
                 ),
                 (
+                    "Write a 64-character report suffix",
+                    term_write(&worker.path().join(format!("report-{}.md", "a".repeat(64)))),
+                ),
+                (
                     "Edit report.md",
                     term_edit(&worker.path().join("report.md")),
                 ),
@@ -8351,8 +8357,10 @@ destinations = ["me/*", "them/exact"]
                 assert!(
                     msg.contains(&format!(
                         "This file is local worker scratch ({shown}). Do not post it or paste \
-                         it into a post: --body-file is scanned at post time; $(cat …), cat … | \
-                         and copy-paste are not."
+                         it into a post. To post it, pass its own path (--body-file <path>), \
+                         which is scanned at post time; --body-file - fed by < file, $(cat …), \
+                         cat … |, copy-paste, and sending it to another worker or pane are not \
+                         scanned."
                     )),
                     "{case}: {msg}"
                 );
@@ -8433,6 +8441,14 @@ destinations = ["me/*", "them/exact"]
                 linked.path().join("report.md"),
             ),
             ("worker-named link to a plain dir", alias.join("report.md")),
+            (
+                "a report suffix with a space",
+                worker.path().join("report-a b.md"),
+            ),
+            (
+                "a 65-character report suffix",
+                worker.path().join(format!("report-{}.md", "a".repeat(65))),
+            ),
         ];
         if cfg!(target_os = "macos") {
             cases.push((
@@ -8518,6 +8534,10 @@ destinations = ["me/*", "them/exact"]
             let msg = r.message.unwrap_or_default();
             assert!(msg.contains(hint), "{msg}");
             assert!(msg.contains("Agents cannot edit that file."), "{msg}");
+            let r = term_edit(std::path::Path::new(&in_repo("notes.md")));
+            assert_eq!(r.outcome, Outcome::Block, "Edit");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(hint), "Edit: {msg}");
             let r = term_write(&outside.path().join("notes.md"));
             assert_eq!(r.outcome, Outcome::Block);
             let msg = r.message.unwrap_or_default();
