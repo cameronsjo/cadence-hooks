@@ -264,6 +264,120 @@ pub(super) fn scratch_counts_as_system_temp(dir: &Path) -> bool {
         .is_ok_and(|d| in_local_location(&d.join("probe"), &roots))
 }
 
+/// The name prefix of a chief-of-staff worker's brief dir, made by
+/// `mktemp -d "${TMPDIR:-/tmp}/herdr-worker-<name>.XXXXXXXX"`.
+///
+/// cadence-forge's `chief-of-staff/scripts/guard-runtime.py` has a looser
+/// test for the same dirs: any path component starting with this prefix, at
+/// any depth. [`worker_report_dir`] is stricter on purpose (one level, directly
+/// in a system temp root); keep the two prefixes in step.
+const WORKER_DIR_PREFIX: &str = "herdr-worker-";
+
+/// The longest suffix in a `report-<suffix>.md` name, as forgectl's report
+/// pattern allows.
+const REPORT_SUFFIX_MAX: usize = 64;
+
+/// Is `dir` itself a system temp root: `/tmp`, `/private/tmp`, or on macOS
+/// exactly `/var/folders/<a>/<b>/T` or `/private/var/folders/<a>/<b>/T`?
+///
+/// Equality, not [`in_local_location`]'s strictly-under test: a worker dir
+/// must sit directly in a temp root, never deeper
+/// (cameronsjo/cadence-hooks#1861).
+pub(super) fn is_system_temp_root(dir: &Path) -> bool {
+    if dir == Path::new("/tmp") || dir == Path::new("/private/tmp") {
+        return true;
+    }
+    // Elsewhere the path means nothing, as in `in_local_location`.
+    cfg!(target_os = "macos")
+        && ["/var/folders", "/private/var/folders"].iter().any(|root| {
+            dir.strip_prefix(root).is_ok_and(|rest| {
+                let mut parts = rest.components();
+                matches!(
+                    (parts.next(), parts.next(), parts.next(), parts.next()),
+                    (Some(Component::Normal(_)), Some(Component::Normal(_)), Some(t), None)
+                        if t.as_os_str() == "T"
+                )
+            })
+        })
+}
+
+/// The worker dir when `file_path` is a chief-of-staff worker's report, else
+/// `None`. An identity hit in such a file nudges instead of blocking
+/// (cameronsjo/cadence-hooks#1861): the worker writes it and the orchestrator
+/// reads it with `Read`, on the same model provider.
+///
+/// All of these must hold, judged on the **resolved** path; any lookup that
+/// cannot answer means `None`:
+///
+/// 1. [`is_provably_local`] holds (absolute, no `..`, every symlink resolves,
+///    no repo, sync tree or remote mount above it, one hard link);
+/// 2. the file name matches forgectl's report convention,
+///    `^report(-[A-Za-z0-9._-]{1,64})?\.md$` (forgectl
+///    `internal/workerwatch/reports.go`). A brief
+///    (`brief.md`, `common.md`) is not: a Codex worker sends it to its own
+///    provider, and the guard cannot tell a Codex brief from a Claude one;
+/// 3. its parent directory's name starts with `herdr-worker-`;
+/// 4. that directory's parent is a system temp root ([`is_system_temp_root`]).
+///
+/// A `TMPDIR` outside the system temp roots (a sandbox's
+/// `/private/tmp/claude-<uid>/…`, `/run/user/<uid>`) fails rule 4, so those
+/// writes keep blocking.
+pub(super) fn worker_report_dir(file_path: Option<&str>) -> Option<PathBuf> {
+    worker_report_dir_in(file_path, &LocalRoots::current())
+}
+
+fn worker_report_dir_in(file_path: Option<&str>, roots: &LocalRoots) -> Option<PathBuf> {
+    // Rule 1. It also proves the path absolute, `..`-free and resolvable.
+    if !roots.system_temp || !is_provably_local_in(file_path, roots) {
+        return None;
+    }
+    let resolved = resolve_deepest(Path::new(file_path?))?;
+    // Rule 2.
+    let name = resolved.file_name()?.to_str()?;
+    let is_report = name == "report.md"
+        || name
+            .strip_prefix("report-")
+            .and_then(|rest| rest.strip_suffix(".md"))
+            .is_some_and(|mid| {
+                (1..=REPORT_SUFFIX_MAX).contains(&mid.len())
+                    && mid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            });
+    if !is_report {
+        return None;
+    }
+    // Rule 3.
+    let dir = resolved.parent()?;
+    let worker_named = dir
+        .file_name()?
+        .to_str()?
+        .strip_prefix(WORKER_DIR_PREFIX)
+        .is_some_and(|rest| !rest.is_empty());
+    if !worker_named {
+        return None;
+    }
+    // Rule 4.
+    is_system_temp_root(dir.parent()?).then(|| dir.to_path_buf())
+}
+
+/// Does `file_path` resolve into a version-controlled work tree? `false` when
+/// it cannot tell. It picks only a hint line in a block message, never a
+/// verdict.
+pub(super) fn in_work_tree(file_path: Option<&str>) -> bool {
+    let Some(raw) = file_path.filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    let path = Path::new(raw);
+    path.is_absolute()
+        && resolve_deepest(path).is_some_and(|resolved| {
+            resolved
+                .ancestors()
+                .skip(1)
+                .any(|d| holds_no_repo(d) == Some(false))
+        })
+}
+
 /// Is `path` absent, or a file with no second hard link? A second link may
 /// sit in a work tree, and an in-place write changes both.
 fn has_one_name(path: &Path) -> bool {
@@ -641,6 +755,34 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         std::os::unix::fs::symlink(root.path().join("gone"), repo.join(".git")).unwrap();
         assert!(!is_provably_local(repo.join("config.toml").to_str()));
+    }
+
+    #[test]
+    fn system_temp_root_is_an_exact_match() {
+        for dir in ["/tmp", "/private/tmp"] {
+            assert!(is_system_temp_root(Path::new(dir)), "{dir}");
+        }
+        for dir in [
+            "/tmp/a",
+            "/private/tmp/a",
+            "/",
+            "/var/tmp",
+            "/var/folders/ab/cd",
+            "/var/folders/ab/cd/C",
+            "/var/folders/ab/cd/T/x",
+            "/private/var/folders/ab/cd/T/x",
+            "/var/folders/ab/T",
+        ] {
+            assert!(!is_system_temp_root(Path::new(dir)), "{dir}");
+        }
+        // The macOS per-user temp root counts on macOS only.
+        for dir in ["/var/folders/ab/cd/T", "/private/var/folders/ab/cd/T"] {
+            assert_eq!(
+                is_system_temp_root(Path::new(dir)),
+                cfg!(target_os = "macos"),
+                "{dir}"
+            );
+        }
     }
 
     /// A home directory with the temp rule off, so only the home allowlist can
