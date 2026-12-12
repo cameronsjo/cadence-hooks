@@ -18,7 +18,7 @@ On Write and Edit calls, `redact-external-content` SHALL run the identity tier o
 ## ADDED Requirements
 
 ### Requirement: Worker reports nudge on identity hits
-A worker report SHALL be a file named `report.md` or `report-<name>.md`, provably local, whose resolved path sits directly in a directory named `herdr-worker-<suffix>` that sits directly in a system temp root (`/tmp`, `/private/tmp`, or on macOS `/var/folders/<a>/<b>/T`). Every other file in such a directory, briefs included, MUST still block. `CADENCE_ALLOW_SENSITIVE_TERMS` MUST take precedence over this nudge.
+A worker report SHALL be a file named `report.md` or `report-<name>.md`, provably local, whose resolved path sits directly in a directory named `herdr-worker-<suffix>` that sits directly in a system temp root (`/tmp`, `/private/tmp`, or on macOS `/var/folders/<a>/<b>/T`). A prose draft of any other name in such a directory, briefs included, MUST still block. `CADENCE_ALLOW_SENSITIVE_TERMS` MUST take precedence over this nudge.
 
 #### Scenario: Worker report nudge
 - **WHEN** a Write to `<system temp root>/herdr-worker-<name>.<rand>/report.md` introduces an identity term

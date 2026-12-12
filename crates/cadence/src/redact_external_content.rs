@@ -2412,7 +2412,13 @@ fn build_identity_message(hits: &[identity::IdentityHit], verdict: IdentityVerdi
         out.push_str(&format!(
             "This file is local worker scratch ({}). Do not post it or paste it into a post: \
              --body-file is scanned at post time; $(cat …), cat … | and copy-paste are not.",
-            stderr_safe(&dir.display().to_string())
+            // Control characters stripped, but not capped like a snippet: a
+            // cut path would point at the wrong place.
+            dir.display()
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
         ));
         return out;
     }
@@ -8388,6 +8394,7 @@ destinations = ["me/*", "them/exact"]
         struct RemoveLink(std::path::PathBuf);
         impl Drop for RemoveLink {
             fn drop(&mut self) {
+                // Best effort while unwinding; a panic here would abort.
                 let _ = std::fs::remove_file(&self.0);
             }
         }
