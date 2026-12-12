@@ -79,7 +79,8 @@ use crate::credential_scan;
 use regex::Regex;
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// The three audience tiers, ordered narrow → wide: owned-internal(1) <
@@ -1411,7 +1412,14 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
         }
     };
 
-    let folded = combine(&identity_hits, &hits, &warnings, &notes, identity_list.mode);
+    let folded = combine(
+        &identity_hits,
+        &hits,
+        &warnings,
+        &notes,
+        identity_list.mode,
+        &WriteTarget::NotAFile,
+    );
     with_credential_block(&cred_hits, folded)
 }
 
@@ -1640,6 +1648,11 @@ fn is_local_code_or_config(file_path: Option<&str>) -> bool {
 ///    ([`context::is_provably_local`]). A prose draft is still scanned there
 ///    ([`context::is_prose_draft`]).
 ///
+/// One prose draft is judged differently: a chief-of-staff worker's report in
+/// its own temp dir ([`context::worker_report_dir`]) is scanned, and a hit
+/// nudges with a `worker-scratch` bypass row instead of blocking
+/// (cameronsjo/cadence-hooks#1861).
+///
 /// The residual this accepts: content entering a file by some other route (a
 /// `sed -i`, an external editor) is not seen here. Named in ADR-0041; the
 /// periodic leak-ledger scan is its detection net.
@@ -1674,7 +1687,17 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
         identity_list,
         file_path,
     );
-    combine(&identity_hits, &[], &[], &[], identity_list.mode)
+    // The file lookups run only when the hits would block.
+    let target = if identity_hits.is_empty() || identity_list.mode != identity::Mode::Enforce {
+        WriteTarget::NotAFile
+    } else if let Some(dir) = context::worker_report_dir(file_path) {
+        WriteTarget::WorkerReport(dir)
+    } else if context::in_work_tree(file_path) {
+        WriteTarget::InWorkTree
+    } else {
+        WriteTarget::Elsewhere
+    };
+    combine(&identity_hits, &[], &[], &[], identity_list.mode, &target)
 }
 
 /// The identity hits each `(new, old)` pair introduces: each term's matches in
@@ -2131,7 +2154,14 @@ fn run_mcp(
     }
     let folded = if identity_list.is_armed() {
         let identity_hits = introduced_identity_hits(unique, identity_list, None);
-        combine(&identity_hits, &[], &[], &[], identity_list.mode)
+        combine(
+            &identity_hits,
+            &[],
+            &[],
+            &[],
+            identity_list.mode,
+            &WriteTarget::NotAFile,
+        )
     } else {
         CheckResult::allow()
     };
@@ -2205,30 +2235,68 @@ fn sensitive_terms_bypass() -> Option<String> {
         .filter(|v| !v.is_empty() && v != "0")
 }
 
+/// What `run_edit` learned about the file a Write or Edit targets, for
+/// [`combine`]'s identity verdict. Posts and MCP calls pass `NotAFile`, as
+/// does an edit whose hits would not block.
+enum WriteTarget {
+    NotAFile,
+    /// A chief-of-staff worker's report; the worker dir, resolved
+    /// ([`context::worker_report_dir`]).
+    WorkerReport(PathBuf),
+    /// A file inside a version-controlled work tree.
+    InWorkTree,
+    /// Any other file.
+    Elsewhere,
+}
+
+/// How the identity findings are handled, which picks the message's header
+/// and closing lines.
+#[derive(Clone, Copy)]
+enum IdentityVerdict<'a> {
+    /// Enforce mode with nothing downgrading it: the call is blocked.
+    /// `in_work_tree` adds the operator's `path` allow hint.
+    Block { in_work_tree: bool },
+    /// Enforce mode downgraded by `CADENCE_ALLOW_SENSITIVE_TERMS`.
+    EnvSwitch,
+    /// Enforce mode downgraded because the file is a worker report in this
+    /// worker dir (cameronsjo/cadence-hooks#1861).
+    WorkerReport(&'a Path),
+    /// Warn mode: never blocks.
+    Warn,
+}
+
 /// Fold the two passes and any config warnings into one result.
 ///
 /// Outcome is the max severity across the tiers ([`Outcome::merge`]), and the
 /// message carries the union — labeled, so BLOCKED findings are not read as
 /// advisory. Only the identity tier can produce a block, and only in
-/// [`identity::Mode::Enforce`].
+/// [`identity::Mode::Enforce`]. Two things downgrade that block to a nudge with
+/// a bypass row: `CADENCE_ALLOW_SENSITIVE_TERMS`, the operator's explicit
+/// switch, which wins; then a worker report `target`.
 fn combine(
     identity_hits: &[identity::IdentityHit],
     hits: &[Hit],
     warnings: &[String],
     notes: &[String],
     mode: identity::Mode,
+    target: &WriteTarget,
 ) -> CheckResult {
     let bypass = sensitive_terms_bypass();
 
     let mut sections: Vec<String> = Vec::new();
     let identity_blocks = !identity_hits.is_empty() && mode == identity::Mode::Enforce;
+    let verdict = match (identity_blocks, &bypass, target) {
+        (false, _, _) => IdentityVerdict::Warn,
+        (true, Some(_), _) => IdentityVerdict::EnvSwitch,
+        (true, None, WriteTarget::WorkerReport(dir)) => IdentityVerdict::WorkerReport(dir),
+        (true, None, WriteTarget::InWorkTree) => IdentityVerdict::Block { in_work_tree: true },
+        (true, None, WriteTarget::NotAFile | WriteTarget::Elsewhere) => IdentityVerdict::Block {
+            in_work_tree: false,
+        },
+    };
 
     if !identity_hits.is_empty() {
-        sections.push(build_identity_message(
-            identity_hits,
-            mode,
-            bypass.is_some(),
-        ));
+        sections.push(build_identity_message(identity_hits, verdict));
     }
     if !hits.is_empty() {
         sections.push(build_message(hits));
@@ -2243,6 +2311,24 @@ fn combine(
     let message = sections.join("\n");
 
     match (identity_blocks, bypass) {
+        // A worker report, no env switch: the write goes through with a nudge
+        // and a row naming the matched term ids and the hit count. Never the
+        // matched text, and no path (the ledger's privacy contract).
+        (true, None) if matches!(verdict, IdentityVerdict::WorkerReport(_)) => {
+            let ids: BTreeSet<String> = identity_hits.iter().map(|h| stderr_safe(&h.id)).collect();
+            let prov = BypassProvenance {
+                kind: BypassKind::WorkerScratch,
+                mechanism: "worker-scratch".to_string(),
+                reason: Some(format!(
+                    "terms: {}; count: {}",
+                    ids.into_iter().collect::<Vec<_>>().join(", "),
+                    identity_hits.len()
+                )),
+                expires_at: None,
+                armed_by_session: None,
+            };
+            CheckResult::nudge(message).with_bypass(prov)
+        }
         // Blocking, no bypass — the fail-closed path.
         (true, None) => CheckResult::block(message),
         // Bypass armed. The block downgrades, but anything the shaped tiers or
@@ -2282,20 +2368,20 @@ fn term_source_edit_message() -> String {
 /// public-facing artifacts, and a block that will not say what tripped it is a
 /// block the operator cannot act on — they retry, it blocks again, and the
 /// guard gets disabled. Transcripts are not the surface this protects.
-fn build_identity_message(
-    hits: &[identity::IdentityHit],
-    mode: identity::Mode,
-    bypassed: bool,
-) -> String {
-    let header = match (mode, bypassed) {
-        (identity::Mode::Enforce, false) => {
+fn build_identity_message(hits: &[identity::IdentityHit], verdict: IdentityVerdict<'_>) -> String {
+    let header = match verdict {
+        IdentityVerdict::Block { .. } => {
             "⛔  redact-external-content: BLOCKED — work-identifiable terms in outgoing content:"
         }
-        (identity::Mode::Enforce, true) => {
+        IdentityVerdict::EnvSwitch => {
             "⚠️  redact-external-content: work-identifiable terms found; block suppressed by \
              CADENCE_ALLOW_SENSITIVE_TERMS (logged):"
         }
-        (identity::Mode::Warn, _) => {
+        IdentityVerdict::WorkerReport(_) => {
+            "⚠️  redact-external-content: work-identifiable terms in a worker report (written; not \
+             blocked):"
+        }
+        IdentityVerdict::Warn => {
             "⚠️  redact-external-content: work-identifiable terms found (warn mode — not blocking):"
         }
     };
@@ -2320,17 +2406,37 @@ fn build_identity_message(
             ));
         }
     }
+    if let IdentityVerdict::WorkerReport(dir) = verdict {
+        // The write went through, so the one thing to say is how this file
+        // must not leave: the post-time scan reads `--body-file` only.
+        out.push_str(&format!(
+            "This file is local worker scratch ({}). Do not post it or paste it into a post: \
+             --body-file is scanned at post time; $(cat …), cat … | and copy-paste are not.",
+            stderr_safe(&dir.display().to_string())
+        ));
+        return out;
+    }
     out.push_str(
         "Remove the term. If this context is genuinely benign, ask the operator to add a \
          narrow `pattern` allow entry for it in the term source; do not edit the term source \
          yourself (see `cadence-hooks cadence redact-scan --help`). Per-repo config cannot \
          excuse these.",
     );
+    // A never-published private repo has a route that does not run through
+    // the agent: the operator's own `path` allow (cameronsjo/cadence-hooks#1861).
+    if matches!(verdict, IdentityVerdict::Block { in_work_tree: true }) {
+        out.push_str(
+            "\nIf this repo is never published, the operator can allow it with a `path` entry \
+             in the term source (`~/.config/cadence/redaction.toml`, then \
+             `cadence-hooks cadence redact-scan --validate-config`; see cadence-hooks \
+             `docs/configuration.md`). Agents cannot edit that file.",
+        );
+    }
     // A PreToolUse block stops only the call it blocks; sibling calls sent in
     // the same assistant message still run (measured across transcripts,
     // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
-    // warn mode or the bypass this call itself runs, so "did not run" is false.
-    if mode == identity::Mode::Enforce && !bypassed {
+    // warn mode or a downgrade this call itself runs, so "did not run" is false.
+    if matches!(verdict, IdentityVerdict::Block { .. }) {
         out.push_str(
             "\nThis call did not run. Other tool calls sent in the same message were not \
              stopped by this block and may already have run; check any that depended on this \
@@ -6520,7 +6626,12 @@ term = "acmecorp"
             snippet: "acme\u{1b}[2J\u{9b}corp\r\u{7}".to_string(),
             offset: 0,
         }];
-        let msg = build_identity_message(&hits, identity::Mode::Enforce, false);
+        let msg = build_identity_message(
+            &hits,
+            IdentityVerdict::Block {
+                in_work_tree: false,
+            },
+        );
         let hit_line = msg.lines().nth(1).expect("one hit line");
         assert!(!hit_line.chars().any(char::is_control), "{hit_line:?}");
         assert!(
@@ -6540,18 +6651,31 @@ term = "acmecorp"
             offset: 0,
         }];
         let batch = "Other tool calls sent in the same message";
-        let block = build_identity_message(&hits, identity::Mode::Enforce, false);
+        let block = build_identity_message(
+            &hits,
+            IdentityVerdict::Block {
+                in_work_tree: false,
+            },
+        );
         assert!(
             block.contains(batch),
             "blocking arm names the batch: {block}"
         );
-        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true);
+        let bypass = build_identity_message(&hits, IdentityVerdict::EnvSwitch);
         assert!(
             !bypass.contains(batch),
             "bypass arm runs the call: {bypass}"
         );
-        let warn = build_identity_message(&hits, identity::Mode::Warn, false);
+        let warn = build_identity_message(&hits, IdentityVerdict::Warn);
         assert!(!warn.contains(batch), "warn arm runs the call: {warn}");
+        let report = build_identity_message(
+            &hits,
+            IdentityVerdict::WorkerReport(std::path::Path::new("/tmp/herdr-worker-x.AB")),
+        );
+        assert!(
+            !report.contains(batch),
+            "worker arm runs the call: {report}"
+        );
     }
 
     #[test]
@@ -8139,6 +8263,258 @@ destinations = ["me/*", "them/exact"]
                 let file = root.path().join(format!("vcs{marker}/src/config.toml"));
                 assert_eq!(term_edit(&file).outcome, Outcome::Block, "{marker}");
             }
+        });
+    }
+
+    // --- Worker reports (cameronsjo/cadence-hooks#1861) --------------------
+
+    /// A Write of a fixture term to `path`.
+    #[cfg(unix)]
+    fn term_write(path: &std::path::Path) -> CheckResult {
+        let input = HookInput {
+            tool_name: Some("Write".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(path.to_str().expect("utf-8 path").into()),
+                content: Some("we ship acmecorp tooling".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        RedactExternalContent.run(&input)
+    }
+
+    /// The canonical system temp root, or `None` (saying why) when this
+    /// machine's temp dir is elsewhere, where no worker dir can nudge.
+    #[cfg(unix)]
+    fn system_temp_root() -> Option<std::path::PathBuf> {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp dir");
+        if context::is_system_temp_root(&root) && context::scratch_counts_as_system_temp(&root) {
+            Some(root)
+        } else {
+            eprintln!("skipped: TMPDIR is not a system temp root");
+            None
+        }
+    }
+
+    /// A dir named `<prefix>…` directly in `root`, as chief-of-staff's
+    /// `mktemp -d "${TMPDIR:-/tmp}/herdr-worker-<name>.XXXXXXXX"` makes it.
+    #[cfg(unix)]
+    fn dir_in(root: &std::path::Path, prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(root)
+            .expect("temp dir in the system temp root")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_report_nudges_with_a_worker_scratch_row() {
+        let Some(root) = system_temp_root() else {
+            return;
+        };
+        let worker = dir_in(&root, "herdr-worker-x.");
+        std::fs::write(worker.path().join("report.md"), "label = \"x\"\n").unwrap();
+        let shown = worker.path().display().to_string();
+        with_env(FIXTURE, &[], || {
+            let cases = [
+                (
+                    "Write report.md",
+                    term_write(&worker.path().join("report.md")),
+                ),
+                (
+                    "Write report-2.md",
+                    term_write(&worker.path().join("report-2.md")),
+                ),
+                (
+                    "Edit report.md",
+                    term_edit(&worker.path().join("report.md")),
+                ),
+            ];
+            for (case, r) in cases {
+                assert_eq!(r.outcome, Outcome::Nudge, "{case}");
+                let msg = r.message.unwrap_or_default();
+                assert!(
+                    msg.starts_with(
+                        "⚠️  redact-external-content: work-identifiable terms in a worker \
+                         report (written; not blocked):\n  [T1] "
+                    ),
+                    "{case}: {msg}"
+                );
+                assert!(
+                    msg.contains(&format!(
+                        "This file is local worker scratch ({shown}). Do not post it or paste \
+                         it into a post: --body-file is scanned at post time; $(cat …), cat … | \
+                         and copy-paste are not."
+                    )),
+                    "{case}: {msg}"
+                );
+                assert!(
+                    !msg.contains("BLOCKED") && !msg.contains("did not run"),
+                    "{case}: {msg}"
+                );
+                let prov = r.bypass.expect("a worker-scratch bypass row");
+                assert_eq!(prov.kind, BypassKind::WorkerScratch, "{case}");
+                assert_eq!(prov.mechanism, "worker-scratch", "{case}");
+                // Term ids and a count; never the matched text, never a path.
+                let reason = prov.reason.unwrap_or_default();
+                assert_eq!(reason, "terms: T1; count: 1", "{case}");
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_that_are_not_a_worker_report_still_block() {
+        let Some(root) = system_temp_root() else {
+            return;
+        };
+        let worker = dir_in(&root, "herdr-worker-x.");
+        let plain = dir_in(&root, "plain.");
+        std::fs::create_dir_all(plain.path().join("herdr-worker-x.B")).unwrap();
+        std::fs::create_dir_all(worker.path().join("sub")).unwrap();
+        // A worker dir that is a repo, and a report with a second name.
+        let repo = dir_in(&root, "herdr-worker-repo.");
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        let linked = dir_in(&root, "herdr-worker-link.");
+        std::fs::write(linked.path().join("report.md"), "label = \"x\"\n").unwrap();
+        std::fs::hard_link(
+            linked.path().join("report.md"),
+            plain.path().join("other-name.md"),
+        )
+        .unwrap();
+        // A worker-named link in the temp root that resolves to a plain dir.
+        struct RemoveLink(std::path::PathBuf);
+        impl Drop for RemoveLink {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let alias = root.join(format!(
+            "herdr-worker-alias.{}",
+            plain.path().file_name().unwrap().to_string_lossy()
+        ));
+        std::os::unix::fs::symlink(plain.path(), &alias).unwrap();
+        let _alias = RemoveLink(alias.clone());
+        // A worker-named dir under the home's `.config`.
+        let home = dir_in(&root, "home.");
+        let config_worker = home.path().join(".config/herdr-worker-x.B");
+        std::fs::create_dir_all(&config_worker).unwrap();
+
+        let mut cases: Vec<(&str, std::path::PathBuf)> = vec![
+            ("brief.md in a worker dir", worker.path().join("brief.md")),
+            (
+                "pr-body.md in a worker dir",
+                worker.path().join("pr-body.md"),
+            ),
+            (
+                "report.md in a plain temp dir",
+                plain.path().join("report.md"),
+            ),
+            (
+                "worker dir nested below the temp root",
+                plain.path().join("herdr-worker-x.B/report.md"),
+            ),
+            (
+                "report.md below the worker dir",
+                worker.path().join("sub/report.md"),
+            ),
+            ("worker dir holding .git", repo.path().join("report.md")),
+            (
+                "report.md with a second hard link",
+                linked.path().join("report.md"),
+            ),
+            ("worker-named link to a plain dir", alias.join("report.md")),
+        ];
+        if cfg!(target_os = "macos") {
+            cases.push((
+                "a per-user dir named C, not T",
+                "/var/folders/a/b/C/herdr-worker-x/report.md".into(),
+            ));
+        }
+        let mut wrong: Vec<String> = Vec::new();
+        with_env(FIXTURE, &[], || {
+            for (case, path) in &cases {
+                let r = term_write(path);
+                if r.outcome != Outcome::Block {
+                    wrong.push(format!("{case}: {:?}", r.outcome));
+                }
+            }
+            context::test_seam::with_home(home.path(), || {
+                let r = term_write(&config_worker.join("report.md"));
+                if r.outcome != Outcome::Block {
+                    wrong.push(format!("worker dir under ~/.config: {:?}", r.outcome));
+                }
+            });
+        });
+        assert!(wrong.is_empty(), "these did not block: {wrong:#?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_report_under_an_unreadable_dir_blocks() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(root) = system_temp_root() else {
+            return;
+        };
+        let worker = dir_in(&root, "herdr-worker-locked.");
+        struct Unlock<'a>(&'a std::path::Path);
+        impl Drop for Unlock<'_> {
+            fn drop(&mut self) {
+                // Best effort while unwinding; a panic here would abort.
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        std::fs::set_permissions(worker.path(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _unlock = Unlock(worker.path());
+        if std::fs::read_dir(worker.path()).is_ok() {
+            eprintln!("skipped: running as a user who can read a mode-000 directory");
+            return;
+        }
+        let verdict = with_env(FIXTURE, &[], || {
+            term_write(&worker.path().join("report.md"))
+        });
+        assert_eq!(verdict.outcome, Outcome::Block);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_env_switch_wins_over_a_worker_report() {
+        let Some(root) = system_temp_root() else {
+            return;
+        };
+        let worker = dir_in(&root, "herdr-worker-x.");
+        let r = with_env(FIXTURE, &[("CADENCE_ALLOW_SENSITIVE_TERMS", "1")], || {
+            term_write(&worker.path().join("report.md"))
+        });
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap_or_default();
+        assert!(
+            msg.contains("block suppressed by CADENCE_ALLOW_SENSITIVE_TERMS"),
+            "{msg}"
+        );
+        assert!(!msg.contains("worker report"), "{msg}");
+        let prov = r.bypass.expect("the env switch's bypass row");
+        assert_eq!(prov.kind, BypassKind::EnvSwitch);
+        assert_eq!(prov.mechanism, "CADENCE_ALLOW_SENSITIVE_TERMS=1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_block_in_a_work_tree_names_the_operators_path_allow() {
+        let hint = "If this repo is never published, the operator can allow it with a `path` entry";
+        let outside = tempfile::tempdir().unwrap();
+        with_env(FIXTURE, &[], || {
+            let r = term_write(std::path::Path::new(&in_repo("notes.md")));
+            assert_eq!(r.outcome, Outcome::Block);
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(hint), "{msg}");
+            assert!(msg.contains("Agents cannot edit that file."), "{msg}");
+            let r = term_write(&outside.path().join("notes.md"));
+            assert_eq!(r.outcome, Outcome::Block);
+            let msg = r.message.unwrap_or_default();
+            assert!(!msg.contains(hint), "no hint outside a work tree: {msg}");
         });
     }
 
