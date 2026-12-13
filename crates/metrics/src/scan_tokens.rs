@@ -405,10 +405,21 @@ pub fn scan_tokens_reader<R: BufRead>(
 }
 
 fn scan_with<R: BufRead>(
+    scanner: TokenScanner<'_>,
+    reader: R,
+    initial_offset: u64,
+) -> std::io::Result<Option<(ScanResult, u64)>> {
+    scan_with_marker_state(scanner, reader, initial_offset).map(|(result, _)| result)
+}
+
+/// [`scan_with`], also reporting whether the `from` marker was seen. A `None`
+/// result alone cannot tell "marker absent" from "marker seen, nothing after
+/// it", and the tail fallback must treat those two differently.
+fn scan_with_marker_state<R: BufRead>(
     mut scanner: TokenScanner<'_>,
     mut reader: R,
     initial_offset: u64,
-) -> std::io::Result<Option<(ScanResult, u64)>> {
+) -> std::io::Result<(Option<(ScanResult, u64)>, bool)> {
     let mut buf = String::new();
     let mut pos = initial_offset;
     loop {
@@ -422,7 +433,8 @@ fn scan_with<R: BufRead>(
         let line = buf.trim_end_matches(['\r', '\n']);
         scanner.feed_line_at(line, line_offset);
     }
-    Ok(scanner.finish_with_offset())
+    let marker_seen = scanner.marker_seen;
+    Ok((scanner.finish_with_offset(), marker_seen))
 }
 
 /// What [`scan_tokens_file_capped`] read: the scan, and whether the file ran
@@ -520,7 +532,8 @@ pub fn scan_tokens_file_capped(
 /// `max_bytes` of the file, starting at its first whole line.
 ///
 /// - Marker inside that tail window: the range after it is read whole, so the
-///   result is exact and not partial.
+///   result is exact and not partial. With nothing after the marker that
+///   result is `None`, the same as a short transcript, never the whole window.
 /// - Marker in neither window: the range since it is larger than the cap (or
 ///   it predates this transcript). The tail window is priced from its first
 ///   whole line and marked partial, so the row reads as "at least this much"
@@ -556,8 +569,11 @@ fn scan_tail_for_marker(
 
     file.seek(SeekFrom::Start(base))?;
     let mut reader = CappedLines::new(BufReader::new(&mut *file), max_bytes);
-    let found = scan_with(TokenScanner::new(Some(marker)), &mut reader, base)?;
-    if found.is_some() {
+    let (found, marker_seen) =
+        scan_with_marker_state(TokenScanner::new(Some(marker)), &mut reader, base)?;
+    if marker_seen {
+        // Found in the tail: the range after it is exact, even when it is
+        // empty (the marker is the newest message, so there is no row).
         return Ok(FileScan {
             result: found,
             partial: reader.truncated(),
@@ -1199,5 +1215,19 @@ mod tests {
         let whole = scan_tokens_file_capped(&path, Some("nope"), None, 100 * line).unwrap();
         assert!(whole.result.is_none());
         assert!(!whole.partial);
+    }
+
+    /// Review finding on #1885: a marker found as the LAST message of the
+    /// tail window has an empty range after it; that must not bill the window.
+    #[test]
+    fn a_marker_ending_the_tail_window_bills_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let (text, line) = six_messages();
+        std::fs::write(&path, &text).unwrap();
+
+        let scan = scan_tokens_file_capped(&path, Some("m6"), None, 2 * line).unwrap();
+        assert!(scan.result.is_none(), "nothing after m6, so no row");
+        assert!(!scan.partial);
     }
 }
