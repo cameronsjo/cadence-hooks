@@ -25,9 +25,7 @@ use crate::common;
 use cadence_hooks_core::markers::{
     located_ship_segments, polish_marker_present, resolve_located_ships,
 };
-use cadence_hooks_core::transcript::{
-    subagent_transcripts_have_polish_run, transcript_has_polish_run,
-};
+use cadence_hooks_core::transcript::{PolishScan, polish_run_in_transcripts};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -71,17 +69,18 @@ impl Logger for LogPolishNudge {
         // polish"), never a panic. Scans the parent transcript *and* this
         // session's subagent transcripts, so a delegated polish run is recorded
         // honestly rather than logged as `polished: false` (#247).
-        let polished = input
+        // Each file must be a regular file (a FIFO, device or directory reads
+        // as no evidence, without blocking) and is streamed up to the
+        // transcript cap; a scan cut at the cap marks the row partial.
+        let polish = input
             .transcript_path
             .as_deref()
-            .filter(|p| std::path::Path::new(p).is_file())
-            .map(|p| {
-                let parent_polished = std::fs::read_to_string(p)
-                    .map(|t| transcript_has_polish_run(&t))
-                    .unwrap_or(false);
-                parent_polished || subagent_transcripts_have_polish_run(std::path::Path::new(p))
-            })
-            .unwrap_or(false);
+            .map(|p| polish_run_in_transcripts(std::path::Path::new(p)))
+            .unwrap_or_default();
+        let PolishScan {
+            found: polished,
+            partial,
+        } = polish;
 
         // The branch-scoped marker signal the pre-PR gate actually acts on —
         // the same segments, [`resolve_located_ships`] (cap included,
@@ -102,7 +101,7 @@ impl Logger for LogPolishNudge {
         }
         let path = dir.join("polish_nudges.jsonl");
 
-        let record = build_polish_nudge_record(
+        let mut record = build_polish_nudge_record(
             &common::utc_timestamp(),
             input,
             &common::branch(input.cwd.as_deref()),
@@ -111,6 +110,8 @@ impl Logger for LogPolishNudge {
             marker,
             anchor,
         );
+
+        common::mark_partial(&mut record, partial);
 
         if let Ok(mut file) = common::open_ledger(&path) {
             // Single `write_all` of record + newline so concurrent appends from

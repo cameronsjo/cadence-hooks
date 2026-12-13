@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
+use cadence_hooks_core::transcript::{CappedLines, TRANSCRIPT_SCAN_MAX_BYTES, open_transcript};
 use serde::Deserialize;
 
 /// The model string Claude Code writes for a locally-synthesized assistant
@@ -404,10 +405,21 @@ pub fn scan_tokens_reader<R: BufRead>(
 }
 
 fn scan_with<R: BufRead>(
+    scanner: TokenScanner<'_>,
+    reader: R,
+    initial_offset: u64,
+) -> std::io::Result<Option<(ScanResult, u64)>> {
+    scan_with_marker_state(scanner, reader, initial_offset).map(|(result, _)| result)
+}
+
+/// [`scan_with`], also reporting whether the `from` marker was seen. A `None`
+/// result alone cannot tell "marker absent" from "marker seen, nothing after
+/// it", and the tail fallback must treat those two differently.
+fn scan_with_marker_state<R: BufRead>(
     mut scanner: TokenScanner<'_>,
     mut reader: R,
     initial_offset: u64,
-) -> std::io::Result<Option<(ScanResult, u64)>> {
+) -> std::io::Result<(Option<(ScanResult, u64)>, bool)> {
     let mut buf = String::new();
     let mut pos = initial_offset;
     loop {
@@ -421,7 +433,16 @@ fn scan_with<R: BufRead>(
         let line = buf.trim_end_matches(['\r', '\n']);
         scanner.feed_line_at(line, line_offset);
     }
-    Ok(scanner.finish_with_offset())
+    let marker_seen = scanner.marker_seen;
+    Ok((scanner.finish_with_offset(), marker_seen))
+}
+
+/// What [`scan_tokens_file_capped`] read: the scan, and whether the file ran
+/// past the cap so the scan covers only its first part.
+#[derive(Debug)]
+pub struct FileScan {
+    pub result: Option<(ScanResult, u64)>,
+    pub partial: bool,
 }
 
 /// Stream token usage from a transcript file, seeking directly to `hint_offset`
@@ -430,18 +451,41 @@ fn scan_with<R: BufRead>(
 ///
 /// If the file was truncated, rewritten, or `hint_offset` does not point at
 /// the expected `from` message line, rewinds to byte 0 and performs a full
-/// streaming scan.
+/// streaming scan. Reads at most [`TRANSCRIPT_SCAN_MAX_BYTES`]; see
+/// [`scan_tokens_file_capped`].
 pub fn scan_tokens_file(
     path: &Path,
     from: Option<&str>,
     hint_offset: Option<u64>,
 ) -> std::io::Result<Option<(ScanResult, u64)>> {
-    let mut file = std::fs::File::open(path)?;
+    scan_tokens_file_capped(path, from, hint_offset, TRANSCRIPT_SCAN_MAX_BYTES).map(|s| s.result)
+}
+
+/// [`scan_tokens_file`] with the read bounded to `max_bytes` from where the
+/// scan starts (the verified marker line, or byte 0).
+///
+/// The path must be a regular file: a FIFO, a device, a directory, or a
+/// symlink to one is refused with an error before anything blocks
+/// ([`open_transcript`]). Past the cap the scan stops at the last whole line
+/// that fits and [`FileScan::partial`] is `true`; the result then covers the
+/// messages read so far, and its offset lets the next scan resume there.
+pub fn scan_tokens_file_capped(
+    path: &Path,
+    from: Option<&str>,
+    hint_offset: Option<u64>,
+    max_bytes: u64,
+) -> std::io::Result<FileScan> {
+    let mut file = open_transcript(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "transcript is not a regular file",
+        )
+    })?;
     if let (Some(marker), Some(offset)) = (from.filter(|m| !m.is_empty()), hint_offset) {
         let file_len = file.metadata()?.len();
         if offset < file_len {
             file.seek(SeekFrom::Start(offset))?;
-            let mut reader = BufReader::new(&mut file);
+            let mut reader = CappedLines::new(BufReader::new(&mut file), max_bytes);
             // Read bytes, not a String: a stale offset can start partway
             // through a multi-byte character, and `read_line` would return
             // `InvalidData` before the rewind below runs. A line that is not
@@ -454,14 +498,96 @@ pub fn scan_tokens_file(
                 });
             if matched {
                 // Verified the marker line at `offset`; stream only the tail.
-                return scan_with(TokenScanner::resumed(marker), reader, offset + n as u64);
+                let result = scan_with(
+                    TokenScanner::resumed(marker),
+                    &mut reader,
+                    offset + n as u64,
+                )?;
+                return Ok(FileScan {
+                    result,
+                    partial: reader.truncated(),
+                });
             }
             // Hint was stale (file truncated/rewritten): rewind and scan from 0.
             drop(reader);
             file.seek(SeekFrom::Start(0))?;
         }
     }
-    scan_tokens_reader(BufReader::new(file), from, 0)
+    let mut reader = CappedLines::new(BufReader::new(&mut file), max_bytes);
+    let result = scan_tokens_reader(&mut reader, from, 0)?;
+    let partial = reader.truncated();
+    drop(reader);
+    if let Some(marker) = from.filter(|m| !m.is_empty())
+        && partial
+        && result.is_none()
+    {
+        // The head window ended before the marker: it sits past the cap, so
+        // a head-only scan would drop the commit's row with no trace.
+        return scan_tail_for_marker(&mut file, marker, max_bytes);
+    }
+    Ok(FileScan { result, partial })
+}
+
+/// The fallback when a from-0 scan hit the cap before `marker`: scan the last
+/// `max_bytes` of the file, starting at its first whole line.
+///
+/// - Marker inside that tail window: the range after it is read whole, so the
+///   result is exact and not partial. With nothing after the marker that
+///   result is `None`, the same as a short transcript, never the whole window.
+/// - Marker in neither window: the range since it is larger than the cap (or
+///   it predates this transcript). The tail window is priced from its first
+///   whole line and marked partial, so the row reads as "at least this much"
+///   instead of being dropped.
+///
+/// Offsets stay absolute, so the next commit can resume from this row.
+fn scan_tail_for_marker(
+    file: &mut std::fs::File,
+    marker: &str,
+    max_bytes: u64,
+) -> std::io::Result<FileScan> {
+    use std::io::Read as _;
+
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(max_bytes);
+    // Find the first line that starts at or after `start`: when the byte
+    // before `start` is a newline, `start` already begins a line; otherwise
+    // the partial line up to the next newline is skipped.
+    let mut base = start;
+    if start > 0 {
+        file.seek(SeekFrom::Start(start - 1))?;
+        let mut prev = [0u8; 1];
+        file.read_exact(&mut prev)?;
+        if prev[0] != b'\n' {
+            let mut reader = BufReader::new(&mut *file);
+            let mut fragment = Vec::new();
+            let skipped = (&mut reader)
+                .take(max_bytes)
+                .read_until(b'\n', &mut fragment)?;
+            base = start + skipped as u64;
+        }
+    }
+
+    file.seek(SeekFrom::Start(base))?;
+    let mut reader = CappedLines::new(BufReader::new(&mut *file), max_bytes);
+    let (found, marker_seen) =
+        scan_with_marker_state(TokenScanner::new(Some(marker)), &mut reader, base)?;
+    if marker_seen {
+        // Found in the tail: the range after it is exact, even when it is
+        // empty (the marker is the newest message, so there is no row).
+        return Ok(FileScan {
+            result: found,
+            partial: reader.truncated(),
+        });
+    }
+    drop(reader);
+
+    file.seek(SeekFrom::Start(base))?;
+    let mut reader = CappedLines::new(BufReader::new(&mut *file), max_bytes);
+    let result = scan_with(TokenScanner::new(None), &mut reader, base)?;
+    Ok(FileScan {
+        result,
+        partial: true,
+    })
 }
 
 #[cfg(test)]
@@ -957,5 +1083,151 @@ mod tests {
             .unwrap();
         assert_eq!(res.tokens.input, 25);
         assert_eq!(res.last_message_id, "m2");
+    }
+
+    // --- bounded file scans (CAM-2973) ---
+
+    #[test]
+    fn scan_tokens_file_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(scan_tokens_file(dir.path(), None, None).is_err());
+    }
+
+    /// A FIFO with no writer would block a plain `File::open` forever.
+    #[cfg(unix)]
+    #[test]
+    fn scan_tokens_file_refuses_a_fifo_promptly() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("t.jsonl");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path; mkfifo only creates a node.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_tokens_file(&fifo, None, None).is_err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scanning a FIFO must not block");
+        assert!(refused);
+    }
+
+    #[test]
+    fn scan_tokens_file_past_the_cap_is_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text = fixture();
+        std::fs::write(&path, &text).unwrap();
+        // The cap ends one byte into m2's line: m2 is dropped whole.
+        let cap = (text.rfind('\n').unwrap() + 2) as u64;
+        let scan = scan_tokens_file_capped(&path, None, None, cap).unwrap();
+        assert!(scan.partial);
+        let (result, _) = scan.result.unwrap();
+        assert_eq!(result.tokens.input, 10);
+        assert_eq!(result.last_message_id, "m1");
+
+        // The resume from a hint is capped from the marker line, too.
+        let line1 = r#"{"message":{"id":"m1","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":10,"output_tokens":1}}}"#;
+        let line2 = r#"{"message":{"id":"m2","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":20,"output_tokens":2}}}"#;
+        let line3 = r#"{"message":{"id":"m3","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":30,"output_tokens":3}}}"#;
+        std::fs::write(&path, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
+        let cap = (line1.len() + 1 + line2.len() + 1) as u64;
+        let resumed = scan_tokens_file_capped(&path, Some("m1"), Some(0), cap).unwrap();
+        assert!(resumed.partial);
+        let (result, _) = resumed.result.unwrap();
+        assert_eq!(result.tokens.input, 20, "m2 only; m3 is past the cap");
+    }
+
+    #[test]
+    fn scan_tokens_file_of_a_normal_file_is_whole_and_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text = fixture();
+        std::fs::write(&path, &text).unwrap();
+        let scan = scan_tokens_file_capped(&path, None, None, TRANSCRIPT_SCAN_MAX_BYTES).unwrap();
+        assert!(!scan.partial);
+        let (result, _) = scan.result.unwrap();
+        let in_memory = scan_tokens(&text, None).unwrap();
+        assert_eq!(result.tokens.input, in_memory.tokens.input);
+        assert_eq!(result.tokens.output, in_memory.tokens.output);
+        assert_eq!(result.last_message_id, in_memory.last_message_id);
+        assert_eq!(result.messages_scanned, in_memory.messages_scanned);
+        // Exactly at the cap is whole as well.
+        let exact = scan_tokens_file_capped(&path, None, None, text.len() as u64).unwrap();
+        assert!(!exact.partial);
+    }
+
+    /// Six equal-length lines `m1`..`m6`, so a cap of N lines lands on a line
+    /// boundary.
+    fn six_messages() -> (String, u64) {
+        let lines: Vec<String> = (1..=6)
+            .map(|i| {
+                format!(
+                    r#"{{"message":{{"id":"m{i}","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":{},"output_tokens":1}}}}}}"#,
+                    i * 10
+                )
+            })
+            .collect();
+        let line_len = lines[0].len() as u64 + 1;
+        assert!(lines.iter().all(|l| l.len() as u64 + 1 == line_len));
+        (lines.join("\n") + "\n", line_len)
+    }
+
+    /// Review finding on #1885: with no usable hint, a marker past the cap
+    /// must not drop the commit's row.
+    #[test]
+    fn a_marker_past_the_cap_is_found_in_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let (text, line) = six_messages();
+        std::fs::write(&path, &text).unwrap();
+
+        // Marker m5 sits in the last two lines; the range after it is m6.
+        let scan = scan_tokens_file_capped(&path, Some("m5"), None, 2 * line).unwrap();
+        assert!(!scan.partial, "the range after the marker was read whole");
+        let (result, offset) = scan.result.unwrap();
+        assert_eq!(result.tokens.input, 60);
+        assert_eq!(result.last_message_id, "m6");
+        assert_eq!(offset, 5 * line, "offsets stay absolute");
+
+        // Same with a cap that starts mid-line: the fragment is skipped.
+        let scan = scan_tokens_file_capped(&path, Some("m5"), None, 2 * line + 7).unwrap();
+        assert_eq!(scan.result.unwrap().0.tokens.input, 60);
+    }
+
+    #[test]
+    fn a_marker_in_neither_window_prices_the_tail_as_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let (text, line) = six_messages();
+        std::fs::write(&path, &text).unwrap();
+
+        // Marker m3: past the 2-line head window, before the 2-line tail.
+        let scan = scan_tokens_file_capped(&path, Some("m3"), None, 2 * line).unwrap();
+        assert!(scan.partial);
+        let (result, offset) = scan.result.unwrap();
+        assert_eq!(result.tokens.input, 50 + 60, "the tail window, m5 and m6");
+        assert_eq!(result.last_message_id, "m6");
+        assert_eq!(offset, 5 * line);
+
+        // Under the cap a missing marker still yields no row (unchanged).
+        let whole = scan_tokens_file_capped(&path, Some("nope"), None, 100 * line).unwrap();
+        assert!(whole.result.is_none());
+        assert!(!whole.partial);
+    }
+
+    /// Review finding on #1885: a marker found as the LAST message of the
+    /// tail window has an empty range after it; that must not bill the window.
+    #[test]
+    fn a_marker_ending_the_tail_window_bills_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let (text, line) = six_messages();
+        std::fs::write(&path, &text).unwrap();
+
+        let scan = scan_tokens_file_capped(&path, Some("m6"), None, 2 * line).unwrap();
+        assert!(scan.result.is_none(), "nothing after m6, so no row");
+        assert!(!scan.partial);
     }
 }
