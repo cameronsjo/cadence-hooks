@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`THREAT_MODEL.md` describes what this binary protects, from whom, and where each control sits.** It names the model (cooperative, per cadence-ecosystem ADR-0046), the assets, the actors, the trust boundaries with the file and function that enforce each, what is out of scope, and the known gaps found while reading the code. `CLAUDE.md` gains a `Threat model:` line pointing at it. No code changes. Part of CAM-2716.
 
+### Fixed
+
+- **`session persist-plan-approval` no longer loses an approval to payload drift, and names the drift.** One mistyped `tool_response` field on an `ExitPlanMode` payload (a non-string `filePath`, a non-bool `hasTaskTool`, an object `plan`) turned the whole response into `None`, so the hook lost `isAgent` and the plan and skipped the approval silently, leaving only a `schema_drift` row (seen on 0.136.1). The parser now salvages `tool_response` field by field, as it already did `tool_input`, so the approval persists from the fields that read, and the persist nudge names each drifted field (`tool_response.filePath`, `tool_input.planFilePath`, …). A drift that still prevents the persist is now a nudge instead of silence: with no plan source it says the plan was NOT persisted and names the plans dir the hook would have used (the user-scoped one for a repo you do not own); with no readable `isAgent` it says the approval could not be attributed and asks to confirm with the operator, since attribution stays fail-closed. A repo that opted out with `CADENCE_NO_PERSIST_PLAN` stays silent, and a skip creates no directory. The hook never blocks. (Linear CAM-2687, cameronsjo/cadence-hooks#1859)
+
 ## [0.142.0] - 2026-12-11
 
 ### Added
