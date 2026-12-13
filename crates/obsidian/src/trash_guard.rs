@@ -3955,6 +3955,31 @@ mod tests {
         }
     }
 
+    /// CAM-305: an inert `set` or `exit` lifts no block from a deletion of a
+    /// real vault file. Inertness only spares the fresh-`mktemp` relief from a
+    /// sibling; the vault operand is judged on its own and still blocks,
+    /// whether it sits in its own segment or beside the temp path.
+    #[test]
+    fn exit_or_strict_mode_set_beside_a_vault_file_deletion_blocks() {
+        let fs = FakeFs::with(&["/tmp", "/vault/note.md"]);
+        for command in [
+            "set -e; rm note.md",
+            "set -euo pipefail; rm -f note.md",
+            "rm note.md || exit 1",
+            "rm -f note.md; exit 0",
+            r#"set -e; t=$(mktemp); rm -f "$t" note.md"#,
+            r#"set -euo pipefail; t=$(mktemp) || exit 1; rm -f "$t"; rm note.md"#,
+            r#"t=$(mktemp) || exit 1; trap 'rm -f "$t"' EXIT; rm -f note.md"#,
+        ] {
+            let result = check_destructive_in_vault(command, "/vault", "/vault", &fs);
+            assert_eq!(
+                result.outcome,
+                cadence_hooks_core::Outcome::Block,
+                "cwd=/vault: {command}"
+            );
+        }
+    }
+
     /// With the shell standing in the vault, a variable assigned from a bare
     /// `$(mktemp …)` in the same command, or such a call as the operand, holds
     /// only the path `mktemp` just made, so deleting it deletes no vault file,
