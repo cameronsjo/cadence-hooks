@@ -6,7 +6,6 @@
     "@fission-ai/openspec": "2.3.0"
   },
   "overrides": {
-    "cross-spawn": "7.1.0",
     "tar": "^8.0.2"
   }
 }
