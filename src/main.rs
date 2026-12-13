@@ -634,6 +634,8 @@ enum SessionCommands {
     NudgeAfkGap,
     /// Say once when context or a prompt's turn count runs high; CADENCE_NO_CONTEXT_NUDGE opts out (UserPromptSubmit)
     NudgeContext,
+    /// Remind once to start `forgectl desk watch` after a desk add or ask with no watch (UserPromptSubmit)
+    NudgeDeskWatch,
     /// Wall-clock stopwatch: start, lap, or stop a named timer (stop logs to timers.jsonl)
     Timer {
         /// start | lap | stop
@@ -789,6 +791,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "lint-plan-shape" => SessionCommands::LintPlanShape,
             "nudge-afk-gap" => SessionCommands::NudgeAfkGap,
             "nudge-context" => SessionCommands::NudgeContext,
+            "nudge-desk-watch" => SessionCommands::NudgeDeskWatch,
             "plan-driver" => SessionCommands::PlanDriver,
             _ => return None,
         }),
@@ -949,6 +952,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             SessionCommands::LintPlanShape => "lint-plan-shape",
             SessionCommands::NudgeAfkGap => "nudge-afk-gap",
             SessionCommands::NudgeContext => "nudge-context",
+            SessionCommands::NudgeDeskWatch => "nudge-desk-watch",
             SessionCommands::PlanDriver => "plan-driver",
             // declare, status, plans, and timer are CLI actions, not hooks — no
             // hooks.json wiring and not subject to CADENCE_DISABLE (same
@@ -1308,6 +1312,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             SessionCommands::NudgeContext => CheckPlan::new(
                 Box::new(cadence_hooks_session::context_nudge::NudgeContext),
+                prompt,
+            ),
+            SessionCommands::NudgeDeskWatch => CheckPlan::new(
+                Box::new(cadence_hooks_session::desk_watch::NudgeDeskWatch),
                 prompt,
             ),
             SessionCommands::PlanDriver => CheckPlan::new(

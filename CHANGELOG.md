@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`session nudge-desk-watch` reminds the agent to start `forgectl desk watch` after a desk add.** On UserPromptSubmit it reads the transcript tail, and when a turn ran `forgectl desk add <name>` or `forgectl desk ask <name>` with no later `forgectl desk watch` for that name, it says once per item to start a background watch, so the operator does not have to report that the item finished. Advisory and never blocks; silent in a session with no forgectl; state in `<metrics_dir>/state/<sid>.desk-watch`. Unwired until the cadence plugin entry lands. (CAM-2555)
+
 ## [0.142.0] - 2026-12-11
 
 ### Added

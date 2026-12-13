@@ -850,6 +850,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
+        name: "nudge-desk-watch",
+        description: "Remind once per item, on the next prompt, to start `forgectl desk watch <name>` when a turn ran `forgectl desk add|ask <name>` and no later watch for that name (UserPromptSubmit)",
+        namespace: "session",
+        events: &[HookEvent::UserPromptSubmit],
+        // Remote: reads the transcript tail and a per-session state marker only; silent without forgectl.
+        remote: RemotePolicy::Run,
+        suppressible: true,
+    },
+    HookEntry {
         name: "nudge-afk-gap",
         description: "Mark a long idle gap (\"6 hours later…\") on the next prompt; opt-in via CADENCE_AFK_GAP=1, threshold CADENCE_AFK_GAP_MINUTES (default 240) (UserPromptSubmit)",
         namespace: "session",
