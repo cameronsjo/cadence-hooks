@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`session persist-plan-approval` no longer loses an approval to payload drift, and names the drift.** One mistyped `tool_response` field on an `ExitPlanMode` payload (a non-string `filePath`, a non-bool `hasTaskTool`, an object `plan`) turned the whole response into `None`, so the hook lost `isAgent` and the plan and skipped the approval silently, leaving only a `schema_drift` row (seen on 0.136.1). The parser now salvages `tool_response` field by field, as it already did `tool_input`, so the approval persists from the fields that read, and the persist nudge names each drifted field (`tool_response.filePath`, `tool_input.planFilePath`, …). A drift that still prevents the persist is now a nudge instead of silence: with no plan source it says the plan was NOT persisted and names the plans dir the hook would have used (the user-scoped one for a repo you do not own); with no readable `isAgent` it says the approval could not be attributed and asks to confirm with the operator, since attribution stays fail-closed. A repo that opted out with `CADENCE_NO_PERSIST_PLAN` stays silent, and a skip creates no directory. The hook never blocks. (Linear CAM-2687, cameronsjo/cadence-hooks#1859)
+
 ## [0.142.0] - 2026-12-11
 
 ### Added
