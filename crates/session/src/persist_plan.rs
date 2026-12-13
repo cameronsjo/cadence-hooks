@@ -307,7 +307,7 @@ pub fn run_persist_plan_approval(
         if input.tool_response.is_some() {
             drift.note("tool_response.isAgent");
         }
-        return CheckResult::nudge(drift.message(DriftOutcome::NotPersisted));
+        return drift.skip(Skip::Unattributed, input, env);
     }
     // Plan source fallback chain (cadence-hooks#672): the 2.1.220-era probe
     // found the plan ONLY in `tool_response.plan`; the current harness also
@@ -328,16 +328,19 @@ pub fn run_persist_plan_approval(
         None => match input.plan_file_path() {
             Some(path) => match read_plan_store_file(path) {
                 Some(stored) => stored,
-                None => return drift.append_to(CheckResult::allow()),
+                None => return drift.append_to(CheckResult::allow(), input, env),
             },
-            None => return drift.no_plan(),
+            None => {
+                drift.note("plan");
+                return drift.skip(Skip::NotPersisted, input, env);
+            }
         },
     };
     // Strip the harness-appended suffix paragraphs before hashing (Design 18)
     // so a re-fire of the same approval hashes byte-identical.
     let body = strip_trailing_suffix_lines_and_trim(&raw_plan);
     if body.is_empty() {
-        return drift.append_to(CheckResult::allow());
+        return drift.append_to(CheckResult::allow(), input, env);
     }
     // Same-session approval: the approving identity IS the executing session
     // — no sibling-transcript scan needed (Design record item 2).
@@ -350,15 +353,17 @@ pub fn run_persist_plan_approval(
         input.session_id(),
         env,
     );
-    drift.append_to(result)
+    drift.append_to(result, input, env)
 }
 
-/// What became of an approval whose payload drifted, for [`ApprovalDrift::message`].
+/// Why a drifted approval persisted nothing, for [`ApprovalDrift::skip`].
 #[derive(Clone, Copy)]
-enum DriftOutcome {
-    /// The plan was persisted (or already was) from the fields that did read.
-    Persisted,
-    /// Nothing was persisted.
+enum Skip {
+    /// No readable `isAgent: false`: the approval may be a subagent's, so it
+    /// is not called approved and no hand save is suggested (#396).
+    Unattributed,
+    /// Attributed, but nothing was persisted (no plan source, or the persist
+    /// itself declined).
     NotPersisted,
 }
 
@@ -377,49 +382,60 @@ impl ApprovalDrift {
         }
     }
 
-    /// The no-plan exit: name the missing plan, then nudge. Reached only when
-    /// `tool_response.plan`, `tool_input.plan` and the plan-store file all
-    /// gave nothing, which a well-formed approval never does.
-    fn no_plan(mut self) -> CheckResult {
-        self.note("plan");
-        CheckResult::nudge(self.message(DriftOutcome::NotPersisted))
-    }
-
-    /// Append the drift sentence to a persist result, turning an allow into a
-    /// nudge, so a drifted payload is never silent. A clean payload passes
-    /// `result` through untouched.
-    fn append_to(self, mut result: CheckResult) -> CheckResult {
+    /// Append the drift sentence to a persist result, so a drifted payload is
+    /// never silent. A clean payload passes `result` through untouched; a
+    /// persist that declined becomes [`Self::skip`].
+    fn append_to(
+        self,
+        mut result: CheckResult,
+        input: &HookInput,
+        env: &DestinationEnv,
+    ) -> CheckResult {
         if self.fields.is_empty() {
             return result;
         }
-        let persisted = result.outcome == Outcome::Nudge;
-        let outcome = if persisted {
-            DriftOutcome::Persisted
-        } else {
-            DriftOutcome::NotPersisted
-        };
-        let sentence = self.message(outcome);
-        match result.message.as_mut() {
-            Some(msg) if persisted => {
-                msg.push(' ');
-                msg.push_str(&sentence);
-                result
-            }
-            _ => CheckResult::nudge(sentence),
+        if result.outcome != Outcome::Nudge {
+            return self.skip(Skip::NotPersisted, input, env);
         }
+        let sentence = self.sentence("the plan was persisted from the fields that did read");
+        if let Some(msg) = result.message.as_mut() {
+            msg.push(' ');
+            msg.push_str(&sentence);
+        }
+        result
     }
 
-    fn message(&self, outcome: DriftOutcome) -> String {
+    /// The nudge for a drifted approval that persisted nothing. The
+    /// destination is resolved first (security review of this change): an
+    /// opted-out repo stays silent, and a hand save is pointed at the plans dir
+    /// the hook itself would have used (the user-scoped one for a repo the
+    /// operator does not own), never at "this repo".
+    fn skip(self, why: Skip, input: &HookInput, env: &DestinationEnv) -> CheckResult {
+        // Probe only: a skip must not leave an empty plans dir behind.
+        let plans_dir = match resolve_destination_with(input.cwd.as_deref(), env, false) {
+            Resolved::OptedOut => return CheckResult::allow(),
+            Resolved::Nowhere => None,
+            Resolved::To(dest) => Some(dest.plans_dir),
+        };
+        let what = match (why, plans_dir) {
+            (Skip::Unattributed, _) => "this approval could not be attributed to this \
+                 session, as it may be a subagent's, and nothing was persisted; confirm with \
+                 the operator before saving the plan anywhere"
+                .to_string(),
+            (Skip::NotPersisted, Some(dir)) => format!(
+                "the plan was NOT persisted; if the operator wants it kept, save it under {}",
+                identity::sanitize_field(&dir.display().to_string(), MAX_NUDGE_PATH_DISPLAY)
+            ),
+            (Skip::NotPersisted, None) => "the plan was NOT persisted".to_string(),
+        };
+        CheckResult::nudge(self.sentence(&what))
+    }
+
+    fn sentence(&self, what: &str) -> String {
         let fields = if self.fields.is_empty() {
             "tool_response".to_string()
         } else {
             self.fields.join(", ")
-        };
-        let what = match outcome {
-            DriftOutcome::Persisted => "the plan was persisted from the fields that did read",
-            DriftOutcome::NotPersisted => {
-                "the approved plan was NOT persisted; save it by hand where this repo keeps plans"
-            }
         };
         format!(
             "persist-plan-approval: the ExitPlanMode payload drifted from the shape this hook \
@@ -1314,14 +1330,22 @@ const REASON_BAD_PLANS_DIR: &str = "the repo's plans directory (CADENCE_PLANS_DI
 /// directory and says why. That keeps the plan (the hook's whole job) without
 /// dropping an untracked file into a repo nobody chose.
 fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
+    resolve_destination_with(cwd, env, true)
+}
+
+/// [`resolve_destination`], with `create` false to probe: the same opt-out,
+/// ownership and containment decisions, but no directory is created, so a
+/// drifted approval that persists nothing can still name where a hand save
+/// belongs (Linear CAM-2687) without touching the disk.
+fn resolve_destination_with(cwd: Option<&str>, env: &DestinationEnv, create: bool) -> Resolved {
     if env.opted_out {
         return Resolved::OptedOut;
     }
     let Some(root) = env.session_root.clone().or_else(|| cwd.map(PathBuf::from)) else {
-        return user_scoped(env, REASON_NO_ROOT);
+        return user_scoped(env, REASON_NO_ROOT, create);
     };
     let Some(root_repo) = crate::registry::repo_root(&root.to_string_lossy()) else {
-        return resolve_outside_repo(&root, env);
+        return resolve_outside_repo(&root, env, create);
     };
     let target = cwd
         .and_then(|c| linked_worktree_of(Path::new(c), &root_repo))
@@ -1333,7 +1357,7 @@ fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
         return Resolved::OptedOut;
     }
     if !repo_is_owned(&target, env) {
-        return user_scoped(env, REASON_NOT_OWNED);
+        return user_scoped(env, REASON_NOT_OWNED, create);
     }
     let configured = settings_dirs
         .iter()
@@ -1343,8 +1367,8 @@ fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
         Some(rel) => rel,
         None => DEFAULT_PLANS_DIR,
     };
-    let Some((base, plans_dir)) = canonical_plans_dir(&target, relative) else {
-        return user_scoped(env, REASON_BAD_PLANS_DIR);
+    let Some((base, plans_dir)) = canonical_plans_dir_with(&target, relative, create) else {
+        return user_scoped(env, REASON_BAD_PLANS_DIR, create);
     };
     let worktree_first = cadence_hooks_core::gitstate::GitState::resolve(&target)
         .is_some_and(|g| g.is_primary())
@@ -1367,29 +1391,38 @@ fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
 
 /// The non-repo session root (a wing): only the root's own configured
 /// `CADENCE_PLANS_DIR` names a destination (#798, #1021).
-fn resolve_outside_repo(root: &Path, env: &DestinationEnv) -> Resolved {
+fn resolve_outside_repo(root: &Path, env: &DestinationEnv, create: bool) -> Resolved {
     if persist_plan_opted_out(root) {
         return Resolved::OptedOut;
     }
     match cadence_hooks_core::config::repo_env_flag(root, PLANS_DIR_KEY).as_deref() {
         Some("") => Resolved::OptedOut,
-        Some(rel) => match canonical_plans_dir(root, rel) {
+        Some(rel) => match canonical_plans_dir_with(root, rel, create) {
             Some((base, plans_dir)) => Resolved::To(Destination {
                 base,
                 plans_dir,
                 branch: None,
                 disposition: Disposition::Repo,
             }),
-            None => user_scoped(env, REASON_BAD_PLANS_DIR),
+            None => user_scoped(env, REASON_BAD_PLANS_DIR, create),
         },
-        None => user_scoped(env, REASON_NO_REPO_ROOT),
+        None => user_scoped(env, REASON_NO_REPO_ROOT, create),
     }
 }
 
 /// The user-scoped fallback destination, or [`Resolved::Nowhere`] when it
-/// cannot be created.
-fn user_scoped(env: &DestinationEnv, reason: &'static str) -> Resolved {
-    if fs::create_dir_all(&env.user_plans_dir).is_err() {
+/// cannot be created. With `create` false nothing is created, and a dir that
+/// does not exist yet is named as configured.
+fn user_scoped(env: &DestinationEnv, reason: &'static str, create: bool) -> Resolved {
+    if !create && !env.user_plans_dir.exists() {
+        return Resolved::To(Destination {
+            base: env.user_plans_dir.clone(),
+            plans_dir: env.user_plans_dir.clone(),
+            branch: None,
+            disposition: Disposition::UserScoped(reason),
+        });
+    }
+    if create && fs::create_dir_all(&env.user_plans_dir).is_err() {
         return Resolved::Nowhere;
     }
     match env.user_plans_dir.canonicalize() {
@@ -1479,7 +1512,7 @@ fn qualify_entries(entries: &[AllowEntry], env: &DestinationEnv) -> Vec<AllowEnt
 /// honors the key and every reader keeps scanning `docs/plans`, so a repo that
 /// declares its own folder gets its plans persisted where no scan looks.
 ///
-/// Read-only, unlike [`canonical_plans_dir`]: a scan must never create the
+/// Read-only, unlike [`canonical_plans_dir_with`]: a scan must never create the
 /// directory it was asked to read. An empty value (the writer's opt-out) and a
 /// refused one both fall back to the default, since plans written there by
 /// hand are still plans. The result is `/`-joined plain components, safe to
@@ -1576,15 +1609,29 @@ pub(crate) fn plans_dirs_label(dirs: &[String]) -> String {
 /// checked again after creation. Both returned paths are canonical, so a
 /// caller using them for the write target and the `plan_path` prefix-strip
 /// stays internally consistent.
-fn canonical_plans_dir(root: &Path, relative: &str) -> Option<(PathBuf, PathBuf)> {
+///
+/// With `create` false it only probes (Linear CAM-2687): a plans dir that does
+/// not exist yet is named as its canonical existing ancestor joined with the
+/// missing tail, which nests by the same ancestor check, since
+/// [`is_plain_relative`] admits no `..`.
+fn canonical_plans_dir_with(
+    root: &Path,
+    relative: &str,
+    create: bool,
+) -> Option<(PathBuf, PathBuf)> {
     if !is_plain_relative(relative) {
         return None;
     }
     let canonical_root = root.canonicalize().ok()?;
     let plans_dir = root.join(relative);
     let existing = plans_dir.ancestors().find(|a| a.exists())?;
-    if !existing.canonicalize().ok()?.starts_with(&canonical_root) {
+    let canonical_existing = existing.canonicalize().ok()?;
+    if !canonical_existing.starts_with(&canonical_root) {
         return None;
+    }
+    if !create && existing != plans_dir {
+        let tail = plans_dir.strip_prefix(existing).ok()?;
+        return Some((canonical_root, canonical_existing.join(tail)));
     }
     fs::create_dir_all(&plans_dir).ok()?;
     let canonical_plans_dir = plans_dir.canonicalize().ok()?;
@@ -3737,8 +3784,9 @@ mod tests {
     #[test]
     fn canonical_plans_dir_resolves_normally_when_nested() {
         let repo = TempDir::new().unwrap();
-        let (canonical_repo, canonical_plans) = canonical_plans_dir(repo.path(), DEFAULT_PLANS_DIR)
-            .expect("plans dir resolves under a plain repo root");
+        let (canonical_repo, canonical_plans) =
+            canonical_plans_dir_with(repo.path(), DEFAULT_PLANS_DIR, true)
+                .expect("plans dir resolves under a plain repo root");
         assert!(canonical_plans.starts_with(&canonical_repo));
         assert!(
             canonical_plans.ends_with("docs/plans") || canonical_plans.ends_with("docs\\plans")
@@ -3757,7 +3805,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), repo.path().join("docs")).unwrap();
 
         assert!(
-            canonical_plans_dir(repo.path(), DEFAULT_PLANS_DIR).is_none(),
+            canonical_plans_dir_with(repo.path(), DEFAULT_PLANS_DIR, true).is_none(),
             "a docs/ symlink escaping the repo root must be refused"
         );
     }
@@ -5339,7 +5387,7 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Nudge);
         let msg = r.message.unwrap();
         assert!(msg.contains("unreadable: tool_response)"), "{msg}");
-        assert!(msg.contains("NOT persisted"), "{msg}");
+        assert!(msg.contains("could not be attributed"), "{msg}");
     }
 
     /// Run a raw `PostToolUse:ExitPlanMode` payload through the real parser
@@ -5438,7 +5486,7 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Nudge);
         let msg = r.message.unwrap();
         assert!(msg.contains("tool_response.isAgent"), "{msg}");
-        assert!(msg.contains("NOT persisted"), "{msg}");
+        assert!(msg.contains("could not be attributed"), "{msg}");
         assert!(!tmp.path().join("docs").exists());
     }
 
@@ -5448,6 +5496,10 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Nudge);
         let msg = r.message.unwrap();
         assert!(msg.contains("unreadable: plan)"), "{msg}");
+        assert!(msg.contains("NOT persisted"), "{msg}");
+        // The hand save names the dir the hook itself would have used.
+        assert!(msg.contains("save it under"), "{msg}");
+        assert!(msg.contains("docs/plans"), "{msg}");
         assert!(!tmp.path().join("docs").exists());
     }
 
@@ -5523,7 +5575,7 @@ mod tests {
         assert_eq!(r.outcome, Outcome::Nudge);
         let msg = r.message.unwrap();
         assert!(msg.contains("tool_response.isAgent"), "{msg}");
-        assert!(msg.contains("NOT persisted"), "{msg}");
+        assert!(msg.contains("could not be attributed"), "{msg}");
         assert!(
             !tmp.path().join("docs").exists(),
             "an absent is_agent must not be treated as a top-level approval"
@@ -5589,7 +5641,7 @@ mod tests {
         };
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
         assert_eq!(r.outcome, Outcome::Nudge);
-        assert!(r.message.unwrap().contains("NOT persisted"));
+        assert!(r.message.unwrap().contains("could not be attributed"));
     }
 
     #[test]
@@ -5605,7 +5657,7 @@ mod tests {
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
         // No `isAgent`: stops at the attribution gate, named since CAM-2687.
         assert_eq!(r.outcome, Outcome::Nudge);
-        assert!(r.message.unwrap().contains("NOT persisted"));
+        assert!(r.message.unwrap().contains("could not be attributed"));
         assert!(!tmp.path().join("docs").exists());
     }
 
@@ -8562,6 +8614,72 @@ mod tests {
                 .exists()
         );
         assert!(r.message.unwrap().contains(REASON_NOT_OWNED));
+    }
+
+    /// Run a raw drifted `ExitPlanMode` payload whose `cwd` is `repo`.
+    fn drifted_in(repo: &Path, tool_response: &str, env: &DestinationEnv) -> CheckResult {
+        let raw = format!(
+            r#"{{"tool_name":"ExitPlanMode","session_id":"drift-session","cwd":{cwd},"tool_input":{{}},"tool_response":{tool_response}}}"#,
+            cwd = serde_json::to_string(&repo.to_string_lossy()).unwrap(),
+        );
+        let input = HookInput::from_json(&raw).unwrap();
+        let metrics_dir = TempDir::new().unwrap();
+        with_metrics_dir(metrics_dir.path(), || {
+            run_persist_plan_approval(&input, "ts", "2026-12-13", "host", env)
+        })
+    }
+
+    #[test]
+    fn drift_in_an_opted_out_repo_stays_silent() {
+        // Security review of CAM-2687: a drift nudge must not steer plan text
+        // into a repo that opted out of the persist.
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        write_settings_env(repo.path(), "CADENCE_NO_PERSIST_PLAN", "1");
+        for response in [r#"{"isAgent":"false"}"#, r#"{"isAgent":false}"#] {
+            let r = drifted_in(repo.path(), response, &test_env());
+            assert_eq!(r.outcome, Outcome::Allow, "{response}");
+            assert!(r.message.is_none(), "{response}");
+        }
+        assert!(!repo.path().join("docs").exists());
+    }
+
+    #[test]
+    fn drift_in_a_non_owned_repo_points_the_hand_save_at_the_user_plans_dir() {
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        git_in(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/stranger/project.git",
+            ],
+        );
+        let user = TempDir::new().unwrap();
+        let env = owned_env(&user.path().join("plans"));
+        let msg = drifted_in(repo.path(), r#"{"isAgent":false}"#, &env)
+            .message
+            .unwrap();
+        assert!(msg.contains("NOT persisted"), "{msg}");
+        let user_plans = user.path().join("plans").display().to_string();
+        assert!(msg.contains(&user_plans), "{msg}");
+        assert!(!msg.contains("this repo"), "{msg}");
+        assert!(!repo.path().join("docs").exists());
+        assert!(
+            !user.path().join("plans").exists(),
+            "a skip only probes the destination, it creates nothing"
+        );
+
+        // Unattributed: no hand save is suggested anywhere.
+        let msg = drifted_in(repo.path(), r#"{"isAgent":"false"}"#, &env)
+            .message
+            .unwrap();
+        assert!(msg.contains("could not be attributed"), "{msg}");
+        assert!(msg.contains("confirm with the operator"), "{msg}");
+        assert!(!msg.contains("save it under"), "{msg}");
+        assert!(!msg.contains("approved plan"), "{msg}");
     }
 
     #[test]

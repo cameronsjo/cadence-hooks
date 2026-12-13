@@ -9,7 +9,15 @@ When an `ExitPlanMode` approval payload without an `agent_id` drifted from the s
 
 #### Scenario: Unreadable isAgent
 - **WHEN** an approval's `tool_response.isAgent` is absent or not a bool, and the payload has no `agent_id`
-- **THEN** no plan file is written and the hook exits 0 with a nudge naming `tool_response.isAgent` and saying the plan was NOT persisted
+- **THEN** no plan file is written and the hook exits 0 with a nudge naming `tool_response.isAgent`, saying the approval could not be attributed, and asking to confirm with the operator before saving it
+
+#### Scenario: Hand save in a repo the operator does not own
+- **WHEN** a top-level approval with no plan source arrives in a repo whose remote owner is not in `CADENCE_ALLOWED_OWNERS`
+- **THEN** the nudge names the user-scoped plans dir, not the repo, and no directory is created
+
+#### Scenario: Drift in an opted-out repo
+- **WHEN** a drifted approval that persists nothing arrives in a repo whose settings set `CADENCE_NO_PERSIST_PLAN`
+- **THEN** the hook exits 0 with no output and creates no directory
 
 ## MODIFIED Requirements
 
