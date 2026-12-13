@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **`THREAT_MODEL.md` describes what this binary protects, from whom, and where each control sits.** It names the model (cooperative, per cadence-ecosystem ADR-0046), the assets, the actors, fifteen trust boundaries with the file and function that enforce each, what is out of scope, and the known gaps found while reading the code. `CLAUDE.md` gains a `Threat model:` line pointing at it. No code changes. Part of CAM-2716.
+- **`THREAT_MODEL.md` describes what this binary protects, from whom, and where each control sits.** It names the model (cooperative, per cadence-ecosystem ADR-0046), the assets, the actors, the trust boundaries with the file and function that enforce each, what is out of scope, and the known gaps found while reading the code. `CLAUDE.md` gains a `Threat model:` line pointing at it. No code changes. Part of CAM-2716.
 
 ## [0.142.0] - 2026-12-11
 

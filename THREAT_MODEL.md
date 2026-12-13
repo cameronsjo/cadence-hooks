@@ -122,12 +122,18 @@ Each line names where the control is enforced.
    project value from a user value. Claude Code's folder-trust prompt is the control
    (`crates/core/src/bypass.rs`, "Folder trust is the boundary").
 9. **Transcript contents.** The transcript holds tool output, so its text is untrusted
-   data even though its path comes from the harness. Hooks read it only in bounded
-   pieces: `read_tail` (last 1 MiB) and `read_head_bounded` (first N bytes), both in
-   `crates/core/src/transcript.rs`, which also refuse a non-regular file. Decisions that
-   depend on it:
-   - `guard-read-model` blocks a Read or Grep from the model it finds in the tail; an
-     unreadable transcript or no model allows (`crates/guardrails/src/guard_read_model.rs`).
+   data even though its path comes from the harness. Most readers take a bounded piece:
+   `read_tail` (last 1 MiB), `read_tail_bounded` and `read_head_bounded`, all in
+   `crates/core/src/transcript.rs`, which also refuse a non-regular file; `log-subagent`
+   and `metrics price` cap their reads (`read_capped`, `take`). Two do not: `log-session`
+   streams the whole transcript line by line with no cap
+   (`crates/metrics/src/log_session.rs`), and the CLI `metrics grade` reads it whole
+   (`fs::read_to_string` in `crates/metrics/src/session_grade.rs`). Decisions that depend
+   on it:
+   - `guard-read-model` is off unless `CADENCE_READ_MODEL_GUARD_MODELS` is set. When on,
+     it blocks a Read or Grep from the model it finds in the tail; an unreadable transcript
+     or no model allows by default, and `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block` makes
+     those block (`crates/guardrails/src/guard_read_model.rs`).
    - `persist-plan-approval` reads the head for an approve-and-clear plan and writes it
      into the working tree (boundary 11).
    - `warn-commit-provenance` puts the model and harness names it finds into a nudge,
@@ -152,9 +158,10 @@ Each line names where the control is enforced.
     `ExitPlanMode` call in a parent transcript under `<config_dir>/projects`, opened
     without following symlinks, regular and single-link, with a UUID-shaped name that is
     not the session's own; the target directory comes from `resolve_destination`
-    (`CADENCE_PLANS_DIR` must be relative and stay inside the checkout; a repository whose
-    remote is outside `CADENCE_ALLOWED_OWNERS` gets the user-scoped plans directory
-    instead); the file name is an ASCII slug of the first heading (`slugify`); and the file
+    (`CADENCE_PLANS_DIR` must be relative and stay inside the checkout; a repository with
+    any remote outside the owner and repo allowlists, with no allowlist set, or whose
+    remotes cannot be read gets the user-scoped plans directory instead, while a
+    repository with no remotes writes in place, per `repo_is_owned`); the file name is an ASCII slug of the first heading (`slugify`); and the file
     is claimed with create-new and never overwritten (`claim_target`).
     `CADENCE_NO_PERSIST_PLAN` turns it off.
 12. **Per-repo config.** `.claude/cadence.json` is read by `load_cadence_json`
