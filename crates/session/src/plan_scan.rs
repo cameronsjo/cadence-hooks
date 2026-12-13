@@ -895,78 +895,155 @@ pub(crate) fn scan_in_flight_plans_in_dirs(
 ) -> Option<String> {
     let mut matches = Vec::new();
     let mut capped = false;
-    // One plan per configured folder that holds a match, to ask git whether
-    // that folder is ignored (cadence-hooks#1842).
+    // Every plan in a configured folder, to ask git which ones it ignores
+    // (cadence-hooks#1842). One per folder was not enough: a force-added,
+    // tracked plan sorting first hid an ignored one beside it (CAM-2494).
     let mut probes = Vec::new();
     let mut committed = false;
     for rel_dir in rel_dirs {
         let (found, dir_capped) =
             matching_plans_in(&crate::persist_plan::plans_dir_path(repo_root, rel_dir));
         capped |= dir_capped;
-        match found.first() {
-            None => {}
-            Some(_) if rel_dir == crate::persist_plan::DEFAULT_PLANS_DIR => committed = true,
-            Some((slug, _)) => probes.push((rel_dir.as_str(), format!("{rel_dir}/{slug}.md"))),
+        if rel_dir == crate::persist_plan::DEFAULT_PLANS_DIR {
+            committed |= !found.is_empty();
+        } else {
+            probes.extend(found.iter().map(|(slug, _)| PlanProbe {
+                folder: rel_dir.as_str(),
+                stem: slug.clone(),
+                path: format!("{rel_dir}/{slug}.md"),
+            }));
         }
         matches.extend(found);
     }
     if matches.is_empty() {
         return None;
     }
-    let ignored = ignored_dirs(repo_root, &probes);
+    let ignored = ignored_plans(repo_root, &probes);
     committed |= probes.len() > ignored.len();
     let rel_dir = crate::persist_plan::plans_dirs_label(rel_dirs);
     Some(render_start_block(
         &matches,
         capped,
         &rel_dir,
-        &tick_sentence(&ignored, committed),
+        &tick_sentence(&ignored_advice(&probes, &ignored), committed),
     ))
 }
 
-/// The folders among `probes` (`(folder, one plan in it)`) whose plan git
-/// ignores, from one `git check-ignore` spawn. The default `docs/plans` is
-/// never probed, so a repo that configures no folder pays no spawn. A failed
-/// or timed-out spawn reads as "none ignored": the pointer keeps its
-/// commit advice.
-fn ignored_dirs<'a>(repo_root: &Path, probes: &[(&'a str, String)]) -> Vec<&'a str> {
+/// One plan in a configured folder, asked of `git check-ignore`.
+struct PlanProbe<'a> {
+    folder: &'a str,
+    stem: String,
+    /// Repo-relative path, the form git echoes back.
+    path: String,
+}
+
+/// The paths among `probes` git ignores, from one `git check-ignore` spawn
+/// for every plan. The default `docs/plans` is never probed, so a repo that
+/// configures no folder pays no spawn. A failed or timed-out spawn reads as
+/// "none ignored": the pointer keeps its commit advice.
+fn ignored_plans(repo_root: &Path, probes: &[PlanProbe<'_>]) -> Vec<String> {
     if probes.is_empty() {
         return Vec::new();
     }
-    let ignored = crate::plan_guards::git_ignored(
+    crate::plan_guards::git_ignored(
         &repo_root.to_string_lossy(),
-        probes.iter().map(|(_, path)| path.as_str()),
-    );
-    probes
-        .iter()
-        .filter(|(_, path)| ignored.contains(path))
-        .map(|(dir, _)| *dir)
-        .collect()
+        probes.iter().map(|probe| probe.path.as_str()),
+    )
+}
+
+/// Most ignored plans the tick advice names one by one; the rest are counted.
+const IGNORED_PLANS_MAX_NAMED: usize = 3;
+
+/// What the tick advice calls gitignored, per plan: a folder whose every
+/// listed plan git ignores is named once (`<folder>/`), and an ignored plan
+/// beside a tracked one in its folder is named itself (`<folder>/<stem>.md`),
+/// so a force-added plan never speaks for the ignored ones next to it.
+fn ignored_advice(probes: &[PlanProbe<'_>], ignored: &[String]) -> IgnoredAdvice {
+    let is_ignored = |probe: &PlanProbe<'_>| ignored.contains(&probe.path);
+    let mut advice = IgnoredAdvice::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for probe in probes {
+        if seen.contains(&probe.folder) {
+            continue;
+        }
+        seen.push(probe.folder);
+        let in_folder: Vec<&PlanProbe<'_>> =
+            probes.iter().filter(|p| p.folder == probe.folder).collect();
+        if in_folder.iter().all(|p| is_ignored(p)) {
+            advice.folders.push(identity::sanitize_field(
+                probe.folder,
+                FOLDER_MAX_FIELD_DISPLAY,
+            ));
+        } else {
+            advice.plans.extend(
+                in_folder
+                    .into_iter()
+                    .filter(|p| is_ignored(p))
+                    .map(|p| render_plan_path(p.folder, &p.stem)),
+            );
+        }
+    }
+    advice
+}
+
+/// The sanitized `<folder>/<stem>.md` a tick sentence names.
+fn render_plan_path(folder: &str, stem: &str) -> String {
+    neutralize_fences(&format!(
+        "{}/{}.md",
+        identity::sanitize_field(folder, FOLDER_MAX_FIELD_DISPLAY),
+        identity::sanitize_field(stem, SLUG_MAX_FIELD_DISPLAY)
+    ))
+}
+
+/// The gitignored plans the tick advice names ([`ignored_advice`]).
+#[derive(Debug, Default)]
+struct IgnoredAdvice {
+    /// Folders whose every listed plan is ignored, without the trailing `/`.
+    folders: Vec<String>,
+    /// Ignored plans in a folder that also holds a tracked plan.
+    plans: Vec<String>,
 }
 
 /// The pointer's tick advice when every listed plan is committed.
 const COMMIT_TICK: &str = "Tick the plan in the commit that lands the work.";
 
-/// The pointer's closing tick advice. A plan in a gitignored folder is never
-/// committed, so "tick the plan in the commit" is wrong advice for it
-/// (cadence-hooks#1842). `committed` says whether any listed plan lives in a
-/// folder git tracks.
-fn tick_sentence(ignored: &[&str], committed: bool) -> String {
-    if ignored.is_empty() {
+/// The pointer's closing tick advice. A gitignored plan is never committed,
+/// so "tick the plan in the commit" is wrong advice for it
+/// (cadence-hooks#1842). `committed` says whether any listed plan is one git
+/// tracks.
+fn tick_sentence(ignored: &IgnoredAdvice, committed: bool) -> String {
+    let mut named = Vec::new();
+    if !ignored.folders.is_empty() {
+        let folders = ignored.folders.join("/ and ");
+        if !committed {
+            return format!(
+                "Tick the plan as the work lands. {folders}/ is gitignored, so the plan stays \
+                 out of commits."
+            );
+        }
+        named.push(format!("Plans in {folders}/ are gitignored"));
+    }
+    if !ignored.plans.is_empty() {
+        let shown = &ignored.plans[..ignored.plans.len().min(IGNORED_PLANS_MAX_NAMED)];
+        let mut list = shown.join(", ");
+        let rest = ignored.plans.len() - shown.len();
+        if rest > 0 {
+            list.push_str(&format!(" and {rest} more"));
+        }
+        let verb = if ignored.plans.len() == 1 {
+            "is"
+        } else {
+            "are"
+        };
+        named.push(format!("{list} {verb} gitignored"));
+    }
+    if named.is_empty() {
         return COMMIT_TICK.to_string();
     }
-    let folders = ignored.join("/ and ");
-    if committed {
-        format!(
-            "{COMMIT_TICK} Plans in {folders}/ are gitignored: tick them as the work lands, without \
-             committing them."
-        )
-    } else {
-        format!(
-            "Tick the plan as the work lands. {folders}/ is gitignored, so the plan stays out \
-             of commits."
-        )
-    }
+    format!(
+        "{COMMIT_TICK} {}: tick them as the work lands, without committing them.",
+        named.join("; ")
+    )
 }
 
 /// `.md` files directly inside `dir`, bounded and ordered by
@@ -2119,15 +2196,31 @@ mod tests {
     #[test]
     fn tick_sentence_drops_the_commit_advice_for_gitignored_folders() {
         // cadence-hooks#1842: a plan in a gitignored folder is never committed.
-        assert_eq!(tick_sentence(&[], true), COMMIT_TICK);
-        let only = tick_sentence(&[".claude/plans"], false);
+        let advice = |folders: &[&str], plans: &[&str]| IgnoredAdvice {
+            folders: folders.iter().map(|s| s.to_string()).collect(),
+            plans: plans.iter().map(|s| s.to_string()).collect(),
+        };
+        assert_eq!(tick_sentence(&advice(&[], &[]), true), COMMIT_TICK);
+        let only = tick_sentence(&advice(&[".claude/plans"], &[]), false);
         assert!(!only.contains("in the commit"), "{only}");
         assert!(only.contains(".claude/plans/ is gitignored"), "{only}");
-        let mixed = tick_sentence(&[".claude/plans"], true);
+        let mixed = tick_sentence(&advice(&[".claude/plans"], &[]), true);
         assert!(mixed.starts_with(COMMIT_TICK), "{mixed}");
         assert!(
             mixed.contains("Plans in .claude/plans/ are gitignored"),
             "{mixed}"
+        );
+        // CAM-2494: an ignored plan beside a tracked one is named itself.
+        let one = tick_sentence(&advice(&[], &["p/b.md"]), true);
+        assert!(one.starts_with(COMMIT_TICK), "{one}");
+        assert!(one.contains("p/b.md is gitignored"), "{one}");
+        let many = tick_sentence(
+            &advice(&[], &["p/a.md", "p/b.md", "p/c.md", "p/d.md"]),
+            true,
+        );
+        assert!(
+            many.contains("p/a.md, p/b.md, p/c.md and 1 more are gitignored"),
+            "{many}"
         );
     }
 
@@ -2179,6 +2272,56 @@ mod tests {
             mixed.contains("Plans in .claude/plans/ are gitignored"),
             "{mixed}"
         );
+    }
+
+    #[test]
+    fn start_pointer_probes_every_plan_not_just_the_first() {
+        // CAM-2494: a force-added, tracked plan that sorts first in an
+        // ignored folder must not make the ignored plan beside it look
+        // committed.
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let plan = "---\nstatus: in-flight\nnext: \"go\"\n---\n\n# P\n";
+        let tmp = TempDir::new().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        fs::create_dir_all(tmp.path().join(".claude/plans")).unwrap();
+        fs::write(
+            tmp.path().join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":".claude/plans"}}"#,
+        )
+        .unwrap();
+        fs::write(tmp.path().join(".gitignore"), ".claude/plans/\n").unwrap();
+        fs::write(
+            tmp.path().join(".claude/plans/2026-11-01-a-tracked.md"),
+            plan,
+        )
+        .unwrap();
+        fs::write(tmp.path().join(".claude/plans/2026-11-02-b-local.md"), plan).unwrap();
+        git(
+            tmp.path(),
+            &["add", "-f", ".claude/plans/2026-11-01-a-tracked.md"],
+        );
+        git(tmp.path(), &["commit", "-q", "-m", "plan"]);
+        let dirs = crate::persist_plan::scan_plans_dirs(tmp.path());
+
+        let pointer = scan_in_flight_plans_in_dirs(tmp.path(), &dirs).expect("pointer");
+        // The tracked plan keeps the commit advice; the ignored one is named.
+        assert!(pointer.contains(COMMIT_TICK), "{pointer}");
+        assert!(
+            pointer.contains(".claude/plans/2026-11-02-b-local.md is gitignored"),
+            "{pointer}"
+        );
+        assert!(!pointer.contains("a-tracked.md is"), "{pointer}");
+        assert!(!pointer.contains("Plans in .claude/plans/"), "{pointer}");
     }
 
     #[test]
