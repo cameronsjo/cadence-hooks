@@ -1936,6 +1936,10 @@ pub enum BypassKind {
     /// spared a path that would otherwise have blocked
     /// (cameronsjo/cadence-hooks#1803).
     ExceptionList,
+    /// An identity-term hit in a chief-of-staff worker's report file, in its
+    /// own temp dir, nudged instead of blocking
+    /// (cameronsjo/cadence-hooks#1861).
+    WorkerScratch,
 }
 
 impl BypassKind {
@@ -1950,6 +1954,7 @@ impl BypassKind {
             BypassKind::ConfigDisagreement => "config_disagreement",
             BypassKind::Confirmed => "confirmed",
             BypassKind::ExceptionList => "exception_list",
+            BypassKind::WorkerScratch => "worker_scratch",
         }
     }
 }
@@ -1971,7 +1976,9 @@ pub struct BypassProvenance {
     /// `CADENCE_ALLOW_MAIN`.
     pub mechanism: String,
     /// The user-authored `--reason` from a `dismiss-*` snooze, when present.
-    /// Always `None` for an env-switch (there is nowhere to author one).
+    /// Always `None` for an env-switch (there is nowhere to author one). For
+    /// [`BypassKind::WorkerScratch`], the guard's own summary: the matched
+    /// term ids and the hit count, never the matched text.
     pub reason: Option<String>,
     /// Unix epoch seconds when the dismissal expires, when known.
     pub expires_at: Option<i64>,
@@ -3952,6 +3959,7 @@ mod tests {
         );
         assert_eq!(BypassKind::Confirmed.as_str(), "confirmed");
         assert_eq!(BypassKind::ExceptionList.as_str(), "exception_list");
+        assert_eq!(BypassKind::WorkerScratch.as_str(), "worker_scratch");
     }
 
     // --- JSON deserialization ---
