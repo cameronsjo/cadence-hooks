@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **`session nudge-desk-watch` reminds the agent to start `forgectl desk watch` after a desk add or ask.** On UserPromptSubmit it reads the transcript tail, and when a turn ran `forgectl desk add FILE` (tracked by the `NN-<stem>` name forgectl printed) or `forgectl desk ask` (tracked by its printed `ask-…` id, unless it carries `--notify`) with no later `forgectl desk watch NAME` or `desk watch --responses <id>`, it names each item once with the watch to start in the background, so the operator does not have to report that the item finished. Advisory and never blocks; silent in a session with no forgectl; state in `<metrics_dir>/state/<sid>.desk-watch`. Unwired until the cadence plugin entry lands. (CAM-2555)
+
 ### Changed
 
 - **`warn-overshare` reminds once per session per destination.** It repeated the same text on every push and `gh` write. A destination is the repository a push's remote names, or the pull request or issue a `gh` write names by URL or by number with `-R`. A write there reminds again when anything it sends changed (its arguments, such as `--title` or `--body`, or a `--body-file`'s content), and a subagent and the main thread are reminded separately. A command whose destination cannot be read exactly (a create, a number with no `-R`, `gh api`, a wrapper, a variable), a field-report edit, and a session whose markers cannot be read or written still remind every time, so a reminder for one repository never silences a post to another (the #1753 regression). (CAM-2688)
