@@ -15,6 +15,7 @@ use crate::prices::Prices;
 use crate::session_grade;
 use crate::session_outcomes::{LinkScanner, OutcomeScanner};
 use crate::transcript::{TranscriptScan, UsageScan};
+use cadence_hooks_core::transcript::{CappedLines, TRANSCRIPT_SCAN_MAX_BYTES, open_transcript};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
 use std::io::{BufReader, Write};
@@ -52,6 +53,8 @@ impl Logger for LogSession {
         let Some(transcript_path) = input.transcript_path.as_deref() else {
             return;
         };
+        // Cheap early answer, before the start marker is consumed. The read
+        // below re-checks on the open handle (`open_transcript`).
         if !std::path::Path::new(transcript_path).is_file() {
             return;
         }
@@ -66,26 +69,21 @@ impl Logger for LogSession {
             .filter(|s| !s.is_empty());
         let _ = std::fs::remove_file(&start_marker);
 
-        let Ok(file) = std::fs::File::open(transcript_path) else {
-            return;
-        };
         let prices = Prices::load(self.prices_path.as_deref());
-        // Single streaming pass over the transcript: computes both token usage
-        // and session grading at the same price table (so `costUsd` and
-        // `grading.coldRestartUsdTotal` can never be quoted at different rates)
-        // without reading the whole file into memory or deserializing twice.
-        let mut code_mode_scanner = CodeModeScanner::default();
-        let mut outcome_scanner = OutcomeScanner::default();
-        let mut link_scanner = LinkScanner::default();
-        let Ok((scan, grade)) = session_grade::scan_and_grade_reader_with_line_hook(
-            BufReader::new(file),
+        let Some(SessionScan {
+            scan,
+            grade,
+            code_mode,
+            outcomes,
+            pr_links,
+            interrupts,
+            partial,
+        }) = scan_session_transcript(
+            std::path::Path::new(transcript_path),
             &prices,
-            |line| {
-                code_mode_scanner.feed_line(line);
-                outcome_scanner.feed_line(line);
-                link_scanner.feed_line(line);
-            },
-        ) else {
+            TRANSCRIPT_SCAN_MAX_BYTES,
+        )
+        else {
             return;
         };
         let usage = match scan {
@@ -122,9 +120,6 @@ impl Logger for LogSession {
         let (exec_ms, steering_ms) = (grade.assistant_exec_ms, grade.human_steering_ms);
         let startup = grade.startup_tokens;
         let grading = grade.to_json();
-        let code_mode = code_mode_scanner.finish();
-        let outcomes = outcome_scanner.finish();
-        let (pr_links, interrupts) = link_scanner.finish();
 
         let mut record = build_session_record(
             &ts,
@@ -159,6 +154,10 @@ impl Logger for LogSession {
             record["startupTokens"] = startup.to_json();
         }
 
+        // Additive, present only when the transcript ran past the read cap:
+        // the row then covers the first 512 MiB of whole lines.
+        common::mark_partial(&mut record, partial);
+
         let sessions_path = dir.join("sessions.jsonl");
 
         if let Ok(mut file) = common::open_ledger(&sessions_path) {
@@ -180,6 +179,58 @@ impl Logger for LogSession {
             let _ = file.write_all(line.as_bytes());
         }
     }
+}
+
+/// Everything `log-session` reads from the transcript, in one pass.
+struct SessionScan {
+    scan: TranscriptScan,
+    grade: session_grade::SessionGrade,
+    code_mode: Option<bool>,
+    outcomes: Value,
+    pr_links: Value,
+    interrupts: u64,
+    /// The transcript ran past `max_bytes`; everything above covers only the
+    /// whole lines before the cap.
+    partial: bool,
+}
+
+/// Single streaming pass over the transcript: computes both token usage and
+/// session grading at the same price table (so `costUsd` and
+/// `grading.coldRestartUsdTotal` can never be quoted at different rates)
+/// without reading the whole file into memory or deserializing twice, and
+/// feeds the Code Mode, outcome and link scanners the same lines.
+///
+/// `None` when the path is not a regular file (a FIFO, a device, a directory,
+/// or a symlink to one: refused before any blocking open) or the read fails.
+/// At most `max_bytes` of whole lines are read; past that the scan stops and
+/// `partial` is set, so a runaway file costs a bounded read, never a hang.
+fn scan_session_transcript(
+    path: &std::path::Path,
+    prices: &Prices,
+    max_bytes: u64,
+) -> Option<SessionScan> {
+    let file = open_transcript(path)?;
+    let mut reader = CappedLines::new(BufReader::new(file), max_bytes);
+    let mut code_mode_scanner = CodeModeScanner::default();
+    let mut outcome_scanner = OutcomeScanner::default();
+    let mut link_scanner = LinkScanner::default();
+    let (scan, grade) =
+        session_grade::scan_and_grade_reader_with_line_hook(&mut reader, prices, |line| {
+            code_mode_scanner.feed_line(line);
+            outcome_scanner.feed_line(line);
+            link_scanner.feed_line(line);
+        })
+        .ok()?;
+    let (pr_links, interrupts) = link_scanner.finish();
+    Some(SessionScan {
+        scan,
+        grade,
+        code_mode: code_mode_scanner.finish(),
+        outcomes: outcome_scanner.finish(),
+        pr_links,
+        interrupts,
+        partial: reader.truncated(),
+    })
 }
 
 /// Remove the per-session markers other loggers leave under `state/`: the
@@ -802,5 +853,96 @@ mod tests {
         ] {
             assert!(record.get(key).is_none(), "{key} must not be written");
         }
+    }
+
+    // --- bounded transcript read (CAM-2973) ---
+
+    const SESSION_LINES: [&str; 3] = [
+        r#"{"type":"user","timestamp":"2026-05-19T00:00:00Z","message":{"role":"user","content":"hi"}}"#,
+        r#"{"type":"assistant","timestamp":"2026-05-19T00:00:05Z","message":{"id":"m1","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":10,"output_tokens":3}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-05-19T00:00:09Z","message":{"id":"m2","role":"assistant","model":"claude-opus-4-7","content":[{"type":"tool_use","name":"REPL"}],"usage":{"input_tokens":20,"output_tokens":4}}}"#,
+    ];
+
+    fn session_file() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let text = SESSION_LINES.join("\n") + "\n";
+        std::fs::write(&path, &text).unwrap();
+        (dir, path, text)
+    }
+
+    fn usage_of(scan: &SessionScan) -> &UsageScan {
+        match &scan.scan {
+            TranscriptScan::Usage(usage) => usage,
+            _ => panic!("expected usage"),
+        }
+    }
+
+    #[test]
+    fn session_scan_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let prices = Prices::embedded();
+        assert!(scan_session_transcript(dir.path(), &prices, TRANSCRIPT_SCAN_MAX_BYTES).is_none());
+    }
+
+    /// A FIFO with no writer would block a plain `File::open` forever.
+    #[cfg(unix)]
+    #[test]
+    fn session_scan_refuses_a_fifo_promptly() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("s.jsonl");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path; mkfifo only creates a node.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let prices = Prices::embedded();
+            let _ = tx
+                .send(scan_session_transcript(&fifo, &prices, TRANSCRIPT_SCAN_MAX_BYTES).is_none());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scanning a FIFO must not block");
+        assert!(refused);
+    }
+
+    #[test]
+    fn session_scan_past_the_cap_is_partial() {
+        let (_dir, path, text) = session_file();
+        let prices = Prices::embedded();
+        // One byte short of the file: the m2 line is dropped whole.
+        let scan = scan_session_transcript(&path, &prices, text.len() as u64 - 1).unwrap();
+        assert!(scan.partial);
+        let usage = usage_of(&scan);
+        assert_eq!(usage.scan.tokens.input, 10);
+        assert_eq!(usage.scan.last_message_id, "m1");
+        // The REPL call sat on the dropped line.
+        assert_eq!(scan.code_mode, Some(false));
+    }
+
+    #[test]
+    fn session_scan_of_a_normal_file_is_whole() {
+        let (_dir, path, text) = session_file();
+        let prices = Prices::embedded();
+        let scan = scan_session_transcript(&path, &prices, TRANSCRIPT_SCAN_MAX_BYTES).unwrap();
+        assert!(!scan.partial);
+        let usage = usage_of(&scan);
+        assert_eq!(usage.scan.tokens.input, 30);
+        assert_eq!(usage.scan.last_message_id, "m2");
+        assert_eq!(scan.code_mode, None);
+        // Identical to the uncapped streaming pass it replaced.
+        let (plain, grade) =
+            session_grade::scan_and_grade_reader(std::io::Cursor::new(text.as_bytes()), &prices)
+                .unwrap();
+        let TranscriptScan::Usage(plain) = plain else {
+            panic!("expected usage")
+        };
+        assert_eq!(plain.scan.tokens.input, usage.scan.tokens.input);
+        assert_eq!(grade.to_json(), scan.grade.to_json());
+
+        let mut record = json!({});
+        common::mark_partial(&mut record, scan.partial);
+        assert_eq!(record, json!({}), "a whole read adds no key");
     }
 }
