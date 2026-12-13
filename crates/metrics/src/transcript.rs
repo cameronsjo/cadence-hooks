@@ -6,7 +6,8 @@
 
 use crate::model_breakdown::{by_model_json, unpriced_models};
 use crate::prices::Prices;
-use crate::scan_tokens::{ScanResult, scan_tokens, scan_tokens_file};
+use crate::scan_tokens::{ScanResult, scan_tokens, scan_tokens_file_capped};
+use cadence_hooks_core::transcript::TRANSCRIPT_SCAN_MAX_BYTES;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -120,18 +121,37 @@ pub fn scan_transcript(transcript: &str, marker: Option<&str>) -> TranscriptScan
     from_scan_result(scan_tokens(transcript, marker))
 }
 
+/// What [`scan_transcript_file`] read from disk.
+pub struct TranscriptFileScan {
+    pub scan: TranscriptScan,
+    /// Byte offset of the last scanned assistant message's line.
+    pub last_offset: Option<u64>,
+    /// The file ran past [`TRANSCRIPT_SCAN_MAX_BYTES`]; `scan` covers only
+    /// the whole lines read before the cap.
+    pub partial: bool,
+}
+
 /// Stream a transcript file from disk, optionally seeking to `hint_offset`
-/// when `marker` is known, and return both the [`TranscriptScan`] and the byte
-/// offset of the last scanned assistant message's line.
+/// when `marker` is known, reading at most [`TRANSCRIPT_SCAN_MAX_BYTES`].
+/// An error when the path is not a regular file or cannot be read.
 pub fn scan_transcript_file(
     path: &Path,
     marker: Option<&str>,
     hint_offset: Option<u64>,
-) -> std::io::Result<(TranscriptScan, Option<u64>)> {
-    match scan_tokens_file(path, marker, hint_offset)? {
-        Some((scan, offset)) => Ok((from_scan_result(Some(scan)), Some(offset))),
-        None => Ok((TranscriptScan::Empty, None)),
-    }
+) -> std::io::Result<TranscriptFileScan> {
+    let file = scan_tokens_file_capped(path, marker, hint_offset, TRANSCRIPT_SCAN_MAX_BYTES)?;
+    Ok(match file.result {
+        Some((scan, offset)) => TranscriptFileScan {
+            scan: from_scan_result(Some(scan)),
+            last_offset: Some(offset),
+            partial: file.partial,
+        },
+        None => TranscriptFileScan {
+            scan: TranscriptScan::Empty,
+            last_offset: None,
+            partial: file.partial,
+        },
+    })
 }
 
 #[cfg(test)]
