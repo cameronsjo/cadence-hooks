@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - **`THREAT_MODEL.md` describes what this binary protects, from whom, and where each control sits.** It names the model (cooperative, per cadence-ecosystem ADR-0046), the assets, the actors, the trust boundaries with the file and function that enforce each, what is out of scope, and the known gaps found while reading the code. `CLAUDE.md` gains a `Threat model:` line pointing at it. No code changes. Part of CAM-2716.
+- **`session nudge-desk-watch` reminds the agent to start `forgectl desk watch` after a desk add or ask.** On UserPromptSubmit it reads the transcript tail, and when a turn ran `forgectl desk add FILE` (tracked by the `NN-<stem>` name forgectl printed) or `forgectl desk ask` (tracked by its printed `ask-…` id, unless it carries `--notify`) with no later `forgectl desk watch NAME` or `desk watch --responses <id>`, it names each item once with the watch to start in the background, so the operator does not have to report that the item finished. Advisory and never blocks; silent in a session with no forgectl; state in `<metrics_dir>/state/<sid>.desk-watch`. Unwired until the cadence plugin entry lands. (CAM-2555)
 
 ### Fixed
 
