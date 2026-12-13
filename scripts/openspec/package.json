@@ -4,8 +4,5 @@
   "description": "Pins the OpenSpec CLI that validates openspec/. Install with scripts/openspec.sh, never a bare npx.",
   "dependencies": {
     "@fission-ai/openspec": "2.3.0"
-  },
-  "overrides": {
-    "cross-spawn": "7.1.0"
   }
 }
