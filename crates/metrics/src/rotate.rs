@@ -25,6 +25,8 @@
 //! - `state/rotate.lock`, `state/rotate-manifest.json`,
 //!   `state/rotate.last-success`, `state/rotate.day`,
 //!   `state/quarantine-<YYYY-MM-DD>.json`
+//! - `state/failopen-version-mismatch-<hex>` — the `version_mismatch` writer's
+//!   per-pair markers; the run prunes stale ones
 
 use crate::common;
 use flate2::Compression;
@@ -77,6 +79,10 @@ pub const STALE_SESSION_STATE_DAYS: u64 = 7;
 /// (once-per-session bypass claims), and `commits/<session>/` (the per-session
 /// commit counter, cameronsjo/cadence-hooks#1599).
 pub const SESSION_STATE_PARENTS: [&str; 3] = ["subagents", "bypass", "commits"];
+/// A `state/failopen-version-mismatch-*` marker last written longer ago than
+/// this is removed. A marker only limits rows on the UTC day it names, so an
+/// older one limits nothing; the window keeps a margin over that day.
+pub const STALE_VERSION_MISMATCH_MARKER_DAYS: u64 = 7;
 /// Time the SessionStart run may spend before it stops between segments.
 pub const SESSION_START_BUDGET: Duration = Duration::from_secs(2);
 /// The SessionStart run leaves a segment larger than twice the rotation cap
@@ -175,6 +181,8 @@ pub struct RotateReport {
     pub archived: Vec<(String, String, u64)>,
     /// Per-session state dirs removed.
     pub swept: usize,
+    /// Stale `state/failopen-version-mismatch-*` markers removed.
+    pub markers_pruned: usize,
     /// Segments past retention left for a later run because they exceed
     /// [`RotateOptions::max_segment_bytes`].
     pub deferred: usize,
@@ -1305,6 +1313,66 @@ pub(crate) fn sweep_session_state(state: &Path, now: i64) -> (usize, Vec<String>
     (removed, errors)
 }
 
+/// Whether `name` is a version-pair marker name: the exact
+/// [`VERSION_MISMATCH_MARKER_PREFIX`](crate::log_failopen::VERSION_MISMATCH_MARKER_PREFIX)
+/// followed by the 16 lowercase hex digits the writer appends. Pure.
+pub(crate) fn is_version_mismatch_marker(name: &str) -> bool {
+    name.strip_prefix(crate::log_failopen::VERSION_MISMATCH_MARKER_PREFIX)
+        .is_some_and(|hex| {
+            hex.len() == 16
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// Remove `state/failopen-version-mismatch-<hex>` markers last written more
+/// than [`STALE_VERSION_MISMATCH_MARKER_DAYS`] before `now` (CAM-2420). The
+/// writer adds one marker per (binary version, namespace, subcommand) pair and
+/// never deletes it, so markers pile up with every upgrade. A marker for a
+/// pair still firing is rewritten each day it fires, so it stays. Only regular
+/// files directly in `state/` with the exact marker name; never a symlink or
+/// a directory. The name is a digest, so the pair's binary version cannot be
+/// read back from it: age is the only test.
+pub(crate) fn prune_version_mismatch_markers(state: &Path, now: i64) -> (usize, Vec<String>) {
+    let cutoff = now
+        .saturating_sub(i64::try_from(STALE_VERSION_MISMATCH_MARKER_DAYS * DAY_SECS).unwrap_or(0));
+    let mut removed = 0;
+    let mut errors = Vec::new();
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return (removed, errors);
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
+            continue;
+        };
+        if !is_version_mismatch_marker(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .is_some_and(|secs| secs < cutoff);
+        if stale {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => errors.push(format!("remove stale state/{name}: {err}")),
+            }
+        }
+    }
+    (removed, errors)
+}
+
 /// Whether `--quarantine-test-rows` has completed a real run in `dir`: a
 /// regular `state/quarantine-*.json` record exists. Until then no `denials`
 /// segment is archived, so test rows are moved out before they reach a monthly
@@ -1325,8 +1393,8 @@ pub fn quarantine_has_run(dir: &Path) -> bool {
 /// One archive run over `dir`. Takes the lock (skipping when another run has
 /// it), recovers a leftover manifest, archives every segment past retention
 /// in name order until the deadline (`denials` only once the quarantine has
-/// run), sweeps stale per-session state, and writes `state/rotate.last-success`
-/// only when all of it succeeded.
+/// run), sweeps stale per-session state and version-mismatch markers, and
+/// writes `state/rotate.last-success` only when all of it succeeded.
 pub fn rotate(dir: &Path, opts: &RotateOptions<'_>) -> Result<RotateReport, String> {
     if cfg!(not(unix)) {
         return Err(UNSUPPORTED.to_string());
@@ -1401,6 +1469,9 @@ pub fn rotate(dir: &Path, opts: &RotateOptions<'_>) -> Result<RotateReport, Stri
 
     let (swept, mut errors) = sweep_session_state(&state, opts.now);
     report.swept = swept;
+    let (pruned, prune_errors) = prune_version_mismatch_markers(&state, opts.now);
+    report.markers_pruned = pruned;
+    errors.extend(prune_errors);
     let today = crate::allow_counts::utc_day_from_unix(opts.now);
     match crate::allow_counts::rollup_completed_days(dir, &today) {
         Ok(n) => report.allow_days_rolled_up = n,
@@ -1446,9 +1517,10 @@ pub fn run_rotate_cli(dir: &Path) -> u8 {
         Ok(report) => {
             let rows: u64 = report.archived.iter().map(|(_, _, r)| r).sum();
             cadence_hooks_core::outln!(
-                "metrics rotate: archived {} segments ({rows} rows), swept {} stale session dirs{}",
+                "metrics rotate: archived {} segments ({rows} rows), swept {} stale session dirs, pruned {} stale version-mismatch markers{}",
                 report.archived.len(),
                 report.swept,
+                report.markers_pruned,
                 if report.recovered {
                     ", finished an interrupted move first"
                 } else {

@@ -2451,10 +2451,14 @@ fn version_mismatch_finding(
         } else {
             format!("version_mismatch (wired): {}", missing.join(", "))
         },
+        // `count` is rows, not calls: the writer keeps one `version_mismatch`
+        // row per (version, namespace, subcommand) pair per UTC day
+        // (CAM-2420), so a pair firing all day still adds one.
         diagnosis: format!(
-            "{} version_mismatch failopen(s) on this binary's own version \
-             ({current_version}) in the last {days} days{adhoc_clause} — a \
-             hooks.json/binary skew that hasn't resolved{missing_clause}",
+            "{} version_mismatch failopen row(s) on this binary's own version \
+             ({current_version}) in the last {days} days (one row per pair per \
+             UTC day, not per call){adhoc_clause} — a hooks.json/binary skew \
+             that hasn't resolved{missing_clause}",
             count
         ),
         remediation,
@@ -6862,6 +6866,49 @@ mod tests {
         assert!(
             r.contains("-e 'lab persona-nudge'"),
             "covers the second: {r}"
+        );
+    }
+
+    // CAM-2420: the writer keeps one row per pair per UTC day, so the count
+    // is rows, not calls. Two pairs, one seen on three days: four rows.
+    #[test]
+    fn failopen_findings_version_mismatch_counts_deduplicated_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let rows: String = [
+            ("lab", "a", 0u64),
+            ("lab", "a", 1),
+            ("lab", "a", 2),
+            ("lab", "b", 0),
+        ]
+        .iter()
+        .map(|(ns, sub, days)| {
+            let ts = jiff::Timestamp::try_from(now - Duration::from_secs(days * 86_400))
+                .unwrap()
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            format!(
+                "{{\"reason\":\"version_mismatch\",\"namespace\":\"{ns}\",\
+                     \"subcommand\":\"{sub}\",\"binaryVersion\":\"1.0.0\",\"ts\":\"{ts}\"}}\n"
+            )
+        })
+        .collect();
+        fs::write(tmp.path().join("failopen.jsonl"), rows).unwrap();
+
+        let findings = failopen_findings(tmp.path(), WEEK, now, "1.0.0");
+        assert_eq!(findings.len(), 1);
+        let d = &findings[0].diagnosis;
+        assert!(
+            d.starts_with("4 version_mismatch failopen row(s) on this binary's own version"),
+            "counts rows: {d}"
+        );
+        assert!(
+            d.contains("one row per pair per UTC day, not per call"),
+            "{d}"
+        );
+        assert!(
+            d.contains("lab a") && d.contains("lab b"),
+            "names both pairs: {d}"
         );
     }
 

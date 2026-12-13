@@ -15,6 +15,8 @@ Guards are **stateless pure functions**: they read JSON from stdin describing a 
 
 `cadence-hooks` dispatches to guards via `clap` subcommands in six namespaces: `cadence` (`crates/cadence/`, plugin-specific checks: terminology, secrets, memory), `guardrails` (`crates/guardrails/`, git/GitHub safety), `rules` (`crates/rules/`, code standards), `obsidian` (`crates/obsidian/`, vault guards), `metrics` (`crates/metrics/`, event ledgers and pricing), and `session` (`crates/session/`, session lifecycle and plans). Shared infrastructure lives in `crates/core/` — the `Check` trait, `HookInput` parsing, output protocol, shell parsing, loop analysis, and config utilities.
 
+**Building from several worktrees at once:** if your cargo config sets a shared `build.build-dir` (a fixed path without `{workspace-path-hash}`), concurrent worktree builds share unit hashes and can link each other's code, which shows up as failing tests on correct code or compile errors naming signatures that do not exist. Prefix each build command: `CARGO_BUILD_BUILD_DIR='{workspace-root}/target/build' cargo test` (or `make ci`). An `export` in one Bash tool call does not reach the next call, so it silently falls back to the shared directory. A single worktree, or no `build-dir` setting, needs nothing. See Build & Test in the repo `CLAUDE.md`.
+
 ## Guard anatomy
 
 Every guard follows a 4-phase pipeline:
