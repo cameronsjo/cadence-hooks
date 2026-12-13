@@ -602,6 +602,90 @@ fn stale_session_dirs_are_swept_and_symlinks_are_not_followed() {
     assert!(unsafe_dir.is_dir());
 }
 
+// --- version-mismatch markers (CAM-2420) ------------------------------------
+
+// Unix only: `age` sets an mtime through an open file, and the run needs flock.
+#[cfg(unix)]
+#[test]
+fn rotate_prunes_stale_version_mismatch_markers_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // Real marker names, as the writer spells them.
+    let old_pair =
+        crate::log_failopen::version_mismatch_marker("0.9.0", Some("lab"), Some("old-hook"));
+    let older_pair = crate::log_failopen::version_mismatch_marker("0.8.0", None, None);
+    let current = crate::log_failopen::version_mismatch_marker(
+        env!("CARGO_PKG_VERSION"),
+        Some("lab"),
+        Some("x"),
+    );
+    for (name, days) in [(&old_pair, 8), (&older_pair, 400), (&current, 0)] {
+        std::fs::write(state.join(name), "2026-01-01 seen").unwrap();
+        age(&state.join(name), days);
+    }
+    // Unrelated files, all old: a near-miss name, another daily marker, a
+    // marker-shaped directory, and a marker-shaped symlink to an old file.
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("target");
+    std::fs::write(&target, "x").unwrap();
+    age(&target, 30);
+    let unrelated = [
+        "failopen-version-mismatch",
+        "failopen-version-mismatch-short",
+        "failopen-version-mismatch-0123456789ABCDEF",
+        "xfailopen-version-mismatch-0123456789abcdef",
+        "metrics-stale.date",
+    ];
+    for name in unrelated {
+        std::fs::write(state.join(name), "x").unwrap();
+        age(&state.join(name), 30);
+    }
+    let dir_marker = state.join("failopen-version-mismatch-aaaaaaaaaaaaaaaa");
+    std::fs::create_dir_all(&dir_marker).unwrap();
+    age(&dir_marker, 30);
+    let link_marker = state.join("failopen-version-mismatch-bbbbbbbbbbbbbbbb");
+    std::os::unix::fs::symlink(&target, &link_marker).unwrap();
+
+    let report = run_ok(tmp.path());
+    assert_eq!(report.markers_pruned, 2, "the 8- and 400-day-old markers");
+    assert!(!state.join(&old_pair).exists(), "an 8-day-old marker goes");
+    assert!(
+        !state.join(&older_pair).exists(),
+        "a 400-day-old marker goes"
+    );
+    assert!(state.join(&current).is_file(), "today's marker stays");
+    for name in unrelated {
+        assert!(state.join(name).is_file(), "{name} is not a marker");
+    }
+    assert!(dir_marker.is_dir(), "a directory is never removed");
+    assert!(
+        link_marker.symlink_metadata().is_ok(),
+        "a symlink is never removed"
+    );
+    assert!(target.is_file(), "a symlink target is never touched");
+
+    // A second run finds nothing more to prune.
+    assert_eq!(run_ok(tmp.path()).markers_pruned, 0);
+}
+
+#[test]
+fn version_mismatch_marker_names_are_recognized_exactly() {
+    let real = crate::log_failopen::version_mismatch_marker("1.0.0", Some("a"), Some("b"));
+    assert!(is_version_mismatch_marker(&real), "{real}");
+    for name in [
+        "failopen-version-mismatch-",
+        "failopen-version-mismatch-0123456789abcde",
+        "failopen-version-mismatch-0123456789abcdef0",
+        "failopen-version-mismatch-0123456789abcdeg",
+        "failopen-version-mismatch-0123456789ABCDEF",
+        "failopen-version-mismatch-0123456789abcdef.tmp",
+        "rotate.day",
+    ] {
+        assert!(!is_version_mismatch_marker(name), "{name}");
+    }
+}
+
 // --- modes -----------------------------------------------------------------
 
 #[cfg(unix)]
