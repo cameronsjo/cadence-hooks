@@ -13856,8 +13856,9 @@ pub fn skip_runner_flags<'a>(verb: &str, argv: &'a [String]) -> Option<&'a [Stri
 /// allowed while git deletes `.env`: `git rm --cached --ignore-unmatch .env
 /// '>' --no-cached` skips the `--no-cached`, and `git rm --ignore-unmatch
 /// '\--cached' .env` reads git's pathspec `\--cached` as `--cached`. Both
-/// are refused there and read as `rm` (cadence-hooks#1580 review, CAM-495). Carry quote provenance in from
-/// [`tokenize_marked`] before calling this for a command that is not plain.
+/// are refused there and read as `rm` (cadence-hooks#1580 review, CAM-495).
+/// Carry quote provenance in from [`tokenize_marked`] before calling this for a
+/// command that is not plain.
 ///
 /// A redirect is the shell's, not git's: the operator and its target are
 /// skipped, so in `git rm .env > --dry-run` the `--dry-run` names the file the
