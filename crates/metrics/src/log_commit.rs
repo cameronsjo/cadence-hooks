@@ -5,10 +5,11 @@
 //! Port of `log-commit.sh`. Silent no-op on any failure — never blocks.
 
 use crate::common;
+use crate::common::mark_partial;
 use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
 use crate::session_commits;
-use crate::transcript::{TranscriptScan, UsageScan, scan_transcript_file};
+use crate::transcript::{TranscriptFileScan, TranscriptScan, UsageScan, scan_transcript_file};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -86,11 +87,18 @@ impl Logger for LogCommit {
             .as_deref()
             .and_then(|id| session_commits::last_offset(&state, session_id, id));
 
-        let Ok((scan, last_offset)) = scan_transcript_file(
+        // A path that is not a regular file is refused here, quietly; a
+        // transcript past the cap yields the usage read so far, marked below.
+        let Ok(TranscriptFileScan {
+            scan,
+            last_offset,
+            partial,
+        }) = scan_transcript_file(
             Path::new(transcript_path),
             last_message_id.as_deref(),
             hint_offset,
-        ) else {
+        )
+        else {
             return;
         };
         let usage = match scan {
@@ -118,7 +126,7 @@ impl Logger for LogCommit {
         let branch = common::branch(repo_dir);
         let repo = common::repo_basename(repo_dir);
 
-        let record = build_commit_record(
+        let mut record = build_commit_record(
             &common::utc_timestamp(),
             input,
             &sha_before,
@@ -130,6 +138,8 @@ impl Logger for LogCommit {
             since_marker,
             &prices,
         );
+
+        mark_partial(&mut record, partial);
 
         if let Ok(mut file) = common::open_ledger(&commits_path) {
             // Build the whole line (record + newline) and write it in a single

@@ -16,6 +16,7 @@ use crate::compute_cost::compute_cost_by_model;
 use crate::prices::Prices;
 use crate::session_grade::startup_tokens;
 use crate::transcript::{TranscriptScan, UsageScan, scan_transcript};
+use cadence_hooks_core::transcript::read_transcript_capped;
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
 use std::io::Write;
@@ -66,13 +67,14 @@ impl Logger for LogSubagent {
                 record["durationMs"] = json!(elapsed);
             }
             let prices = Prices::load(None);
-            let transcript = agent_transcript_path(input)
+            let read = agent_transcript_path(input)
                 .map(|p| in_workflow_run(&p).unwrap_or(p))
-                .and_then(|p| {
-                    cadence_hooks_core::paths::read_capped(&p, MAX_AGENT_TRANSCRIPT_BYTES)
-                });
+                .and_then(|p| read_transcript_capped(&p, MAX_AGENT_TRANSCRIPT_BYTES));
+            let partial = read.as_ref().is_some_and(|(_, partial)| *partial);
+            let transcript = read.map(|(text, _)| text);
             let usage = transcript.as_deref().and_then(scan_usage);
             add_cost_fields(&mut record, usage.as_ref(), &prices);
+            common::mark_partial(&mut record, partial);
             // The agent's own turn-1 context: its system prompt, tools and
             // brief, which every dispatch pays again (#1743).
             if let Some(startup) = transcript.as_deref().and_then(startup_tokens) {
@@ -223,15 +225,16 @@ fn in_workflow_run(path: &Path) -> Option<PathBuf> {
 
 /// Upper bound on how much of an agent transcript is read. The path is built
 /// from payload fields, so the file behind it is not trusted to be small; a
-/// transcript past this size records `null` cost rather than holding the hook
-/// open on an unbounded read. Read through `core::paths::read_capped`, which
-/// also refuses a FIFO or device without blocking on it.
+/// transcript past this size is priced from the whole lines before the cap and
+/// its row carries `transcriptPartial: true`, rather than holding the hook
+/// open on an unbounded read. Read through `core::transcript::read_transcript_capped`,
+/// which also refuses a FIFO, a device or a directory without blocking on it.
 const MAX_AGENT_TRANSCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Scan the whole agent transcript for usage. `None` on a missing, unreadable,
-/// non-regular, or oversized file, or one with no assistant usage yet (e.g. not
-/// flushed at the hook tick) — the caller then records the cost fields as
-/// `null`.
+/// Scan the agent transcript for usage. `None` on a missing, unreadable, or
+/// non-regular file, or one with no assistant usage yet (e.g. not flushed at
+/// the hook tick) — the caller then records the cost fields as `null`. An
+/// oversized file is scanned up to the cap.
 #[cfg(test)]
 fn scan_agent_transcript(path: &Path) -> Option<UsageScan> {
     scan_agent_transcript_capped(path, MAX_AGENT_TRANSCRIPT_BYTES)
@@ -241,7 +244,7 @@ fn scan_agent_transcript(path: &Path) -> Option<UsageScan> {
 /// is testable without a 256 MiB fixture.
 #[cfg(test)]
 fn scan_agent_transcript_capped(path: &Path, cap: u64) -> Option<UsageScan> {
-    let transcript = cadence_hooks_core::paths::read_capped(path, cap)?;
+    let (transcript, _) = read_transcript_capped(path, cap)?;
     scan_usage(&transcript)
 }
 
@@ -595,14 +598,31 @@ mod tests {
         assert!(scan_agent_transcript(&path).is_none());
     }
 
+    /// Past the cap the agent is priced from the whole lines before it, and
+    /// the row says it is partial (CAM-2973); it used to be `null`.
     #[test]
-    fn oversized_agent_transcript_has_null_cost() {
+    fn oversized_agent_transcript_is_priced_in_part_and_marked() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("agent-a1.jsonl");
         std::fs::write(&path, AGENT_TRANSCRIPT).unwrap();
         let len = AGENT_TRANSCRIPT.len() as u64;
-        assert!(scan_agent_transcript_capped(&path, len).is_some());
-        assert!(scan_agent_transcript_capped(&path, len - 1).is_none());
+
+        let whole = scan_agent_transcript_capped(&path, len).unwrap();
+        assert_eq!(whole.scan.tokens.input, 1500);
+        assert!(!read_transcript_capped(&path, len).unwrap().1);
+
+        // One byte short: the m2 line is dropped whole, m1 still counts.
+        let part = scan_agent_transcript_capped(&path, len - 1).unwrap();
+        assert_eq!(part.scan.tokens.input, 1000);
+        assert_eq!(part.scan.tokens.output, 100);
+        assert!(read_transcript_capped(&path, len - 1).unwrap().1);
+
+        let mut record = json!({"event": "SubagentStop"});
+        common::mark_partial(&mut record, true);
+        assert_eq!(record["transcriptPartial"], true);
+        let mut whole_record = json!({"event": "SubagentStop"});
+        common::mark_partial(&mut whole_record, false);
+        assert!(whole_record.get("transcriptPartial").is_none());
     }
 
     #[test]
