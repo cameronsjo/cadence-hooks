@@ -43,7 +43,8 @@ marked **unverified** could not be confirmed in this repository's code.
 3. **Local work that is hard to get back**: uncommitted changes, branches, the shared
    primary checkout, Obsidian vault files, containers.
 4. **Remote state**: `main` on the operator's repositories, repositories the operator
-   does not own, PR merge state.
+   does not own, PR merge state, and the open or closed state of issues (one hook closes
+   issues; see boundary 10).
 5. **The guard layer itself.** If the binary is swapped or switched off, the agent keeps
    working with no guards while everything looks green (`SECURITY.md`).
 6. **Local records**: the metrics ledgers (`denials.jsonl`, `bypasses.jsonl`,
@@ -76,7 +77,8 @@ Each line names where the control is enforced.
    security-critical hook blocks when an `apply_patch` target list cannot be read or the
    JSON nests too deep. `normalized_tool` is `#[serde(skip)]`, so a payload cannot
    choose how its own tool is classified.
-2. **The agent's command text.** Commands are parsed, never run. The shell reader in
+2. **The agent's command text.** Commands are parsed, never run. (The one remote write a
+   hook makes is a fixed `gh issue close`, boundary 10.) The shell reader in
    `crates/core/src/shell.rs` (`command_segments`, `parse_work_dir`) splits segments,
    heredocs and `cd` chains. On the hook path the binary starts only `git`, `gh`,
    `chezmoi` and `forgectl` (`crates/guardrails/src/bounded_tool.rs`). The CLI actions
@@ -112,35 +114,68 @@ Each line names where the control is enforced.
    `enforcement-status` (`report_for_env` in `crates/guardrails/src/enforcement_status.rs`)
    reports `CADENCE_BYPASS`, a refused `CADENCE_DISABLE`, every switch in
    `ARMED_SWITCHES`, and in cloud sessions whether the owner allowlist is set.
+   `ARMED_SWITCHES` includes `CADENCE_DISABLE`, so any non-empty `CADENCE_DISABLE` is
+   named at session start, protected names or not; its value is shown only when it is a
+   plain list of hook names (`safe_disable_value`), else it reads "value withheld".
 8. **Folder trust.** A trusted project's `.claude/settings.json` `env` block reaches the
    hook's environment, so it can set every `CADENCE_*` variable. The binary cannot tell a
    project value from a user value. Claude Code's folder-trust prompt is the control
    (`crates/core/src/bypass.rs`, "Folder trust is the boundary").
 9. **Transcript contents.** The transcript holds tool output, so its text is untrusted
-   data even though its path comes from the harness. Hooks read only a bounded tail
-   (`read_tail`, 1 MiB, in `crates/core/src/transcript.rs`). `guard-read-model` blocks from
-   the model it finds there (`crates/guardrails/src/guard_read_model.rs`), and
-   `nudge-polish-before-pr` decides from it whether `/polish` ran
-   (`crates/cadence/src/nudge_polish_before_pr.rs`).
-10. **Per-repo config.** `.claude/cadence.json` is read by `load_cadence_json`
+   data even though its path comes from the harness. Hooks read it only in bounded
+   pieces: `read_tail` (last 1 MiB) and `read_head_bounded` (first N bytes), both in
+   `crates/core/src/transcript.rs`, which also refuse a non-regular file. Decisions that
+   depend on it:
+   - `guard-read-model` blocks a Read or Grep from the model it finds in the tail; an
+     unreadable transcript or no model allows (`crates/guardrails/src/guard_read_model.rs`).
+   - `persist-plan-approval` reads the head for an approve-and-clear plan and writes it
+     into the working tree (boundary 11).
+   - `warn-commit-provenance` puts the model and harness names it finds into a nudge,
+     through `sanitize_field` (`crates/session/src/warn_commit_provenance.rs`).
+   - `nudge-context` and `platform-drift` only nudge from it; the metrics loggers and
+     `metrics grade`/`price` only record from it.
+10. **Forge text driving a remote write.** `verify-pr-autoclose-wait` is the one hook that
+    changes remote state. After `gh pr merge`, it reads the merged PR's body through `gh`,
+    takes the closing references from it and runs `gh issue close <n> -R <slug> --comment
+    …` on each issue still open (`handle_merge` in
+    `crates/guardrails/src/verify_pr_autoclose.rs`). Controls: references are same-repo
+    only and parsed as `u64` (`extract_refs` in `crates/guardrails/src/issue_refs.rs`); the
+    slug is origin's own; it acts only on a PR GitHub reports as `MERGED` with a recent
+    `mergedAt`; it reads each issue's state right before closing it; `gh` goes through the
+    bounded runner (`DeadlineGhRunner`); and `CADENCE_BYPASS=1` or a `CADENCE_DISABLE`
+    naming either half stands it down (`close_stood_down`). Whoever can edit the PR body
+    before the merge chooses which of that repository's issues get closed.
+11. **Plan text written into the working tree.** `persist-plan-approval`
+    (`crates/session/src/persist_plan.rs`) writes an approved plan to the repository's
+    plans directory. Controls: a plan named by `planFilePath` is read only from inside the
+    harness plan store (`read_plan_store_file`); an approve-and-clear plan must match an
+    `ExitPlanMode` call in a parent transcript under `<config_dir>/projects`, opened
+    without following symlinks, regular and single-link, with a UUID-shaped name that is
+    not the session's own; the target directory comes from `resolve_destination`
+    (`CADENCE_PLANS_DIR` must be relative and stay inside the checkout; a repository whose
+    remote is outside `CADENCE_ALLOWED_OWNERS` gets the user-scoped plans directory
+    instead); the file name is an ASCII slug of the first heading (`slugify`); and the file
+    is claimed with create-new and never overwritten (`claim_target`).
+    `CADENCE_NO_PERSIST_PLAN` turns it off.
+12. **Per-repo config.** `.claude/cadence.json` is read by `load_cadence_json`
    (`crates/core/src/config.rs`). It can tune nudges and allowlists. It is not read by
    the identity tier.
-11. **Confirm tier.** `confirm::gate` (`crates/core/src/confirm.rs`) lets a second,
+13. **Confirm tier.** `confirm::gate` (`crates/core/src/confirm.rs`) lets a second,
     identical attempt pass once. The key is a SHA-256 of hook, `session_id`, `agent_id`
     and the action, so a confirmation cannot carry to another session, agent or action.
     Any doubt blocks.
-12. **Shared temp directories.** `marker_dir` makes a private `0700` directory per user,
+14. **Shared temp directories.** `marker_dir` makes a private `0700` directory per user,
     and `write_marker` uses create-new plus rename (`crates/core/src/markers.rs`).
     `migrate-config` refuses to write through a symlink and writes atomically
     (`write_atomically` in `src/migrate.rs`).
-13. **Ledger privacy.** `log_denial` (`crates/metrics/src/log_denial.rs`) records which
+15. **Ledger privacy.** `log_denial` (`crates/metrics/src/log_denial.rs`) records which
     guard fired on which tool in which repo, never the command, path or content; a unit
     test checks this. Parse-failure rows carry only the binary's own message, not payload
     text (`parse_or_exit`).
-14. **Panics.** The dispatch seam catches panics (`catch_unwind` in `src/dispatch.rs`)
+16. **Panics.** The dispatch seam catches panics (`catch_unwind` in `src/dispatch.rs`)
     and a panic exits 1, not 2 (`src/main.rs`); the build refuses `panic = "abort"`
     (`crates/core/src/lib.rs`). A bug in a guard does not block the user.
-15. **Release.** Tags only from the release App, `release.yml` checks the commit is on
+17. **Release.** Tags only from the release App, `release.yml` checks the commit is on
     `main` with green CI, and the archives are keyless-signed with build provenance
     (`SECURITY.md`).
 
@@ -184,6 +219,12 @@ Each is one line with where it lives. None was tested by hand for this document.
   is then the signal that remains (`crates/guardrails/src/enforcement_status.rs`).
 - `CADENCE_HOOKS_BIN` can replace the binary, and `enforcement-status` never sees it; the
   wrapper is outside this repository (`crates/core/src/bypass.rs`).
+- `persist-plan-approval` writes the approved plan text as it is: no secret or identity
+  scan runs on it in that hook (`crates/session/src/persist_plan.rs`). It stays local
+  until someone commits it.
+- `verify-pr-autoclose-wait` closes issues named by a PR body that anyone with edit
+  rights on the PR wrote; the controls in boundary 10 limit this to open issues in the
+  same repository after a real, recent merge.
 - A repository's `.claude/cadence.json` can silence nudges such as the shaped tier of
   `redact-external-content` through its allowlist (`crates/core/src/config.rs`).
 - If the private marker directory cannot be made, advisory markers fall back to a shared
@@ -197,5 +238,6 @@ Each is one line with where it lives. None was tested by hand for this document.
 ## Keeping this file current
 
 Update this file in the same PR when a change adds a program the binary starts, a file it
-writes outside the metrics, marker or plans directories, a network call, a new
+writes outside the metrics, marker or plans directories, a network call or a write to
+remote state (such as closing an issue), a new
 `CADENCE_*` variable that weakens a guard, or a new blocking kind in ADR-0046.
