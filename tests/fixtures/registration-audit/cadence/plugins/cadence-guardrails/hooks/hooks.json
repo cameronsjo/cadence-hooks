@@ -141,6 +141,12 @@
           },
           {
             "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails warn-worktree-location || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails warn-worktree-location",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails warn-pr-issue-link || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails warn-pr-issue-link",
             "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
             "timeout": 5
@@ -183,7 +189,7 @@
           },
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails warn-gh-merge-preflight || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails warn-gh-merge-preflight",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group guardrails/guard-gh-merge guardrails/warn-gh-merge-preflight || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group guardrails/guard-gh-merge guardrails/warn-gh-merge-preflight",
             "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
             "timeout": 5
           },
@@ -240,8 +246,21 @@
           },
           {
             "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails watch-created-pr || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails watch-created-pr",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 5
+          },
+          {
+            "type": "command",
             "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails verify-pr-autoclose || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails verify-pr-autoclose",
             "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails verify-pr-autoclose-wait || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails verify-pr-autoclose-wait",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "asyncRewake": true,
             "timeout": 30
           }
         ]
