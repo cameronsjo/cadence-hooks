@@ -6,12 +6,12 @@ Two earlier quiet periods failed because a reminder for one repository silenced 
 
 ## What Changes
 
-- `cadence warn-overshare` reminds once per session per destination. For a push, or a commit whose command text spells `push`, the destination is the repository the remote names. For `gh pr|issue comment|edit|review|reopen|merge` with a number or URL right after the verb, it is that thread.
-- A body file posted to a thread is part of what was reminded about: the same content stays quiet, and edited content reminds again.
+- `cadence warn-overshare` reminds once per session per destination. For a push, or a commit whose command text spells `push`, the destination is the repository the remote names. For `gh pr|issue comment|edit|review|reopen|merge` with a URL, or a number plus `-R`, right after the verb, it is that thread. A bare number reminds every time: gh picks its repository from `gh repo set-default` or an upstream remote, which can change between calls.
+- A body posted to a thread, inline or from a file, is part of what was reminded about: the same text stays quiet, and new text reminds again.
 - Everything else reminds every time, as before: a create (no thread number yet), `gh api`, a release, a wrapper, a variable, a body from standard input or another command, and a `docs/field-reports/` edit.
 - With no session id, no working directory, or markers that cannot be read or written, the hook reminds every time.
 - State is the existing per-session marker family (`CADENCE_MARKER_DIR` or the per-user temp directory). No new location.
-- MODIFY "Overshare audit triggers" and ADD "Overshare reminder once per destination" and "Overshare reminder without a readable destination".
+- MODIFY "Overshare audit triggers" and ADD "Overshare reminder once per destination", "Overshare reminder per agent" and "Overshare reminder without a readable destination".
 
 ## Capabilities
 
@@ -21,10 +21,10 @@ None.
 
 ### Modified Capabilities
 
-- `external-content`: one requirement modified, two added.
+- `external-content`: one requirement modified, three added.
 
 ## Impact
 
 - `cadence-hooks cadence warn-overshare` (PreToolUse on Bash): exit 0 always, same message, fewer repeats. It now runs up to five short `git` reads when a command would remind for a push or a commit.
-- Subagents share the session id of their parent, so they share its reminders.
+- A subagent shares its parent's session id, so the record is also keyed on `agent_id`: a reminder a subagent saw does not silence the main thread.
 - No `hooks.json` change in cameronsjo/cadence.

@@ -13,8 +13,9 @@
 //! heredoc) from going silent.
 //!
 //! Reminds once per session per destination: a repository for a push (or a
-//! commit that spells `push`), a thread for a `gh pr|issue` write to a number.
-//! A body file posted there reminds again when its content changed. A command
+//! commit that spells `push`), a thread for a `gh pr|issue` write to a URL or
+//! to a number with `-R`. A body posted there reminds again when its text
+//! changed. A subagent and the main thread are reminded separately. A command
 //! whose destination [`crate::overshare_destination`] cannot read exactly, a
 //! field-report edit, and a session whose state cannot be read or written all
 //! remind every time.
@@ -107,8 +108,12 @@ fn already_reminded(input: &HookInput) -> bool {
     let Some(keys) = destinations(command, cwd) else {
         return false;
     };
+    // A subagent's reminder reaches the subagent, not the main thread, so each
+    // agent of the session keeps its own record.
+    let agent = input.agent_id().unwrap_or_default();
     let mut reminded = true;
     for key in keys {
+        let key = format!("{agent}\u{1f}{key}");
         let marker = session_marker(input, REMINDED_MARKER_KIND, Some(&key));
         // A regular file only: anything else squatting the name is no record.
         if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
@@ -353,7 +358,7 @@ mod tests {
         with_marker_dir(markers.path(), || {
             for command in [
                 "git push origin feat",
-                "gh pr edit 12 --title t",
+                "gh pr edit 12 -R own/a --title t",
                 "gh pr comment 5 -R someone/other-repo --body hi",
                 "gh pr comment 6 -R someone/other-repo --body hi",
                 &into_b,
@@ -363,7 +368,7 @@ mod tests {
             }
             assert_eq!(in_session("s", &b, "git push"), Outcome::Allow);
             assert_eq!(
-                in_session("s", &b, "gh pr edit 12 --title t"),
+                in_session("s", &b, "gh pr edit 12 -R own/b --title t"),
                 Outcome::Nudge
             );
         });
@@ -374,7 +379,7 @@ mod tests {
         let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
         let body = a.path().join("b.md");
         with_marker_dir(markers.path(), || {
-            let post = "gh pr edit 12 --body-file b.md";
+            let post = "gh pr edit 12 -R own/a --body-file b.md";
             std::fs::write(&body, "one").unwrap();
             assert_eq!(in_session("s", &a, post), Outcome::Nudge);
             assert_eq!(in_session("s", &a, post), Outcome::Allow);
@@ -383,9 +388,40 @@ mod tests {
             assert_eq!(in_session("s", &a, post), Outcome::Allow);
             // The same file on another thread is a new destination.
             assert_eq!(
-                in_session("s", &a, "gh pr edit 13 --body-file b.md"),
+                in_session("s", &a, "gh pr edit 13 -R own/a --body-file b.md"),
                 Outcome::Nudge
             );
+        });
+    }
+
+    #[test]
+    fn new_inline_text_on_a_known_thread_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            let one = "gh pr comment 12 -R own/a --body one";
+            let two = "gh pr comment 12 -R own/a --body two";
+            assert_eq!(in_session("s", &a, one), Outcome::Nudge);
+            assert_eq!(in_session("s", &a, one), Outcome::Allow);
+            assert_eq!(in_session("s", &a, two), Outcome::Nudge);
+        });
+    }
+
+    #[test]
+    fn a_subagent_reminder_does_not_silence_the_main_thread() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            let at = |agent: Option<&str>| {
+                let mut input = make_bash("git push");
+                input.session_id = Some("s".into());
+                input.agent_id = agent.map(Into::into);
+                input.cwd = Some(a.path().to_string_lossy().into_owned());
+                run(&input).outcome
+            };
+            assert_eq!(at(Some("sub-1")), Outcome::Nudge);
+            assert_eq!(at(Some("sub-1")), Outcome::Allow);
+            assert_eq!(at(None), Outcome::Nudge);
+            assert_eq!(at(None), Outcome::Allow);
+            assert_eq!(at(Some("sub-2")), Outcome::Nudge);
         });
     }
 
@@ -395,6 +431,7 @@ mod tests {
         with_marker_dir(markers.path(), || {
             for command in [
                 "gh pr create --title t --body b",
+                "gh pr comment 12 --body hi",
                 "gh api repos/own/a/issues -f body=x",
                 "ssh host git push",
             ] {

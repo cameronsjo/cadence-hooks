@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **`warn-overshare` reminds once per session per destination.** It repeated the same text on every push and `gh` write. A destination is the repository a push's remote names, or the pull request or issue a `gh` write names by number or URL. A posted `--body-file` reminds again when its content changed. A command whose destination cannot be read exactly (a create, `gh api`, a wrapper, a variable), a field-report edit, and a session whose markers cannot be read or written still remind every time, so a reminder for one repository never silences a post to another (the #1753 regression). (CAM-2688)
+- **`warn-overshare` reminds once per session per destination.** It repeated the same text on every push and `gh` write. A destination is the repository a push's remote names, or the pull request or issue a `gh` write names by URL or by number with `-R`. A body posted there (`--body` or `--body-file`) reminds again when its text changed, and a subagent and the main thread are reminded separately. A command whose destination cannot be read exactly (a create, a number with no `-R`, `gh api`, a wrapper, a variable), a field-report edit, and a session whose markers cannot be read or written still remind every time, so a reminder for one repository never silences a post to another (the #1753 regression). (CAM-2688)
 
 ## [0.142.0] - 2026-12-11
 

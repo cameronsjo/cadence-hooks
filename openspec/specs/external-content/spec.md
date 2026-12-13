@@ -419,25 +419,36 @@ When the identity tier blocks, its message SHALL say that this call did not run 
 - **THEN** the hook does not block and stderr carries no line about other tool calls in the same message
 
 ### Requirement: Overshare reminder once per destination
-Within one session, `warn-overshare` SHALL stay silent on a command when it has already reminded about every destination the command sends to. A push, or a commit that triggers the reminder, has the repository its remote names as its destination. A `gh pr|issue comment|edit|review|reopen|merge` whose number or URL follows the verb has that thread. A body file posted to a thread SHALL remind again when its content differs from what was reminded about.
+Within one session, `warn-overshare` SHALL stay silent on a command when it has already reminded about every destination the command sends to. A push, or a commit that triggers the reminder, has the repository its remote names as its destination. A `gh pr|issue comment|edit|review|reopen|merge` whose URL, or whose number together with `-R`, follows the verb has that thread. A body posted to a thread, inline or from a file, SHALL remind again when its text differs from what was reminded about.
 
 #### Scenario: Second commit and push in one repository
 - **WHEN** `git commit -m 'one' && git push` has nudged, and the same session runs `git commit -m 'two' && git push` in that repository
 - **THEN** the second call exits 0 with no output
 
 #### Scenario: Another repository, thread or session
-- **WHEN** a push or a `gh pr edit 12` has nudged, and a later call pushes to another repository, edits pull request 13, or repeats the command in a new session
+- **WHEN** a push or a `gh pr edit 12 -R o/r` has nudged, and a later call pushes to another repository, edits pull request 13, or repeats the command in a new session
+- **THEN** that call exits 0 with a nudge
+
+#### Scenario: New inline text on a known thread
+- **WHEN** `gh pr comment 12 -R o/r --body one` has nudged, and the session runs `gh pr comment 12 -R o/r --body two`
 - **THEN** that call exits 0 with a nudge
 
 #### Scenario: Body file unchanged, then edited
-- **WHEN** `gh pr edit 12 --body-file b.md` has nudged and runs again in the session
+- **WHEN** `gh pr edit 12 -R o/r --body-file b.md` has nudged and runs again in the session
 - **THEN** it exits 0 with no output while `b.md` is unchanged, and with a nudge once `b.md` has different content
+
+### Requirement: Overshare reminder per agent
+`warn-overshare` SHALL record a reminder for the agent that saw it, so a reminder shown to a subagent MUST NOT silence the main thread, and one shown to the main thread MUST NOT silence a subagent.
+
+#### Scenario: Subagent, then main thread
+- **WHEN** a subagent's `git push` has nudged, and the main thread of the same session runs `git push` in that repository
+- **THEN** the main thread's call exits 0 with a nudge
 
 ### Requirement: Overshare reminder without a readable destination
 `warn-overshare` SHALL remind every time when it cannot read every destination of the command exactly, when the payload carries no session id or working directory, and when its session state cannot be read or written. A write to `/docs/field-reports/` SHALL remind every time. A call silenced by `CADENCE_SKIP_OVERSHARE_AUDIT=1` MUST NOT count as a reminder.
 
 #### Scenario: Destination not readable
-- **WHEN** `gh pr create --title t`, `gh api repos/o/r/issues -f body=x`, `ssh host git push`, `git push "$REMOTE"` or `gh pr edit 12 --body-file -` runs twice in a session
+- **WHEN** `gh pr create --title t`, `gh pr comment 12 --body hi` (no `-R`), `gh api repos/o/r/issues -f body=x`, `ssh host git push`, `git push "$REMOTE"` or `gh pr edit 12 --body-file -` runs twice in a session
 - **THEN** each call exits 0 with a nudge
 
 #### Scenario: Session state not readable

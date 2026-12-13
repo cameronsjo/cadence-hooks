@@ -45,12 +45,12 @@ const SETTLED_GIT_SUBCOMMANDS: &[&str] = &[
 ///
 /// - A push, or a commit whose command text spells `push`, is keyed on the
 ///   repository its remote names.
-/// - A `gh pr|issue` write to a numbered thread is keyed on that thread. One
-///   that posts a body file adds a second key for the thread and the file's
-///   content, so an edited file is a new key.
-/// - A create (the thread has no number yet), `gh api`, a release, a gist, a
-///   wrapper (`ssh`, `bash -c`), a variable, and a body from standard input or
-///   another command are all `None`.
+/// - A `gh pr|issue` write to a thread named by URL, or by number with `-R`,
+///   is keyed on that thread. Each body it posts (inline text or a file) adds
+///   a key for the thread and the body's content, so new text is a new key.
+/// - A create (the thread has no number yet), a number with no `-R`, `gh api`,
+///   a release, a gist, a wrapper (`ssh`, `bash -c`), a variable, and a body
+///   from standard input or another command are all `None`.
 pub(crate) fn destinations(command: &str, cwd: &str) -> Option<Vec<String>> {
     // A `GIT_DIR=`, `GH_REPO=` or `GH_HOST=` moves the destination from
     // outside the words read here.
@@ -186,7 +186,7 @@ fn commit_key(argv: &[String], dir: &str, before: &[LocatedSegment]) -> Option<S
 }
 
 /// The thread a `gh pr|issue <verb> <number or URL>` segment writes to, plus
-/// one key per body file it posts.
+/// one key per body it posts.
 ///
 /// The thread has to come right after the verb. No flag sits in front of it
 /// there, so it cannot be some flag's value.
@@ -220,9 +220,9 @@ fn thread_keys(
                     let host = forge_host(host.unwrap_or_else(|| GH_DEFAULT_HOST.to_string()));
                     format!("{host}/{slug}")
                 }
-                // gh picks the repository from the checkout's remotes, so the
-                // checkout stands for it.
-                GhRepoFlag::Absent => local_repo(dir)?,
+                // With no `-R`, gh picks the base repository from `gh repo
+                // set-default` or an upstream remote, which can change between
+                // calls without the checkout changing (#1753). Not exact.
                 _ => return None,
             };
             format!("{repo}#{number}")
@@ -231,11 +231,10 @@ fn thread_keys(
     let mut keys = vec![format!("thread:{thread}")];
     for body in extract_body_reads(segment, dir) {
         match body {
-            BodyRead::Text(_, BodySource::Word) => {}
-            BodyRead::Text(text, BodySource::File) => {
-                // The hook reads the file before the command runs, so nothing
-                // ahead of the post may be able to rewrite it.
-                if !before.iter().all(leaves_files_alone) {
+            BodyRead::Text(text, source) => {
+                // The hook reads a body file before the command runs, so
+                // nothing ahead of the post may be able to rewrite it.
+                if source == BodySource::File && !before.iter().all(leaves_files_alone) {
                     return None;
                 }
                 let digest = scrub_digest(text.as_bytes());
@@ -403,21 +402,34 @@ mod tests {
     fn a_thread_is_keyed_on_its_repository_and_number() {
         let a = repo("a");
         let named = Some(vec!["thread:github.com/own/a#12".to_string()]);
+        assert_eq!(keys("gh pr edit 12 -R own/a --title t", &a), named);
+        let with_body = keys("gh pr comment 12 --body hi --repo Own/A", &a);
+        assert!(
+            with_body
+                .as_ref()
+                .is_some_and(|k| k.contains(&named.as_ref().unwrap()[0]))
+        );
         for command in [
-            "gh pr edit 12 -R own/a --title t",
-            "gh pr comment 12 --body hi --repo Own/A",
+            "gh pr comment 12 -R own/a --body hi",
             "gh issue comment https://github.com/own/a/issues/12 --body hi",
             "gh pr comment https://github.com/own/a/pull/12 --body hi",
         ] {
-            assert_eq!(keys(command, &a), named, "{command}");
+            assert_eq!(keys(command, &a), with_body, "{command}");
         }
         assert_ne!(keys("gh pr edit 13 -R own/a --title t", &a), named);
         assert_ne!(keys("gh pr edit 12 -R own/b --title t", &a), named);
-        assert!(keys("gh pr edit 12 --title t", &a).is_some());
-        assert_ne!(
-            keys("gh pr edit 12 --title t", &a),
-            keys("gh pr edit 12 --title t", &repo("b"))
-        );
+    }
+
+    #[test]
+    fn an_inline_body_is_keyed_on_its_text() {
+        let a = repo("a");
+        let one = keys("gh pr comment 12 -R own/a --body one", &a).unwrap();
+        let two = keys("gh pr comment 12 -R own/a --body two", &a).unwrap();
+        assert!(one.contains(&"thread:github.com/own/a#12".to_string()));
+        assert_eq!(one.len(), 2);
+        assert_ne!(one, two);
+        let heredoc = "gh pr comment 12 -R own/a --body \"$(cat <<'EOF'\nnew prose\nEOF\n)\"";
+        assert!(keys(heredoc, &a).is_some_and(|k| k != one && k.len() == 2));
     }
 
     #[test]
@@ -429,6 +441,10 @@ mod tests {
             "gh pr create --title t --body b",
             "gh issue create --title t",
             "gh pr edit --body-file b.md",
+            // gh picks the repository from `gh repo set-default` or an
+            // upstream remote, which can change between calls (#1753).
+            "gh pr edit 12 --title t",
+            "gh pr comment 12 --body hi",
             "gh pr comment $PR --body hi",
             "gh pr comment 5 -R $REPO --body hi",
             "gh issue edit 23 34 --body hi",
@@ -455,16 +471,16 @@ mod tests {
             "git commit -m x && make push",
             "git commit -m x && ssh host 'git push'",
             // A body it cannot see, or that the command writes first.
-            "gh pr edit 12 --body-file -",
-            "gh pr edit 12 --body-file missing.md",
-            "gh pr edit 12 --body \"$(cat b.md)\"",
-            "sed -i s/a/b/ b.md && gh pr edit 12 --body-file b.md",
-            "gh pr view 1 > b.md && gh pr edit 12 --body-file b.md",
-            "git checkout x -- b.md && gh pr edit 12 --body-file b.md",
+            "gh pr edit 12 -R own/a --body-file -",
+            "gh pr edit 12 -R own/a --body-file missing.md",
+            "gh pr edit 12 -R own/a --body \"$(cat b.md)\"",
+            "sed -i s/a/b/ b.md && gh pr edit 12 -R own/a --body-file b.md",
+            "gh pr view 1 > b.md && gh pr edit 12 -R own/a --body-file b.md",
+            "git checkout x -- b.md && gh pr edit 12 -R own/a --body-file b.md",
         ] {
             assert_eq!(keys(command, &a), None, "{command}");
         }
         // The control: the last shape is readable without the write in front.
-        assert!(keys("cd . && gh pr edit 12 --body-file b.md", &a).is_some());
+        assert!(keys("cd . && gh pr edit 12 -R own/a --body-file b.md", &a).is_some());
     }
 }

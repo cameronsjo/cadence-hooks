@@ -258,10 +258,9 @@ pub fn push_locations_reading(
     out
 }
 
-/// Push-URL resolution outcome. Both failures allow: `Failed` (no such
-/// remote, a refspec read as one, not a repository) leaves git to refuse the
-/// push, and `TimedOut` (the #271 subprocess deadline) is the guard's own
-/// infrastructure failing.
+/// Push-URL resolution outcome: the URL, `Failed` (no such remote, a refspec
+/// read as one, not a repository), or `TimedOut` (the #271 subprocess
+/// deadline). Each caller decides what a failure means for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushUrlResolution {
     Url(String),
