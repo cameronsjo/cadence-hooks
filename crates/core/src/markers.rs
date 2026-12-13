@@ -1536,12 +1536,7 @@ fn claim_tool_event_nudge_within(
     // Resolved once: every `marker_dir()` call re-runs `create_dir_all` and a
     // `chmod`, and a hook process pays that latency on the user's tool call.
     let dir = marker_dir();
-    let path = dir.join(format!(
-        "{DEDUPE_PREFIX}{:x}-{:x}-{:x}",
-        hash_of(session_key),
-        hash_of(&fingerprint),
-        hash_of(&format!("{hook}\u{1f}{message}")),
-    ));
+    let path = dedupe_marker_path(&dir, session_key, &fingerprint, hook, message);
     // This family has no other GC, so each claim reaps the expired markers it
     // walks past. Best-effort: a failed sweep is covered by the per-path
     // expiry check below.
@@ -1574,6 +1569,49 @@ fn claim_tool_event_nudge_within(
         }
         Err(_) => true,
     }
+}
+
+/// The dedupe gate's marker for one `(session, tool event, hook, message)`.
+fn dedupe_marker_path(
+    dir: &Path,
+    session_key: &str,
+    fingerprint: &str,
+    hook: &str,
+    message: &str,
+) -> PathBuf {
+    dir.join(format!(
+        "{DEDUPE_PREFIX}{:x}-{:x}-{:x}",
+        hash_of(session_key),
+        hash_of(fingerprint),
+        hash_of(&format!("{hook}\u{1f}{message}")),
+    ))
+}
+
+/// Has the dedupe gate already handed this exact advisory to another call, so
+/// that [`claim_tool_event_nudge`] would silence it now? Read-only: it claims
+/// nothing and reaps nothing.
+///
+/// For a hook that records "the operator was told" when it nudges
+/// (`warn-overshare`): a nudge the gate swallows was never shown, so the hook
+/// must not record it. Every doubt answers `false`, the same fail-open
+/// directions as the claim, so the caller records as it would anyway.
+pub fn tool_event_nudge_already_claimed(
+    input: &HookInput,
+    event: HookEvent,
+    hook: &str,
+    message: &str,
+) -> bool {
+    if message.is_empty() || !is_dedupe_eligible(hook) || !marker_dir_is_private() {
+        return false;
+    }
+    let (Some(session_key), Some(fingerprint)) = (
+        dedupe_session_key(input),
+        tool_event_fingerprint(input, event),
+    ) else {
+        return false;
+    };
+    let path = dedupe_marker_path(&marker_dir(), session_key, &fingerprint, hook, message);
+    std::fs::symlink_metadata(&path).is_ok() && !dedupe_marker_is_expired(&path, DEDUPE_TTL)
 }
 
 /// Create `path` as a new, empty file, refusing to follow a symlink squatting

@@ -113,7 +113,9 @@ remote), `gh api`, a release, a wrapper (`ssh`, `bash -c`), a variable, a body f
 standard input or `$(cat file)`, or a body file an earlier part of the command
 may write. It also does when the payload has no session id or the session's
 markers cannot be read or written. Field-report edits always remind. A subagent
-and the main thread are reminded separately.
+and the main thread are reminded separately. A reminder that dispatch's fan-out
+dedupe swallows (the same payload within 30 seconds) is not recorded, so the
+next call reminds.
 
 A command fires `warn-overshare` when any of four things holds:
 

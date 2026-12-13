@@ -32,8 +32,10 @@
 //! sanctioned repo destination to exempt.
 
 use crate::overshare_destination::destinations;
-use cadence_hooks_core::markers::{marker_dir_is_private, session_marker, write_marker};
-use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookInput, Outcome};
+use cadence_hooks_core::markers::{
+    marker_dir_is_private, session_marker, tool_event_nudge_already_claimed, write_marker,
+};
+use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookEvent, HookInput, Outcome};
 
 const FIELD_REPORTS_MARKER: &str = "/docs/field-reports/";
 
@@ -73,7 +75,9 @@ fn run_with_env(input: &HookInput, bypass: Option<&str>, vault: Option<&str>) ->
             CheckResult::allow_bypassed(BypassProvenance::env_switch(BYPASS_ENV))
         };
     }
-    if result.outcome == Outcome::Nudge && already_reminded(input) {
+    if result.outcome == Outcome::Nudge
+        && already_reminded(input, result.message.as_deref().unwrap_or_default())
+    {
         return CheckResult::allow();
     }
     result
@@ -88,12 +92,14 @@ const REMINDED_MARKER_KIND: &str = "overshare-reminded";
 const REDIRECTING_ENV: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GH_REPO", "GH_HOST"];
 
 /// Has this session been reminded about everything this command sends to? When
-/// not, the new destinations are recorded, since the caller is about to remind.
+/// not, the new destinations are recorded, since the caller is about to remind,
+/// unless dispatch's fan-out dedupe gate will swallow this `message` for this
+/// payload: a nudge never shown is not recorded, so a later call reminds.
 ///
 /// Every doubt is `false`, which reminds: no session id, no `cwd`, a marker
 /// directory another user could plant files in, a destination that cannot be
 /// read exactly, or a marker that cannot be read or written.
-fn already_reminded(input: &HookInput) -> bool {
+fn already_reminded(input: &HookInput, message: &str) -> bool {
     let (Some(command), Some(cwd)) = (input.command(), input.cwd.as_deref()) else {
         return false;
     };
@@ -111,18 +117,31 @@ fn already_reminded(input: &HookInput) -> bool {
     // A subagent's reminder reaches the subagent, not the main thread, so each
     // agent of the session keeps its own record.
     let agent = input.agent_id().unwrap_or_default();
-    let mut reminded = true;
-    for key in keys {
-        let key = format!("{agent}\u{1f}{key}");
-        let marker = session_marker(input, REMINDED_MARKER_KIND, Some(&key));
+    let missing: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            session_marker(
+                input,
+                REMINDED_MARKER_KIND,
+                Some(&format!("{agent}\u{1f}{key}")),
+            )
+        })
         // A regular file only: anything else squatting the name is no record.
-        if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
-            reminded = false;
+        .filter(|marker| !std::fs::symlink_metadata(marker).is_ok_and(|m| m.is_file()))
+        .collect();
+    if missing.is_empty() {
+        return true;
+    }
+    // An identical payload already took this nudge within the gate's window
+    // (an edited body file re-posted by the same command): the gate silences
+    // this one, so recording it would mean its content is never shown.
+    if !tool_event_nudge_already_claimed(input, HookEvent::PreToolUse, "warn-overshare", message) {
+        for marker in missing {
             // A failed write costs a repeated reminder, never a missed one.
             let _ = write_marker(&marker, "");
         }
     }
-    reminded
+    false
 }
 
 /// The decision with no bypass consulted.
@@ -391,6 +410,54 @@ mod tests {
                 in_session("s", &a, "gh pr edit 13 -R own/a --body-file b.md"),
                 Outcome::Nudge
             );
+        });
+    }
+
+    #[test]
+    fn a_nudge_the_dedupe_gate_swallows_is_not_recorded() {
+        use cadence_hooks_core::markers::{claim_tool_event_nudge, marker_dir};
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        let body = a.path().join("b.md");
+        // What dispatch does: run the check, then let the gate decide.
+        let shown = |input: &HookInput| {
+            let result = run(input);
+            result.outcome == Outcome::Nudge
+                && claim_tool_event_nudge(
+                    input,
+                    HookEvent::PreToolUse,
+                    "warn-overshare",
+                    result.message.as_deref().unwrap_or_default(),
+                )
+        };
+        // The gate's 30 s window ends.
+        let expire_gate = || {
+            for entry in std::fs::read_dir(marker_dir()).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("dedupe-")
+                {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        };
+        with_marker_dir(markers.path(), || {
+            let mut input = make_bash("gh pr edit 12 -R own/a --body-file b.md");
+            input.session_id = Some("s".into());
+            input.cwd = Some(a.path().to_string_lossy().into_owned());
+            std::fs::write(&body, "one").unwrap();
+            assert!(shown(&input));
+            // Edited and re-posted by the same command inside the window: the
+            // gate swallows it, so the new content stays unrecorded...
+            std::fs::write(&body, "two").unwrap();
+            assert!(!shown(&input));
+            // ...and the next call after the window reminds about it.
+            expire_gate();
+            assert!(shown(&input));
+            expire_gate();
+            assert!(!shown(&input));
         });
     }
 
