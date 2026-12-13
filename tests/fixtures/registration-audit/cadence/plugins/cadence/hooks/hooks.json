@@ -21,22 +21,8 @@
           },
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence platform-drift --baseline \"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence platform-drift --baseline \"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\"",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session start || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session start",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/platform-drift=\"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" session/start session/backstop-warn || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/platform-drift=\"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" session/start session/backstop-warn",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session backstop-warn || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session backstop-warn",
-            "timeout": 5
           }
         ]
       }
@@ -329,12 +315,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session end || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session end",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session backstop-record || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session backstop-record",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group session/end session/backstop-record || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group session/end session/backstop-record",
             "timeout": 5
           }
         ]
