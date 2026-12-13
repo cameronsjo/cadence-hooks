@@ -125,10 +125,12 @@ Each line names where the control is enforced.
    data even though its path comes from the harness. Most readers take a bounded piece:
    `read_tail` (last 1 MiB), `read_tail_bounded` and `read_head_bounded`, all in
    `crates/core/src/transcript.rs`, which also refuse a non-regular file; `log-subagent`
-   and `metrics price` cap their reads (`read_capped`, `take`). Two do not: `log-session`
-   streams the whole transcript line by line with no cap
-   (`crates/metrics/src/log_session.rs`), and the CLI `metrics grade` reads it whole
-   (`fs::read_to_string` in `crates/metrics/src/session_grade.rs`). Decisions that depend
+   and `metrics price` cap their reads (`read_capped`, `take`). The metrics loggers
+   `log-session` and `log-commit` stream the transcript line by line with no cap
+   (`crates/metrics/src/log_session.rs`; `scan_tokens_file` in
+   `crates/metrics/src/scan_tokens.rs`, which rescans from byte 0 when its saved offset is
+   stale), and the CLI `metrics grade` reads it whole (`fs::read_to_string` in
+   `crates/metrics/src/session_grade.rs`). Decisions that depend
    on it:
    - `guard-read-model` is off unless `CADENCE_READ_MODEL_GUARD_MODELS` is set. When on,
      it blocks a Read or Grep from the model it finds in the tail; an unreadable transcript
