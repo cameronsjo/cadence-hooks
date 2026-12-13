@@ -12,6 +12,14 @@
 //! what keeps a push in any shape (a quoted remote command, a runner, a
 //! heredoc) from going silent.
 //!
+//! Reminds once per session per destination: a repository for a push (or a
+//! commit that spells `push`), a thread for a `gh pr|issue` write to a URL or
+//! to a number with `-R`. A write there reminds again when its arguments
+//! or a body file's content changed. A subagent and the main thread are reminded separately. A command
+//! whose destination [`crate::overshare_destination`] cannot read exactly, a
+//! field-report edit, and a session whose state cannot be read or written all
+//! remind every time.
+//!
 //! Skips:
 //! - `CADENCE_SKIP_OVERSHARE_AUDIT=1` — session-scoped bypass for repos
 //!   that legitimately hold personal context.
@@ -23,7 +31,11 @@
 //! (vault primary, gitignored fallback), so retro paths no longer have a
 //! sanctioned repo destination to exempt.
 
-use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookInput, Outcome};
+use crate::overshare_destination::destinations;
+use cadence_hooks_core::markers::{
+    marker_dir_is_private, session_marker, tool_event_nudge_already_claimed, write_marker,
+};
+use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookEvent, HookInput, Outcome};
 
 const FIELD_REPORTS_MARKER: &str = "/docs/field-reports/";
 
@@ -34,6 +46,10 @@ pub struct WarnOvershare;
 impl Check for WarnOvershare {
     fn name(&self) -> &str {
         "warn-overshare"
+    }
+
+    fn spawns_subprocesses(&self) -> bool {
+        true
     }
 
     fn run(&self, input: &HookInput) -> CheckResult {
@@ -59,10 +75,74 @@ fn run_with_env(input: &HookInput, bypass: Option<&str>, vault: Option<&str>) ->
             CheckResult::allow_bypassed(BypassProvenance::env_switch(BYPASS_ENV))
         };
     }
+    if result.outcome == Outcome::Nudge
+        && already_reminded(input, result.message.as_deref().unwrap_or_default())
+    {
+        return CheckResult::allow();
+    }
     result
 }
 
 const BYPASS_ENV: &str = "CADENCE_SKIP_OVERSHARE_AUDIT";
+
+/// The marker kind of one destination this session was reminded about.
+const REMINDED_MARKER_KIND: &str = "overshare-reminded";
+
+/// Process variables that move where `git` or `gh` sends, unseen in the command.
+const REDIRECTING_ENV: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GH_REPO", "GH_HOST"];
+
+/// Has this session been reminded about everything this command sends to? When
+/// not, the new destinations are recorded, since the caller is about to remind,
+/// unless dispatch's fan-out dedupe gate will swallow this `message` for this
+/// payload: a nudge never shown is not recorded, so a later call reminds.
+///
+/// Every doubt is `false`, which reminds: no session id, no `cwd`, a marker
+/// directory another user could plant files in, a destination that cannot be
+/// read exactly, or a marker that cannot be read or written.
+fn already_reminded(input: &HookInput, message: &str) -> bool {
+    let (Some(command), Some(cwd)) = (input.command(), input.cwd.as_deref()) else {
+        return false;
+    };
+    if input.session_id().is_none_or(str::is_empty)
+        || REDIRECTING_ENV
+            .iter()
+            .any(|v| std::env::var_os(v).is_some())
+        || !marker_dir_is_private()
+    {
+        return false;
+    }
+    let Some(keys) = destinations(command, cwd) else {
+        return false;
+    };
+    // A subagent's reminder reaches the subagent, not the main thread, so each
+    // agent of the session keeps its own record.
+    let agent = input.agent_id().unwrap_or_default();
+    let missing: Vec<_> = keys
+        .iter()
+        .map(|key| {
+            session_marker(
+                input,
+                REMINDED_MARKER_KIND,
+                Some(&format!("{agent}\u{1f}{key}")),
+            )
+        })
+        // A regular file only: anything else squatting the name is no record.
+        .filter(|marker| !std::fs::symlink_metadata(marker).is_ok_and(|m| m.is_file()))
+        .collect();
+    if missing.is_empty() {
+        return true;
+    }
+    // An identical payload already took this nudge within the gate's window
+    // (an edited body file re-posted by the same command): the gate silences
+    // this one, so recording it would mean its content is never shown.
+    if !tool_event_nudge_already_claimed(input, HookEvent::PreToolUse, "warn-overshare", message) {
+        for marker in missing {
+            // A failed write costs a repeated reminder, never a missed one.
+            let _ = write_marker(&marker, "");
+        }
+    }
+    false
+}
 
 /// The decision with no bypass consulted.
 fn assess(input: &HookInput, vault: Option<&str>) -> CheckResult {
@@ -174,6 +254,11 @@ fn is_bash_overshare_trigger(command: &str) -> bool {
         || is_commit_that_spells_push(command, &segments)
 }
 
+/// Does this one segment remind when read by itself?
+pub(crate) fn reminds_alone(segment: &str) -> bool {
+    is_bash_overshare_trigger(segment)
+}
+
 /// The parsed arm of the push trigger: the shared push reader finds a `git`
 /// invocation whose subcommand is `push` in any of the segments
 /// `command_segments` yields (so inside `sh -c`, `eval` and substitutions too).
@@ -231,26 +316,267 @@ mod tests {
         assert!(run(&make_bash("git push origin main")).bypass.is_none());
     }
 
-    #[test]
-    fn every_push_and_post_in_a_session_reminds() {
-        // The owner's ruling on #1636: pushes and posts remind every time.
-        // A once-per-session marker keyed on the cwd repo silenced a later
-        // post to a different repo (#1753), so no trigger is deduped.
-        let sid = Some("overshare-every-post".to_string());
+    // --- Once per session per destination ---
+
+    use cadence_hooks_core::git_fixtures::{git_in, init_repo};
+    use cadence_hooks_core::test_builders::with_marker_dir;
+
+    /// A repository whose `origin` is `github.com/own/<name>`.
+    fn repo(name: &str) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = Some(dir.path().to_string_lossy().into_owned());
-        for command in [
-            "git push origin feat/a",
-            "gh pr edit 12 --body-file b.md",
-            "gh pr comment 5 -R someone/other-repo --body hi",
-            "git -C ../elsewhere push origin main",
-            "git push origin feat/a",
-        ] {
-            let mut input = make_bash(command);
-            input.session_id = sid.clone();
-            input.cwd = cwd.clone();
-            assert_eq!(run(&input).outcome, Outcome::Nudge, "{command}");
-        }
+        init_repo(dir.path());
+        let url = format!("https://github.com/own/{name}.git");
+        git_in(dir.path(), &["remote", "add", "origin", &url]);
+        dir
+    }
+
+    /// The outcome of `command` run from `dir` in session `sid`.
+    fn in_session(sid: &str, dir: &tempfile::TempDir, command: &str) -> Outcome {
+        let mut input = make_bash(command);
+        input.session_id = Some(sid.into());
+        input.cwd = Some(dir.path().to_string_lossy().into_owned());
+        run(&input).outcome
+    }
+
+    #[test]
+    fn a_second_commit_or_push_in_the_same_repo_is_quiet() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            let first = "git commit -m 'one' && git push";
+            assert_eq!(in_session("s", &a, first), Outcome::Nudge);
+            for command in [
+                "git commit -m 'two' && git push",
+                "git commit -m 'fix: push hangs'",
+                "git push origin feat/b",
+            ] {
+                assert_eq!(in_session("s", &a, command), Outcome::Allow, "{command}");
+            }
+            // A new session starts over.
+            assert_eq!(in_session("s2", &a, first), Outcome::Nudge);
+        });
+    }
+
+    #[test]
+    fn a_commit_in_a_different_repo_reminds() {
+        let (markers, a, b) = (tempfile::tempdir().unwrap(), repo("a"), repo("b"));
+        with_marker_dir(markers.path(), || {
+            let commit = "git commit -m 'one' && git push";
+            assert_eq!(in_session("s", &a, commit), Outcome::Nudge);
+            assert_eq!(in_session("s", &b, commit), Outcome::Nudge);
+            assert_eq!(in_session("s", &b, commit), Outcome::Allow);
+            assert_eq!(in_session("s", &a, commit), Outcome::Allow);
+        });
+    }
+
+    #[test]
+    fn a_different_destination_reminds() {
+        // cadence-hooks#1753: a reminder for one repo must not silence a post
+        // to another, however the command names it.
+        let (markers, a, b) = (tempfile::tempdir().unwrap(), repo("a"), repo("b"));
+        let into_b = format!("git -C {} push origin main", b.path().display());
+        with_marker_dir(markers.path(), || {
+            for command in [
+                "git push origin feat",
+                "gh pr edit 12 -R own/a --title t",
+                "gh pr comment 5 -R someone/other-repo --body hi",
+                "gh pr comment 6 -R someone/other-repo --body hi",
+                &into_b,
+            ] {
+                assert_eq!(in_session("s", &a, command), Outcome::Nudge, "{command}");
+                assert_eq!(in_session("s", &a, command), Outcome::Allow, "{command}");
+            }
+            assert_eq!(in_session("s", &b, "git push"), Outcome::Allow);
+            assert_eq!(
+                in_session("s", &b, "gh pr edit 12 -R own/b --title t"),
+                Outcome::Nudge
+            );
+        });
+    }
+
+    #[test]
+    fn an_edited_body_file_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        let body = a.path().join("b.md");
+        with_marker_dir(markers.path(), || {
+            let post = "gh pr edit 12 -R own/a --body-file b.md";
+            std::fs::write(&body, "one").unwrap();
+            assert_eq!(in_session("s", &a, post), Outcome::Nudge);
+            assert_eq!(in_session("s", &a, post), Outcome::Allow);
+            std::fs::write(&body, "two").unwrap();
+            assert_eq!(in_session("s", &a, post), Outcome::Nudge);
+            assert_eq!(in_session("s", &a, post), Outcome::Allow);
+            // The same file on another thread is a new destination.
+            assert_eq!(
+                in_session("s", &a, "gh pr edit 13 -R own/a --body-file b.md"),
+                Outcome::Nudge
+            );
+        });
+    }
+
+    #[test]
+    fn a_nudge_the_dedupe_gate_swallows_is_not_recorded() {
+        use cadence_hooks_core::markers::{claim_tool_event_nudge, marker_dir};
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        let body = a.path().join("b.md");
+        // What dispatch does: run the check, then let the gate decide.
+        let shown = |input: &HookInput| {
+            let result = run(input);
+            result.outcome == Outcome::Nudge
+                && claim_tool_event_nudge(
+                    input,
+                    HookEvent::PreToolUse,
+                    "warn-overshare",
+                    result.message.as_deref().unwrap_or_default(),
+                )
+        };
+        // The gate's 30 s window ends.
+        let expire_gate = || {
+            for entry in std::fs::read_dir(marker_dir()).unwrap() {
+                let path = entry.unwrap().path();
+                if path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("dedupe-")
+                {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        };
+        with_marker_dir(markers.path(), || {
+            let mut input = make_bash("gh pr edit 12 -R own/a --body-file b.md");
+            input.session_id = Some("s".into());
+            input.cwd = Some(a.path().to_string_lossy().into_owned());
+            std::fs::write(&body, "one").unwrap();
+            assert!(shown(&input));
+            // Edited and re-posted by the same command inside the window: the
+            // gate swallows it, so the new content stays unrecorded...
+            std::fs::write(&body, "two").unwrap();
+            assert!(!shown(&input));
+            // ...and the next call after the window reminds about it.
+            expire_gate();
+            assert!(shown(&input));
+            expire_gate();
+            assert!(!shown(&input));
+        });
+    }
+
+    #[test]
+    fn new_inline_text_on_a_known_thread_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            let one = "gh pr comment 12 -R own/a --body one";
+            let two = "gh pr comment 12 -R own/a --body two";
+            assert_eq!(in_session("s", &a, one), Outcome::Nudge);
+            assert_eq!(in_session("s", &a, one), Outcome::Allow);
+            assert_eq!(in_session("s", &a, two), Outcome::Nudge);
+        });
+    }
+
+    #[test]
+    fn a_new_title_or_merge_text_on_a_known_thread_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            for (first, second) in [
+                (
+                    "gh pr edit 12 -R own/a --title one",
+                    "gh pr edit 12 -R own/a --title two",
+                ),
+                (
+                    "gh pr merge 13 -R own/a -m --subject one",
+                    "gh pr merge 13 -R own/a -m --subject two",
+                ),
+                (
+                    "gh pr merge 14 -R own/a -m --body one",
+                    "gh pr merge 14 -R own/a -m --body two",
+                ),
+            ] {
+                assert_eq!(in_session("s", &a, first), Outcome::Nudge, "{first}");
+                assert_eq!(in_session("s", &a, first), Outcome::Allow, "{first}");
+                assert_eq!(in_session("s", &a, second), Outcome::Nudge, "{second}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_subagent_reminder_does_not_silence_the_main_thread() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            let at = |agent: Option<&str>| {
+                let mut input = make_bash("git push");
+                input.session_id = Some("s".into());
+                input.agent_id = agent.map(Into::into);
+                input.cwd = Some(a.path().to_string_lossy().into_owned());
+                run(&input).outcome
+            };
+            assert_eq!(at(Some("sub-1")), Outcome::Nudge);
+            assert_eq!(at(Some("sub-1")), Outcome::Allow);
+            assert_eq!(at(None), Outcome::Nudge);
+            assert_eq!(at(None), Outcome::Allow);
+            assert_eq!(at(Some("sub-2")), Outcome::Nudge);
+        });
+    }
+
+    #[test]
+    fn a_destination_it_cannot_read_reminds_every_time() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            for command in [
+                "gh pr create --title t --body b",
+                "gh pr comment 12 --body hi",
+                "gh api repos/own/a/issues -f body=x",
+                "ssh host git push",
+            ] {
+                for _ in 0..2 {
+                    assert_eq!(in_session("s", &a, command), Outcome::Nudge, "{command}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn unreadable_session_state_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        // The marker base is a file, so no marker can be read or written.
+        let base = markers.path().join("not-a-dir");
+        std::fs::write(&base, "").unwrap();
+        with_marker_dir(&base, || {
+            for _ in 0..2 {
+                assert_eq!(in_session("s", &a, "git push"), Outcome::Nudge);
+            }
+        });
+        // A directory squats the marker's name: there, but no record.
+        with_marker_dir(markers.path(), || {
+            assert_eq!(in_session("s", &a, "git push"), Outcome::Nudge);
+            assert_eq!(in_session("s", &a, "git push"), Outcome::Allow);
+            let dir = cadence_hooks_core::markers::marker_dir();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(in_session("s", &a, "git push"), Outcome::Nudge);
+            }
+        });
+        // No session id: nothing to key the state on.
+        with_marker_dir(markers.path(), || {
+            for _ in 0..2 {
+                assert_eq!(in_session("", &a, "git push"), Outcome::Nudge);
+            }
+        });
+    }
+
+    #[test]
+    fn a_bypassed_push_does_not_use_up_the_reminder() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            let mut input = make_bash("git push");
+            input.session_id = Some("s".into());
+            input.cwd = Some(a.path().to_string_lossy().into_owned());
+            assert_eq!(run_bypassed(&input).outcome, Outcome::Allow);
+            assert_eq!(run(&input).outcome, Outcome::Nudge);
+        });
     }
 
     // --- Guard clauses ---
