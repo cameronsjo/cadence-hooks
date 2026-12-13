@@ -105,11 +105,16 @@ fn build_failopen_record_with(
 /// writer.
 const VERSION_MISMATCH_REASON: &str = "version_mismatch";
 
+/// Prefix of every version-pair marker under `state/`. `metrics rotate`
+/// removes stale markers by this prefix (see
+/// [`crate::rotate::prune_version_mismatch_markers`]).
+pub(crate) const VERSION_MISMATCH_MARKER_PREFIX: &str = "failopen-version-mismatch-";
+
 /// Marker file name for one version pair: `failopen-version-mismatch-<16 hex>`,
 /// the digest of (binary version, namespace, subcommand). Hashed because the
 /// namespace and subcommand are argv text, which is not safe as a file name.
 /// Pure.
-fn version_mismatch_marker(
+pub(crate) fn version_mismatch_marker(
     binary_version: &str,
     namespace: Option<&str>,
     subcommand: Option<&str>,
@@ -125,7 +130,7 @@ fn version_mismatch_marker(
     }
     let digest = hasher.finalize();
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-    format!("failopen-version-mismatch-{hex}")
+    format!("{VERSION_MISMATCH_MARKER_PREFIX}{hex}")
 }
 
 /// True when this is the first `version_mismatch` for the version pair
