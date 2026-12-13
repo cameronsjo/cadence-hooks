@@ -10,7 +10,8 @@
 //! and prints it (`name=` line, or `"name"` under `--json`); the item is
 //! followed with `desk watch NAME`. `desk ask` takes no name operand: forgectl
 //! generates an `ask-…` id, followed with `desk watch --responses ID`, and an
-//! ask made with `--notify self` reports back on its own. The values of
+//! ask made with `--notify` reports back on its own (forgectl accepts only
+//! `self` or the session's `$HC_TERMINAL_ID` there and refuses anything else). The values of
 //! forgectl's value-taking flags ([`VALUE_FLAGS`]) are never read as operands.
 //!
 //! **When it judges.** The rule is "by the end of the turn that ran the add".
@@ -83,7 +84,8 @@ pub enum DeskCall {
     /// `desk add FILE`: the stem forgectl names the item after (`--name`'s
     /// value when given, else FILE's basename without its extension).
     Add { stem: String },
-    /// `desk ask …`; `notify_self` when it carries `--notify self`.
+    /// `desk ask …`; `notify_self` when it carries `--notify` (forgectl takes
+    /// only `self` or `$HC_TERMINAL_ID`, both of which report back).
     Ask { notify_self: bool },
     /// `desk watch NAME`.
     Watch(String),
@@ -190,7 +192,8 @@ pub fn desk_calls(command: &str) -> Vec<DeskCall> {
             "add" => {
                 let stem = ops
                     .value("--name")
-                    .or_else(|| ops.positional.first().map(|f| file_stem(f)));
+                    .or_else(|| ops.positional.first().map(String::as_str))
+                    .map(file_stem);
                 if let Some(stem) = stem.filter(|s| renderable_name(s)) {
                     out.push(DeskCall::Add {
                         stem: stem.to_string(),
@@ -198,7 +201,7 @@ pub fn desk_calls(command: &str) -> Vec<DeskCall> {
                 }
             }
             "ask" => out.push(DeskCall::Ask {
-                notify_self: ops.value("--notify") == Some("self"),
+                notify_self: ops.has("--notify"),
             }),
             "watch" => {
                 let first = ops.positional.first().cloned();
@@ -695,6 +698,23 @@ mod tests {
             Some(ASK_OUT),
         );
         assert_eq!(run_with(&self_notify, &path).outcome, Outcome::Allow);
+        let terminal_notify = call(
+            "t1",
+            "forgectl desk ask --title 'Go?' --notify \"$HC_TERMINAL_ID\"",
+            Some(ASK_OUT),
+        );
+        assert_eq!(run_with(&terminal_notify, &path).outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn an_unread_named_add_matches_a_watch_by_the_name_stem() {
+        let (_tmp, path) = marker();
+        let t = [
+            call("t1", "forgectl desk add - --name deploy.sh", None),
+            call("t2", "forgectl desk watch 17-deploy", None),
+        ]
+        .join("\n");
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -745,6 +765,13 @@ mod tests {
                 stem: "rebuild".into()
             }]
         );
+        // forgectl strips the extension from `--name` too: `NN-deploy`.
+        assert_eq!(
+            desk_calls("forgectl desk add - --name deploy.sh"),
+            vec![DeskCall::Add {
+                stem: "deploy".into()
+            }]
+        );
         assert_eq!(
             desk_calls("forgectl desk watch --deadline 540 --skip 2 17-fix"),
             vec![DeskCall::Watch("17-fix".into())]
@@ -762,6 +789,14 @@ mod tests {
         assert_eq!(
             desk_calls("forgectl desk ask --title now --notify self"),
             vec![DeskCall::Ask { notify_self: true }]
+        );
+        assert_eq!(
+            desk_calls("forgectl desk ask --title now --notify \"$HC_TERMINAL_ID\""),
+            vec![DeskCall::Ask { notify_self: true }]
+        );
+        assert_eq!(
+            desk_calls("forgectl desk ask --title now"),
+            vec![DeskCall::Ask { notify_self: false }]
         );
         assert_eq!(desk_calls("forgectl desk add \"$FILE\""), vec![]);
         assert_eq!(desk_calls("forgectl desk list"), vec![]);

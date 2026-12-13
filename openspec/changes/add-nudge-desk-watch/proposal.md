@@ -4,7 +4,7 @@ When a session queues a desk item with `forgectl desk add` (or `desk ask`) and n
 
 ## What Changes
 
-- **New hook `session nudge-desk-watch`** (UserPromptSubmit, advisory). It reads main-thread Bash calls and their output in the transcript tail. A `forgectl desk add FILE` is tracked by the `NN-<stem>` name forgectl printed and covered by `forgectl desk watch NAME`; a `forgectl desk ask` by its printed `ask-…` id, covered by `forgectl desk watch --responses <id>` (or not tracked at all with `--notify self`). Each uncovered item is named once per session, then recorded in `<metrics_dir>/state/<sid>.desk-watch`.
+- **New hook `session nudge-desk-watch`** (UserPromptSubmit, advisory). It reads main-thread Bash calls and their output in the transcript tail. A `forgectl desk add FILE` is tracked by the `NN-<stem>` name forgectl printed and covered by `forgectl desk watch NAME`; a `forgectl desk ask` by its printed `ask-…` id, covered by `forgectl desk watch --responses <id>` (or not tracked at all with `--notify`, whose only accepted values, `self` and `$HC_TERMINAL_ID`, both report back). Each uncovered item is named once per session, then recorded in `<metrics_dir>/state/<sid>.desk-watch`.
 - It runs on the next prompt rather than on PostToolUse: the rule is "no watch by the end of the turn", and a PostToolUse check on the add cannot see a watch started by a later call in the same turn. The binary has no Stop check.
 - The hook enters `PENDING_WIRING_HOOKS` until the cadence plugin `hooks.json` entry lands.
 

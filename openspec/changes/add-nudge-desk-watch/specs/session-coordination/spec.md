@@ -24,14 +24,14 @@
 - **THEN** the hook exits 0 with no message and reads no state file
 
 ### Requirement: Desk watch reminder reads only what forgectl printed
-`session nudge-desk-watch` SHALL NOT read a value-taking flag's value (such as `--deadline`, `--skip` or `--title`) as a name, SHALL NOT let `desk watch --responses` cover a script, and SHALL NOT track an ask with an unreadable id or `--notify self`. When an add's output is unread, a watch named the stem or ending in `-<stem>` covers it.
+`session nudge-desk-watch` SHALL NOT read a value-taking flag's value (such as `--deadline`, `--skip` or `--title`) as a name, SHALL NOT let `desk watch --responses` cover a script, and SHALL NOT track an ask with an unreadable id or `--notify`. When an add's output is unread, a watch named the stem or ending in `-<stem>` covers it.
 
 #### Scenario: Responses watch and a script
 - **WHEN** the turn ran a `desk add` and then `forgectl desk watch --responses`
 - **THEN** the hook nudges for the script
 
 #### Scenario: Self-notifying ask
-- **WHEN** the turn ran `forgectl desk ask --title "Go?" --notify self`
+- **WHEN** the turn ran `forgectl desk ask --title "Go?" --notify self` or `--notify "$HC_TERMINAL_ID"`
 - **THEN** the hook tracks nothing for that ask
 
 ### Requirement: Desk watch reminder fails open
