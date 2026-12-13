@@ -34,7 +34,7 @@
 ## ADDED Requirements
 
 ### Requirement: Overshare reminder once per destination
-Within one session, `warn-overshare` SHALL stay silent on a command when it has already reminded about every destination the command sends to. A push, or a commit that triggers the reminder, has the repository its remote names as its destination. A `gh pr|issue comment|edit|review|reopen|merge` whose URL, or whose number together with `-R`, follows the verb has that thread. A body posted to a thread, inline or from a file, SHALL remind again when its text differs from what was reminded about.
+Within one session, `warn-overshare` SHALL stay silent on a command when it has already reminded about every destination the command sends to. A push, or a commit that triggers the reminder, goes to the repository its remote names. A `gh pr|issue comment|edit|review|reopen|merge` whose URL, or whose number together with `-R`, follows the verb has that thread. A thread write SHALL remind again when its arguments or a body file's content changed.
 
 #### Scenario: Second commit and push in one repository
 - **WHEN** `git commit -m 'one' && git push` has nudged, and the same session runs `git commit -m 'two' && git push` in that repository
@@ -44,8 +44,8 @@ Within one session, `warn-overshare` SHALL stay silent on a command when it has 
 - **WHEN** a push or a `gh pr edit 12 -R o/r` has nudged, and a later call pushes to another repository, edits pull request 13, or repeats the command in a new session
 - **THEN** that call exits 0 with a nudge
 
-#### Scenario: New inline text on a known thread
-- **WHEN** `gh pr comment 12 -R o/r --body one` has nudged, and the session runs `gh pr comment 12 -R o/r --body two`
+#### Scenario: New text on a known thread
+- **WHEN** `gh pr comment 12 -R o/r --body one` or `gh pr edit 12 -R o/r --title one` has nudged, and the session runs the same command with `two`
 - **THEN** that call exits 0 with a nudge
 
 #### Scenario: Body file unchanged, then edited

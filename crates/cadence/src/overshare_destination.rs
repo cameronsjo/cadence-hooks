@@ -46,8 +46,8 @@ const SETTLED_GIT_SUBCOMMANDS: &[&str] = &[
 /// - A push, or a commit whose command text spells `push`, is keyed on the
 ///   repository its remote names.
 /// - A `gh pr|issue` write to a thread named by URL, or by number with `-R`,
-///   is keyed on that thread. Each body it posts (inline text or a file) adds
-///   a key for the thread and the body's content, so new text is a new key.
+///   is keyed on that thread, on its arguments (title, subject, inline body),
+///   and on the content of each body file, so any new text is a new key.
 /// - A create (the thread has no number yet), a number with no `-R`, `gh api`,
 ///   a release, a gist, a wrapper (`ssh`, `bash -c`), a variable, and a body
 ///   from standard input or another command are all `None`.
@@ -186,7 +186,7 @@ fn commit_key(argv: &[String], dir: &str, before: &[LocatedSegment]) -> Option<S
 }
 
 /// The thread a `gh pr|issue <verb> <number or URL>` segment writes to, plus
-/// one key per body it posts.
+/// a key for its arguments and one per body it posts.
 ///
 /// The thread has to come right after the verb. No flag sits in front of it
 /// there, so it cannot be some flag's value.
@@ -228,7 +228,11 @@ fn thread_keys(
             format!("{repo}#{number}")
         }
     };
-    let mut keys = vec![format!("thread:{thread}")];
+    // Every word after the thread, as gh receives it: a new title, subject,
+    // inline body or any other changed argument is new content, however the
+    // body reader would have parsed it (`gh pr merge -m --body x`).
+    let args = scrub_digest(rest.join("\u{1f}").as_bytes());
+    let mut keys = vec![format!("thread:{thread}"), format!("args:{thread}:{args}")];
     let bodies = extract_body_reads(segment, dir);
     // A body file the reader did not come back with (`gh pr merge -m -F b.md`,
     // where `-m` is a switch the reader took for a value) is content unseen.
@@ -414,23 +418,38 @@ mod tests {
     #[test]
     fn a_thread_is_keyed_on_its_repository_and_number() {
         let a = repo("a");
-        let named = Some(vec!["thread:github.com/own/a#12".to_string()]);
-        assert_eq!(keys("gh pr edit 12 -R own/a --title t", &a), named);
-        let with_body = keys("gh pr comment 12 --body hi --repo Own/A", &a);
-        assert!(
-            with_body
-                .as_ref()
-                .is_some_and(|k| k.contains(&named.as_ref().unwrap()[0]))
-        );
+        let thread = "thread:github.com/own/a#12".to_string();
         for command in [
-            "gh pr comment 12 -R own/a --body hi",
+            "gh pr edit 12 -R own/a --title t",
+            "gh pr comment 12 --body hi --repo Own/A",
             "gh issue comment https://github.com/own/a/issues/12 --body hi",
             "gh pr comment https://github.com/own/a/pull/12 --body hi",
         ] {
-            assert_eq!(keys(command, &a), with_body, "{command}");
+            assert!(
+                keys(command, &a).is_some_and(|k| k.contains(&thread)),
+                "{command}"
+            );
         }
-        assert_ne!(keys("gh pr edit 13 -R own/a --title t", &a), named);
-        assert_ne!(keys("gh pr edit 12 -R own/b --title t", &a), named);
+        // The same text to the same thread is the same set of keys.
+        assert_eq!(
+            keys(
+                "gh issue comment https://github.com/own/a/issues/12 --body hi",
+                &a
+            ),
+            keys(
+                "gh pr comment https://github.com/own/a/pull/12 --body hi",
+                &a
+            )
+        );
+        for other in [
+            "gh pr edit 13 -R own/a --title t",
+            "gh pr edit 12 -R own/b --title t",
+        ] {
+            assert!(
+                keys(other, &a).is_some_and(|k| !k.contains(&thread)),
+                "{other}"
+            );
+        }
     }
 
     #[test]
@@ -439,10 +458,9 @@ mod tests {
         let one = keys("gh pr comment 12 -R own/a --body one", &a).unwrap();
         let two = keys("gh pr comment 12 -R own/a --body two", &a).unwrap();
         assert!(one.contains(&"thread:github.com/own/a#12".to_string()));
-        assert_eq!(one.len(), 2);
         assert_ne!(one, two);
         let heredoc = "gh pr comment 12 -R own/a --body \"$(cat <<'EOF'\nnew prose\nEOF\n)\"";
-        assert!(keys(heredoc, &a).is_some_and(|k| k != one && k.len() == 2));
+        assert!(keys(heredoc, &a).is_some_and(|k| k != one));
     }
 
     #[test]

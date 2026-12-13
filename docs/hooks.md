@@ -105,8 +105,9 @@ judgment to the model. It exempts writes under `$OBSIDIAN_VAULT`
 It reminds once per session per destination. For a push, or a commit that fires
 it, the destination is the repository the remote names. For
 `gh pr|issue comment|edit|review|reopen|merge` with a URL, or a number plus
-`-R`, right after the verb, it is that thread. A body posted there (`--body` or
-`--body-file`) reminds again when its text changed. The hook reminds every time
+`-R`, right after the verb, it is that thread. A write there reminds again when
+anything it sends changed: its arguments (`--title`, `--subject`, `--body`) or a
+`--body-file`'s content. The hook reminds every time
 when it cannot read the destination exactly: a create, a bare number with no
 `-R` (gh may pick another repository via `gh repo set-default` or an upstream
 remote), `gh api`, a release, a wrapper (`ssh`, `bash -c`), a variable, a body from

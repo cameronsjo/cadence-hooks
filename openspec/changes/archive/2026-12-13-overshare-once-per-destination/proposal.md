@@ -7,7 +7,7 @@ Two earlier quiet periods failed because a reminder for one repository silenced 
 ## What Changes
 
 - `cadence warn-overshare` reminds once per session per destination. For a push, or a commit whose command text spells `push`, the destination is the repository the remote names. For `gh pr|issue comment|edit|review|reopen|merge` with a URL, or a number plus `-R`, right after the verb, it is that thread. A bare number reminds every time: gh picks its repository from `gh repo set-default` or an upstream remote, which can change between calls.
-- A body posted to a thread, inline or from a file, is part of what was reminded about: the same text stays quiet, and new text reminds again.
+- What a thread write sends is part of what was reminded about: its arguments (title, subject, inline body) and each body file's content. The same text stays quiet; new text reminds again.
 - Everything else reminds every time, as before: a create (no thread number yet), `gh api`, a release, a wrapper, a variable, a body from standard input or another command, and a `docs/field-reports/` edit.
 - With no session id, no working directory, or markers that cannot be read or written, the hook reminds every time.
 - State is the existing per-session marker family (`CADENCE_MARKER_DIR` or the per-user temp directory). No new location.

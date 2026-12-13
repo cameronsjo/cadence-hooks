@@ -14,8 +14,8 @@
 //!
 //! Reminds once per session per destination: a repository for a push (or a
 //! commit that spells `push`), a thread for a `gh pr|issue` write to a URL or
-//! to a number with `-R`. A body posted there reminds again when its text
-//! changed. A subagent and the main thread are reminded separately. A command
+//! to a number with `-R`. A write there reminds again when its arguments
+//! or a body file's content changed. A subagent and the main thread are reminded separately. A command
 //! whose destination [`crate::overshare_destination`] cannot read exactly, a
 //! field-report edit, and a session whose state cannot be read or written all
 //! remind every time.
@@ -470,6 +470,31 @@ mod tests {
             assert_eq!(in_session("s", &a, one), Outcome::Nudge);
             assert_eq!(in_session("s", &a, one), Outcome::Allow);
             assert_eq!(in_session("s", &a, two), Outcome::Nudge);
+        });
+    }
+
+    #[test]
+    fn a_new_title_or_merge_text_on_a_known_thread_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            for (first, second) in [
+                (
+                    "gh pr edit 12 -R own/a --title one",
+                    "gh pr edit 12 -R own/a --title two",
+                ),
+                (
+                    "gh pr merge 13 -R own/a -m --subject one",
+                    "gh pr merge 13 -R own/a -m --subject two",
+                ),
+                (
+                    "gh pr merge 14 -R own/a -m --body one",
+                    "gh pr merge 14 -R own/a -m --body two",
+                ),
+            ] {
+                assert_eq!(in_session("s", &a, first), Outcome::Nudge, "{first}");
+                assert_eq!(in_session("s", &a, first), Outcome::Allow, "{first}");
+                assert_eq!(in_session("s", &a, second), Outcome::Nudge, "{second}");
+            }
         });
     }
 
