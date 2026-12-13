@@ -85,7 +85,7 @@
 use crate::identity;
 use crate::plan_scan::{Tier, recommended_tier};
 use cadence_hooks_core::config::{AllowEntry, env_allow_entries, env_extra_hosts};
-use cadence_hooks_core::{Check, CheckResult, HookInput};
+use cadence_hooks_core::{Check, CheckResult, HookInput, Outcome};
 use serde_json::Value;
 use std::fs;
 use std::io::Write as _;
@@ -287,11 +287,27 @@ pub fn run_persist_plan_approval(
     // treating it as "not a subagent" would forge `approved_in` attribution
     // for a plan the top-level session never actually saw approved
     // (cameronsjo/cadence-hooks#396 review).
-    let is_top_level_approval = input.tool_response.as_ref().and_then(|tr| tr.is_agent)
-        == Some(false)
-        && input.agent_id().is_none();
-    if !is_top_level_approval {
+    // A subagent's approval is out of scope whatever its shape, so a drifted
+    // subagent payload stays silent too.
+    if input.agent_id().is_some() {
         return CheckResult::allow();
+    }
+    let is_agent = input.tool_response.as_ref().and_then(|tr| tr.is_agent);
+    if is_agent == Some(true) {
+        return CheckResult::allow();
+    }
+    // Payload-shape drift (Linear CAM-2687): fields that arrived mistyped and
+    // were dropped by the parse salvage, or that the approval needs and did
+    // not get. Static names only, never payload text.
+    let mut drift = approval_drift(input);
+    if is_agent.is_none() {
+        // Still fail-CLOSED on attribution: without an explicit
+        // `isAgent: false` this may be a subagent's plan, so nothing persists.
+        // The difference since CAM-2687 is that the skip is named, not silent.
+        if input.tool_response.is_some() {
+            drift.note("tool_response.isAgent");
+        }
+        return drift.skip(Skip::Unattributed, input, env);
     }
     // Plan source fallback chain (cadence-hooks#672): the 2.1.220-era probe
     // found the plan ONLY in `tool_response.plan`; the current harness also
@@ -305,20 +321,30 @@ pub fn run_persist_plan_approval(
         .or_else(|| input.tool_input_plan())
     {
         Some(inline) => inline.to_string(),
-        None => match input.plan_file_path().and_then(read_plan_store_file) {
-            Some(stored) => stored,
-            None => return CheckResult::allow(),
+        // A named plan-store file that will not read (outside the store, a
+        // symlink, gone) is a refusal, not drift: it stays a plain allow
+        // unless other fields drifted. Only an approval naming no plan source
+        // at all is the missing-`plan` drift.
+        None => match input.plan_file_path() {
+            Some(path) => match read_plan_store_file(path) {
+                Some(stored) => stored,
+                None => return drift.append_to(CheckResult::allow(), input, env),
+            },
+            None => {
+                drift.note("plan");
+                return drift.skip(Skip::NotPersisted, input, env);
+            }
         },
     };
     // Strip the harness-appended suffix paragraphs before hashing (Design 18)
     // so a re-fire of the same approval hashes byte-identical.
     let body = strip_trailing_suffix_lines_and_trim(&raw_plan);
     if body.is_empty() {
-        return CheckResult::allow();
+        return drift.append_to(CheckResult::allow(), input, env);
     }
     // Same-session approval: the approving identity IS the executing session
     // — no sibling-transcript scan needed (Design record item 2).
-    persist_plan_body(
+    let result = persist_plan_body(
         input,
         utc_now,
         local_date,
@@ -326,7 +352,123 @@ pub fn run_persist_plan_approval(
         &body,
         input.session_id(),
         env,
-    )
+    );
+    drift.append_to(result, input, env)
+}
+
+/// Why a drifted approval persisted nothing, for [`ApprovalDrift::skip`].
+#[derive(Clone, Copy)]
+enum Skip {
+    /// No readable `isAgent: false`: the approval may be a subagent's, so it
+    /// is not called approved and no hand save is suggested (#396).
+    Unattributed,
+    /// Attributed, but nothing was persisted (no plan source, or the persist
+    /// itself declined).
+    NotPersisted,
+}
+
+/// The `ExitPlanMode` payload fields that drifted from the shape
+/// `persist-plan-approval` reads (Linear CAM-2687). Each entry is a static
+/// `<key>.<field>` name, or a bare key when the whole value was unreadable,
+/// so the nudge it renders carries no payload text.
+struct ApprovalDrift {
+    fields: Vec<String>,
+}
+
+impl ApprovalDrift {
+    fn note(&mut self, field: &str) {
+        if !self.fields.iter().any(|f| f == field) {
+            self.fields.push(field.to_string());
+        }
+    }
+
+    /// Append the drift sentence to a persist result, so a drifted payload is
+    /// never silent. A clean payload passes `result` through untouched; a
+    /// persist that declined becomes [`Self::skip`].
+    fn append_to(
+        self,
+        mut result: CheckResult,
+        input: &HookInput,
+        env: &DestinationEnv,
+    ) -> CheckResult {
+        if self.fields.is_empty() {
+            return result;
+        }
+        if result.outcome != Outcome::Nudge {
+            return self.skip(Skip::NotPersisted, input, env);
+        }
+        let sentence = self.sentence("the plan was persisted from the fields that did read");
+        if let Some(msg) = result.message.as_mut() {
+            msg.push(' ');
+            msg.push_str(&sentence);
+        }
+        result
+    }
+
+    /// The nudge for a drifted approval that persisted nothing. The
+    /// destination is resolved first (security review of this change): an
+    /// opted-out repo stays silent, and a hand save is pointed at the plans dir
+    /// the hook itself would have used (the user-scoped one for a repo the
+    /// operator does not own), never at "this repo".
+    fn skip(self, why: Skip, input: &HookInput, env: &DestinationEnv) -> CheckResult {
+        // Probe only: a skip must not leave an empty plans dir behind.
+        let plans_dir = match resolve_destination_with(input.cwd.as_deref(), env, false) {
+            Resolved::OptedOut => return CheckResult::allow(),
+            Resolved::Nowhere => None,
+            Resolved::To(dest) => Some(dest.plans_dir),
+        };
+        let what = match (why, plans_dir) {
+            (Skip::Unattributed, _) => "this approval could not be attributed to this \
+                 session, as it may be a subagent's, and nothing was persisted; confirm with \
+                 the operator before saving the plan anywhere"
+                .to_string(),
+            (Skip::NotPersisted, Some(dir)) => format!(
+                "the plan was NOT persisted; if the operator wants it kept, save it under {}",
+                identity::sanitize_field(&dir.display().to_string(), MAX_NUDGE_PATH_DISPLAY)
+            ),
+            (Skip::NotPersisted, None) => "the plan was NOT persisted".to_string(),
+        };
+        CheckResult::nudge(self.sentence(&what))
+    }
+
+    fn sentence(&self, what: &str) -> String {
+        let fields = if self.fields.is_empty() {
+            "tool_response".to_string()
+        } else {
+            self.fields.join(", ")
+        };
+        format!(
+            "persist-plan-approval: the ExitPlanMode payload drifted from the shape this hook \
+             reads (missing or unreadable: {fields}), so {what}. Report it against \
+             cadence-hooks with the Claude Code version (CAM-2687)."
+        )
+    }
+}
+
+/// The drifted fields an `ExitPlanMode` approval payload arrived with: a
+/// missing or non-object `tool_response`, and every `tool_input` or
+/// `tool_response` field the parse salvage dropped as mistyped.
+fn approval_drift(input: &HookInput) -> ApprovalDrift {
+    let mut drift = ApprovalDrift { fields: Vec::new() };
+    if input.tool_response.is_none() {
+        drift.note("tool_response");
+    }
+    for (key, mistyped) in [
+        ("tool_input", &input.mistyped_tool_input),
+        ("tool_response", &input.mistyped_tool_response),
+    ] {
+        for field in mistyped {
+            if *field == key {
+                drift.note(key);
+            } else {
+                drift.note(&format!("{key}.{field}"));
+            }
+        }
+    }
+    if input.tool_input_non_object {
+        drift.note("tool_input");
+    }
+    drift
 }
 
 /// The injected-prompt arm — approve-and-clear coverage (module doc path 2).
@@ -1188,14 +1330,22 @@ const REASON_BAD_PLANS_DIR: &str = "the repo's plans directory (CADENCE_PLANS_DI
 /// directory and says why. That keeps the plan (the hook's whole job) without
 /// dropping an untracked file into a repo nobody chose.
 fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
+    resolve_destination_with(cwd, env, true)
+}
+
+/// [`resolve_destination`], with `create` false to probe: the same opt-out,
+/// ownership and containment decisions, but no directory is created, so a
+/// drifted approval that persists nothing can still name where a hand save
+/// belongs (Linear CAM-2687) without touching the disk.
+fn resolve_destination_with(cwd: Option<&str>, env: &DestinationEnv, create: bool) -> Resolved {
     if env.opted_out {
         return Resolved::OptedOut;
     }
     let Some(root) = env.session_root.clone().or_else(|| cwd.map(PathBuf::from)) else {
-        return user_scoped(env, REASON_NO_ROOT);
+        return user_scoped(env, REASON_NO_ROOT, create);
     };
     let Some(root_repo) = crate::registry::repo_root(&root.to_string_lossy()) else {
-        return resolve_outside_repo(&root, env);
+        return resolve_outside_repo(&root, env, create);
     };
     let target = cwd
         .and_then(|c| linked_worktree_of(Path::new(c), &root_repo))
@@ -1207,7 +1357,7 @@ fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
         return Resolved::OptedOut;
     }
     if !repo_is_owned(&target, env) {
-        return user_scoped(env, REASON_NOT_OWNED);
+        return user_scoped(env, REASON_NOT_OWNED, create);
     }
     let configured = settings_dirs
         .iter()
@@ -1217,8 +1367,8 @@ fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
         Some(rel) => rel,
         None => DEFAULT_PLANS_DIR,
     };
-    let Some((base, plans_dir)) = canonical_plans_dir(&target, relative) else {
-        return user_scoped(env, REASON_BAD_PLANS_DIR);
+    let Some((base, plans_dir)) = canonical_plans_dir_with(&target, relative, create) else {
+        return user_scoped(env, REASON_BAD_PLANS_DIR, create);
     };
     let worktree_first = cadence_hooks_core::gitstate::GitState::resolve(&target)
         .is_some_and(|g| g.is_primary())
@@ -1241,29 +1391,38 @@ fn resolve_destination(cwd: Option<&str>, env: &DestinationEnv) -> Resolved {
 
 /// The non-repo session root (a wing): only the root's own configured
 /// `CADENCE_PLANS_DIR` names a destination (#798, #1021).
-fn resolve_outside_repo(root: &Path, env: &DestinationEnv) -> Resolved {
+fn resolve_outside_repo(root: &Path, env: &DestinationEnv, create: bool) -> Resolved {
     if persist_plan_opted_out(root) {
         return Resolved::OptedOut;
     }
     match cadence_hooks_core::config::repo_env_flag(root, PLANS_DIR_KEY).as_deref() {
         Some("") => Resolved::OptedOut,
-        Some(rel) => match canonical_plans_dir(root, rel) {
+        Some(rel) => match canonical_plans_dir_with(root, rel, create) {
             Some((base, plans_dir)) => Resolved::To(Destination {
                 base,
                 plans_dir,
                 branch: None,
                 disposition: Disposition::Repo,
             }),
-            None => user_scoped(env, REASON_BAD_PLANS_DIR),
+            None => user_scoped(env, REASON_BAD_PLANS_DIR, create),
         },
-        None => user_scoped(env, REASON_NO_REPO_ROOT),
+        None => user_scoped(env, REASON_NO_REPO_ROOT, create),
     }
 }
 
 /// The user-scoped fallback destination, or [`Resolved::Nowhere`] when it
-/// cannot be created.
-fn user_scoped(env: &DestinationEnv, reason: &'static str) -> Resolved {
-    if fs::create_dir_all(&env.user_plans_dir).is_err() {
+/// cannot be created. With `create` false nothing is created, and a dir that
+/// does not exist yet is named as configured.
+fn user_scoped(env: &DestinationEnv, reason: &'static str, create: bool) -> Resolved {
+    if !create && !env.user_plans_dir.exists() {
+        return Resolved::To(Destination {
+            base: env.user_plans_dir.clone(),
+            plans_dir: env.user_plans_dir.clone(),
+            branch: None,
+            disposition: Disposition::UserScoped(reason),
+        });
+    }
+    if create && fs::create_dir_all(&env.user_plans_dir).is_err() {
         return Resolved::Nowhere;
     }
     match env.user_plans_dir.canonicalize() {
@@ -1353,7 +1512,7 @@ fn qualify_entries(entries: &[AllowEntry], env: &DestinationEnv) -> Vec<AllowEnt
 /// honors the key and every reader keeps scanning `docs/plans`, so a repo that
 /// declares its own folder gets its plans persisted where no scan looks.
 ///
-/// Read-only, unlike [`canonical_plans_dir`]: a scan must never create the
+/// Read-only, unlike [`canonical_plans_dir_with`]: a scan must never create the
 /// directory it was asked to read. An empty value (the writer's opt-out) and a
 /// refused one both fall back to the default, since plans written there by
 /// hand are still plans. The result is `/`-joined plain components, safe to
@@ -1450,15 +1609,29 @@ pub(crate) fn plans_dirs_label(dirs: &[String]) -> String {
 /// checked again after creation. Both returned paths are canonical, so a
 /// caller using them for the write target and the `plan_path` prefix-strip
 /// stays internally consistent.
-fn canonical_plans_dir(root: &Path, relative: &str) -> Option<(PathBuf, PathBuf)> {
+///
+/// With `create` false it only probes (Linear CAM-2687): a plans dir that does
+/// not exist yet is named as its canonical existing ancestor joined with the
+/// missing tail, which nests by the same ancestor check, since
+/// [`is_plain_relative`] admits no `..`.
+fn canonical_plans_dir_with(
+    root: &Path,
+    relative: &str,
+    create: bool,
+) -> Option<(PathBuf, PathBuf)> {
     if !is_plain_relative(relative) {
         return None;
     }
     let canonical_root = root.canonicalize().ok()?;
     let plans_dir = root.join(relative);
     let existing = plans_dir.ancestors().find(|a| a.exists())?;
-    if !existing.canonicalize().ok()?.starts_with(&canonical_root) {
+    let canonical_existing = existing.canonicalize().ok()?;
+    if !canonical_existing.starts_with(&canonical_root) {
         return None;
+    }
+    if !create && existing != plans_dir {
+        let tail = plans_dir.strip_prefix(existing).ok()?;
+        return Some((canonical_root, canonical_existing.join(tail)));
     }
     fs::create_dir_all(&plans_dir).ok()?;
     let canonical_plans_dir = plans_dir.canonicalize().ok()?;
@@ -3611,8 +3784,9 @@ mod tests {
     #[test]
     fn canonical_plans_dir_resolves_normally_when_nested() {
         let repo = TempDir::new().unwrap();
-        let (canonical_repo, canonical_plans) = canonical_plans_dir(repo.path(), DEFAULT_PLANS_DIR)
-            .expect("plans dir resolves under a plain repo root");
+        let (canonical_repo, canonical_plans) =
+            canonical_plans_dir_with(repo.path(), DEFAULT_PLANS_DIR, true)
+                .expect("plans dir resolves under a plain repo root");
         assert!(canonical_plans.starts_with(&canonical_repo));
         assert!(
             canonical_plans.ends_with("docs/plans") || canonical_plans.ends_with("docs\\plans")
@@ -3631,7 +3805,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), repo.path().join("docs")).unwrap();
 
         assert!(
-            canonical_plans_dir(repo.path(), DEFAULT_PLANS_DIR).is_none(),
+            canonical_plans_dir_with(repo.path(), DEFAULT_PLANS_DIR, true).is_none(),
             "a docs/ symlink escaping the repo root must be refused"
         );
     }
@@ -5201,13 +5375,164 @@ mod tests {
     }
 
     #[test]
-    fn approval_no_tool_response_plan_allows() {
+    fn approval_no_tool_response_nudges_naming_it() {
+        // An approval with no readable `tool_response` cannot clear the
+        // `isAgent` gate, so nothing persists, but the skip is named
+        // (Linear CAM-2687) instead of a silent allow.
         let input = HookInput {
             tool_name: Some("ExitPlanMode".into()),
             ..Default::default()
         };
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("unreadable: tool_response)"), "{msg}");
+        assert!(msg.contains("could not be attributed"), "{msg}");
+    }
+
+    /// Run a raw `PostToolUse:ExitPlanMode` payload through the real parser
+    /// and the approval arm, in a fresh repo and metrics dir, returning the
+    /// result and the repo (Linear CAM-2687).
+    fn drifted_approval(tool_input: &str, tool_response: &str) -> (CheckResult, TempDir) {
+        let tmp = TempDir::new().unwrap();
+        init_repo(tmp.path());
+        let metrics_dir = TempDir::new().unwrap();
+        let raw = format!(
+            r##"{{"tool_name":"ExitPlanMode","session_id":"drift-session","cwd":{cwd},"tool_input":{tool_input},"tool_response":{tool_response}}}"##,
+            cwd = serde_json::to_string(&tmp.path().to_string_lossy()).unwrap(),
+        );
+        let input = HookInput::from_json(&raw).expect("a drifted payload still parses");
+        let r = with_metrics_dir(metrics_dir.path(), || {
+            run_persist_plan_approval(
+                &input,
+                "2026-12-13T00:00:00Z",
+                "2026-12-13",
+                "test-host",
+                &test_env(),
+            )
+        });
+        (r, tmp)
+    }
+
+    fn drift_plan_doc(tmp: &TempDir) -> PathBuf {
+        tmp.path().join("docs/plans/2026-12-13-drift-plan.md")
+    }
+
+    #[test]
+    fn drift_response_file_path_object_still_persists_and_names_it() {
+        // One mistyped response field used to degrade the WHOLE response to
+        // `None`, losing `isAgent` and `plan` with it: the 0.136.1 fail-open.
+        let (r, tmp) = drifted_approval(
+            r##"{"plan":"# Drift Plan\n\nbody."}"##,
+            r##"{"plan":"# Drift Plan\n\nbody.","isAgent":false,"filePath":{"path":"/x.md"}}"##,
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("Approved plan persisted to"), "{msg}");
+        assert!(msg.contains("tool_response.filePath"), "{msg}");
+        assert!(
+            msg.contains("persisted from the fields that did read"),
+            "{msg}"
+        );
+        assert!(drift_plan_doc(&tmp).exists(), "the approval must be kept");
+    }
+
+    #[test]
+    fn drift_response_has_task_tool_string_still_persists_and_names_it() {
+        let (r, tmp) = drifted_approval(
+            "{}",
+            r##"{"plan":"# Drift Plan\n\nbody.","isAgent":false,"hasTaskTool":"yes"}"##,
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert!(r.message.unwrap().contains("tool_response.hasTaskTool"));
+        assert!(drift_plan_doc(&tmp).exists());
+    }
+
+    #[test]
+    fn drift_response_plan_object_falls_back_to_tool_input_plan() {
+        let (r, tmp) = drifted_approval(
+            r##"{"plan":"# Drift Plan\n\nbody."}"##,
+            r##"{"plan":{"markdown":"# Drift Plan"},"isAgent":false}"##,
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("tool_response.plan"), "{msg}");
+        assert!(
+            drift_plan_doc(&tmp).exists(),
+            "tool_input.plan must persist"
+        );
+    }
+
+    #[test]
+    fn drift_tool_input_plan_file_path_mistyped_still_persists_and_names_it() {
+        let (r, tmp) = drifted_approval(
+            r##"{"plan":"# Drift Plan\n\nbody.","planFilePath":["/a.md"]}"##,
+            r##"{"plan":"# Drift Plan\n\nbody.","isAgent":false}"##,
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert!(r.message.unwrap().contains("tool_input.planFilePath"));
+        assert!(drift_plan_doc(&tmp).exists());
+    }
+
+    #[test]
+    fn drift_is_agent_string_does_not_persist_and_names_it() {
+        // Attribution stays fail-CLOSED (cameronsjo/cadence-hooks#396
+        // review): an unreadable `isAgent` may hide a subagent's plan, so it
+        // is named, not guessed.
+        let (r, tmp) = drifted_approval(
+            "{}",
+            r##"{"plan":"# Drift Plan\n\nbody.","isAgent":"false"}"##,
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("tool_response.isAgent"), "{msg}");
+        assert!(msg.contains("could not be attributed"), "{msg}");
+        assert!(!tmp.path().join("docs").exists());
+    }
+
+    #[test]
+    fn drift_every_plan_source_missing_names_plan() {
+        let (r, tmp) = drifted_approval("{}", r##"{"isAgent":false}"##);
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("unreadable: plan)"), "{msg}");
+        assert!(msg.contains("NOT persisted"), "{msg}");
+        // The hand save names the dir the hook itself would have used.
+        assert!(msg.contains("save it under"), "{msg}");
+        let plans = Path::new("docs").join("plans").display().to_string();
+        assert!(msg.contains(&plans), "{msg}");
+        assert!(!tmp.path().join("docs").exists());
+    }
+
+    #[test]
+    fn drift_non_object_tool_response_names_it() {
+        let (r, tmp) = drifted_approval(r##"{"plan":"# Drift Plan\n\nbody."}"##, r##""approved""##);
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert!(r.message.unwrap().contains("unreadable: tool_response)"));
+        assert!(!tmp.path().join("docs").exists());
+    }
+
+    #[test]
+    fn drift_in_a_subagent_payload_stays_silent() {
+        let tmp = TempDir::new().unwrap();
+        let raw = format!(
+            r##"{{"tool_name":"ExitPlanMode","session_id":"s","agent_id":"a1","cwd":{cwd},"tool_response":{{"isAgent":"true","filePath":5}}}}"##,
+            cwd = serde_json::to_string(&tmp.path().to_string_lossy()).unwrap(),
+        );
+        let input = HookInput::from_json(&raw).unwrap();
+        let r = run_persist_plan_approval(&input, "ts", "2026-12-13", "host", &test_env());
         assert_eq!(r.outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn clean_approval_payload_carries_no_drift_sentence() {
+        let (r, tmp) = drifted_approval(
+            r##"{"plan":"# Drift Plan\n\nbody.","allowedPrompts":[{"tool":"Bash","prompt":"run tests"}]}"##,
+            r##"{"plan":"# Drift Plan\n\nbody.","isAgent":false,"filePath":null}"##,
+        );
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert!(!r.message.unwrap().contains("drifted"));
+        assert!(drift_plan_doc(&tmp).exists());
     }
 
     #[test]
@@ -5247,7 +5572,11 @@ mod tests {
             None,
         );
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
-        assert_eq!(r.outcome, Outcome::Allow);
+        // Still not persisted, but no longer silent (Linear CAM-2687).
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("tool_response.isAgent"), "{msg}");
+        assert!(msg.contains("could not be attributed"), "{msg}");
         assert!(
             !tmp.path().join("docs").exists(),
             "an absent is_agent must not be treated as a top-level approval"
@@ -5299,7 +5628,9 @@ mod tests {
     }
 
     #[test]
-    fn approval_no_cwd_allows() {
+    fn approval_no_cwd_without_is_agent_does_not_persist() {
+        // This fixture carries no `isAgent`, so it stops at the attribution
+        // gate, which names the drift since Linear CAM-2687.
         let input = HookInput {
             tool_name: Some("ExitPlanMode".into()),
             tool_response: Some(ToolResponse {
@@ -5310,11 +5641,12 @@ mod tests {
             ..Default::default()
         };
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
-        assert_eq!(r.outcome, Outcome::Allow);
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert!(r.message.unwrap().contains("could not be attributed"));
     }
 
     #[test]
-    fn approval_non_git_repo_cwd_allows() {
+    fn approval_non_git_repo_cwd_without_is_agent_does_not_persist() {
         let tmp = TempDir::new().unwrap();
         let input = exit_plan_mode_post_tool_use(
             "sid",
@@ -5324,7 +5656,10 @@ mod tests {
             None,
         );
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
-        assert_eq!(r.outcome, Outcome::Allow);
+        // No `isAgent`: stops at the attribution gate, named since CAM-2687.
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert!(r.message.unwrap().contains("could not be attributed"));
+        assert!(!tmp.path().join("docs").exists());
     }
 
     #[test]
@@ -5337,7 +5672,7 @@ mod tests {
             "# X\n\nbody",
             &cwd,
             &tmp.path().join("t.jsonl").to_string_lossy(),
-            None,
+            Some(false),
         );
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
         assert_eq!(r.outcome, Outcome::Allow);
@@ -5354,7 +5689,7 @@ mod tests {
             "   \n\n  ",
             &cwd,
             &tmp.path().join("t.jsonl").to_string_lossy(),
-            None,
+            Some(false),
         );
         let r = run_persist_plan_approval(&input, "ts", "2026-07-20", "host", &test_env());
         assert_eq!(r.outcome, Outcome::Allow);
@@ -8280,6 +8615,72 @@ mod tests {
                 .exists()
         );
         assert!(r.message.unwrap().contains(REASON_NOT_OWNED));
+    }
+
+    /// Run a raw drifted `ExitPlanMode` payload whose `cwd` is `repo`.
+    fn drifted_in(repo: &Path, tool_response: &str, env: &DestinationEnv) -> CheckResult {
+        let raw = format!(
+            r#"{{"tool_name":"ExitPlanMode","session_id":"drift-session","cwd":{cwd},"tool_input":{{}},"tool_response":{tool_response}}}"#,
+            cwd = serde_json::to_string(&repo.to_string_lossy()).unwrap(),
+        );
+        let input = HookInput::from_json(&raw).unwrap();
+        let metrics_dir = TempDir::new().unwrap();
+        with_metrics_dir(metrics_dir.path(), || {
+            run_persist_plan_approval(&input, "ts", "2026-12-13", "host", env)
+        })
+    }
+
+    #[test]
+    fn drift_in_an_opted_out_repo_stays_silent() {
+        // Security review of CAM-2687: a drift nudge must not steer plan text
+        // into a repo that opted out of the persist.
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        write_settings_env(repo.path(), "CADENCE_NO_PERSIST_PLAN", "1");
+        for response in [r#"{"isAgent":"false"}"#, r#"{"isAgent":false}"#] {
+            let r = drifted_in(repo.path(), response, &test_env());
+            assert_eq!(r.outcome, Outcome::Allow, "{response}");
+            assert!(r.message.is_none(), "{response}");
+        }
+        assert!(!repo.path().join("docs").exists());
+    }
+
+    #[test]
+    fn drift_in_a_non_owned_repo_points_the_hand_save_at_the_user_plans_dir() {
+        let repo = TempDir::new().unwrap();
+        init_repo(repo.path());
+        git_in(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/stranger/project.git",
+            ],
+        );
+        let user = TempDir::new().unwrap();
+        let env = owned_env(&user.path().join("plans"));
+        let msg = drifted_in(repo.path(), r#"{"isAgent":false}"#, &env)
+            .message
+            .unwrap();
+        assert!(msg.contains("NOT persisted"), "{msg}");
+        let user_plans = user.path().join("plans").display().to_string();
+        assert!(msg.contains(&user_plans), "{msg}");
+        assert!(!msg.contains("this repo"), "{msg}");
+        assert!(!repo.path().join("docs").exists());
+        assert!(
+            !user.path().join("plans").exists(),
+            "a skip only probes the destination, it creates nothing"
+        );
+
+        // Unattributed: no hand save is suggested anywhere.
+        let msg = drifted_in(repo.path(), r#"{"isAgent":"false"}"#, &env)
+            .message
+            .unwrap();
+        assert!(msg.contains("could not be attributed"), "{msg}");
+        assert!(msg.contains("confirm with the operator"), "{msg}");
+        assert!(!msg.contains("save it under"), "{msg}");
+        assert!(!msg.contains("approved plan"), "{msg}");
     }
 
     #[test]

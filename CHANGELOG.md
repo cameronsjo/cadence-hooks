@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`session nudge-desk-watch` reminds the agent to start `forgectl desk watch` after a desk add or ask.** On UserPromptSubmit it reads the transcript tail, and when a turn ran `forgectl desk add FILE` (tracked by the `NN-<stem>` name forgectl printed) or `forgectl desk ask` (tracked by its printed `ask-…` id, unless it carries `--notify`) with no later `forgectl desk watch NAME` or `desk watch --responses <id>`, it names each item once with the watch to start in the background, so the operator does not have to report that the item finished. Advisory and never blocks; silent in a session with no forgectl; state in `<metrics_dir>/state/<sid>.desk-watch`. Unwired until the cadence plugin entry lands. (CAM-2555)
 
+### Fixed
+
+- **`session persist-plan-approval` no longer loses an approval to payload drift, and names the drift.** One mistyped `tool_response` field on an `ExitPlanMode` payload (a non-string `filePath`, a non-bool `hasTaskTool`, an object `plan`) turned the whole response into `None`, so the hook lost `isAgent` and the plan and skipped the approval silently, leaving only a `schema_drift` row (seen on 0.136.1). The parser now salvages `tool_response` field by field, as it already did `tool_input`, so the approval persists from the fields that read, and the persist nudge names each drifted field (`tool_response.filePath`, `tool_input.planFilePath`, …). A drift that still prevents the persist is now a nudge instead of silence: with no plan source it says the plan was NOT persisted and names the plans dir the hook would have used (the user-scoped one for a repo you do not own); with no readable `isAgent` it says the approval could not be attributed and asks to confirm with the operator, since attribution stays fail-closed. A repo that opted out with `CADENCE_NO_PERSIST_PLAN` stays silent, and a skip creates no directory. The hook never blocks. (Linear CAM-2687, cameronsjo/cadence-hooks#1859)
+
 ## [0.142.0] - 2026-12-11
 
 ### Added
