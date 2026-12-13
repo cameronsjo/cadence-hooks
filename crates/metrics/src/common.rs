@@ -909,6 +909,17 @@ pub fn repo_basename(cwd: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+/// Mark a ledger row whose transcript ran past the read cap
+/// ([`cadence_hooks_core::transcript::TRANSCRIPT_SCAN_MAX_BYTES`]): it adds
+/// `"transcriptPartial": true`, so the row's tokens, cost and counts read as
+/// "at least this much", not the whole session. A row from a transcript read
+/// whole gets no key at all, so normal rows are byte-for-byte unchanged.
+pub fn mark_partial(record: &mut serde_json::Value, partial: bool) {
+    if partial && let Some(obj) = record.as_object_mut() {
+        obj.insert("transcriptPartial".into(), serde_json::Value::Bool(true));
+    }
+}
+
 /// Current UTC timestamp, ISO 8601 second precision (`%Y-%m-%dT%H:%M:%SZ`).
 ///
 /// Re-exports the canonical [`cadence_hooks_core::time::utc_timestamp`] so every

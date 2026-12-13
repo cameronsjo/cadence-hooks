@@ -132,6 +132,140 @@ pub fn read_tail_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Upper bound on how much of ONE transcript a metrics hook reads in one pass:
+/// 512 MiB, the same bound `metrics price` applies to a transcript.
+///
+/// The transcript path comes from the hook payload, so the file behind it is
+/// not trusted to be small. A long session's transcript reaches a few hundred
+/// MB, so 512 MiB leaves every real transcript whole (what is logged for it is
+/// unchanged), while a runaway file costs a fixed read instead of holding the
+/// hook open. A reader that stops here reports it ([`CappedLines::truncated`]),
+/// and the hook marks its row partial rather than dropping it.
+pub const TRANSCRIPT_SCAN_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Open a transcript for reading only when it is a regular file.
+///
+/// A symlink is followed, but its target must be a regular file too, so a
+/// path that resolves to a FIFO, a device or a directory reads as absent
+/// (`None`) instead of blocking the hook or streaming forever. The path is
+/// checked before the open (a FIFO blocks on `open`), the open itself is
+/// non-blocking, and the OPENED handle is checked again with `fstat`, so a
+/// path swapped between the two is still judged on what is actually read —
+/// the ordering [`crate::paths::read_capped`] uses.
+pub fn open_transcript(path: &Path) -> Option<std::fs::File> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None; // FIFO / device / dir / broken symlink
+    }
+    let file = crate::paths::open_nonblocking(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// A [`BufRead`](std::io::BufRead) over at most `max_bytes` of `inner` that
+/// only ever yields WHOLE lines.
+///
+/// Every transcript scanner reads line by line and parses each line as JSON,
+/// so a plain `take` would hand it a final fragment cut mid-line, possibly
+/// mid-codepoint, where `read_line` fails with `InvalidData` and the whole
+/// scan is lost. This reader instead stops before the first line that would
+/// cross the cap and sets [`truncated`](Self::truncated), so the caller gets
+/// every line up to the cap, all of them complete, and knows the result is
+/// partial. A last line with no trailing newline is still yielded when it
+/// ends at EOF inside the cap, exactly as an uncapped read would.
+///
+/// Memory is bounded by the cap too: one line is buffered at a time, and the
+/// buffered read is itself limited to the bytes left under the cap (plus one,
+/// to tell "ends at the cap" from "crosses it").
+pub struct CappedLines<R> {
+    inner: R,
+    remaining: u64,
+    line: Vec<u8>,
+    pos: usize,
+    done: bool,
+    truncated: bool,
+}
+
+impl<R: std::io::BufRead> CappedLines<R> {
+    pub fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            remaining: max_bytes,
+            line: Vec::new(),
+            pos: 0,
+            done: false,
+            truncated: false,
+        }
+    }
+
+    /// True once the reader stopped because the next line would cross the
+    /// cap: there was more transcript than was read.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn refill(&mut self) -> std::io::Result<()> {
+        use std::io::{BufRead as _, Read as _};
+
+        self.line.clear();
+        self.pos = 0;
+        let n = (&mut self.inner)
+            .take(self.remaining.saturating_add(1))
+            .read_until(b'\n', &mut self.line)? as u64;
+        if n == 0 {
+            self.done = true;
+        } else if n > self.remaining {
+            // This line runs past the cap (or the cap is spent and more
+            // bytes follow): drop it and stop.
+            self.line.clear();
+            self.done = true;
+            self.truncated = true;
+        } else {
+            self.remaining -= n;
+        }
+        Ok(())
+    }
+}
+
+impl<R: std::io::BufRead> std::io::Read for CappedLines<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::BufRead as _;
+
+        let available = self.fill_buf()?;
+        let n = available.len().min(out.len());
+        out[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: std::io::BufRead> std::io::BufRead for CappedLines<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos >= self.line.len() && !self.done {
+            self.refill()?;
+        }
+        Ok(&self.line[self.pos..])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.line.len());
+    }
+}
+
+/// Read a transcript's whole lines up to `max_bytes`, and whether it was cut.
+///
+/// For callers that need the text in memory (`log-subagent` scans it twice).
+/// `None` when the path is not a regular file ([`open_transcript`]), on an IO
+/// error, or on non-UTF-8 content. Over the cap the text holds every whole
+/// line that fits and the flag is `true`.
+pub fn read_transcript_capped(path: &Path, max_bytes: u64) -> Option<(String, bool)> {
+    use std::io::Read as _;
+
+    let file = open_transcript(path)?;
+    let mut reader = CappedLines::new(std::io::BufReader::new(file), max_bytes);
+    let mut text = String::new();
+    reader.read_to_string(&mut text).ok()?;
+    Some((text, reader.truncated()))
+}
+
 /// Minimal transcript-line shape for model resolution. Only the fields
 /// [`last_assistant_model`] needs are deserialized; every other key is ignored.
 /// Deliberately local (not shared with `metrics::scan_tokens`) so the guardrails
@@ -259,6 +393,77 @@ fn is_polish_skill(skill: &str) -> bool {
         .is_some_and(|leaf| leaf.eq_ignore_ascii_case("polish"))
 }
 
+/// What a polish scan of transcript files found: whether a polish Skill run
+/// appears, and whether any file it read was cut at the cap
+/// ([`TRANSCRIPT_SCAN_MAX_BYTES`]) before a run was found. A `found: false,
+/// partial: true` answer means "no polish run in the part that was read".
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PolishScan {
+    pub found: bool,
+    pub partial: bool,
+}
+
+/// Stream one transcript file for a polish Skill run, reading at most
+/// `max_bytes` of whole lines. A path that is not a regular file
+/// ([`open_transcript`]), an IO error, or non-UTF-8 content reads as no run.
+/// Stops at the first matching line, so a run found before an undecodable
+/// line still counts (the whole-file `read_to_string` this replaced said
+/// `false` for any undecodable file).
+fn file_polish_scan(path: &Path, max_bytes: u64) -> PolishScan {
+    use std::io::BufRead as _;
+
+    let Some(file) = open_transcript(path) else {
+        return PolishScan::default();
+    };
+    let mut reader = CappedLines::new(std::io::BufReader::new(file), max_bytes);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if line_is_polish_skill_use(line.trim_end_matches(['\r', '\n'])) {
+                    return PolishScan {
+                        found: true,
+                        partial: false,
+                    };
+                }
+            }
+            Err(_) => return PolishScan::default(),
+        }
+    }
+    PolishScan {
+        found: false,
+        partial: reader.truncated(),
+    }
+}
+
+/// Did a polish Skill run happen in this session: the parent transcript at
+/// `parent_transcript_path`, then each child under `<parent-stem>/subagents/`
+/// ([`subagent_transcripts_have_polish_run`]). Each file is streamed with the
+/// [`TRANSCRIPT_SCAN_MAX_BYTES`] cap and must be a regular file. Fail-safe:
+/// anything unreadable is "no run", never a panic or a hang.
+pub fn polish_run_in_transcripts(parent_transcript_path: &Path) -> PolishScan {
+    polish_run_in_transcripts_capped(parent_transcript_path, TRANSCRIPT_SCAN_MAX_BYTES)
+}
+
+/// [`polish_run_in_transcripts`] with the cap as a parameter, so the over-cap
+/// arm is testable without a 512 MiB fixture.
+pub fn polish_run_in_transcripts_capped(
+    parent_transcript_path: &Path,
+    max_bytes: u64,
+) -> PolishScan {
+    let parent = file_polish_scan(parent_transcript_path, max_bytes);
+    if parent.found {
+        return parent;
+    }
+    let children = subagent_polish_scan(parent_transcript_path, max_bytes);
+    PolishScan {
+        found: children.found,
+        partial: !children.found && (parent.partial || children.partial),
+    }
+}
+
 /// True when any child subagent transcript under
 /// `<parent-stem>/subagents/agent-*.jsonl` shows a polish Skill run.
 ///
@@ -271,22 +476,38 @@ fn is_polish_skill(skill: &str) -> bool {
 /// Fail-safe at every step: a missing `subagents/` dir, no children, or an
 /// unreadable child all yield `false`, so the caller falls through to the
 /// existing parent-transcript decision (ADR-0001 — never block on our own
-/// missing data). Never panics. `.any()` short-circuits on the first child that
+/// missing data). A child that is not a regular file (a FIFO, a device, a
+/// directory named `agent-*.jsonl`) is skipped without being opened for a
+/// blocking read, and each child is read only up to
+/// [`TRANSCRIPT_SCAN_MAX_BYTES`]. Never panics. Stops at the first child that
 /// shows a polish run.
 pub fn subagent_transcripts_have_polish_run(parent_transcript_path: &Path) -> bool {
+    subagent_polish_scan(parent_transcript_path, TRANSCRIPT_SCAN_MAX_BYTES).found
+}
+
+fn subagent_polish_scan(parent_transcript_path: &Path, max_bytes: u64) -> PolishScan {
     let Some(dir) = subagents_dir(parent_transcript_path) else {
-        return false;
+        return PolishScan::default();
     };
     let Ok(entries) = std::fs::read_dir(&dir) else {
-        return false;
+        return PolishScan::default();
     };
-    entries.flatten().any(|entry| {
+    let mut partial = false;
+    for entry in entries.flatten() {
         let path = entry.path();
-        is_agent_transcript(&path)
-            && std::fs::read_to_string(&path)
-                .map(|c| transcript_has_polish_run(&c))
-                .unwrap_or(false)
-    })
+        if !is_agent_transcript(&path) {
+            continue;
+        }
+        let scan = file_polish_scan(&path, max_bytes);
+        if scan.found {
+            return scan;
+        }
+        partial |= scan.partial;
+    }
+    PolishScan {
+        found: false,
+        partial,
+    }
 }
 
 /// The `subagents/` directory a parent transcript's children live in:
@@ -741,5 +962,156 @@ mod tests {
     #[test]
     fn last_assistant_harness_version_empty_transcript_is_none() {
         assert_eq!(last_assistant_harness_version(""), None);
+    }
+
+    // --- bounded transcript reads (CAM-2973) ---
+
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path; mkfifo only creates a node.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    #[test]
+    fn open_transcript_refuses_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(open_transcript(tmp.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_transcript_refuses_a_fifo_and_a_symlink_to_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo = tmp.path().join("t.jsonl");
+        make_fifo(&fifo);
+        assert!(
+            open_transcript(&fifo).is_none(),
+            "a FIFO must read as absent"
+        );
+        let link = tmp.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        assert!(open_transcript(&link).is_none(), "a symlink to a FIFO too");
+        let real = tmp.path().join("real.jsonl");
+        std::fs::write(&real, "{}\n").unwrap();
+        let ok = tmp.path().join("ok.jsonl");
+        std::os::unix::fs::symlink(&real, &ok).unwrap();
+        assert!(
+            open_transcript(&ok).is_some(),
+            "a symlink to a regular file opens"
+        );
+    }
+
+    #[test]
+    fn read_transcript_capped_keeps_a_normal_file_whole() {
+        let text = "{\"a\":1}\n{\"b\":2}\nlast-without-newline";
+        let (_dir, path) = transcript_file(text.as_bytes());
+        assert_eq!(
+            read_transcript_capped(&path, TRANSCRIPT_SCAN_MAX_BYTES),
+            Some((text.to_string(), false))
+        );
+        // Exactly at the cap is still whole.
+        assert_eq!(
+            read_transcript_capped(&path, text.len() as u64),
+            Some((text.to_string(), false))
+        );
+    }
+
+    #[test]
+    fn read_transcript_capped_cuts_at_a_line_and_says_so() {
+        // 12 bytes of whole lines fit; the third line crosses the cap. The
+        // second line ends in a multi-byte char the cap would split.
+        let text = "line-one\nl\u{e9}\nline-three\n";
+        let (_dir, path) = transcript_file(text.as_bytes());
+        let cap = "line-one\nl\u{e9}\n".len() as u64 + 3;
+        assert_eq!(
+            read_transcript_capped(&path, cap),
+            Some(("line-one\nl\u{e9}\n".to_string(), true))
+        );
+        // One byte short of the full file: the last line is dropped, not cut.
+        assert_eq!(
+            read_transcript_capped(&path, text.len() as u64 - 1),
+            Some(("line-one\nl\u{e9}\n".to_string(), true))
+        );
+        // A cap smaller than the first line yields nothing, marked partial.
+        assert_eq!(
+            read_transcript_capped(&path, 3),
+            Some((String::new(), true))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn polish_scan_skips_a_fifo_parent_and_a_directory_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = parent_with_subagents(tmp.path());
+        make_fifo(&parent);
+        let child = tmp
+            .path()
+            .join("sess")
+            .join("subagents")
+            .join("agent-d.jsonl");
+        std::fs::create_dir(&child).unwrap();
+        // A FIFO with no writer blocks a plain `File::open` forever, so the
+        // scan runs on a thread with a deadline.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(polish_run_in_transcripts(&parent));
+        });
+        let scan = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("scanning a FIFO must not block");
+        assert_eq!(scan, PolishScan::default());
+        assert!(
+            open_transcript(&child).is_none(),
+            "a directory child is refused"
+        );
+    }
+
+    #[test]
+    fn polish_scan_past_the_cap_is_marked_partial() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = parent_with_subagents(tmp.path());
+        let filler = "{\"type\":\"user\"}\n";
+        std::fs::write(&parent, format!("{filler}{POLISH_LINE}\n")).unwrap();
+        // The polish line sits past the cap: not seen, and the row says so.
+        assert_eq!(
+            polish_run_in_transcripts_capped(&parent, filler.len() as u64),
+            PolishScan {
+                found: false,
+                partial: true
+            }
+        );
+        // A normal-sized read sees it.
+        assert_eq!(
+            polish_run_in_transcripts(&parent),
+            PolishScan {
+                found: true,
+                partial: false
+            }
+        );
+    }
+
+    #[test]
+    fn polish_scan_of_a_normal_child_is_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = parent_with_subagents(tmp.path());
+        std::fs::write(&parent, "{\"type\":\"user\"}\n").unwrap();
+        std::fs::write(
+            tmp.path()
+                .join("sess")
+                .join("subagents")
+                .join("agent-a1.jsonl"),
+            format!("{POLISH_LINE}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            polish_run_in_transcripts(&parent),
+            PolishScan {
+                found: true,
+                partial: false
+            }
+        );
     }
 }
