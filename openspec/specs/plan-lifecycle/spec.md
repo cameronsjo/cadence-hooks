@@ -313,7 +313,7 @@ When an approved plan has a visible `Estimate: <number> <unit>` line, its `plan-
 - **THEN** its row has no `estimate_minutes`
 
 ### Requirement: Session-start tick advice follows git
-The `session start` plans block SHALL close by telling the reader to tick the plan in the commit that lands the work. When a listed plan sits in a configured plans folder that git ignores, the block MUST NOT give that folder's plans the commit advice, and SHALL name the folder as gitignored. `docs/plans/` is not probed, so a repo with no configured folder spawns no extra git process.
+The `session start` plans block SHALL close by telling the reader to tick the plan in the commit that lands the work. One `git check-ignore` call SHALL ask about every listed plan in a configured plans folder. An ignored plan MUST NOT get the commit advice: the block SHALL name its folder as gitignored when every listed plan there is ignored, and its path otherwise. `docs/plans/` is never probed.
 
 #### Scenario: Plans folder is gitignored
 - **WHEN** `CADENCE_PLANS_DIR` is a gitignored `.claude/plans` holding the only in-flight plan
@@ -322,6 +322,10 @@ The `session start` plans block SHALL close by telling the reader to tick the pl
 #### Scenario: Gitignored folder beside docs/plans
 - **WHEN** a gitignored `.claude/plans` and `docs/plans/` each hold an in-flight plan
 - **THEN** the start nudge keeps `Tick the plan in the commit that lands the work.` and adds `Plans in .claude/plans/ are gitignored`
+
+#### Scenario: Tracked plan beside an ignored one
+- **WHEN** a gitignored `.claude/plans` holds a force-added, tracked in-flight plan that sorts first and an ignored in-flight plan `2026-11-02-b-local.md`
+- **THEN** the start nudge keeps `Tick the plan in the commit that lands the work.` and adds `.claude/plans/2026-11-02-b-local.md is gitignored`
 
 ### Requirement: Approval payload drift is named
 When an `ExitPlanMode` approval payload without an `agent_id` drifted from the shape `session persist-plan-approval` reads (a mistyped `tool_input` or `tool_response` field, a missing or non-object `tool_response`, no readable `isAgent`, or no plan source at all), the hook SHALL persist from the fields that read and SHALL nudge naming each drifted field and whether the plan was persisted. The nudge MUST carry field names only, never payload values.

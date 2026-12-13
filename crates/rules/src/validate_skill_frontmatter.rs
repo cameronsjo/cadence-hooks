@@ -308,6 +308,13 @@ fn is_plan_path(segments: &[&str]) -> bool {
 /// (cadence-hooks#1842): the configured-folder twin of [`is_plan_path`].
 /// Resolved from the filesystem and the repo's settings; any path that
 /// cannot be resolved is not a plan.
+///
+/// Built from [`normalized_segments`], which fold `..` lexically, on
+/// purpose: Claude Code's Write, Edit and Read fold `x/..` the same way
+/// before touching the disk, even when `x` is a symlink (CAM-2494, checked
+/// with a real Write: `Meta/away/../plans/p.md`, `away` a symlink elsewhere,
+/// landed in `Meta/plans/`). Resolving the raw parent through the symlink
+/// would judge a folder the write never reaches.
 fn is_configured_plan_path(prefix: &str, segments: &[&str]) -> bool {
     let Some((_, parent)) = segments.split_last() else {
         return false;
@@ -2713,6 +2720,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classify_path(&plan), FileType::Other);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configured_plan_path_folds_dot_dot_like_the_write_tool() {
+        // CAM-2494: Claude Code's Write folds `x/..` lexically before writing,
+        // even through a symlinked `x`, so the classifier must judge the
+        // lexical folder, not the one the kernel would resolve.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::create_dir_all(root.join("Meta/plans")).unwrap();
+        std::fs::create_dir_all(root.join("Meta/sub")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere/deep")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere/plans")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        std::fs::write(
+            root.join(".claude/settings.json"),
+            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+        )
+        .unwrap();
+        // The Write lands in `Meta/plans/`: a plan.
+        std::os::unix::fs::symlink(root.join("elsewhere/deep"), root.join("Meta/away")).unwrap();
+        let away = as_hook_path(&root.join("Meta/away/../plans/2026-12-01-x.md"));
+        assert_eq!(classify_path(&away), FileType::Plan, "{away}");
+        // The Write lands in `<root>/plans/`: not a plan.
+        std::os::unix::fs::symlink(root.join("Meta/sub"), root.join("link")).unwrap();
+        let through = as_hook_path(&root.join("link/../plans/2026-12-01-x.md"));
+        assert_eq!(classify_path(&through), FileType::Other, "{through}");
     }
 
     // ---- delta review (N1-N9, I1) ----
