@@ -79,12 +79,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics warn-stale || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics warn-stale",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-session-start || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-session-start",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group metrics/warn-stale metrics/log-session-start || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group metrics/warn-stale metrics/log-session-start",
             "timeout": 5
           }
         ]

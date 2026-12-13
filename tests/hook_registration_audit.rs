@@ -297,17 +297,6 @@ const PENDING_PLUGIN_GROUPS: &[(&str, &str)] = &[];
 /// until that PR lands.
 /// (`<plugin> <subcommand>`, tracking_reference)
 const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
-    // The cadence-guardrails hooks.json entries land in the cadence monorepo
-    // PR that ships the c3 event pump (deterministic-cadence plan, 2026-11-27);
-    // the fixture refresh and these entries' removal follow it.
-    (
-        "guardrails guard-gh-merge",
-        "deterministic-cadence plan: cadence wiring PR",
-    ),
-    (
-        "guardrails watch-created-pr",
-        "deterministic-cadence plan: cadence wiring PR",
-    ),
     (
         "obsidian vault-git-guard",
         "CAM-1949: dotfiles settings.json wiring PR",
@@ -322,18 +311,6 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
     (
         "guardrails warn-shell-gate-traps",
         "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",
-    ),
-    // asyncRewake wiring on `Bash(*gh pr merge*)` follows in a
-    // cadence-guardrails PR (plugins-and-mods perf plan, Task 3 step 7).
-    (
-        "guardrails verify-pr-autoclose-wait",
-        "plugins-and-mods perf plan Task 3: cadence-guardrails wiring PR",
-    ),
-    // PreToolUse Bash wiring follows in a cadence-guardrails PR after release
-    // (cadence-ecosystem plan 2026-12-11-one-worktree-home, Task 3).
-    (
-        "guardrails warn-worktree-location",
-        "one-worktree-home plan Task 3: cadence-guardrails wiring PR",
     ),
 ];
 
