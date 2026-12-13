@@ -367,6 +367,7 @@ impl WarnMainBranch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cadence_hooks_core::test_builders::with_marker_dir;
     use cadence_hooks_core::worktree::is_plan_doc_dir;
     use std::process::Command;
 
@@ -817,6 +818,15 @@ mod tests {
     // full `run()` path where a suppressed nudge is (or isn't) attributed to an
     // active dismissal. A real git repo on `main` is needed because run()
     // resolves branch + toplevel from the on-disk `.git`.
+    //
+    // Every test that reaches `run()` runs inside `with_marker_dir` with its
+    // own tempdir. `session_marker` re-reads the process-global
+    // `CADENCE_MARKER_DIR` on every call, and other modules in this test binary
+    // (`enforce_worktree`, `guard_container_rm`, `guard_op_vault_scan`,
+    // `warn_entry_posture`, `guard_browser_device`) set it under the shared
+    // lock. Without the lock, a test that plants a marker and then calls
+    // `run()` can write and read in two different directories (CAM-2368, the
+    // same shape as #1672).
 
     /// Init a git repo checked out on `main` in a fresh tempdir; return the
     /// tempdir plus the git-resolved (canonical) repo root.
@@ -881,96 +891,117 @@ mod tests {
     /// is the control that proves the file is read.
     #[test]
     fn worktree_elsewhere_switch_does_not_silence_the_nudge() {
-        let (tmp, _root) = init_repo_on_main();
-        let settings = tmp.path().join(".claude").join("settings.json");
-        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
-        std::fs::write(
-            &settings,
-            r#"{"env":{"CADENCE_ALLOW_WORKTREE_ELSEWHERE":"true"}}"#,
-        )
-        .unwrap();
-        let input = edit_input_in(tmp.path(), "elsewhere-switch-a");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Nudge, "{:?}", r.message);
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let (tmp, _root) = init_repo_on_main();
+            let settings = tmp.path().join(".claude").join("settings.json");
+            std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+            std::fs::write(
+                &settings,
+                r#"{"env":{"CADENCE_ALLOW_WORKTREE_ELSEWHERE":"true"}}"#,
+            )
+            .unwrap();
+            let input = edit_input_in(tmp.path(), "elsewhere-switch-a");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Nudge, "{:?}", r.message);
 
-        std::fs::write(&settings, r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#).unwrap();
-        let input = edit_input_in(tmp.path(), "elsewhere-switch-b");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow, "control: {:?}", r.message);
+            std::fs::write(&settings, r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#).unwrap();
+            let input = edit_input_in(tmp.path(), "elsewhere-switch-b");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow, "control: {:?}", r.message);
+        });
     }
 
     #[test]
     fn snooze_suppressed_nudge_attributes_dismissal() {
-        let (tmp, root) = init_repo_on_main();
-        let input = edit_input_in(tmp.path(), "warn-bypass-a");
-        arm_snooze(&input, &root, Some("wrap-up edits on dotfiles"));
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let (tmp, root) = init_repo_on_main();
+            let input = edit_input_in(tmp.path(), "warn-bypass-a");
+            arm_snooze(&input, &root, Some("wrap-up edits on dotfiles"));
 
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(
-            r.outcome,
-            Outcome::Allow,
-            "active snooze suppresses the nudge"
-        );
-        let prov = r.bypass.expect("suppressed nudge carries provenance");
-        assert_eq!(prov.kind, BypassKind::Dismissal);
-        assert_eq!(prov.mechanism, "dismiss-main-branch-warn");
-        assert_eq!(prov.reason.as_deref(), Some("wrap-up edits on dotfiles"));
-        assert_eq!(prov.armed_by_session.as_deref(), Some("warn-bypass-a"));
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(
+                r.outcome,
+                Outcome::Allow,
+                "active snooze suppresses the nudge"
+            );
+            let prov = r.bypass.expect("suppressed nudge carries provenance");
+            assert_eq!(prov.kind, BypassKind::Dismissal);
+            assert_eq!(prov.mechanism, "dismiss-main-branch-warn");
+            assert_eq!(prov.reason.as_deref(), Some("wrap-up edits on dotfiles"));
+            assert_eq!(prov.armed_by_session.as_deref(), Some("warn-bypass-a"));
+        });
     }
 
     #[test]
     fn snooze_without_sidecar_attributes_dismissal_with_none_reason() {
-        // A snooze armed before the sidecar existed still attributes a Dismissal,
-        // just with no reason/session (the guard tolerates a missing sidecar).
-        let (tmp, root) = init_repo_on_main();
-        let input = edit_input_in(tmp.path(), "warn-bypass-legacy");
-        let marker =
-            cadence_hooks_core::markers::session_marker(&input, "main-branch-snooze", Some(&root));
-        let until = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
-        cadence_hooks_core::markers::write_marker(&marker, &format!("{until}\n")).unwrap();
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // A snooze armed before the sidecar existed still attributes a Dismissal,
+            // just with no reason/session (the guard tolerates a missing sidecar).
+            let (tmp, root) = init_repo_on_main();
+            let input = edit_input_in(tmp.path(), "warn-bypass-legacy");
+            let marker = cadence_hooks_core::markers::session_marker(
+                &input,
+                "main-branch-snooze",
+                Some(&root),
+            );
+            let until = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600;
+            cadence_hooks_core::markers::write_marker(&marker, &format!("{until}\n")).unwrap();
 
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow);
-        let prov = r.bypass.expect("still attributes a dismissal");
-        assert_eq!(prov.kind, BypassKind::Dismissal);
-        assert_eq!(prov.reason, None, "missing sidecar → no reason");
-        assert_eq!(prov.armed_by_session, None);
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow);
+            let prov = r.bypass.expect("still attributes a dismissal");
+            assert_eq!(prov.kind, BypassKind::Dismissal);
+            assert_eq!(prov.reason, None, "missing sidecar → no reason");
+            assert_eq!(prov.armed_by_session, None);
+        });
     }
 
     #[test]
     fn already_warned_allow_carries_no_bypass() {
-        // Once the session has been warned, a later edit is a plain dedup allow —
-        // NOT a bypass — even if a snooze is also present. The `!already_warned`
-        // guard on attribution must hold.
-        let (tmp, root) = init_repo_on_main();
-        let input = edit_input_in(tmp.path(), "warn-bypass-warned");
-        arm_snooze(&input, &root, Some("some reason"));
-        // Pre-plant the once-per-session "warned" marker.
-        let warned =
-            cadence_hooks_core::markers::session_marker(&input, "main-branch-warned", Some(&root));
-        cadence_hooks_core::markers::write_marker(&warned, "").unwrap();
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // Once the session has been warned, a later edit is a plain dedup allow —
+            // NOT a bypass — even if a snooze is also present. The `!already_warned`
+            // guard on attribution must hold.
+            let (tmp, root) = init_repo_on_main();
+            let input = edit_input_in(tmp.path(), "warn-bypass-warned");
+            arm_snooze(&input, &root, Some("some reason"));
+            // Pre-plant the once-per-session "warned" marker.
+            let warned = cadence_hooks_core::markers::session_marker(
+                &input,
+                "main-branch-warned",
+                Some(&root),
+            );
+            cadence_hooks_core::markers::write_marker(&warned, "").unwrap();
 
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow);
-        assert!(
-            r.bypass.is_none(),
-            "an already-warned dedup allow is not a bypass"
-        );
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow);
+            assert!(
+                r.bypass.is_none(),
+                "an already-warned dedup allow is not a bypass"
+            );
+        });
     }
 
     #[test]
     fn feature_branch_edit_carries_no_bypass() {
-        // Off a default branch there's nothing to bypass — bare allow.
-        let (tmp, _root) = init_repo_on_main();
-        git_in(tmp.path(), &["checkout", "-q", "-b", "feat/x"]);
-        let input = edit_input_in(tmp.path(), "warn-bypass-feat");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow);
-        assert!(r.bypass.is_none(), "feature-branch allow is not a bypass");
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // Off a default branch there's nothing to bypass — bare allow.
+            let (tmp, _root) = init_repo_on_main();
+            git_in(tmp.path(), &["checkout", "-q", "-b", "feat/x"]);
+            let input = edit_input_in(tmp.path(), "warn-bypass-feat");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow);
+            assert!(r.bypass.is_none(), "feature-branch allow is not a bypass");
+        });
     }
 
     // --- repo-declared CADENCE_ALLOW_MAIN (#164 resolution collapse) ---
@@ -982,62 +1013,68 @@ mod tests {
 
     #[test]
     fn repo_declared_allow_main_suppresses_nudge() {
-        // #164: warn now honors a repo-declared CADENCE_ALLOW_MAIN in the repo's
-        // own `.claude/settings.json`, matching enforce-worktree — a
-        // by-design-main repo that opted out in settings is no longer nudged on
-        // `main`. This is the intended behavior change; everything else is
-        // verdict-locked.
-        let (tmp, _root) = init_repo_on_main();
-        let claude = tmp.path().join(".claude");
-        std::fs::create_dir_all(&claude).unwrap();
-        std::fs::write(
-            claude.join("settings.json"),
-            r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#,
-        )
-        .unwrap();
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // #164: warn now honors a repo-declared CADENCE_ALLOW_MAIN in the repo's
+            // own `.claude/settings.json`, matching enforce-worktree — a
+            // by-design-main repo that opted out in settings is no longer nudged on
+            // `main`. This is the intended behavior change; everything else is
+            // verdict-locked.
+            let (tmp, _root) = init_repo_on_main();
+            let claude = tmp.path().join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(
+                claude.join("settings.json"),
+                r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#,
+            )
+            .unwrap();
 
-        let input = edit_input_in(tmp.path(), "warn-allow-repo-declared");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
+            let input = edit_input_in(tmp.path(), "warn-allow-repo-declared");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
 
-        assert_eq!(
-            r.outcome,
-            Outcome::Allow,
-            "repo-declared allow-main suppresses the nudge"
-        );
-        assert!(
-            r.bypass.is_none(),
-            "a by-design allow-main is a bare allow, not a bypass"
-        );
+            assert_eq!(
+                r.outcome,
+                Outcome::Allow,
+                "repo-declared allow-main suppresses the nudge"
+            );
+            assert!(
+                r.bypass.is_none(),
+                "a by-design allow-main is a bare allow, not a bypass"
+            );
+        });
     }
 
     #[test]
     fn configured_plans_folder_edit_on_main_stays_silent() {
-        // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR folder gets the
-        // docs/plans carve-out. The control edit in the same folder, before
-        // the setting exists, nudges.
-        let (tmp, _root) = init_repo_on_main();
-        let plans = tmp.path().join("Meta").join("plans");
-        std::fs::create_dir_all(&plans).unwrap();
-        let file = plans.join("2026-12-01-x.md");
-        let control = edit_input_at(&file, tmp.path(), "warn-1842-control");
-        assert_eq!(
-            WarnMainBranch.run_with_env_allow(&control, None).outcome,
-            Outcome::Nudge,
-            "without the setting the folder is ordinary"
-        );
-        let claude = tmp.path().join(".claude");
-        std::fs::create_dir_all(&claude).unwrap();
-        std::fs::write(
-            claude.join("settings.json"),
-            r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
-        )
-        .unwrap();
-        let input = edit_input_at(&file, tmp.path(), "warn-1842-configured");
-        assert_eq!(
-            WarnMainBranch.run_with_env_allow(&input, None).outcome,
-            Outcome::Allow,
-            "an edit in the configured plans folder is exempt"
-        );
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // cadence-hooks#1842: the repo's CADENCE_PLANS_DIR folder gets the
+            // docs/plans carve-out. The control edit in the same folder, before
+            // the setting exists, nudges.
+            let (tmp, _root) = init_repo_on_main();
+            let plans = tmp.path().join("Meta").join("plans");
+            std::fs::create_dir_all(&plans).unwrap();
+            let file = plans.join("2026-12-01-x.md");
+            let control = edit_input_at(&file, tmp.path(), "warn-1842-control");
+            assert_eq!(
+                WarnMainBranch.run_with_env_allow(&control, None).outcome,
+                Outcome::Nudge,
+                "without the setting the folder is ordinary"
+            );
+            let claude = tmp.path().join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(
+                claude.join("settings.json"),
+                r#"{"env":{"CADENCE_PLANS_DIR":"Meta/plans"}}"#,
+            )
+            .unwrap();
+            let input = edit_input_at(&file, tmp.path(), "warn-1842-configured");
+            assert_eq!(
+                WarnMainBranch.run_with_env_allow(&input, None).outcome,
+                Outcome::Allow,
+                "an edit in the configured plans folder is exempt"
+            );
+        });
     }
 
     // --- GitState resolution parity (replaced two `git -C` spawns) ---
@@ -1086,86 +1123,104 @@ mod tests {
 
     #[test]
     fn main_edit_nudges_and_marks_git_toplevel() {
-        let (tmp, root) = init_repo_on_main();
-        let input = edit_input_in(tmp.path(), "warn-parity-main");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Nudge, "an edit on main nudges");
-        let marker = WarnMainBranch::marker_path(&input, &root);
-        assert!(
-            marker.exists(),
-            "the once-per-session marker is keyed on git's own --show-toplevel"
-        );
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let (tmp, root) = init_repo_on_main();
+            let input = edit_input_in(tmp.path(), "warn-parity-main");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Nudge, "an edit on main nudges");
+            let marker = WarnMainBranch::marker_path(&input, &root);
+            assert!(
+                marker.exists(),
+                "the once-per-session marker is keyed on git's own --show-toplevel"
+            );
+        });
     }
 
     #[test]
     fn subdirectory_edit_keys_marker_on_repo_root() {
-        let (tmp, root) = init_repo_on_main();
-        let sub = tmp.path().join("a").join("b");
-        std::fs::create_dir_all(&sub).unwrap();
-        let input = edit_input_at(&sub.join("f.rs"), tmp.path(), "warn-parity-sub");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Nudge);
-        assert!(WarnMainBranch::marker_path(&input, &root).exists());
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let (tmp, root) = init_repo_on_main();
+            let sub = tmp.path().join("a").join("b");
+            std::fs::create_dir_all(&sub).unwrap();
+            let input = edit_input_at(&sub.join("f.rs"), tmp.path(), "warn-parity-sub");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Nudge);
+            assert!(WarnMainBranch::marker_path(&input, &root).exists());
+        });
     }
 
     #[test]
     fn linked_worktree_reports_its_own_branch() {
-        // Primary on a feature branch, linked worktree on `main`: the edit in
-        // the worktree must read the worktree's HEAD, not the primary's.
-        let (tmp, _root) = init_repo_on_main();
-        git_in(tmp.path(), &["checkout", "-q", "-b", "feat/primary"]);
-        let wt_parent = tempfile::tempdir().unwrap();
-        let wt = wt_parent.path().join("wt");
-        git_in(
-            tmp.path(),
-            &["worktree", "add", "-q", &wt.to_string_lossy(), "main"],
-        );
-        let wt_root = cadence_hooks_core::shell::git_command(
-            &wt.to_string_lossy(),
-            &["rev-parse", "--show-toplevel"],
-        )
-        .unwrap();
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // Primary on a feature branch, linked worktree on `main`: the edit in
+            // the worktree must read the worktree's HEAD, not the primary's.
+            let (tmp, _root) = init_repo_on_main();
+            git_in(tmp.path(), &["checkout", "-q", "-b", "feat/primary"]);
+            let wt_parent = tempfile::tempdir().unwrap();
+            let wt = wt_parent.path().join("wt");
+            git_in(
+                tmp.path(),
+                &["worktree", "add", "-q", &wt.to_string_lossy(), "main"],
+            );
+            let wt_root = cadence_hooks_core::shell::git_command(
+                &wt.to_string_lossy(),
+                &["rev-parse", "--show-toplevel"],
+            )
+            .unwrap();
 
-        let in_wt = edit_input_in(&wt, "warn-parity-wt");
-        let r = WarnMainBranch.run_with_env_allow(&in_wt, None);
-        assert_eq!(r.outcome, Outcome::Nudge, "worktree on main nudges");
-        assert!(WarnMainBranch::marker_path(&in_wt, &wt_root).exists());
+            let in_wt = edit_input_in(&wt, "warn-parity-wt");
+            let r = WarnMainBranch.run_with_env_allow(&in_wt, None);
+            assert_eq!(r.outcome, Outcome::Nudge, "worktree on main nudges");
+            assert!(WarnMainBranch::marker_path(&in_wt, &wt_root).exists());
 
-        let in_primary = edit_input_in(tmp.path(), "warn-parity-wt-primary");
-        let r = WarnMainBranch.run_with_env_allow(&in_primary, None);
-        assert_eq!(
-            r.outcome,
-            Outcome::Allow,
-            "primary on a feature branch allows"
-        );
+            let in_primary = edit_input_in(tmp.path(), "warn-parity-wt-primary");
+            let r = WarnMainBranch.run_with_env_allow(&in_primary, None);
+            assert_eq!(
+                r.outcome,
+                Outcome::Allow,
+                "primary on a feature branch allows"
+            );
+        });
     }
 
     #[test]
     fn detached_head_allows() {
-        let (tmp, _root) = init_repo_on_main();
-        git_in(tmp.path(), &["checkout", "-q", "--detach"]);
-        let input = edit_input_in(tmp.path(), "warn-parity-detached");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow);
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let (tmp, _root) = init_repo_on_main();
+            git_in(tmp.path(), &["checkout", "-q", "--detach"]);
+            let input = edit_input_in(tmp.path(), "warn-parity-detached");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow);
+        });
     }
 
     #[test]
     fn missing_parent_dir_allows() {
-        // `git -C <missing>` failed → allow; the walk must fail the same way,
-        // not climb into the enclosing repo.
-        let (tmp, _root) = init_repo_on_main();
-        let file = tmp.path().join("not").join("yet").join("f.rs");
-        let input = edit_input_at(&file, tmp.path(), "warn-parity-missing");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow);
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // `git -C <missing>` failed → allow; the walk must fail the same way,
+            // not climb into the enclosing repo.
+            let (tmp, _root) = init_repo_on_main();
+            let file = tmp.path().join("not").join("yet").join("f.rs");
+            let input = edit_input_at(&file, tmp.path(), "warn-parity-missing");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow);
+        });
     }
 
     #[test]
     fn outside_any_repo_allows() {
-        let tmp = tempfile::tempdir().unwrap();
-        let input = edit_input_in(tmp.path(), "warn-parity-norepo");
-        let r = WarnMainBranch.run_with_env_allow(&input, None);
-        assert_eq!(r.outcome, Outcome::Allow);
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let tmp = tempfile::tempdir().unwrap();
+            let input = edit_input_in(tmp.path(), "warn-parity-norepo");
+            let r = WarnMainBranch.run_with_env_allow(&input, None);
+            assert_eq!(r.outcome, Outcome::Allow);
+        });
     }
 
     /// The disk read must give git's answer in every layout the review of the
