@@ -2444,6 +2444,38 @@ mod tests {
         }
     }
 
+    /// CAM-171: from a vault cwd, a `find` deletion behind `runuser -u USER`
+    /// (or with `-g`/`-G`) blocks whether or not `--` ends runuser's
+    /// options. Without `--`, core once read the `c` in `-execdir` as
+    /// runuser's `-c` and listed `dir` in place of the `find`.
+    #[test]
+    fn a_find_deletion_behind_runuser_blocks_with_or_without_end_of_options() {
+        use cadence_hooks_core::Outcome::Block;
+        let fs = FakeFs::with(&["/vault/note.md"]);
+        for runner in [
+            "runuser -u me",
+            "runuser -u me --",
+            "runuser -u me -g wheel",
+            "runuser -u me -g wheel --",
+            "runuser -G wheel -u me",
+            "runuser -G wheel -u me --",
+            "runuser -g wheel",
+            "runuser -G wheel --",
+        ] {
+            for action in [
+                "-exec rm {} +",
+                "-execdir rm {} +",
+                r"-execdir rm {} \;",
+                "-delete",
+                r"-ok rm {} \;",
+            ] {
+                let command = format!("{runner} find . {action}");
+                let result = check_destructive_in_vault(&command, "/vault", "/vault", &fs);
+                assert_eq!(result.outcome, Block, "cwd=/vault: {command}");
+            }
+        }
+    }
+
     #[test]
     fn deletion_from_vault_cwd_blocks_an_ancestor_of_the_vault() {
         for command in ["rm -rf /home/me", "rm -rf /home", "rm -rf /home/me/"] {
