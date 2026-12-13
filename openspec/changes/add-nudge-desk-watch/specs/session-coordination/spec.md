@@ -44,3 +44,15 @@
 #### Scenario: Unreadable file operand
 - **WHEN** the turn ran `forgectl desk add "$FILE"` and its output printed no name
 - **THEN** the hook tracks nothing for that call
+
+#### Scenario: Failed add
+- **WHEN** the turn ran `forgectl desk add ./fix.sh --why y`, whose result is an error (exit 2) and printed no name
+- **THEN** the hook tracks nothing for that call
+
+#### Scenario: Unreadable watch operand
+- **WHEN** the turn ran a `desk add` that printed `name=17-fix` and then `forgectl desk watch "$name"`
+- **THEN** the hook exits 0 with no message
+
+#### Scenario: Bare watch
+- **WHEN** the turn ran a `desk add` that printed `name=17-fix` and then `forgectl desk watch` with no name and no `--responses` (forgectl's usage error)
+- **THEN** the hook nudges naming `17-fix`

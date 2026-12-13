@@ -24,9 +24,13 @@
 //! add is silent; a watch outside Bash after a Bash add reads as missing). A
 //! script item's name comes from the add's printed output; when the output is
 //! not readable, a later `desk watch` whose name is the stem or ends in
-//! `-<stem>` covers it. An ask whose id cannot be read is not tracked. A
-//! `desk watch` with no name and no `--responses` covers every script before
-//! it; `desk watch --responses` with no id covers every ask before it.
+//! `-<stem>` covers it. An add whose result is an error and printed no name
+//! queued nothing and is not tracked. An ask whose id cannot be read is not
+//! tracked. A `desk watch` whose name is a shell expansion (`"$name"`, as
+//! in forgectl's own capture-and-watch pattern) covers every script before
+//! it, while a literal that is no item name (`./fix.sh`) covers nothing, and `desk watch --responses` with no id, or one it cannot
+//! read, covers every ask before it (ADR-0046 rule 3). A `desk watch` with no
+//! name and no `--responses` is forgectl's usage error and covers nothing.
 //!
 //! Every item still pending is named once per session, then recorded in
 //! `<state>/<sid>.desk-watch`. Advisory only: it never blocks. A session that
@@ -83,9 +87,11 @@ pub enum DeskCall {
     Ask { notify_self: bool },
     /// `desk watch NAME`.
     Watch(String),
-    /// `desk watch --responses [ID]`.
+    /// `desk watch --responses [ID]`; `None` for no id or one this hook
+    /// cannot read literally, which covers every ask before it.
     WatchResponses(Option<String>),
-    /// `desk watch` with no name and no `--responses`: covers every script.
+    /// `desk watch` with a name this hook cannot read literally (`"$name"`):
+    /// covers every script before it (ADR-0046 rule 3).
     WatchAll,
 }
 
@@ -144,6 +150,12 @@ impl Operands {
     }
 }
 
+/// A word the shell expands (`"$name"`, a substitution), so this hook cannot
+/// read what it names.
+fn expands(word: &str) -> bool {
+    word.contains(['$', '`'])
+}
+
 /// The stem forgectl names a script item after: the basename without its last
 /// extension.
 fn file_stem(file: &str) -> &str {
@@ -192,11 +204,16 @@ pub fn desk_calls(command: &str) -> Vec<DeskCall> {
                 let first = ops.positional.first().cloned();
                 if ops.has("--responses") {
                     let id = ops.value("--responses").map(str::to_string).or(first);
-                    out.push(DeskCall::WatchResponses(id));
+                    out.push(DeskCall::WatchResponses(id.filter(|id| !expands(id))));
                 } else {
                     match first {
+                        Some(name) if expands(&name) => out.push(DeskCall::WatchAll),
+                        // A literal that is no item name (`./fix.sh`) is
+                        // forgectl's error and covers nothing.
                         Some(name) => out.push(DeskCall::Watch(name)),
-                        None => out.push(DeskCall::WatchAll),
+                        // No name and no `--responses` is forgectl's usage
+                        // error (exit 2): it watches nothing.
+                        None => {}
                     }
                 }
             }
@@ -256,6 +273,8 @@ pub fn printed_ask_ids(output: &str) -> Vec<String> {
 pub struct BashCall {
     pub command: String,
     pub output: Option<String>,
+    /// The `tool_result` was an error (a nonzero exit).
+    pub failed: bool,
 }
 
 fn main_thread_row(line: &str, kind: &str) -> Option<Value> {
@@ -310,6 +329,7 @@ pub fn bash_calls(tail: &str) -> Vec<BashCall> {
                     BashCall {
                         command: command.to_string(),
                         output: None,
+                        failed: false,
                     },
                 ));
             }
@@ -346,6 +366,7 @@ pub fn bash_calls(tail: &str) -> Vec<BashCall> {
                 continue;
             };
             calls[i].1.output = block.get("content").and_then(result_text);
+            calls[i].1.failed = block.get("is_error").and_then(Value::as_bool) == Some(true);
         }
     }
     calls.into_iter().map(|(_, call)| call).collect()
@@ -405,10 +426,15 @@ pub fn pending(calls: &[BashCall]) -> Vec<Item> {
         let mut ids = printed_ask_ids(output).into_iter();
         for desk in desk_calls(&call.command) {
             let item = match &desk {
-                DeskCall::Add { stem } => Some(Item::Script {
-                    name: names.next(),
-                    stem: stem.clone(),
-                }),
+                // A failed call that printed no name queued nothing (a usage
+                // error, a refused file), so there is nothing to watch.
+                DeskCall::Add { stem } => match names.next() {
+                    None if call.failed => None,
+                    name => Some(Item::Script {
+                        name,
+                        stem: stem.clone(),
+                    }),
+                },
                 DeskCall::Ask { notify_self } => {
                     let id = ids.next();
                     id.filter(|_| !notify_self).map(|id| Item::Ask { id })
@@ -544,10 +570,12 @@ mod tests {
         rows.join("\n")
     }
 
-    /// The output of a real `forgectl desk add ./fix.sh …`.
-    const ADD_FIX: &str = "queued name=17-fix bucket=now path=/desk/17-fix.sh";
-    /// The output of a real `forgectl desk ask --title …`.
-    const ASK_OUT: &str = "asked id=ask-1a2b3c4d bucket=now";
+    /// `forgectl desk add ./fix.sh …` stdout, verbatim from forgectl 03441d9
+    /// (the number changed to 17).
+    const ADD_FIX: &str = "name=17-fix\nkind=script\nsha256=ef3c0bb8493112da6a3c9f5162295f649d5c29e9e8fe7e9c80c4a9edb731e058\nduplicate=false\n";
+    /// `forgectl desk ask --title …` stdout, verbatim from forgectl 03441d9
+    /// (the id changed to ask-1a2b3c4d).
+    const ASK_OUT: &str = "id=ask-1a2b3c4d\nbucket=now\nwatch=forgectl desk watch --responses ask-1a2b3c4d --deadline 540\n";
 
     fn marker() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -596,6 +624,14 @@ mod tests {
             Some(ADD_FIX),
         );
         assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn a_watch_of_the_file_path_does_not_cover_the_item() {
+        // forgectl refuses `desk watch ./fix.sh` (exit 2): not an item name.
+        let (_tmp, path) = marker();
+        let t = [add_fix(), call("t2", "forgectl desk watch ./fix.sh", None)].join("\n");
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -713,8 +749,10 @@ mod tests {
             desk_calls("forgectl desk watch --deadline 540 --skip 2 17-fix"),
             vec![DeskCall::Watch("17-fix".into())]
         );
+        // No name and no `--responses`: forgectl's usage error, no watch.
+        assert_eq!(desk_calls("forgectl desk watch --since=3 --dir /d"), vec![]);
         assert_eq!(
-            desk_calls("forgectl desk watch --since=3 --dir /d"),
+            desk_calls("forgectl desk watch \"$name\""),
             vec![DeskCall::WatchAll]
         );
         assert_eq!(
@@ -748,10 +786,61 @@ mod tests {
     }
 
     #[test]
-    fn a_nameless_watch_covers_earlier_scripts() {
+    fn a_bare_watch_covers_nothing() {
+        // `desk watch` with no name and no `--responses` is forgectl's usage
+        // error (exit 2): it follows no item.
         let (_tmp, path) = marker();
         let t = [add_fix(), call("t2", "forgectl desk watch", None)].join("\n");
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Nudge);
+    }
+
+    #[test]
+    fn an_unreadable_watch_operand_covers_earlier_items_of_its_kind() {
+        let (_tmp, path) = marker();
+        let t = [
+            add_fix(),
+            call("t2", "forgectl desk watch \"$name\" --deadline 540", None),
+        ]
+        .join("\n");
         assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
+        let ask = call("t3", "forgectl desk ask --title t", Some(ASK_OUT));
+        let t = [
+            ask,
+            call("t4", "forgectl desk watch --responses \"$id\"", None),
+        ]
+        .join("\n");
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn a_captured_name_watched_in_the_same_call_is_silent() {
+        // forgectl's own pattern: capture `name=` and watch it.
+        let (_tmp, path) = marker();
+        let t = call(
+            "t1",
+            "name=$(forgectl desk add ./fix.sh --what a --why b | sed -n 's/^name=//p') && forgectl desk watch \"$name\" --deadline 540",
+            Some(""),
+        );
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn a_failed_add_that_printed_no_name_is_not_tracked() {
+        // `desk add` without `--what` exits 2 and queues nothing.
+        let (_tmp, path) = marker();
+        let rows = [
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash",
+                 "input": {"command": "forgectl desk add ./fix.sh --why y"}}
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": true,
+                 "content": "Exit code 2\n\n   ERROR\n\n  Desk add: --what is required unless the file has a '# WHAT:' line (one line: what the script does)."}
+            ]}}),
+        ]
+        .map(|r| r.to_string())
+        .join("\n");
+        assert_eq!(run_with(&rows, &path).outcome, Outcome::Allow);
     }
 
     #[test]
