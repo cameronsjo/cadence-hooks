@@ -17,6 +17,8 @@ pub mod guard_secret_dump;
 pub mod memory_guard;
 /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR.
 pub mod nudge_polish_before_pr;
+/// Where an overshare-audited command sends its text, when readable exactly.
+mod overshare_destination;
 /// Nudge when the installed cadence-hooks binary or Claude Code has drifted
 /// behind the plugin-shipped platform baseline (SessionStart).
 pub mod platform_drift;

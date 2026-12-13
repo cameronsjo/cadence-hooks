@@ -13,10 +13,11 @@
 
 use cadence_hooks_core::config::{self, AllowEntry, env_allow_entries, env_extra_hosts};
 use cadence_hooks_core::display::{MAX_PATH_DISPLAY, sanitize_field};
-use cadence_hooks_core::push::{PushInvocation, push_locations_reading};
+use cadence_hooks_core::push::{
+    PushInvocation, PushUrlResolution, push_locations_reading, resolve_push_url,
+};
 use cadence_hooks_core::shell::{
-    GitQuery, UnreadEval, git_command_detailed, git_push_segments, host_and_repo_from_url,
-    strip_group_wrappers,
+    UnreadEval, git_push_segments, host_and_repo_from_url, strip_group_wrappers,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
@@ -52,55 +53,6 @@ fn check_owner(
         allowed_repos,
         extra_hosts,
     )
-}
-
-/// Push-URL resolution outcome. Both failures allow: `Failed` (no such
-/// remote, a refspec read as one, not a repository) leaves git to refuse the
-/// push, and `TimedOut` (the #271 subprocess deadline) is the guard's own
-/// infrastructure failing.
-enum PushUrlResolution {
-    Url(String),
-    Failed,
-    TimedOut,
-}
-
-/// Resolve the push URL for a git repo.
-fn resolve_push_url(work_dir: &str, explicit_remote: Option<&str>) -> PushUrlResolution {
-    let get_url = |remote: &str| match git_command_detailed(
-        work_dir,
-        &["remote", "get-url", "--push", remote],
-    ) {
-        GitQuery::Value(url) => PushUrlResolution::Url(url),
-        GitQuery::Failed => PushUrlResolution::Failed,
-        GitQuery::TimedOut => PushUrlResolution::TimedOut,
-    };
-
-    if let Some(remote) = explicit_remote {
-        return get_url(remote);
-    }
-
-    // No explicit remote — find where bare push would go
-    let branch = match git_command_detailed(work_dir, &["branch", "--show-current"]) {
-        GitQuery::Value(branch) => branch,
-        GitQuery::Failed => return PushUrlResolution::Failed,
-        GitQuery::TimedOut => return PushUrlResolution::TimedOut,
-    };
-    // git's own order for where a bare push goes: `branch.<b>.pushRemote`,
-    // then `remote.pushDefault`, then `branch.<b>.remote`, then `origin`
-    // (cadence-hooks#1156).
-    for key in [
-        format!("branch.{branch}.pushRemote"),
-        "remote.pushDefault".to_string(),
-        format!("branch.{branch}.remote"),
-    ] {
-        match git_command_detailed(work_dir, &["config", &key]) {
-            GitQuery::Value(remote) if !remote.is_empty() => return get_url(&remote),
-            // Not configured is a normal git state — try the next key.
-            GitQuery::Value(_) | GitQuery::Failed => {}
-            GitQuery::TimedOut => return PushUrlResolution::TimedOut,
-        }
-    }
-    get_url("origin")
 }
 
 /// The nudge for a push whose remote is not on the allowlist. It names the
