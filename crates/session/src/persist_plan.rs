@@ -5499,7 +5499,8 @@ mod tests {
         assert!(msg.contains("NOT persisted"), "{msg}");
         // The hand save names the dir the hook itself would have used.
         assert!(msg.contains("save it under"), "{msg}");
-        assert!(msg.contains("docs/plans"), "{msg}");
+        let plans = Path::new("docs").join("plans").display().to_string();
+        assert!(msg.contains(&plans), "{msg}");
         assert!(!tmp.path().join("docs").exists());
     }
 
