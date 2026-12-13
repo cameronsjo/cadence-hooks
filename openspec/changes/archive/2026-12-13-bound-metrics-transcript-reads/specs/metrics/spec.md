@@ -15,6 +15,10 @@ The metrics loggers SHALL open a transcript only when its path resolves to a reg
 - **WHEN** a session's transcript is larger than 512 MiB
 - **THEN** its `sessions.jsonl` row prices the whole lines in the first 512 MiB and carries `transcriptPartial` `true`
 
+#### Scenario: Commit marker past the cap
+- **WHEN** `log-commit` has no usable offset hint and the previous commit's marker message sits more than 512 MiB into the transcript
+- **THEN** it scans the last 512 MiB: with the marker there, the row prices the range after it in full; with no marker there, the row prices that window and carries `transcriptPartial` `true`
+
 #### Scenario: Normal transcript
 - **WHEN** a session's transcript is under the cap
 - **THEN** its row is the same as before and has no `transcriptPartial` key
