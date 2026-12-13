@@ -362,6 +362,14 @@ pub struct HookInput {
     /// object could not be salvaged at all. Derived, never deserialized.
     #[serde(skip)]
     pub mistyped_tool_input: Vec<&'static str>,
+    /// `tool_response` keys that were present but failed their typed shape,
+    /// and so were dropped while the rest of `tool_response` was kept (see
+    /// [`salvage_tool_response`], Linear CAM-2687). Before this salvage one
+    /// mistyped field turned the whole response into `None`, which hid an
+    /// `ExitPlanMode` approval's `isAgent` and plan. Derived, never
+    /// deserialized.
+    #[serde(skip)]
+    pub mistyped_tool_response: Vec<&'static str>,
     /// True when `tool_input` was present and non-null but not a JSON object
     /// (a string, array, number, or bool). Derived, never deserialized.
     #[serde(skip)]
@@ -438,6 +446,7 @@ impl From<StrictHookInput> for HookInput {
             prompt: s.prompt,
             schema_drift: Vec::new(),
             mistyped_tool_input: Vec::new(),
+            mistyped_tool_response: Vec::new(),
             tool_input_non_object: false,
             mistyped_top_level: Vec::new(),
             mcp_tool_input: None,
@@ -821,6 +830,23 @@ fn salvage_tool_input(value: &mut serde_json::Value) -> Vec<&'static str> {
     salvage_fields::<ToolInput>(map, TOOL_INPUT_KEYS, "tool_input")
 }
 
+/// Salvage a `tool_response` object whose modeled field is mistyped, the
+/// response-side twin of [`salvage_tool_input`] (Linear CAM-2687): each key
+/// that fails [`ToolResponse`]'s typed shape on its own is dropped and named,
+/// and the rest parses. Without it one drifted field (an `ExitPlanMode`
+/// `filePath` object, say) degraded the whole response to `None`, and
+/// `persist-plan-approval` lost the `isAgent` and `plan` it needs, so the
+/// approval went unrecorded with nothing but a `schema_drift` row to show.
+///
+/// Runs only on the failure path; a non-object `tool_response` (a `Read`
+/// string, a `Glob` array) is untouched and still degrades to `None`.
+fn salvage_tool_response(value: &mut serde_json::Value) -> Vec<&'static str> {
+    let Some(serde_json::Value::Object(map)) = value.get_mut("tool_response") else {
+        return Vec::new();
+    };
+    salvage_fields::<ToolResponse>(map, TOOL_RESPONSE_KEYS, "tool_response")
+}
+
 /// Drop every key of `map` whose value fails `T`'s typed shape on its own,
 /// returning the dropped keys as static names from `known` (`whole` for a key
 /// outside it). When the map still fails with nothing left to drop (duplicate
@@ -1199,6 +1225,7 @@ impl HookInput {
             .flatten()
             .filter(|v| !v.is_null());
         let mistyped = salvage_tool_input(&mut value);
+        let mistyped_response = salvage_tool_response(&mut value);
         let mistyped_top_level = salvage_top_level::<HookInput>(&mut value);
         let mut input: HookInput = serde_json::from_value(value).map_err(|e| {
             plain(json_parse_failure(&e, raw, || {
@@ -1209,6 +1236,7 @@ impl HookInput {
         })?;
         input.schema_drift = drift;
         input.mistyped_tool_input = mistyped;
+        input.mistyped_tool_response = mistyped_response;
         input.mistyped_top_level = mistyped_top_level;
         input.tool_input_non_object = tool_input_non_object;
         input.mcp_tool_input = mcp_tool_input;
@@ -4313,6 +4341,35 @@ mod tests {
             input.tool_input.and_then(|ti| ti.file_path).as_deref(),
             Some("src/main.rs")
         );
+    }
+
+    #[test]
+    fn mistyped_tool_response_field_is_dropped_and_the_rest_kept() {
+        // Linear CAM-2687: one drifted response field used to turn the whole
+        // response into `None`, losing an ExitPlanMode approval's `isAgent`
+        // and `plan`. The salvage drops only the field, and names it, while
+        // the drift row still records the drift.
+        let input = HookInput::from_json(
+            r##"{"tool_name":"ExitPlanMode","tool_response":{"plan":"# P","isAgent":false,"filePath":{"p":1},"hasTaskTool":"x"}}"##,
+        )
+        .expect("a drifted response must still parse");
+        let tr = input.tool_response.as_ref().expect("the response survives");
+        assert_eq!(tr.is_agent, Some(false));
+        assert_eq!(tr.plan.as_deref(), Some("# P"));
+        assert!(tr.file_path.is_none());
+        assert_eq!(input.mistyped_tool_response, ["filePath", "hasTaskTool"]);
+        assert_eq!(input.schema_drift.len(), 1);
+        assert_eq!(input.schema_drift[0].field, "filePath");
+    }
+
+    #[test]
+    fn well_typed_tool_response_reports_nothing_mistyped() {
+        let input = HookInput::from_json(
+            r##"{"tool_name":"ExitPlanMode","tool_response":{"plan":"# P","isAgent":false,"filePath":null}}"##,
+        )
+        .unwrap();
+        assert!(input.mistyped_tool_response.is_empty());
+        assert!(input.schema_drift.is_empty());
     }
 
     #[test]
