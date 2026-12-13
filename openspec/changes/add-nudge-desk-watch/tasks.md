@@ -1,7 +1,7 @@
 ## 1. Check
 
-- [x] 1.1 `desk_watch`: parse `forgectl desk add|ask|watch` per segment, read main-thread Bash commands from the transcript tail, compute pending names, nudge once per name with per-session state.
-- [x] 1.2 Unit tests: add with no watch nudges once; ask nudges; add then watch is silent (separate calls and one call); watch for another name nudges; watch before the add does not cover it; no forgectl is silent; unreadable state does not block; nameless watch covers; sidechain rows skipped; unsafe names not rendered.
+- [x] 1.1 `desk_watch`: parse `forgectl desk add FILE|ask|watch` per segment (value-taking flags consumed), join each main-thread Bash call to its output, track scripts by printed `NN-` name (stem fallback) and asks by printed `ask-` id, nudge once per item with per-session state.
+- [x] 1.2 Unit tests from forgectl's real shapes: add with no watch nudges once; add then watch of the printed name (with `--deadline`) is silent; same-call add and watch silent; watch for another name nudges; stem fallback; watch before add; ask nudges by id; ask then `--responses <id>` or `--notify self` silent; `--responses` does not cover a script; no forgectl silent; unreadable state does not block.
 
 ## 2. Registration
 

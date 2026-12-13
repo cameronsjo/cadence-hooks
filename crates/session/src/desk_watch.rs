@@ -1,28 +1,37 @@
 //! `session nudge-desk-watch` — UserPromptSubmit (Linear CAM-2555).
 //!
-//! `forgectl desk add <name>` (or `desk ask <name>`) queues a desk item for the
-//! operator. Unless the session also starts `forgectl desk watch <name>`, it
-//! never learns the item finished, and the operator has to say so. This hook
-//! reminds the agent, once per item, to start the watch.
+//! `forgectl desk add FILE` queues a script for the operator, and `forgectl
+//! desk ask --title TEXT` queues a question. Unless the session also starts a
+//! `forgectl desk watch` for that item, it never learns the item finished, and
+//! the operator has to say so. This hook reminds the agent, once per item, to
+//! start the watch.
+//!
+//! **forgectl's shapes.** `desk add FILE` names the item `NN-<basename stem>`
+//! and prints it (`name=` line, or `"name"` under `--json`); the item is
+//! followed with `desk watch NAME`. `desk ask` takes no name operand: forgectl
+//! generates an `ask-…` id, followed with `desk watch --responses ID`, and an
+//! ask made with `--notify self` reports back on its own. The values of
+//! forgectl's value-taking flags ([`VALUE_FLAGS`]) are never read as operands.
 //!
 //! **When it judges.** The rule is "by the end of the turn that ran the add".
 //! The binary has no Stop check, and a PostToolUse check on the add itself
 //! fires before a later call in the same turn can start the watch. So the hook
 //! runs on the next UserPromptSubmit, when every turn in the transcript has
-//! ended, and reads the transcript tail ([`TAIL_BYTES`]): an add or ask with no
-//! later watch for the same name is pending. Every pending name it has not
-//! already named this session is listed in one nudge, then recorded in
-//! `<state>/<sid>.desk-watch` so it is never named again.
+//! ended, and reads the transcript tail ([`TAIL_BYTES`]).
 //!
-//! **What counts as a watch.** Any `forgectl desk watch` Bash call after the
-//! add, background or not, whose first operand is that name; a watch with no
-//! name operand covers every add before it; `desk add --watch` covers itself.
-//! A name this hook cannot read literally (a substitution, a quote it would
-//! render, too long) is skipped, so the hook judges only what it read.
+//! **What it reads.** Main-thread Bash `tool_use` rows and their `tool_result`
+//! rows only; a watch or add made through any other tool is not seen (a missed
+//! add is silent; a watch outside Bash after a Bash add reads as missing). A
+//! script item's name comes from the add's printed output; when the output is
+//! not readable, a later `desk watch` whose name is the stem or ends in
+//! `-<stem>` covers it. An ask whose id cannot be read is not tracked. A
+//! `desk watch` with no name and no `--responses` covers every script before
+//! it; `desk watch --responses` with no id covers every ask before it.
 //!
-//! Advisory only: it never blocks. A session that never ran forgectl reads no
-//! state file and says nothing. Every failure allows (ADR-0001), including an
-//! unreadable or unwritable state file.
+//! Every item still pending is named once per session, then recorded in
+//! `<state>/<sid>.desk-watch`. Advisory only: it never blocks. A session that
+//! never ran forgectl reads no state file and says nothing. Every failure
+//! allows (ADR-0001), including an unreadable or unwritable state file.
 
 use crate::identity;
 use cadence_hooks_core::shell::{
@@ -30,7 +39,7 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 /// How much of the transcript's end is read. An add whose row falls outside
@@ -44,27 +53,105 @@ const MAX_STATE_BYTES: u64 = 16 * 1024;
 /// Longest item name rendered into the nudge.
 const MAX_NAME_LEN: usize = 64;
 
+/// forgectl desk flags that take a value as the next word. Their values are
+/// never read as an item name, file or id.
+pub const VALUE_FLAGS: &[&str] = &[
+    "--deadline",
+    "--skip",
+    "--dir",
+    "--since",
+    "--what",
+    "--why",
+    "--name",
+    "--after",
+    "--title",
+    "--bucket",
+    "--link",
+    "--from",
+    "--allow",
+    "--notify",
+    "--steps-file",
+];
+
 /// What one `forgectl desk` call does, as far as this hook cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeskCall {
-    /// `desk add|ask <name>` with no `--watch`.
-    Queue(String),
-    /// `desk watch <name>`.
+    /// `desk add FILE`: the stem forgectl names the item after (`--name`'s
+    /// value when given, else FILE's basename without its extension).
+    Add { stem: String },
+    /// `desk ask …`; `notify_self` when it carries `--notify self`.
+    Ask { notify_self: bool },
+    /// `desk watch NAME`.
     Watch(String),
-    /// `desk watch` with no name operand: covers every earlier add.
+    /// `desk watch --responses [ID]`.
+    WatchResponses(Option<String>),
+    /// `desk watch` with no name and no `--responses`: covers every script.
     WatchAll,
 }
 
-/// An item name the hook will track and render: 1 to [`MAX_NAME_LEN`] of
-/// `[A-Za-z0-9._:/@+-]`, not starting with `-`. An allowlist, because the name
-/// lands in text the agent reads as an instruction.
+/// An item name, stem or id the hook will track and render: 1 to
+/// [`MAX_NAME_LEN`] of `[A-Za-z0-9._:@+-]`, not starting with `-`. An
+/// allowlist, because the name lands in text the agent reads as an instruction.
 pub fn renderable_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
         && !name.starts_with('-')
         && name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@+-".contains(&b))
+}
+
+/// A desk call's operands split into flags (`--flag` → value, `None` for a
+/// bare flag) and positional words, with each value flag's value consumed.
+struct Operands {
+    flags: Vec<(String, Option<String>)>,
+    positional: Vec<String>,
+}
+
+fn split_operands(words: &[String]) -> Operands {
+    let mut flags = Vec::new();
+    let mut positional = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        if let Some((flag, value)) = word.split_once('=').filter(|_| word.starts_with("--")) {
+            flags.push((flag.to_string(), Some(value.to_string())));
+        } else if word.starts_with('-') {
+            if VALUE_FLAGS.contains(&word.as_str()) {
+                flags.push((word.clone(), words.get(i + 1).cloned()));
+                i += 1;
+            } else {
+                flags.push((word.clone(), None));
+            }
+        } else {
+            positional.push(word.clone());
+        }
+        i += 1;
+    }
+    Operands { flags, positional }
+}
+
+impl Operands {
+    fn has(&self, flag: &str) -> bool {
+        self.flags.iter().any(|(f, _)| f == flag)
+    }
+
+    fn value(&self, flag: &str) -> Option<&str> {
+        self.flags
+            .iter()
+            .find(|(f, _)| f == flag)
+            .and_then(|(_, v)| v.as_deref())
+    }
+}
+
+/// The stem forgectl names a script item after: the basename without its last
+/// extension.
+fn file_stem(file: &str) -> &str {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    match base.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => base,
+    }
 }
 
 /// Pure: every `forgectl desk add|ask|watch` call in `command`, in order.
@@ -85,46 +172,125 @@ pub fn desk_calls(command: &str) -> Vec<DeskCall> {
             continue;
         }
         let Some(verb) = rest.next() else { continue };
-        let operands: Vec<&String> = rest.collect();
-        let name = operands
-            .iter()
-            .find(|t| !t.starts_with('-'))
-            .map(|t| t.as_str());
+        let words: Vec<String> = rest.cloned().collect();
+        let ops = split_operands(&words);
         match verb.as_str() {
-            "add" | "ask" => {
-                if operands.iter().any(|t| t.as_str() == "--watch") {
-                    continue;
-                }
-                if let Some(name) = name.filter(|n| renderable_name(n)) {
-                    out.push(DeskCall::Queue(name.to_string()));
+            "add" => {
+                let stem = ops
+                    .value("--name")
+                    .or_else(|| ops.positional.first().map(|f| file_stem(f)));
+                if let Some(stem) = stem.filter(|s| renderable_name(s)) {
+                    out.push(DeskCall::Add {
+                        stem: stem.to_string(),
+                    });
                 }
             }
-            "watch" => match name {
-                None => out.push(DeskCall::WatchAll),
-                Some(name) => out.push(DeskCall::Watch(name.to_string())),
-            },
+            "ask" => out.push(DeskCall::Ask {
+                notify_self: ops.value("--notify") == Some("self"),
+            }),
+            "watch" => {
+                let first = ops.positional.first().cloned();
+                if ops.has("--responses") {
+                    let id = ops.value("--responses").map(str::to_string).or(first);
+                    out.push(DeskCall::WatchResponses(id));
+                } else {
+                    match first {
+                        Some(name) => out.push(DeskCall::Watch(name)),
+                        None => out.push(DeskCall::WatchAll),
+                    }
+                }
+            }
             _ => {}
         }
     }
     out
 }
 
-/// Pure: the Bash commands the main thread ran in `tail`, in order. Sidechain
-/// rows and unparseable lines are skipped.
-pub fn bash_commands(tail: &str) -> Vec<String> {
+/// Pure: the item names a `desk add` printed, in order: each `name=` word,
+/// or the `"name"` of a `--json` object.
+pub fn printed_names(output: &str) -> Vec<String> {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(output.trim()) {
+        return map
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| renderable_name(n))
+            .map(|n| vec![n.to_string()])
+            .unwrap_or_default();
+    }
+    output
+        .split_whitespace()
+        .filter_map(|w| w.strip_prefix("name="))
+        .map(|v| v.trim_matches(|c| c == '"' || c == '\'' || c == ','))
+        .filter(|n| renderable_name(n))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Pure: the ask ids (`ask-` plus alphanumerics) a `desk ask` printed, in order.
+pub fn printed_ask_ids(output: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut rest = output;
+    while let Some(at) = rest.find("ask-") {
+        let boundary = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-');
+        let tail = &rest[at + 4..];
+        let len = tail
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(tail.len());
+        if boundary && len > 0 {
+            let id = format!("ask-{}", &tail[..len]);
+            if renderable_name(&id) && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        rest = &tail[len..];
+    }
+    out
+}
+
+/// One main-thread Bash call: its command and, when the tail holds it, its
+/// output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BashCall {
+    pub command: String,
+    pub output: Option<String>,
+}
+
+fn main_thread_row(line: &str, kind: &str) -> Option<Value> {
+    let row = serde_json::from_str::<Value>(line).ok()?;
+    (row.get("type").and_then(Value::as_str) == Some(kind)
+        && row.get("isSidechain").and_then(Value::as_bool) != Some(true))
+    .then_some(row)
+}
+
+fn result_text(content: &Value) -> Option<String> {
+    match content {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(parts) => Some(
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
+/// Pure: the forgectl Bash calls the main thread ran in `tail`, in order, each
+/// joined to its `tool_result` by tool_use id. Sidechain rows and unparseable
+/// lines are skipped.
+pub fn bash_calls(tail: &str) -> Vec<BashCall> {
+    let mut calls: Vec<(String, BashCall)> = Vec::new();
     for line in tail.lines() {
         if !line.contains("forgectl") || !line.contains("\"tool_use\"") {
             continue;
         }
-        let Ok(row) = serde_json::from_str::<Value>(line) else {
+        let Some(row) = main_thread_row(line, "assistant") else {
             continue;
         };
-        if row.get("type").and_then(Value::as_str) != Some("assistant")
-            || row.get("isSidechain").and_then(Value::as_bool) == Some(true)
-        {
-            continue;
-        }
         let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
             continue;
         };
@@ -132,56 +298,159 @@ pub fn bash_commands(tail: &str) -> Vec<String> {
             if block.get("type").and_then(Value::as_str) == Some("tool_use")
                 && block.get("name").and_then(Value::as_str) == Some("Bash")
                 && let Some(command) = block.pointer("/input/command").and_then(Value::as_str)
+                && command.contains("forgectl")
             {
-                out.push(command.to_string());
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                calls.push((
+                    id,
+                    BashCall {
+                        command: command.to_string(),
+                        output: None,
+                    },
+                ));
             }
         }
     }
-    out
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let wanted: HashMap<String, usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (id, _))| !id.is_empty())
+        .map(|(i, (id, _))| (id.clone(), i))
+        .collect();
+    for line in tail.lines() {
+        if !line.contains("\"tool_result\"") {
+            continue;
+        }
+        let Some(row) = main_thread_row(line, "user") else {
+            continue;
+        };
+        let Some(content) = row.pointer("/message/content").and_then(Value::as_array) else {
+            continue;
+        };
+        for block in content {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(&i) = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .and_then(|id| wanted.get(id))
+            else {
+                continue;
+            };
+            calls[i].1.output = block.get("content").and_then(result_text);
+        }
+    }
+    calls.into_iter().map(|(_, call)| call).collect()
 }
 
-/// Pure: the queued names no later watch covers, in first-queued order.
-pub fn pending(commands: &[String]) -> Vec<String> {
-    let mut queued: Vec<String> = Vec::new();
-    for command in commands {
-        for call in desk_calls(command) {
-            match call {
-                DeskCall::Queue(name) => {
-                    if !queued.contains(&name) {
-                        queued.push(name);
-                    }
+/// A queued item no watch has covered yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    /// A script; `name` is the printed `NN-…` name when the output was read.
+    Script { name: Option<String>, stem: String },
+    /// A question, by its printed id.
+    Ask { id: String },
+}
+
+impl Item {
+    /// The key recorded in the state file once the item is named.
+    fn key(&self) -> String {
+        match self {
+            Item::Script { name: Some(n), .. } => n.clone(),
+            Item::Script { name: None, stem } => format!("stem:{stem}"),
+            Item::Ask { id } => id.clone(),
+        }
+    }
+
+    fn covered_by(&self, call: &DeskCall) -> bool {
+        match (self, call) {
+            (Item::Script { .. }, DeskCall::WatchAll) => true,
+            (Item::Script { name: Some(n), .. }, DeskCall::Watch(w)) => n == w,
+            (Item::Script { name: None, stem }, DeskCall::Watch(w)) => {
+                w == stem || w.ends_with(&format!("-{stem}"))
+            }
+            (Item::Ask { .. }, DeskCall::WatchResponses(None)) => true,
+            (Item::Ask { id }, DeskCall::WatchResponses(Some(w))) => id == w,
+            _ => false,
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Item::Script { name: Some(n), .. } => {
+                format!("`{n}` (`forgectl desk watch {n}`)")
+            }
+            Item::Script { name: None, stem } => format!(
+                "the `{stem}` script (`forgectl desk watch <NN>-{stem}`, with the name `desk add` printed)"
+            ),
+            Item::Ask { id } => format!("`{id}` (`forgectl desk watch --responses {id}`)"),
+        }
+    }
+}
+
+/// Pure: the queued items no later watch covers, in queue order.
+pub fn pending(calls: &[BashCall]) -> Vec<Item> {
+    let mut queued: Vec<Item> = Vec::new();
+    for call in calls {
+        let output = call.output.as_deref().unwrap_or_default();
+        let mut names = printed_names(output).into_iter();
+        let mut ids = printed_ask_ids(output).into_iter();
+        for desk in desk_calls(&call.command) {
+            let item = match &desk {
+                DeskCall::Add { stem } => Some(Item::Script {
+                    name: names.next(),
+                    stem: stem.clone(),
+                }),
+                DeskCall::Ask { notify_self } => {
+                    let id = ids.next();
+                    id.filter(|_| !notify_self).map(|id| Item::Ask { id })
                 }
-                DeskCall::Watch(name) => queued.retain(|n| *n != name),
-                DeskCall::WatchAll => queued.clear(),
+                watch => {
+                    queued.retain(|item| !item.covered_by(watch));
+                    None
+                }
+            };
+            if let Some(item) = item
+                && !queued.contains(&item)
+            {
+                queued.push(item);
             }
         }
     }
     queued
 }
 
-/// Pure: the names to name now (pending and not yet said), and the nudge text.
-pub fn decide(pending: &[String], said: &BTreeSet<String>) -> Option<(Vec<String>, String)> {
-    let fresh: Vec<String> = pending
+/// Pure: the items to name now (pending and not yet said), and the nudge text.
+pub fn decide(pending: &[Item], said: &BTreeSet<String>) -> Option<(Vec<String>, String)> {
+    let fresh: Vec<&Item> = pending
         .iter()
-        .filter(|n| !said.contains(*n))
-        .cloned()
+        .filter(|i| !said.contains(&i.key()))
         .collect();
-    let first = fresh.first()?;
+    if fresh.is_empty() {
+        return None;
+    }
     let list = fresh
         .iter()
-        .map(|n| format!("`{n}`"))
+        .map(|i| i.render())
         .collect::<Vec<_>>()
-        .join(", ");
+        .join("; ");
     let text = format!(
-        "forgectl desk item(s) {list} were queued with no `forgectl desk watch` started \
-         for them. Start one in the background now (for example `forgectl desk watch {first}` \
-         with run_in_background), so you learn when the item finishes without the operator \
-         having to tell you."
+        "forgectl desk item(s) were queued with no `forgectl desk watch` started for them: \
+         {list}. Start each watch in the background (run_in_background), so you learn when \
+         the item finishes without the operator having to tell you."
     );
-    Some((fresh, text))
+    Some((fresh.iter().map(|i| i.key()).collect(), text))
 }
 
-/// Names already said, one per line. Missing or unreadable reads as none.
+/// Keys already said, one per line. Missing or unreadable reads as none.
 fn read_said(path: &Path) -> BTreeSet<String> {
     cadence_hooks_core::paths::read_capped(path, MAX_STATE_BYTES)
         .unwrap_or_default()
@@ -192,7 +461,7 @@ fn read_said(path: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-/// Record `said`. A failed write is ignored: at worst the name is said again.
+/// Record `said`. A failed write is ignored: at worst an item is named again.
 fn write_said(path: &Path, said: &BTreeSet<String>) {
     let mut text = said.iter().cloned().collect::<Vec<_>>().join("\n");
     text.push('\n');
@@ -205,11 +474,11 @@ fn write_said(path: &Path, said: &BTreeSet<String>) {
 
 /// Pure over its inputs apart from the state file at `marker`.
 pub fn run_with(tail: &str, marker: &Path) -> CheckResult {
-    let commands = bash_commands(tail);
-    if commands.is_empty() {
+    let calls = bash_calls(tail);
+    if calls.is_empty() {
         return CheckResult::allow();
     }
-    let pending = pending(&commands);
+    let pending = pending(&calls);
     if pending.is_empty() {
         return CheckResult::allow();
     }
@@ -253,21 +522,32 @@ mod tests {
     use cadence_hooks_core::Outcome;
     use serde_json::json;
 
-    fn bash(command: &str) -> String {
-        json!({"type": "assistant", "message": {"content": [
-            {"type": "text", "text": "running"},
-            {"type": "tool_use", "name": "Bash", "input": {"command": command}}
-        ]}})
-        .to_string()
+    /// One Bash call as the transcript records it: the assistant's tool_use
+    /// row, then (when `output` is given) the user's tool_result row.
+    fn call(id: &str, command: &str, output: Option<&str>) -> String {
+        let mut rows = vec![
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "running"},
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": command}}
+            ]}})
+            .to_string(),
+        ];
+        if let Some(out) = output {
+            rows.push(
+                json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": id,
+                     "content": [{"type": "text", "text": out}]}
+                ]}})
+                .to_string(),
+            );
+        }
+        rows.join("\n")
     }
 
-    fn tail(commands: &[&str]) -> String {
-        commands
-            .iter()
-            .map(|c| bash(c))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+    /// The output of a real `forgectl desk add ./fix.sh …`.
+    const ADD_FIX: &str = "queued name=17-fix bucket=now path=/desk/17-fix.sh";
+    /// The output of a real `forgectl desk ask --title …`.
+    const ASK_OUT: &str = "asked id=ask-1a2b3c4d bucket=now";
 
     fn marker() -> (tempfile::TempDir, std::path::PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
@@ -275,60 +555,131 @@ mod tests {
         (tmp, path)
     }
 
+    fn add_fix() -> String {
+        call(
+            "t1",
+            "forgectl desk add ./fix.sh --what 'Fix x' --why 'needs sudo'",
+            Some(ADD_FIX),
+        )
+    }
+
     #[test]
     fn an_add_with_no_watch_nudges_once() {
         let (_tmp, path) = marker();
-        let t = tail(&["forgectl desk add build-x --title 'Build x'"]);
+        let t = add_fix();
         let first = run_with(&t, &path);
         assert_eq!(first.outcome, Outcome::Nudge);
         let msg = first.message.unwrap();
-        assert!(msg.contains("`build-x`"), "{msg}");
-        assert!(msg.contains("forgectl desk watch build-x"), "{msg}");
+        assert!(msg.contains("`forgectl desk watch 17-fix`"), "{msg}");
         assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
     }
 
     #[test]
-    fn an_ask_with_no_watch_nudges() {
+    fn an_add_then_a_watch_of_the_printed_name_is_silent() {
         let (_tmp, path) = marker();
-        let t = tail(&["cd /x && forgectl desk ask approve-y"]);
-        assert_eq!(run_with(&t, &path).outcome, Outcome::Nudge);
-    }
-
-    #[test]
-    fn an_add_then_a_watch_for_that_name_is_silent() {
-        let (_tmp, path) = marker();
-        let t = tail(&[
-            "forgectl desk add build-x",
-            "echo between",
-            "forgectl desk watch build-x",
-        ]);
+        let t = [
+            add_fix(),
+            call("t2", "echo between", Some("between")),
+            call("t3", "forgectl desk watch --deadline 540 17-fix", None),
+        ]
+        .join("\n");
         assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
         assert!(!path.exists(), "a silent run writes no state");
+    }
 
-        let same_call = tail(&["forgectl desk add build-x && forgectl desk watch build-x &"]);
-        assert_eq!(run_with(&same_call, &path).outcome, Outcome::Allow);
+    #[test]
+    fn an_add_and_watch_in_one_call_is_silent() {
+        let (_tmp, path) = marker();
+        let t = call(
+            "t1",
+            "forgectl desk add ./fix.sh --what a --why b && forgectl desk watch 17-fix &",
+            Some(ADD_FIX),
+        );
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
     }
 
     #[test]
     fn a_watch_for_a_different_name_still_nudges() {
         let (_tmp, path) = marker();
-        let t = tail(&["forgectl desk add build-x", "forgectl desk watch build-y"]);
+        let t = [add_fix(), call("t2", "forgectl desk watch 18-other", None)].join("\n");
         let result = run_with(&t, &path);
         assert_eq!(result.outcome, Outcome::Nudge);
-        assert!(result.message.unwrap().contains("`build-x`"));
+        assert!(result.message.unwrap().contains("`17-fix`"));
+    }
+
+    #[test]
+    fn an_unread_add_output_matches_a_watch_by_stem() {
+        let (_tmp, path) = marker();
+        let add = call("t1", "forgectl desk add scripts/fix.sh", None);
+        let covered = [add.clone(), call("t2", "forgectl desk watch 17-fix", None)].join("\n");
+        assert_eq!(run_with(&covered, &path).outcome, Outcome::Allow);
+        let result = run_with(&add, &path);
+        assert_eq!(result.outcome, Outcome::Nudge);
+        assert!(result.message.unwrap().contains("<NN>-fix"));
     }
 
     #[test]
     fn a_watch_before_the_add_does_not_cover_it() {
         let (_tmp, path) = marker();
-        let t = tail(&["forgectl desk watch build-x", "forgectl desk add build-x"]);
+        let t = [call("t0", "forgectl desk watch 17-fix", None), add_fix()].join("\n");
+        assert_eq!(run_with(&t, &path).outcome, Outcome::Nudge);
+    }
+
+    #[test]
+    fn an_ask_with_no_watch_nudges_by_its_id() {
+        let (_tmp, path) = marker();
+        let t = call(
+            "t1",
+            "forgectl desk ask --title 'Approve deploy?' --bucket now",
+            Some(ASK_OUT),
+        );
+        let result = run_with(&t, &path);
+        assert_eq!(result.outcome, Outcome::Nudge);
+        let msg = result.message.unwrap();
+        assert!(
+            msg.contains("`forgectl desk watch --responses ask-1a2b3c4d`"),
+            "{msg}"
+        );
+        assert!(!msg.contains("Approve"), "{msg}");
+    }
+
+    #[test]
+    fn an_ask_then_a_responses_watch_is_silent() {
+        let (_tmp, path) = marker();
+        let ask = call("t1", "forgectl desk ask --title 'Go?'", Some(ASK_OUT));
+        let by_id = [
+            ask.clone(),
+            call("t2", "forgectl desk watch --responses ask-1a2b3c4d", None),
+        ]
+        .join("\n");
+        assert_eq!(run_with(&by_id, &path).outcome, Outcome::Allow);
+        let self_notify = call(
+            "t1",
+            "forgectl desk ask --title 'Go?' --notify self",
+            Some(ASK_OUT),
+        );
+        assert_eq!(run_with(&self_notify, &path).outcome, Outcome::Allow);
+    }
+
+    #[test]
+    fn a_responses_watch_does_not_cover_a_script() {
+        let (_tmp, path) = marker();
+        let t = [
+            add_fix(),
+            call("t2", "forgectl desk watch --responses", None),
+        ]
+        .join("\n");
         assert_eq!(run_with(&t, &path).outcome, Outcome::Nudge);
     }
 
     #[test]
     fn a_session_with_no_forgectl_is_silent() {
         let (_tmp, path) = marker();
-        let t = tail(&["git status", "cargo test"]);
+        let t = [
+            call("t1", "git status", Some("clean")),
+            call("t2", "cargo test", None),
+        ]
+        .join("\n");
         assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
         assert_eq!(run_with("", &path).outcome, Outcome::Allow);
         assert!(!path.exists());
@@ -341,47 +692,84 @@ mod tests {
         // and never blocks.
         let (_tmp, path) = marker();
         std::fs::create_dir_all(&path).unwrap();
-        let t = tail(&["forgectl desk add build-x"]);
-        let result = run_with(&t, &path);
+        let result = run_with(&add_fix(), &path);
         assert_ne!(result.outcome, Outcome::Block);
         assert_eq!(result.outcome, Outcome::Nudge);
     }
 
     #[test]
-    fn desk_calls_reads_the_shapes() {
+    fn desk_calls_reads_forgectl_shapes() {
         assert_eq!(
-            desk_calls("/usr/local/bin/forgectl --json desk add a.b"),
-            vec![DeskCall::Queue("a.b".into())]
+            desk_calls("/usr/local/bin/forgectl desk add --what a --why b ./x/fix.sh"),
+            vec![DeskCall::Add { stem: "fix".into() }]
         );
-        assert_eq!(desk_calls("forgectl desk watch"), vec![DeskCall::WatchAll]);
-        assert_eq!(desk_calls("forgectl desk add --watch a"), vec![]);
-        assert_eq!(desk_calls("forgectl desk add \"$NAME\""), vec![]);
+        assert_eq!(
+            desk_calls("forgectl desk add ./fix.sh --name rebuild"),
+            vec![DeskCall::Add {
+                stem: "rebuild".into()
+            }]
+        );
+        assert_eq!(
+            desk_calls("forgectl desk watch --deadline 540 --skip 2 17-fix"),
+            vec![DeskCall::Watch("17-fix".into())]
+        );
+        assert_eq!(
+            desk_calls("forgectl desk watch --since=3 --dir /d"),
+            vec![DeskCall::WatchAll]
+        );
+        assert_eq!(
+            desk_calls("forgectl desk watch --responses ask-1"),
+            vec![DeskCall::WatchResponses(Some("ask-1".into()))]
+        );
+        assert_eq!(
+            desk_calls("forgectl desk ask --title now --notify self"),
+            vec![DeskCall::Ask { notify_self: true }]
+        );
+        assert_eq!(desk_calls("forgectl desk add \"$FILE\""), vec![]);
         assert_eq!(desk_calls("forgectl desk list"), vec![]);
         assert_eq!(desk_calls("forgectl env keys --file .env"), vec![]);
-        assert_eq!(desk_calls("echo forgectl desk add a"), vec![]);
+        assert_eq!(desk_calls("echo forgectl desk add a.sh"), vec![]);
     }
 
     #[test]
-    fn a_nameless_watch_covers_earlier_adds() {
+    fn printed_output_is_read() {
+        assert_eq!(printed_names(ADD_FIX), vec!["17-fix".to_string()]);
+        assert_eq!(
+            printed_names(r#"{"name":"17-fix","bucket":"now"}"#),
+            vec!["17-fix".to_string()]
+        );
+        assert!(printed_names("name=a`b").is_empty());
+        assert_eq!(printed_ask_ids(ASK_OUT), vec!["ask-1a2b3c4d".to_string()]);
+        assert_eq!(
+            printed_ask_ids(r#"{"id":"ask-9f"}"#),
+            vec!["ask-9f".to_string()]
+        );
+        assert!(printed_ask_ids("task-12 mask-x").is_empty());
+    }
+
+    #[test]
+    fn a_nameless_watch_covers_earlier_scripts() {
         let (_tmp, path) = marker();
-        let t = tail(&["forgectl desk add a", "forgectl desk watch"]);
+        let t = [add_fix(), call("t2", "forgectl desk watch", None)].join("\n");
         assert_eq!(run_with(&t, &path).outcome, Outcome::Allow);
     }
 
     #[test]
     fn sidechain_rows_are_skipped() {
         let row = json!({"type": "assistant", "isSidechain": true, "message": {"content": [
-            {"type": "tool_use", "name": "Bash", "input": {"command": "forgectl desk add a"}}
+            {"type": "tool_use", "id": "x", "name": "Bash",
+             "input": {"command": "forgectl desk add a.sh"}}
         ]}})
         .to_string();
-        assert!(bash_commands(&row).is_empty());
+        assert!(bash_calls(&row).is_empty());
     }
 
     #[test]
     fn names_with_unsafe_bytes_are_not_rendered() {
-        assert!(renderable_name("build-x_1.2"));
+        assert!(renderable_name("17-fix_1.2"));
         assert!(!renderable_name("a b"));
         assert!(!renderable_name("a`b"));
+        assert!(!renderable_name("a/b"));
         assert!(!renderable_name("-x"));
         assert!(!renderable_name(&"a".repeat(65)));
     }

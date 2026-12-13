@@ -634,7 +634,7 @@ enum SessionCommands {
     NudgeAfkGap,
     /// Say once when context or a prompt's turn count runs high; CADENCE_NO_CONTEXT_NUDGE opts out (UserPromptSubmit)
     NudgeContext,
-    /// Remind once to start `forgectl desk watch` after a desk add or ask with no watch (UserPromptSubmit)
+    /// Remind once to start `forgectl desk watch` after a desk add or ask no watch covered (UserPromptSubmit)
     NudgeDeskWatch,
     /// Wall-clock stopwatch: start, lap, or stop a named timer (stop logs to timers.jsonl)
     Timer {

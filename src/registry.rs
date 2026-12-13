@@ -851,7 +851,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "nudge-desk-watch",
-        description: "Remind once per item, on the next prompt, to start `forgectl desk watch <name>` when a turn ran `forgectl desk add|ask <name>` and no later watch for that name (UserPromptSubmit)",
+        description: "Remind once per item, on the next prompt, to start `forgectl desk watch NAME` (or `--responses <id>`) when a turn ran `forgectl desk add FILE` or `desk ask` and no later watch covered the item it printed (UserPromptSubmit)",
         namespace: "session",
         events: &[HookEvent::UserPromptSubmit],
         // Remote: reads the transcript tail and a per-session state marker only; silent without forgectl.
