@@ -229,7 +229,20 @@ fn thread_keys(
         }
     };
     let mut keys = vec![format!("thread:{thread}")];
-    for body in extract_body_reads(segment, dir) {
+    let bodies = extract_body_reads(segment, dir);
+    // A body file the reader did not come back with (`gh pr merge -m -F b.md`,
+    // where `-m` is a switch the reader took for a value) is content unseen.
+    let names_body_file = argv.iter().any(|w| {
+        w == "-F" || w == "--body-file" || w.starts_with("--body-file=") || w.starts_with("-F")
+    });
+    if names_body_file
+        && !bodies
+            .iter()
+            .any(|b| matches!(b, BodyRead::Text(_, BodySource::File)))
+    {
+        return None;
+    }
+    for body in bodies {
         match body {
             BodyRead::Text(text, source) => {
                 // The hook reads a body file before the command runs, so
@@ -472,6 +485,7 @@ mod tests {
             "git commit -m x && ssh host 'git push'",
             // A body it cannot see, or that the command writes first.
             "gh pr edit 12 -R own/a --body-file -",
+            "gh pr merge 12 -R own/a -m -F b.md",
             "gh pr edit 12 -R own/a --body-file missing.md",
             "gh pr edit 12 -R own/a --body \"$(cat b.md)\"",
             "sed -i s/a/b/ b.md && gh pr edit 12 -R own/a --body-file b.md",
