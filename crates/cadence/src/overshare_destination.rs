@@ -228,6 +228,11 @@ fn thread_keys(
             format!("{repo}#{number}")
         }
     };
+    // A variable or backtick in the text means the same spelling can post new
+    // text, so the spelling is no record of what was reminded about.
+    if expands_text(segment) {
+        return None;
+    }
     // Every word after the thread, as gh receives it: a new title, subject,
     // inline body or any other changed argument is new content, however the
     // body reader would have parsed it (`gh pr merge -m --body x`).
@@ -329,6 +334,48 @@ fn heredocs_only_fill_text(command: &str) -> bool {
     command
         .match_indices("<<")
         .all(|(at, _)| command[..at].trim_end().ends_with("$(cat"))
+}
+
+/// Could the shell put text into this segment that its spelling does not show:
+/// a variable, a backtick, or a heredoc whose delimiter is not quoted? The body
+/// of a quoted heredoc (`<<'EOF'`) is literal, so it is skipped, and so is the
+/// `$(cat` that wraps it.
+fn expands_text(segment: &str) -> bool {
+    let mut outside = String::new();
+    let mut rest = segment;
+    while let Some(at) = rest.find("<<") {
+        outside.push_str(&rest[..at]);
+        let after = rest[at + 2..].trim_start_matches('-').trim_start();
+        let quoted = after.starts_with(['\'', '"']);
+        let delimiter: String = after
+            .trim_start_matches(['\'', '"'])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let Some(newline) = after.find('\n') else {
+            return true;
+        };
+        if !quoted || delimiter.is_empty() {
+            return true;
+        }
+        let body = &after[newline + 1..];
+        let mut end = None;
+        let mut offset = 0;
+        for line in body.split_inclusive('\n') {
+            offset += line.len();
+            if line.trim() == delimiter {
+                end = Some(offset);
+                break;
+            }
+        }
+        let Some(end) = end else {
+            return true;
+        };
+        outside.push_str(&after[..newline]);
+        rest = &body[end..];
+    }
+    outside.push_str(rest);
+    outside.replace("$(cat", "").contains(['$', '`'])
 }
 
 /// Is every `$(…)` in the segment a heredoc message ([`heredocs_only_fill_text`])?
@@ -453,6 +500,14 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_heredoc_is_literal() {
+        let a = repo("a");
+        let post =
+            "gh pr comment 12 -R own/a --body \"$(cat <<'EOF'\nuse `make ci`, costs $5\nEOF\n)\"";
+        assert!(keys(post, &a).is_some());
+    }
+
+    #[test]
     fn an_inline_body_is_keyed_on_its_text() {
         let a = repo("a");
         let one = keys("gh pr comment 12 -R own/a --body one", &a).unwrap();
@@ -504,6 +559,11 @@ mod tests {
             // A body it cannot see, or that the command writes first.
             "gh pr edit 12 -R own/a --body-file -",
             "gh pr merge 12 -R own/a -m -F b.md",
+            // Text the spelling does not show.
+            "gh pr comment 12 -R own/a --body \"$MSG\"",
+            "gh pr comment 12 -R own/a --body \"see `date`\"",
+            "gh pr comment 12 -R own/a --body \"$(cat <<EOF\nhi $USER\nEOF\n)\"",
+            "gh pr comment 12 -R own/a --body-file - <<<\"$MSG\"",
             "gh pr edit 12 -R own/a --body-file missing.md",
             "gh pr edit 12 -R own/a --body \"$(cat b.md)\"",
             "sed -i s/a/b/ b.md && gh pr edit 12 -R own/a --body-file b.md",

@@ -448,7 +448,7 @@ Within one session, `warn-overshare` SHALL stay silent on a command when it has 
 `warn-overshare` SHALL remind every time when it cannot read every destination of the command exactly, when the payload carries no session id or working directory, and when its session state cannot be read or written. A write to `/docs/field-reports/` SHALL remind every time. A call silenced by `CADENCE_SKIP_OVERSHARE_AUDIT=1` MUST NOT count as a reminder.
 
 #### Scenario: Destination not readable
-- **WHEN** `gh pr create --title t`, `gh pr comment 12 --body hi` (no `-R`), `gh api repos/o/r/issues -f body=x`, `ssh host git push`, `git push "$REMOTE"` or `gh pr edit 12 --body-file -` runs twice in a session
+- **WHEN** `gh pr create --title t`, `gh pr comment 12 --body hi` (no `-R`), `gh pr comment 12 -R o/r --body "$MSG"`, `gh api repos/o/r/issues -f body=x`, `ssh host git push`, `git push "$REMOTE"` or `gh pr edit 12 --body-file -` runs twice in a session
 - **THEN** each call exits 0 with a nudge
 
 #### Scenario: Session state not readable
