@@ -333,6 +333,18 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_in_a_different_repo_reminds() {
+        let (markers, a, b) = (tempfile::tempdir().unwrap(), repo("a"), repo("b"));
+        with_marker_dir(markers.path(), || {
+            let commit = "git commit -m 'one' && git push";
+            assert_eq!(in_session("s", &a, commit), Outcome::Nudge);
+            assert_eq!(in_session("s", &b, commit), Outcome::Nudge);
+            assert_eq!(in_session("s", &b, commit), Outcome::Allow);
+            assert_eq!(in_session("s", &a, commit), Outcome::Allow);
+        });
+    }
+
+    #[test]
     fn a_different_destination_reminds() {
         // cadence-hooks#1753: a reminder for one repo must not silence a post
         // to another, however the command names it.
