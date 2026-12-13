@@ -102,6 +102,18 @@ judgment to the model. It exempts writes under `$OBSIDIAN_VAULT`
 (the safe home for personal context), and is silenced session-wide with
 `CADENCE_SKIP_OVERSHARE_AUDIT=1`.
 
+It reminds once per session per destination. For a push, or a commit that fires
+it, the destination is the repository the remote names. For
+`gh pr|issue comment|edit|review|reopen|merge` with a number or URL right after
+the verb, it is that thread. A `--body-file` there reminds again when the file's
+content changed; new inline text (`--body`) on the same thread does not. The
+hook reminds every time when it cannot read the destination exactly: a create,
+`gh api`, a release, a wrapper (`ssh`, `bash -c`), a variable, a body from
+standard input or `$(cat file)`, or a body file an earlier part of the command
+may write. It also does when the payload has no session id or the session's
+markers cannot be read or written. Field-report edits always remind. A subagent
+shares its parent's session, so it shares its reminders.
+
 A command fires `warn-overshare` when any of four things holds:
 
 1. It is a `gh` or `tea` post, as above.

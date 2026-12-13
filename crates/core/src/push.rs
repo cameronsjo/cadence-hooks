@@ -34,11 +34,12 @@
 use std::borrow::Cow;
 
 use crate::shell::{
-    COMMAND_RUNNERS, GitExec, GitOutput, MAX_WRAPPER_DEPTH, Readings, TRANSPARENT, UnreadEval,
-    UnreadEvalReading, apply_cd_target, child_scripts_but_git_exec, command_word,
-    executable_tokens_marked, git_command_line_aliases, git_exec, git_output_detailed,
-    installs_trap_action, is_assignment_word, peel_command_runners, resolve_cd_target,
-    runs_an_unreadable_command, runs_in_found_directories, strip_group_wrappers, unescape_word,
+    COMMAND_RUNNERS, GitExec, GitOutput, GitQuery, MAX_WRAPPER_DEPTH, Readings, TRANSPARENT,
+    UnreadEval, UnreadEvalReading, apply_cd_target, child_scripts_but_git_exec, command_word,
+    executable_tokens_marked, git_command_detailed, git_command_line_aliases, git_exec,
+    git_output_detailed, installs_trap_action, is_assignment_word, peel_command_runners,
+    resolve_cd_target, runs_an_unreadable_command, runs_in_found_directories, strip_group_wrappers,
+    unescape_word,
 };
 
 /// One refspec a `git push` names, with the local side a range resolver needs.
@@ -255,6 +256,56 @@ pub fn push_locations_reading(
     );
     apply_config_writes_everywhere(command, &writes, &mut out);
     out
+}
+
+/// Push-URL resolution outcome. Both failures allow: `Failed` (no such
+/// remote, a refspec read as one, not a repository) leaves git to refuse the
+/// push, and `TimedOut` (the #271 subprocess deadline) is the guard's own
+/// infrastructure failing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushUrlResolution {
+    Url(String),
+    Failed,
+    TimedOut,
+}
+
+/// Resolve the push URL for a git repo.
+pub fn resolve_push_url(work_dir: &str, explicit_remote: Option<&str>) -> PushUrlResolution {
+    let get_url = |remote: &str| match git_command_detailed(
+        work_dir,
+        &["remote", "get-url", "--push", remote],
+    ) {
+        GitQuery::Value(url) => PushUrlResolution::Url(url),
+        GitQuery::Failed => PushUrlResolution::Failed,
+        GitQuery::TimedOut => PushUrlResolution::TimedOut,
+    };
+
+    if let Some(remote) = explicit_remote {
+        return get_url(remote);
+    }
+
+    // No explicit remote — find where bare push would go
+    let branch = match git_command_detailed(work_dir, &["branch", "--show-current"]) {
+        GitQuery::Value(branch) => branch,
+        GitQuery::Failed => return PushUrlResolution::Failed,
+        GitQuery::TimedOut => return PushUrlResolution::TimedOut,
+    };
+    // git's own order for where a bare push goes: `branch.<b>.pushRemote`,
+    // then `remote.pushDefault`, then `branch.<b>.remote`, then `origin`
+    // (cadence-hooks#1156).
+    for key in [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_string(),
+        format!("branch.{branch}.remote"),
+    ] {
+        match git_command_detailed(work_dir, &["config", &key]) {
+            GitQuery::Value(remote) if !remote.is_empty() => return get_url(&remote),
+            // Not configured is a normal git state — try the next key.
+            GitQuery::Value(_) | GitQuery::Failed => {}
+            GitQuery::TimedOut => return PushUrlResolution::TimedOut,
+        }
+    }
+    get_url("origin")
 }
 
 /// Hand every config write in the command to every push in it, when the
