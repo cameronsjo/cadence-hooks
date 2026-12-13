@@ -2,7 +2,7 @@
 
 Rust workspace (8 crates) compiling to a single `cadence-hooks` binary. Dispatches Claude Code hook checks via clap subcommands, organized by namespace (cadence, guardrails, rules, obsidian, metrics, session).
 
-Threat model: cooperative — see THREAT_MODEL.md
+Threat model: cooperative (cadence-ecosystem ADR-0046) — see THREAT_MODEL.md
 
 Guard authoring (anatomy, test scaffolding, negative testing, core utilities) is the `developing-guards` repo skill in `.claude/skills/developing-guards/`; it loads only in sessions working in this checkout.
 
