@@ -20,6 +20,28 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** `git commit -m "$(cat <<'EOF' ... EOF)"` carries body lines
 - **THEN** those body lines are scanned as the commit message
 
+### Requirement: Files a post reads
+`redact-external-content` SHALL read the files a posting segment takes through `$(cat F …)`, `$(cat -- F)`, `$(< F)` or `` `cat F` `` in a value, a `< F` input redirect, or a `cat F …` stage piped straight into it, resolving a relative `F` after a leading `cd`. Text in single quotes or a quoted heredoc's body MUST NOT be read as a substitution. A file read this way that cannot be read MUST NOT block the post; where the tier is armed it is named on stderr.
+
+#### Scenario: Body read from a file through a substitution
+- **WHEN** `draft.md` holds an identity term and the command is `gh issue create --body "$(cat draft.md)"`, `gh pr create --body-file - < draft.md` or `cat draft.md | gh pr create --body-file -`
+- **THEN** the hook exits 2
+
+#### Scenario: Substituted file the scan cannot read
+- **WHEN** the term source is armed and the command is `gh issue create --body "$(cat missing.md)"` or `gh issue create --body "$(cat $F)"`
+- **THEN** the hook exits 0 and stderr names the file it could not read
+
+#### Scenario: A quoted mention of cat is literal
+- **WHEN** `notes.md` holds an identity term and the command is `gh pr create --body 'run $(cat notes.md)'`
+- **THEN** the hook exits 0 and opens no file
+
+### Requirement: A file the command writes first
+A file the same command writes before posting it SHALL also be judged by the text feeding that writing segment. When every such writer's text is in view and every writer replaces the file, the file's older content on disk MUST NOT be read.
+
+#### Scenario: A clean rewrite replaces a stale draft
+- **WHEN** `draft.md` holds an identity term and the command is `cat > draft.md <<'EOF'` with a clean body, then `gh issue create --body "$(cat draft.md)"`
+- **THEN** the hook exits 0; with `cat >> draft.md` instead it exits 2
+
 ### Requirement: Credential tokens in a post block
 `redact-external-content` SHALL block (exit 2) a post whose text, as written, as rendered, or as the shell passes it, carries a credential token. This block MUST hold regardless of the identity tier's mode, `CADENCE_ALLOW_SENSITIVE_TERMS`, or any repo config, and any identity or shaped findings MUST follow it in the same message.
 
@@ -72,7 +94,6 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 
 ### Requirement: Identity allow entries scope to what they name
 A `pattern` allow entry SHALL excuse only term occurrences whose byte span falls inside a match of that pattern, never unrelated occurrences of the same term elsewhere in the text. A `path` allow entry SHALL match on normalized path-segment boundaries (splitting on `/` and `\`, collapsing `.` and `..`, and requiring a following segment when `path` ends with a separator), never as an arbitrary substring.
-
 #### Scenario: Benign mention does not excuse a second occurrence
 - **WHEN** the term source lists `acme` with allow `pattern = "Acme the English word"` and a post reads `Acme the English word. Internal: acme payroll`
 - **THEN** the hook exits 2 and reports the second occurrence
@@ -80,6 +101,13 @@ A `pattern` allow entry SHALL excuse only term occurrences whose byte span falls
 #### Scenario: Path allow requires a path-segment boundary
 - **WHEN** the term source lists a term with allow `path = "docs"` and a Write targets `mydocsrepo/out.md` or `docs2/out.md`
 - **THEN** the hook exits 2, while a Write to `foo/docs/out.md` is allowed
+
+### Requirement: Scratch working-directory allow entries
+A `scratch_cwd` allow entry SHALL match the session's canonical working directory as an anchored, component-wise prefix of the canonical directory it names (absolute, or under `~/` of the account home), and SHALL excuse nothing when it is mixed with `path`, `pattern` or `destinations`.
+
+#### Scenario: Scratch working-directory allow requires a component boundary
+- **WHEN** the term source lists a term with allow `scratch_cwd = "/w/team"` and a scratch-tree draft is written from `/w/team2`
+- **THEN** the hook exits 2, while the same draft written from `/w/team/repo` is allowed
 
 ### Requirement: Identity tier softening switches
 A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
@@ -136,6 +164,13 @@ On Write and Edit calls, `redact-external-content` SHALL run the identity tier o
 #### Scenario: Term carried through an edit
 - **WHEN** an Edit's `old_string` holds an identity term once and its `new_string` holds it once
 - **THEN** the hook exits 0
+
+### Requirement: Scratch drafts excused by working directory
+A `scratch_cwd` allow SHALL excuse a prose draft on Write or Edit only when the draft is proven local and inside the per-user scratch tree (`/private/tmp/claude-<uid>` or `/tmp/claude-<uid>`, a directory the account owns with mode `0700`).
+
+#### Scenario: Scratch draft from an allowed working directory
+- **WHEN** the term source allows a term with `scratch_cwd = "~/work/team"` and a session working in `~/work/team/repo` writes `/private/tmp/claude-<uid>/s/<id>/issue.md` holding it
+- **THEN** the hook exits 0, while the same draft written to `~/.cache/issue.md` exits 2
 
 ### Requirement: SSH client config is the one exempt file under ~/.ssh
 `~/.ssh/config` SHALL count as a local config file for the file-write exemption only as that exact resolved path under the account home, read as config rather than a prose draft. No other path under `~/.ssh`, no path with a `..` component, and no `~/.ssh/config` that resolves elsewhere MUST be exempt by it; `~/.aws/config` and `~/.kube/config` MUST still be scanned.

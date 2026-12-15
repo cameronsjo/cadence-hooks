@@ -855,13 +855,6 @@ pub(crate) fn scan_identity_in(
     hits
 }
 
-/// One scan pass. Without `view`, terms match `raw`. With `view` (the rendered
-/// text and its byte map), terms match the view and each hit's offset is mapped
-/// back to `raw` through the map. A `pattern` allow excuses only term matches
-/// whose byte span falls inside a match of that allow pattern; in the view pass
-/// a match is excused when covered in the view or (mapped back to `raw`) in
-/// `raw`, so an allow written against the text as posted keeps covering that
-/// occurrence without excusing unrelated occurrences elsewhere in the body.
 /// What a scan knows about where its text sits and goes, for the allows.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
@@ -870,6 +863,13 @@ struct Scope<'a> {
     scratch_cwd: Option<&'a Path>,
 }
 
+/// One scan pass. Without `view`, terms match `raw`. With `view` (the rendered
+/// text and its byte map), terms match the view and each hit's offset is mapped
+/// back to `raw` through the map. A `pattern` allow excuses only term matches
+/// whose byte span falls inside a match of that allow pattern; in the view pass
+/// a match is excused when covered in the view or (mapped back to `raw`) in
+/// `raw`, so an allow written against the text as posted keeps covering that
+/// occurrence without excusing unrelated occurrences elsewhere in the body.
 fn scan_terms(
     raw: &str,
     view: Option<(&str, &[usize])>,

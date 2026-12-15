@@ -418,7 +418,7 @@ fn gather_posted(command: &str, base_dir: &str) -> (Vec<Posted>, Vec<String>) {
     // shell runs the post: after any leading `cd`, not at the payload's cwd.
     let reads = ReadCtx {
         dir: parse_work_dir(command, base_dir),
-        dir_known: !cds_to_an_expansion(command),
+        dir_known: !cd_not_followable(command),
         command,
     };
     for segment in command_segments(command) {
@@ -495,7 +495,7 @@ struct ReadCtx<'a> {
 /// `pushd`/`popd`, a `cd` inside a `( … )` or `{ … }` group, or any change
 /// of directory after the first post (which `parse_work_dir` would still
 /// apply to the post before it)? Each makes a relative read a note.
-fn cds_to_an_expansion(command: &str) -> bool {
+fn cd_not_followable(command: &str) -> bool {
     let mut posted = false;
     for segment in command_segments(command) {
         let tokens = executable_tokens(&segment);
@@ -642,7 +642,11 @@ fn literal_path(path: &str) -> Option<String> {
 /// gh … "$(cat F)"`) may not exist yet, or may still hold an older draft,
 /// when the hook runs. So the text that writes it is scanned too: the
 /// heredoc or here-string feeding the writing segment, else that segment's
-/// own words (`printf '…' > F`), along with whatever is on disk now.
+/// own words (`printf '…' > F`). When every writer's text is in view and
+/// every writer replaces the file (`>`, `tee` without `-a`), that text is
+/// what posts and the older draft on disk is not read: a retry that rewrites
+/// a blocked draft with clean text must not block on the draft it replaces.
+/// An append (`>>`, `tee -a`) or a writer not in view keeps the disk read.
 fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut StdinResolver) {
     let writers = writing_segments(reads.command, path);
     // Whether every writer's new content is in view, so a failed read needs
@@ -675,6 +679,9 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
             sink.texts.extend(fed);
         }
     }
+    if covered && writers.iter().all(|w| replaces(w, path)) {
+        return;
+    }
     let Some(literal) = literal_path(path) else {
         sink.notes.push(format!(
             "redact-external-content: identity scan could not read {}: not a literal path",
@@ -695,6 +702,26 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
         Err(_) if covered => {}
         Err(why) => sink.notes.push(unread_note(&literal, why)),
     }
+}
+
+/// Whether `segment` replaces `path` rather than adding to it: every
+/// redirect to it truncates (`>`, `>|`, `&>`, `>&`) and a `tee` naming it
+/// takes no `-a` or `--append`.
+fn replaces(segment: &str, path: &str) -> bool {
+    let (tokens, marks) = executable_tokens_marked(segment);
+    let truncates = token_redirects(&tokens, &marks)
+        .into_iter()
+        .filter(|r| r.operator.contains('>') && r.target.as_deref() == Some(path))
+        .all(|r| matches!(r.operator.as_str(), ">" | ">|" | "&>" | ">&"));
+    let argv = peel_command_runners(&tokens);
+    let tee_appends = argv.first().is_some_and(|h| command_word(h) == "tee")
+        && argv[1..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| {
+                a == "--append" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
+            });
+    truncates && !tee_appends
 }
 
 /// The segments of `command` that write `path` (as written) through an
@@ -8972,6 +8999,8 @@ destinations = ["me/*", "them/exact"]
         let d = post_dir();
         // An older, clean draft already at the path being rewritten.
         std::fs::write(d.path().join("old.md"), "rollout notes\n").unwrap();
+        // An older draft that holds the term, about to be rewritten clean.
+        std::fs::write(d.path().join("stale.md"), "acmecorp notes\n").unwrap();
         let gh = "gh issue create -R o/r --title t";
         with_env(FIXTURE, &[], || {
             for (cmd, want) in [
@@ -8992,6 +9021,35 @@ destinations = ["me/*", "them/exact"]
                     format!(
                         "cat > old.md <<'EOF'\nacmecorp notes\nEOF\n{gh} --body \"$(cat old.md)\""
                     ),
+                    Outcome::Block,
+                ),
+                // A rewrite replaces the stale draft: the clean heredoc posts.
+                (
+                    format!(
+                        "cat > stale.md <<'EOF'\nrollout notes\nEOF\n{gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("tee stale.md <<< 'rollout notes' && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Allow,
+                ),
+                // An append keeps the stale text, so the disk is still read.
+                (
+                    format!(
+                        "cat >> stale.md <<'EOF'\nrollout notes\nEOF\n{gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "tee -a stale.md <<< 'rollout notes' && {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                // A writer whose text is not in view keeps the disk read.
+                (
+                    format!("cp other.md stale.md && {gh} --body \"$(cat stale.md)\""),
                     Outcome::Block,
                 ),
                 // Only the text that feeds the writer stands in, not an

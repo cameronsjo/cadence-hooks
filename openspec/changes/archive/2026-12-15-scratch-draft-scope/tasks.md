@@ -9,4 +9,4 @@
 ## 2. Docs
 
 - [x] 2.1 Stage the CHANGELOG.md bullet under [Unreleased]
-- [ ] 2.2 Archive this change into `openspec/specs/external-content/spec.md` at merge
+- [x] 2.2 Archive this change into `openspec/specs/external-content/spec.md` at merge
