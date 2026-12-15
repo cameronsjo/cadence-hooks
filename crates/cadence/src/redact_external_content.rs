@@ -8795,6 +8795,7 @@ destinations = ["me/*", "them/exact"]
 
     /// A term source whose only allow for the fixture term is
     /// `scratch_cwd = root`.
+    #[cfg(unix)]
     fn scratch_fixture(root: &str) -> String {
         format!(
             "version = 1\n[[terms]]\nid = \"T1\"\nterm = \"acmecorp\"\n\
