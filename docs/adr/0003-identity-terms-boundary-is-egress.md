@@ -37,7 +37,9 @@ cadence-hooks dependency to stay correct.
 The identity scan runs at each egress point the binary can see:
 
 - the body of an external post (`gh pr`/`issue`/`release`/`gist`/`discussion`,
-  `tea`) and a `git commit` message;
+  `tea`) and a `git commit` message, including a file the post reads through
+  `$(cat F)`, `$(< F)`, `< F` or a piped `cat F` (added 2026-12-15, Linear
+  CAM-3153);
 - the content a `Write`/`Edit` introduces, which covers a derived artifact the
   agent itself writes into a repository;
 - every string in an `mcp__*` call's input (added 2026-11-14, Linear CAM-714),

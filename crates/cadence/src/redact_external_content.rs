@@ -362,6 +362,11 @@ struct Sink {
     notes: Vec<String>,
     /// Set while collecting one segment: a flag names standard input.
     stdin: bool,
+    /// Paths [`read_named_file`] has already read for this command. A second
+    /// read of the same path adds nothing (texts and notes are deduplicated),
+    /// and repeated posts of one file would otherwise re-parse the command
+    /// and re-read the file once per post.
+    read_paths: HashSet<String>,
 }
 
 impl Sink {
@@ -443,6 +448,7 @@ fn posted_texts(
     let tokens = executable_tokens(segment);
     let argv = peel_command_runners(&tokens);
     sink.stdin = false;
+    let start = sink.texts.len();
     if let Some(req) = parse_gh_api(argv) {
         api_texts(&req, base_dir, sink);
     } else {
@@ -452,8 +458,11 @@ fn posted_texts(
         headline_texts(argv, base_dir, sink);
     }
     // A value the shell builds from a file (`--body "$(cat F)"`) posts the
-    // file, which the value's own text does not show.
-    for path in substituted_files(segment) {
+    // file, which the value's own text does not show. Only a substitution
+    // inside a value this segment posts counts: one in an env assignment
+    // (`GH_TOKEN="$(cat tok)"`), a header or `-R` is never posted.
+    let posted: Vec<String> = sink.texts[start..].iter().map(|(t, _)| t.clone()).collect();
+    for path in substituted_files(segment, &posted) {
         read_named_file(sink, &path, reads, stdin);
     }
     if sink.stdin {
@@ -482,9 +491,10 @@ fn posted_texts(
 /// come from (to see whether it writes the file before posting it).
 struct ReadCtx<'a> {
     dir: String,
-    /// False when a `cd` in the command names an expansion (`cd "$D"`), which
-    /// [`parse_work_dir`] cannot follow: a relative read would then open a
-    /// same-named file somewhere else.
+    /// False when the command changes directory in a way [`parse_work_dir`]
+    /// cannot follow ([`cd_not_followable`]: an expansion, a bare or flag-led
+    /// `cd`, `pushd`, a grouped `cd`, a `cd` after the post): a relative read
+    /// would then open a same-named file somewhere else.
     dir_known: bool,
     command: &'a str,
 }
@@ -533,13 +543,18 @@ fn cd_not_followable(command: &str) -> bool {
 /// quoted heredoc's body, is literal and never read. A substitution that is
 /// more than one simple `cat` (a pipeline, a heredoc, another reader such as
 /// `head` or `jq`) is not followed: that is the accepted residual (ADR-0003).
-fn substituted_files(segment: &str) -> Vec<String> {
+/// A substitution whose text sits in none of `posted` (the values the segment
+/// publishes) is not followed either: its output is not posted.
+fn substituted_files(segment: &str, posted: &[String]) -> Vec<String> {
     if !segment.contains("$(") && !segment.contains('`') {
         return Vec::new();
     }
     let mut out = Vec::new();
     for body in substitution_bodies(segment) {
         let body = body.trim();
+        if body.is_empty() || !posted.iter().any(|text| text.contains(body)) {
+            continue;
+        }
         if body.starts_with('<') {
             // `$(< F)` alone; `$(<<…)` and `$(<(…))` are something else.
             if !body.starts_with("<<") && !body.starts_with("<(") {
@@ -648,6 +663,9 @@ fn literal_path(path: &str) -> Option<String> {
 /// a blocked draft with clean text must not block on the draft it replaces.
 /// An append (`>>`, `tee -a`) or a writer not in view keeps the disk read.
 fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut StdinResolver) {
+    if !sink.read_paths.insert(path.to_string()) {
+        return;
+    }
     let writers = writing_segments(reads.command, path);
     // Whether every writer's new content is in view, so a failed read needs
     // no note: a `printf`/`echo` of literal words, or a pass-through `cat`
@@ -756,6 +774,8 @@ struct StdinResolver<'a> {
     ops: Option<SegmentIndex>,
     heredocs: Option<HeredocIndex>,
     cache: HashMap<String, Option<Vec<Posted>>>,
+    /// [`Self::piped_cat_files`] per distinct segment text.
+    piped: HashMap<String, Vec<String>>,
 }
 
 /// The top-level segments of the command with the operator after each, and
@@ -794,6 +814,7 @@ impl<'a> StdinResolver<'a> {
             ops: None,
             heredocs: None,
             cache: HashMap::new(),
+            piped: HashMap::new(),
         }
     }
 
@@ -832,6 +853,15 @@ impl<'a> StdinResolver<'a> {
     /// that stage has no redirected input of its own (which [`Self::piped`]
     /// already shows). Empty when no such stage feeds the segment.
     fn piped_cat_files(&mut self, segment: &str) -> Vec<String> {
+        if let Some(hit) = self.piped.get(segment) {
+            return hit.clone();
+        }
+        let out = self.piped_cat_files_uncached(segment);
+        self.piped.insert(segment.to_string(), out.clone());
+        out
+    }
+
+    fn piped_cat_files_uncached(&mut self, segment: &str) -> Vec<String> {
         let index = self.ops.get_or_insert_with(|| {
             let segments = split_segments_with_ops(self.command);
             let mut first = HashMap::new();
@@ -844,12 +874,15 @@ impl<'a> StdinResolver<'a> {
             return Vec::new();
         }
         // Every occurrence: segments are known by their text, and the same
-        // `gh …` can follow two different `cat`s in one command.
+        // `gh …` can follow two different `cat`s in one command. Each distinct
+        // stage is read once, so a flood of identical stages costs one.
+        let mut seen_stage: HashSet<&str> = HashSet::new();
         let stages: Vec<String> = (1..index.segments.len())
             .filter(|&i| {
                 index.segments[i].0 == segment
                     && matches!(index.segments[i - 1].1, Some("|" | "|&"))
             })
+            .filter(|&i| seen_stage.insert(index.segments[i - 1].0.as_str()))
             .map(|i| index.segments[i - 1].0.clone())
             .collect();
         let mut out = Vec::new();
@@ -7665,6 +7698,12 @@ term = "acmecorp"
         assert_eq!(texts.len(), 1);
         let lines = "echo a\n".repeat(30_000) + "gh pr create --body-file -";
         let _ = gather_posted(&lines, ".");
+        // Repeated posts of one file read it once, whether substituted or
+        // piped in.
+        let substituted = "gh pr create --title t --body \"$(cat draft.md)\"; ".repeat(400);
+        let _ = gather_posted(&substituted, ".");
+        let piped = "cat draft.md | gh pr create --title t --body-file -; ".repeat(400);
+        let _ = gather_posted(&piped, ".");
         cadence_hooks_core::test_builders::assert_elapsed_under(
             "posted stdin flood",
             start.elapsed(),
@@ -9023,6 +9062,17 @@ destinations = ["me/*", "them/exact"]
                     ),
                     Outcome::Block,
                 ),
+                // A substitution outside the posted values is not read: an
+                // env assignment or a selector flag never reaches the post.
+                (
+                    format!("GH_TOKEN=\"$(cat stale.md)\" {gh} --body clean"),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("{gh} --body clean --assignee \"$(cat stale.md)\""),
+                    Outcome::Allow,
+                ),
+                (format!("{gh} --body \"$(cat stale.md)\""), Outcome::Block),
                 // A rewrite replaces the stale draft: the clean heredoc posts.
                 (
                     format!(
