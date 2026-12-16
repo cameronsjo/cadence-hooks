@@ -697,7 +697,10 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
             sink.texts.extend(fed);
         }
     }
-    if covered && writers.iter().all(|w| replaces(w, path)) {
+    if covered
+        && writers.iter().all(|w| replaces(w, path))
+        && writers_run_before_post(reads.command, path)
+    {
         return;
     }
     let Some(literal) = literal_path(path) else {
@@ -748,17 +751,52 @@ fn replaces(segment: &str, path: &str) -> bool {
 fn writing_segments(command: &str, path: &str) -> Vec<String> {
     command_segments(command)
         .into_iter()
-        .filter(|segment| {
-            let (tokens, marks) = executable_tokens_marked(segment);
-            let redirects = token_redirects(&tokens, &marks)
-                .into_iter()
-                .any(|r| r.operator.contains('>') && r.target.as_deref() == Some(path));
-            let argv = peel_command_runners(&tokens);
-            let tees = argv.first().is_some_and(|h| command_word(h) == "tee")
-                && argv[1..].iter().any(|a| a == path);
-            redirects || tees
-        })
+        .filter(|segment| writes_path(segment, path))
         .collect()
+}
+
+/// Whether `segment` writes `path` (as written) through an output redirect
+/// or `tee`.
+fn writes_path(segment: &str, path: &str) -> bool {
+    let (tokens, marks) = executable_tokens_marked(segment);
+    let redirects = token_redirects(&tokens, &marks)
+        .into_iter()
+        .any(|r| r.operator.contains('>') && r.target.as_deref() == Some(path));
+    let argv = peel_command_runners(&tokens);
+    let tees = argv.first().is_some_and(|h| command_word(h) == "tee")
+        && argv[1..].iter().any(|a| a == path);
+    redirects || tees
+}
+
+/// Whether a write of `path` surely runs before the command's first post:
+/// some top-level segment before that post writes it, every step on the way
+/// is joined by `;`, `&&` or a newline (no `||`, `|` or `&`), and no
+/// `cd` comes between the write and the post. Only then can the writers'
+/// text stand in for the file; a write after the post, on a condition, or
+/// in another directory leaves the older content on disk to be read.
+fn writers_run_before_post(command: &str, path: &str) -> bool {
+    let mut wrote = false;
+    for (segment, op) in split_segments_with_ops(command) {
+        if is_external_post(&segment) {
+            return wrote;
+        }
+        if writes_path(&segment, path) {
+            wrote = true;
+        } else if wrote {
+            let tokens = executable_tokens(&segment);
+            let argv = peel_command_runners(&tokens);
+            if argv
+                .first()
+                .is_some_and(|h| matches!(command_word(h).as_ref(), "cd" | "pushd" | "popd"))
+            {
+                return false;
+            }
+        }
+        if !matches!(op, Some(";" | "&&" | "\n")) {
+            return false;
+        }
+    }
+    false
 }
 
 /// The text the shell feeds a segment's standard input, where the command
@@ -2024,8 +2062,8 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
     // the machine on its own (cameronsjo/cadence#1708). A prose draft keeps the scan even
-    // there: it is the file a later `--body "$(cat F)"` or `cat F |` posts,
-    // and the post-time scan does not read through either. A file inside a
+    // there: a later post can carry it by a route the post-time scan does not
+    // read (`head F`, `xargs`, a post inside a script file). A file inside a
     // work tree keeps the scan, because the post-time scan never sees a
     // commit's file content. MCP calls never reach here: `run_mcp` exempts
     // no path, since the server that receives the call may not be local.
@@ -9083,6 +9121,26 @@ destinations = ["me/*", "them/exact"]
                 ),
                 (
                     format!("tee stale.md <<< 'rollout notes' && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Allow,
+                ),
+                // A write after the post, on a condition, or before a `cd`
+                // does not surely replace the draft the post reads.
+                (
+                    format!("{gh} --body \"$(cat stale.md)\"; printf 'clean' > stale.md"),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "[ -f stale.md ] || printf 'clean' > stale.md; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!("printf 'clean' > stale.md; cd . && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Block,
+                ),
+                (
+                    format!("printf 'clean' > stale.md && {gh} --body \"$(cat stale.md)\""),
                     Outcome::Allow,
                 ),
                 // An append keeps the stale text, so the disk is still read.
