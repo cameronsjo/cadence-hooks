@@ -770,20 +770,44 @@ fn writes_path(segment: &str, path: &str) -> bool {
 
 /// Whether a write of `path` surely runs before the command's first post:
 /// some top-level segment before that post writes it, every step on the way
-/// is joined by `;`, `&&` or a newline (no `||`, `|` or `&`), and no
-/// `cd` comes between the write and the post. Only then can the writers'
+/// is joined by `;`, `&&` or a newline (no `||` or `&`, and a `|` only
+/// from a stage after the write straight into the post, as in
+/// `cat F | gh …`), and no `cd` comes between the write and the post. A
+/// write an earlier `&&` makes conditional counts only when the post sits in
+/// the same `&&` chain, and a segment that opens or sits in a compound
+/// command or group (`if`, `for`, `while`, `case`, `(`, `{`) counts as
+/// conditional: its writes are not certain. Only then can the writers'
 /// text stand in for the file; a write after the post, on a condition, or
 /// in another directory leaves the older content on disk to be read.
 fn writers_run_before_post(command: &str, path: &str) -> bool {
+    const COMPOUND: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "for", "select", "while", "until", "do", "done",
+        "case", "esac", "!",
+    ];
     let mut wrote = false;
-    for (segment, op) in split_segments_with_ops(command) {
-        if is_external_post(&segment) {
+    // An earlier `&&` in the list now running: what follows runs only if
+    // that step succeeded.
+    let mut chained = false;
+    let mut write_chained = false;
+    let segments = split_segments_with_ops(command);
+    for (i, (segment, op)) in segments.iter().enumerate() {
+        if is_external_post(segment) {
             return wrote;
         }
-        if writes_path(&segment, path) {
+        let raw = segment.trim_start();
+        if raw.starts_with(['(', '{'])
+            || raw
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| COMPOUND.contains(&w))
+        {
+            return false;
+        }
+        if writes_path(segment, path) {
             wrote = true;
+            write_chained |= chained;
         } else if wrote {
-            let tokens = executable_tokens(&segment);
+            let tokens = executable_tokens(segment);
             let argv = peel_command_runners(&tokens);
             if argv
                 .first()
@@ -792,8 +816,21 @@ fn writers_run_before_post(command: &str, path: &str) -> bool {
                 return false;
             }
         }
-        if !matches!(op, Some(";" | "&&" | "\n")) {
-            return false;
+        let feeds_post = wrote
+            && *op == Some("|")
+            && segments
+                .get(i + 1)
+                .is_some_and(|(next, _)| is_external_post(next));
+        match *op {
+            Some("&&") => chained = true,
+            Some(";" | "\n") => {
+                if write_chained {
+                    return false;
+                }
+                chained = false;
+            }
+            _ if feeds_post => {}
+            _ => return false,
         }
     }
     false
@@ -9142,6 +9179,44 @@ destinations = ["me/*", "them/exact"]
                 (
                     format!("printf 'clean' > stale.md && {gh} --body \"$(cat stale.md)\""),
                     Outcome::Allow,
+                ),
+                (
+                    format!("printf 'clean' > stale.md && cat stale.md | {gh} --body-file -"),
+                    Outcome::Allow,
+                ),
+                // A write on a condition is not certain.
+                (
+                    format!(
+                        "grep -q TODO stale.md && printf 'clean' > stale.md; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "if false; then printf 'clean' > stale.md; fi; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "for x in; do printf 'clean' > stale.md; done; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!("false && printf 'clean' > stale.md\n{gh} --body \"$(cat stale.md)\""),
+                    Outcome::Block,
+                ),
+                // In one `&&` chain the post runs only after the write.
+                (
+                    format!(
+                        "test -d . && printf 'clean' > stale.md && {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("cat stale.md | {gh} --body-file -; printf 'clean' > stale.md"),
+                    Outcome::Block,
                 ),
                 // An append keeps the stale text, so the disk is still read.
                 (

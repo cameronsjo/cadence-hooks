@@ -36,7 +36,7 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **THEN** the hook exits 0 and opens no file
 
 ### Requirement: A file the command writes first
-A file the same command writes before posting it SHALL also be judged by the text feeding that writing segment. When every such writer's text is in view and every writer replaces the file, the file's older content on disk MUST NOT be read.
+A file the same command writes before posting it SHALL also be judged by the text feeding that writing segment. When every such writer's text is in view, every writer replaces the file, and a write surely runs before the post, the file's older content on disk MUST NOT be read; otherwise it SHALL be read as well. A write surely runs first only when it is joined to the post by `;`, `&&`, a newline or a pipe into the post, sits outside any compound command, and has no `cd` after it.
 
 #### Scenario: A clean rewrite replaces a stale draft
 - **WHEN** `draft.md` holds an identity term and the command is `cat > draft.md <<'EOF'` with a clean body, then `gh issue create --body "$(cat draft.md)"`
