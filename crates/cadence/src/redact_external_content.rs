@@ -64,12 +64,13 @@
 
 use cadence_hooks_core::gh_bodies::{
     ApiField, ApiRequest, BodyFileError, BodyRead, BodySource, extract_body_reads, flag_values,
-    parse_gh_api, read_body_flag, strip_flag_prefix,
+    parse_gh_api, read_body_file, read_body_flag, strip_flag_prefix,
 };
 use cadence_hooks_core::shell::{
-    command_segments, command_word, executable_tokens, gh_command_path, heredoc_introducers,
-    parse_gh_repo_value, peel_command_runners, redirect_operator_span, skip_git_global_options,
-    split_segments_with_ops, strip_quotes, unescape_word,
+    command_segments, command_word, executable_tokens, executable_tokens_marked, gh_command_path,
+    heredoc_introducers, parse_gh_repo_value, parse_work_dir, peel_command_runners,
+    redirect_operator_span, skip_git_global_options, split_segments_with_ops, strip_quotes,
+    substitution_bodies, token_redirects, unescape_word,
 };
 use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookInput, Outcome};
 mod context;
@@ -361,6 +362,11 @@ struct Sink {
     notes: Vec<String>,
     /// Set while collecting one segment: a flag names standard input.
     stdin: bool,
+    /// Paths [`read_named_file`] has already read for this command. A second
+    /// read of the same path adds nothing (texts and notes are deduplicated),
+    /// and repeated posts of one file would otherwise re-parse the command
+    /// and re-read the file once per post.
+    read_paths: HashSet<String>,
 }
 
 impl Sink {
@@ -413,9 +419,16 @@ const STDIN_NOTE: &str = "redact-external-content: identity scan could not see t
 fn gather_posted(command: &str, base_dir: &str) -> (Vec<Posted>, Vec<String>) {
     let mut sink = Sink::default();
     let mut stdin = StdinResolver::new(command);
+    // Files a substitution, redirect or piped `cat` names resolve where the
+    // shell runs the post: after any leading `cd`, not at the payload's cwd.
+    let reads = ReadCtx {
+        dir: parse_work_dir(command, base_dir),
+        dir_known: !cd_not_followable(command),
+        command,
+    };
     for segment in command_segments(command) {
         if is_external_post(&segment) {
-            posted_texts(&segment, base_dir, &mut stdin, &mut sink);
+            posted_texts(&segment, base_dir, &reads, &mut stdin, &mut sink);
         }
     }
     let mut seen: HashSet<String> = HashSet::new();
@@ -425,10 +438,17 @@ fn gather_posted(command: &str, base_dir: &str) -> (Vec<Posted>, Vec<String>) {
 
 /// Every text ONE gate-passing segment publishes: body flags, titles and
 /// descriptions, or a `gh api` request's fields.
-fn posted_texts(segment: &str, base_dir: &str, stdin: &mut StdinResolver, sink: &mut Sink) {
+fn posted_texts(
+    segment: &str,
+    base_dir: &str,
+    reads: &ReadCtx<'_>,
+    stdin: &mut StdinResolver,
+    sink: &mut Sink,
+) {
     let tokens = executable_tokens(segment);
     let argv = peel_command_runners(&tokens);
     sink.stdin = false;
+    let start = sink.texts.len();
     if let Some(req) = parse_gh_api(argv) {
         api_texts(&req, base_dir, sink);
     } else {
@@ -437,12 +457,383 @@ fn posted_texts(segment: &str, base_dir: &str, stdin: &mut StdinResolver, sink: 
         }
         headline_texts(argv, base_dir, sink);
     }
+    // A value the shell builds from a file (`--body "$(cat F)"`) posts the
+    // file, which the value's own text does not show. Only a substitution
+    // inside a value this segment posts counts: one in an env assignment
+    // (`GH_TOKEN="$(cat tok)"`), a header or `-R` is never posted.
+    let posted: Vec<String> = sink.texts[start..].iter().map(|(t, _)| t.clone()).collect();
+    for path in substituted_files(segment, &posted) {
+        read_named_file(sink, &path, reads, stdin);
+    }
     if sink.stdin {
-        match stdin.resolve(segment) {
-            Some(texts) => sink.texts.extend(texts),
-            None => sink.notes.push(STDIN_NOTE.to_string()),
+        let mut seen = false;
+        if let Some(texts) = stdin.resolve(segment) {
+            sink.texts.extend(texts);
+            seen = true;
+        }
+        for path in input_redirect_files(segment) {
+            read_named_file(sink, &path, reads, stdin);
+            seen = true;
+        }
+        if !seen {
+            let piped = stdin.piped_cat_files(segment);
+            if piped.is_empty() {
+                sink.notes.push(STDIN_NOTE.to_string());
+            }
+            for path in piped {
+                read_named_file(sink, &path, reads, stdin);
+            }
         }
     }
+}
+
+/// Where the post-time scan's own file reads resolve, and the command they
+/// come from (to see whether it writes the file before posting it).
+struct ReadCtx<'a> {
+    dir: String,
+    /// False when the command changes directory in a way [`parse_work_dir`]
+    /// cannot follow ([`cd_not_followable`]: an expansion, a bare or flag-led
+    /// `cd`, `pushd`, a grouped `cd`, a `cd` after the post): a relative read
+    /// would then open a same-named file somewhere else.
+    dir_known: bool,
+    command: &'a str,
+}
+
+/// Does the command change directory in a way [`parse_work_dir`] does not
+/// model for the posts it makes: a `cd` to a word the shell expands (`$D`,
+/// `` `pwd` ``), a bare `cd`, `cd -` or a flag-led `cd -P …`, `builtin cd`,
+/// `pushd`/`popd`, a `cd` inside a `( … )` or `{ … }` group, or any change
+/// of directory after the first post (which `parse_work_dir` would still
+/// apply to the post before it)? Each makes a relative read a note.
+fn cd_not_followable(command: &str) -> bool {
+    let mut posted = false;
+    for segment in command_segments(command) {
+        let tokens = executable_tokens(&segment);
+        let mut argv = peel_command_runners(&tokens);
+        if argv.first().is_some_and(|h| command_word(h) == "builtin") {
+            argv = &argv[1..];
+        }
+        let head = argv.first().map(|h| command_word(h).into_owned());
+        match head.as_deref() {
+            Some("pushd" | "popd") => return true,
+            Some("cd") => {
+                let args = &argv[1..];
+                let grouped = segment.trim_start().starts_with(['(', '{']);
+                if posted
+                    || grouped
+                    || tokens.first().is_some_and(|t| command_word(t) == "builtin")
+                    || args.is_empty()
+                    || args
+                        .iter()
+                        .any(|a| a.starts_with('-') || a.contains(['$', '`']))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        posted |= is_external_post(&segment);
+    }
+    false
+}
+
+/// The files a posting segment's values read through `$(cat F …)`,
+/// `$(< F)` or `` `cat F` ``, found among the substitutions the shell
+/// actually runs ([`substitution_bodies`]): text in single quotes, or in a
+/// quoted heredoc's body, is literal and never read. A substitution that is
+/// more than one simple `cat` (a pipeline, a heredoc, another reader such as
+/// `head` or `jq`) is not followed: that is the accepted residual (ADR-0003).
+/// A substitution whose text sits in none of `posted` (the values the segment
+/// publishes) is not followed either: its output is not posted.
+fn substituted_files(segment: &str, posted: &[String]) -> Vec<String> {
+    if !segment.contains("$(") && !segment.contains('`') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for body in substitution_bodies(segment) {
+        let body = body.trim();
+        if body.is_empty() || !posted.iter().any(|text| text.contains(body)) {
+            continue;
+        }
+        if body.starts_with('<') {
+            // `$(< F)` alone; `$(<<…)` and `$(<(…))` are something else.
+            if !body.starts_with("<<") && !body.starts_with("<(") {
+                out.extend(input_redirect_files(body));
+            }
+            continue;
+        }
+        if !heredoc_introducers(body).is_empty() || command_segments(body).len() != 1 {
+            continue;
+        }
+        out.extend(cat_file_operands(body));
+    }
+    out
+}
+
+/// The file operands of a simple `cat` command: every word after `cat`
+/// except its flags, `-` (standard input), redirect operators and their
+/// targets, and process substitutions. Empty when `stage` is not `cat`.
+fn cat_file_operands(stage: &str) -> Vec<String> {
+    let (tokens, marks) = executable_tokens_marked(stage);
+    let argv_at = tokens.len() - peel_command_runners(&tokens).len();
+    if tokens
+        .get(argv_at)
+        .is_none_or(|head| command_word(head) != "cat")
+    {
+        return Vec::new();
+    }
+    let mut skip: HashSet<usize> = HashSet::new();
+    for r in token_redirects(&tokens, &marks) {
+        skip.insert(r.index);
+        if redirect_operator_span(&tokens[r.index]).is_some_and(|(_, whole)| whole) {
+            skip.insert(r.index + 1);
+        }
+    }
+    let mut out = Vec::new();
+    let mut operands_only = false;
+    for (i, word) in tokens.iter().enumerate().skip(argv_at + 1) {
+        if skip.contains(&i) || word.is_empty() || word == "-" {
+            continue;
+        }
+        if !operands_only && word == "--" {
+            operands_only = true;
+            continue;
+        }
+        if (!operands_only && word.starts_with('-'))
+            || word.starts_with("<(")
+            || word.starts_with(">(")
+        {
+            continue;
+        }
+        out.push(word.clone());
+    }
+    out
+}
+
+/// The files a segment's standard input is redirected from (`< F`, `0< F`).
+/// Only a redirect certainly outside quotes counts (a `<` inside a quoted
+/// title is text), and not `<(…)`, or one on another descriptor (`3< F`).
+/// Heredocs and here-strings are read elsewhere ([`StdinResolver`]).
+fn input_redirect_files(segment: &str) -> Vec<String> {
+    let (tokens, marks) = executable_tokens_marked(segment);
+    token_redirects(&tokens, &marks)
+        .into_iter()
+        .filter(|r| r.operator == "<" && r.certain)
+        .filter(|r| {
+            let descriptor = tokens[r.index].trim_start_matches('&');
+            !descriptor.starts_with(|c: char| c.is_ascii_digit()) || descriptor.starts_with("0<")
+        })
+        .filter_map(|r| r.target)
+        .filter(|t| !t.starts_with('('))
+        .collect()
+}
+
+/// A path the shell passes unchanged, or one under `~/` expanded from the
+/// account home. `None` for anything the shell would expand further (a
+/// variable, a glob, another `~` form): the scan cannot know what it names.
+fn literal_path(path: &str) -> Option<String> {
+    let expanded = match path.strip_prefix("~/") {
+        Some(rest) => cadence_hooks_core::paths::account_home()?
+            .join(rest)
+            .to_str()?
+            .to_string(),
+        None => path.to_string(),
+    };
+    let expands = expanded.starts_with('~')
+        || expanded
+            .chars()
+            .any(|c| matches!(c, '$' | '`' | '*' | '?' | '[' | '{'));
+    (!expands && !expanded.is_empty()).then_some(expanded)
+}
+
+/// Read a file the post carries without naming it in a body flag, and scan
+/// its text as posted.
+///
+/// A file this cannot read is a stderr note, as an unreadable `--body-file`
+/// is, never a block: no guard refuses a command for being hard to read
+/// (ADR-0046 rule 3). The notes say which file and why.
+///
+/// A file the same command writes before posting it (`cat > F <<EOF … &&
+/// gh … "$(cat F)"`) may not exist yet, or may still hold an older draft,
+/// when the hook runs. So the text that writes it is scanned too: the
+/// heredoc or here-string feeding the writing segment, else that segment's
+/// own words (`printf '…' > F`). When every writer's text is in view and
+/// every writer replaces the file (`>`, `tee` without `-a`), that text is
+/// what posts and the older draft on disk is not read: a retry that rewrites
+/// a blocked draft with clean text must not block on the draft it replaces.
+/// An append (`>>`, `tee -a`) or a writer not in view keeps the disk read.
+fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut StdinResolver) {
+    if !sink.read_paths.insert(path.to_string()) {
+        return;
+    }
+    let writers = writing_segments(reads.command, path);
+    // Whether every writer's new content is in view, so a failed read needs
+    // no note: a `printf`/`echo` of literal words, or a pass-through `cat`
+    // or `tee` fed by a quoted heredoc or a literal here-string. Anything
+    // that expands (`$X`, `` `…` ``, an unquoted heredoc) or transforms
+    // (`sed … > F <<EOF`, `cp a F`) keeps the note.
+    let mut covered = !writers.is_empty();
+    for writer in &writers {
+        let fed = stdin.redirected(writer);
+        let tokens = executable_tokens(writer);
+        let argv = peel_command_runners(&tokens);
+        let head = argv.first().map(|h| command_word(h).into_owned());
+        let expands = |t: &String| t.contains(['$', '`', '*', '?']);
+        if fed.is_empty() {
+            covered &= matches!(head.as_deref(), Some("printf" | "echo"))
+                && !argv[1..].iter().any(expands);
+            sink.word(tokens.join(" "));
+        } else {
+            let pass_through = match head.as_deref() {
+                Some("cat") => cat_file_operands(writer).is_empty(),
+                Some("tee") => true,
+                _ => false,
+            };
+            let literal = heredoc_introducers(writer).iter().all(|h| !h.expands)
+                && !fed.iter().any(|(text, source)| {
+                    matches!(source, BodySource::Word) && text.contains(['$', '`'])
+                });
+            covered &= pass_through && literal;
+            sink.texts.extend(fed);
+        }
+    }
+    if covered
+        && writers.iter().all(|w| replaces(w, path))
+        && writers_run_before_post(reads.command, path)
+    {
+        return;
+    }
+    let Some(literal) = literal_path(path) else {
+        sink.notes.push(format!(
+            "redact-external-content: identity scan could not read {}: not a literal path",
+            stderr_safe(path)
+        ));
+        return;
+    };
+    if !reads.dir_known && !std::path::Path::new(&literal).is_absolute() {
+        sink.notes.push(format!(
+            "redact-external-content: identity scan could not read {}: relative to a `cd` it cannot follow",
+            stderr_safe(path)
+        ));
+        return;
+    }
+    match read_body_file(&literal, &reads.dir) {
+        Ok(text) => sink.texts.push((text, BodySource::File)),
+        // A file the command writes first, from text in view above.
+        Err(_) if covered => {}
+        Err(why) => sink.notes.push(unread_note(&literal, why)),
+    }
+}
+
+/// Whether `segment` replaces `path` rather than adding to it: every
+/// redirect to it truncates (`>`, `>|`, `&>`, `>&`) and a `tee` naming it
+/// takes no `-a` or `--append`.
+fn replaces(segment: &str, path: &str) -> bool {
+    let (tokens, marks) = executable_tokens_marked(segment);
+    let truncates = token_redirects(&tokens, &marks)
+        .into_iter()
+        .filter(|r| r.operator.contains('>') && r.target.as_deref() == Some(path))
+        .all(|r| matches!(r.operator.as_str(), ">" | ">|" | "&>" | ">&"));
+    let argv = peel_command_runners(&tokens);
+    let tee_appends = argv.first().is_some_and(|h| command_word(h) == "tee")
+        && argv[1..]
+            .iter()
+            .take_while(|a| a.as_str() != "--")
+            .any(|a| {
+                a == "--append" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
+            });
+    truncates && !tee_appends
+}
+
+/// The segments of `command` that write `path` (as written) through an
+/// output redirect or `tee`. Matched on the literal text, so `> ./F` and
+/// `"$(cat F)"` do not pair; the file is then read as it is on disk.
+fn writing_segments(command: &str, path: &str) -> Vec<String> {
+    command_segments(command)
+        .into_iter()
+        .filter(|segment| writes_path(segment, path))
+        .collect()
+}
+
+/// Whether `segment` writes `path` (as written) through an output redirect
+/// or `tee`.
+fn writes_path(segment: &str, path: &str) -> bool {
+    let (tokens, marks) = executable_tokens_marked(segment);
+    let redirects = token_redirects(&tokens, &marks)
+        .into_iter()
+        .any(|r| r.operator.contains('>') && r.target.as_deref() == Some(path));
+    let argv = peel_command_runners(&tokens);
+    let tees = argv.first().is_some_and(|h| command_word(h) == "tee")
+        && argv[1..].iter().any(|a| a == path);
+    redirects || tees
+}
+
+/// Whether a write of `path` surely runs before the command's first post:
+/// some top-level segment before that post writes it, every step on the way
+/// is joined by `;`, `&&` or a newline (no `||` or `&`, and a `|` only
+/// from a stage after the write straight into the post, as in
+/// `cat F | gh …`), and no `cd` comes between the write and the post. A
+/// write an earlier `&&` makes conditional counts only when the post sits in
+/// the same `&&` chain, and a segment that opens or sits in a compound
+/// command or group (`if`, `for`, `while`, `case`, `(`, `{`) counts as
+/// conditional: its writes are not certain. Only then can the writers'
+/// text stand in for the file; a write after the post, on a condition, or
+/// in another directory leaves the older content on disk to be read.
+fn writers_run_before_post(command: &str, path: &str) -> bool {
+    const COMPOUND: &[&str] = &[
+        "if", "then", "else", "elif", "fi", "for", "select", "while", "until", "do", "done",
+        "case", "esac", "!",
+    ];
+    let mut wrote = false;
+    // An earlier `&&` in the list now running: what follows runs only if
+    // that step succeeded.
+    let mut chained = false;
+    let mut write_chained = false;
+    let segments = split_segments_with_ops(command);
+    for (i, (segment, op)) in segments.iter().enumerate() {
+        if is_external_post(segment) {
+            return wrote;
+        }
+        let raw = segment.trim_start();
+        if raw.starts_with(['(', '{'])
+            || raw
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| COMPOUND.contains(&w))
+        {
+            return false;
+        }
+        if writes_path(segment, path) {
+            wrote = true;
+            write_chained |= chained;
+        } else if wrote {
+            let tokens = executable_tokens(segment);
+            let argv = peel_command_runners(&tokens);
+            if argv
+                .first()
+                .is_some_and(|h| matches!(command_word(h).as_ref(), "cd" | "pushd" | "popd"))
+            {
+                return false;
+            }
+        }
+        let feeds_post = wrote
+            && *op == Some("|")
+            && segments
+                .get(i + 1)
+                .is_some_and(|(next, _)| is_external_post(next));
+        match *op {
+            Some("&&") => chained = true,
+            Some(";" | "\n") => {
+                if write_chained {
+                    return false;
+                }
+                chained = false;
+            }
+            _ if feeds_post => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The text the shell feeds a segment's standard input, where the command
@@ -458,6 +849,8 @@ struct StdinResolver<'a> {
     ops: Option<SegmentIndex>,
     heredocs: Option<HeredocIndex>,
     cache: HashMap<String, Option<Vec<Posted>>>,
+    /// [`Self::piped_cat_files`] per distinct segment text.
+    piped: HashMap<String, Vec<String>>,
 }
 
 /// The top-level segments of the command with the operator after each, and
@@ -496,6 +889,7 @@ impl<'a> StdinResolver<'a> {
             ops: None,
             heredocs: None,
             cache: HashMap::new(),
+            piped: HashMap::new(),
         }
     }
 
@@ -528,6 +922,53 @@ impl<'a> StdinResolver<'a> {
         }
         let stage = index.segments[idx - 1].0.clone();
         self.piped(&stage)
+    }
+
+    /// The files a `cat F …` stage piped straight into `segment` reads, when
+    /// that stage has no redirected input of its own (which [`Self::piped`]
+    /// already shows). Empty when no such stage feeds the segment.
+    fn piped_cat_files(&mut self, segment: &str) -> Vec<String> {
+        if let Some(hit) = self.piped.get(segment) {
+            return hit.clone();
+        }
+        let out = self.piped_cat_files_uncached(segment);
+        self.piped.insert(segment.to_string(), out.clone());
+        out
+    }
+
+    fn piped_cat_files_uncached(&mut self, segment: &str) -> Vec<String> {
+        let index = self.ops.get_or_insert_with(|| {
+            let segments = split_segments_with_ops(self.command);
+            let mut first = HashMap::new();
+            for (i, (text, _)) in segments.iter().enumerate() {
+                first.entry(text.clone()).or_insert(i);
+            }
+            SegmentIndex { segments, first }
+        });
+        if !index.first.contains_key(segment) {
+            return Vec::new();
+        }
+        // Every occurrence: segments are known by their text, and the same
+        // `gh …` can follow two different `cat`s in one command. Each distinct
+        // stage is read once, so a flood of identical stages costs one.
+        let mut seen_stage: HashSet<&str> = HashSet::new();
+        let stages: Vec<String> = (1..index.segments.len())
+            .filter(|&i| {
+                index.segments[i].0 == segment
+                    && matches!(index.segments[i - 1].1, Some("|" | "|&"))
+            })
+            .filter(|&i| seen_stage.insert(index.segments[i - 1].0.as_str()))
+            .map(|i| index.segments[i - 1].0.clone())
+            .collect();
+        let mut out = Vec::new();
+        for stage in stages {
+            // A stage with redirected input of its own is `piped`'s case.
+            if !self.redirected(&stage).is_empty() || !input_redirect_files(&stage).is_empty() {
+                continue;
+            }
+            out.extend(cat_file_operands(&stage));
+        }
+        out
     }
 
     /// The heredoc bodies and here-string words `segment` itself redirects in.
@@ -1658,8 +2099,8 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
     // the machine on its own (cameronsjo/cadence#1708). A prose draft keeps the scan even
-    // there: it is the file a later `--body "$(cat F)"` or `cat F |` posts,
-    // and the post-time scan does not read through either. A file inside a
+    // there: a later post can carry it by a route the post-time scan does not
+    // read (`head F`, `xargs`, a post inside a script file). A file inside a
     // work tree keeps the scan, because the post-time scan never sees a
     // commit's file content. MCP calls never reach here: `run_mcp` exempts
     // no path, since the server that receives the call may not be local.
@@ -1667,12 +2108,17 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
         return CheckResult::allow();
     }
 
+    // A draft in the harness's per-user scratch tree carries no project
+    // segment in its path, so the term source's `scratch_cwd` allows judge it
+    // by the session's working directory instead. Anything else gets `None`.
+    let scratch_cwd = context::scratch_draft_cwd(file_path, input.cwd.as_deref());
     let identity_hits = introduced_identity_hits(
         fragments
             .iter()
             .map(|(new, old)| (new.as_str(), old.as_str())),
         identity_list,
         file_path,
+        scratch_cwd.as_deref(),
     );
     combine(&identity_hits, &[], &[], &[], identity_list.mode)
 }
@@ -1694,11 +2140,12 @@ fn introduced_identity_hits<'a>(
     fragments: impl IntoIterator<Item = (&'a str, &'a str)>,
     identity_list: &identity::IdentityList,
     file_path: Option<&str>,
+    scratch_cwd: Option<&std::path::Path>,
 ) -> Vec<identity::IdentityHit> {
     let mut identity_hits: Vec<identity::IdentityHit> = Vec::new();
     for (new, old) in fragments {
         let mut by_term: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
-        for hit in identity::scan_identity(new, identity_list, file_path, None) {
+        for hit in identity::scan_identity_in(new, identity_list, file_path, None, scratch_cwd) {
             by_term.entry(hit.id.clone()).or_default().push(hit);
         }
         if by_term.is_empty() {
@@ -1709,7 +2156,8 @@ fn introduced_identity_hits<'a>(
         // matcher is case-insensitive; a literal substring count is not).
         let mut already: HashMap<String, usize> = HashMap::new();
         if !old.is_empty() {
-            for hit in identity::scan_identity(old, identity_list, file_path, None) {
+            for hit in identity::scan_identity_in(old, identity_list, file_path, None, scratch_cwd)
+            {
                 *already.entry(hit.id).or_default() += 1;
             }
         }
@@ -2130,7 +2578,7 @@ fn run_mcp(
         return with_credential_block(&cred_hits, unreadable);
     }
     let folded = if identity_list.is_armed() {
-        let identity_hits = introduced_identity_hits(unique, identity_list, None);
+        let identity_hits = introduced_identity_hits(unique, identity_list, None, None);
         combine(&identity_hits, &[], &[], &[], identity_list.mode)
     } else {
         CheckResult::allow()
@@ -7045,13 +7493,23 @@ term = "acmecorp"
                 "gh pr create --body-file - <<EOF\nclean\nEOF",
                 "echo clean | gh pr create --body-file -",
                 "git log | gh pr create --body-file -",
-                "cat notes.md | gh pr create --body-file -",
-                "gh pr create --body-file - < notes.md",
                 "gh api repos/o/r/issues -F body=@-",
                 // The heredoc feeds `cat`, not the gh command after the `;`.
                 "cat <<EOF > /dev/null\nacmecorp\nEOF\ngh pr create --body-file -",
             ] {
                 assert_eq!(run(cmd).outcome, Outcome::Allow, "must allow: {cmd:?}");
+            }
+            // A NAMED file feeding stdin (`< F`, `cat F |`) is read; one that
+            // is missing is a note, not a block (ADR-0046 rule 3).
+            for cmd in [
+                "cat notes.md | gh pr create --body-file -",
+                "gh pr create --body-file - < notes.md",
+            ] {
+                assert_eq!(
+                    run(cmd).outcome,
+                    Outcome::Allow,
+                    "missing named file: {cmd:?}"
+                );
             }
         });
     }
@@ -7062,8 +7520,6 @@ term = "acmecorp"
             "git log | gh pr create --body-file -",
             "gh api repos/o/r/issues -F body=@-",
             "gh api repos/o/r/issues --input -",
-            "gh pr create --body-file - < notes.md",
-            "cat a b | gh pr create --body-file -",
             "gh gist create",
         ] {
             let notes = notes_for(cmd);
@@ -7076,6 +7532,9 @@ term = "acmecorp"
             "gh api repos/o/r/issues -F body=@- <<< x",
             "gh pr create --body-file notes-that-need-no-note.md --title t",
             "gh pr create --body hello",
+            // Named files are read (or stop the post), not merely noted.
+            "gh pr create --body-file - < notes.md",
+            "cat a b | gh pr create --body-file -",
         ] {
             let notes = notes_for(cmd);
             assert!(
@@ -7314,6 +7773,12 @@ term = "acmecorp"
         assert_eq!(texts.len(), 1);
         let lines = "echo a\n".repeat(30_000) + "gh pr create --body-file -";
         let _ = gather_posted(&lines, ".");
+        // Repeated posts of one file read it once, whether substituted or
+        // piped in.
+        let substituted = "gh pr create --title t --body \"$(cat draft.md)\"; ".repeat(400);
+        let _ = gather_posted(&substituted, ".");
+        let piped = "cat draft.md | gh pr create --title t --body-file -; ".repeat(400);
+        let _ = gather_posted(&piped, ".");
         cadence_hooks_core::test_builders::assert_elapsed_under(
             "posted stdin flood",
             start.elapsed(),
@@ -8381,5 +8846,567 @@ destinations = ["me/*", "them/exact"]
         // Same body, a readable source without a match: exit 0.
         let armed = account_with_terms(FIXTURE);
         assert_eq!(with_account_home(armed.path(), scan), 0, "armed, clean");
+    }
+
+    // === `scratch_cwd`: drafts in the harness scratch tree judged by the
+    // writing session's working directory ===
+
+    /// A Write of a prose draft holding the fixture term, from a session
+    /// working in `cwd`.
+    #[cfg(unix)]
+    fn draft_write(path: &std::path::Path, cwd: Option<&str>) -> CheckResult {
+        let input = HookInput {
+            tool_name: Some("Write".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(path.to_str().expect("utf-8 path").into()),
+                content: Some("notes on acmecorp rollout".into()),
+                ..Default::default()
+            }),
+            cwd: cwd.map(str::to_string),
+            ..Default::default()
+        };
+        RedactExternalContent.run(&input)
+    }
+
+    /// A term source whose only allow for the fixture term is
+    /// `scratch_cwd = root`.
+    #[cfg(unix)]
+    fn scratch_fixture(root: &str) -> String {
+        format!(
+            "version = 1\n[[terms]]\nid = \"T1\"\nterm = \"acmecorp\"\n\
+             [[terms.allow]]\nscratch_cwd = {root:?}\n"
+        )
+    }
+
+    /// The harness scratch tree, or `None` with a note on stderr: the
+    /// fixtures need the real per-user tree, which only a Claude Code session
+    /// (or a machine that has run one) has.
+    #[cfg(unix)]
+    fn scratch_tree_or_skip() -> Option<std::path::PathBuf> {
+        let root = context::harness_scratch_root();
+        if root.is_none() {
+            eprintln!("skipped: no harness scratch tree /tmp/claude-<uid> with mode 0700");
+        }
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_cwd_excuses_a_scratch_draft_only_from_inside_the_named_dir() {
+        let Some(scratch) = scratch_tree_or_skip() else {
+            return;
+        };
+        let drafts = tempfile::tempdir_in(&scratch).unwrap();
+        let draft = drafts.path().join("issue-body.md");
+        let projects = tempfile::tempdir().unwrap();
+        let projects = projects.path().canonicalize().unwrap();
+        for d in ["team/repo/sub", "team2", "other"] {
+            std::fs::create_dir_all(projects.join(d)).unwrap();
+        }
+        let team = projects.join("team");
+        let toml = scratch_fixture(team.to_str().unwrap());
+        with_env(&toml, &[], || {
+            let at = |d: &str| projects.join(d).to_str().unwrap().to_string();
+            for (cwd, want, why) in [
+                (Some(at("team")), Outcome::Allow, "the named dir itself"),
+                (Some(at("team/repo/sub")), Outcome::Allow, "a dir below it"),
+                (
+                    Some(at("team2")),
+                    Outcome::Block,
+                    "a sibling sharing the prefix text",
+                ),
+                (Some(at("other")), Outcome::Block, "an unrelated dir"),
+                (
+                    Some("team/repo".to_string()),
+                    Outcome::Block,
+                    "a relative cwd",
+                ),
+                (
+                    Some(at("team/missing")),
+                    Outcome::Block,
+                    "a cwd that does not resolve",
+                ),
+                (None, Outcome::Block, "no cwd in the payload"),
+            ] {
+                assert_eq!(draft_write(&draft, cwd.as_deref()).outcome, want, "{why}");
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_cwd_ignores_files_outside_the_scratch_tree() {
+        // A provably-local location shared beyond one session (`~/.cache`, a
+        // plain temp dir) can be read and posted by a session working
+        // elsewhere, so only the per-user scratch tree earns the allow.
+        let Some(_scratch) = scratch_tree_or_skip() else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("home");
+        let cache = home.join(".cache/tool");
+        let team = home.join("team");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&team).unwrap();
+        let toml = scratch_fixture(team.to_str().unwrap());
+        with_env(&toml, &[], || {
+            context::test_seam::with_home(&home, || {
+                let r = draft_write(&cache.join("draft.md"), team.to_str());
+                assert_eq!(r.outcome, Outcome::Block, "a draft under ~/.cache");
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_cwd_under_home_expands_from_the_account_home() {
+        let Some(scratch) = scratch_tree_or_skip() else {
+            return;
+        };
+        let drafts = tempfile::tempdir_in(&scratch).unwrap();
+        let draft = drafts.path().join("body.md");
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join("team/repo")).unwrap();
+        std::fs::create_dir_all(home.join("elsewhere")).unwrap();
+        with_env(&scratch_fixture("~/team"), &[], || {
+            identity::test_seam::with_account_home(&home, || {
+                let inside = home.join("team/repo");
+                let outside = home.join("elsewhere");
+                assert_eq!(draft_write(&draft, inside.to_str()).outcome, Outcome::Allow);
+                assert_eq!(
+                    draft_write(&draft, outside.to_str()).outcome,
+                    Outcome::Block
+                );
+            });
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_cwd_mixed_with_another_clause_excuses_nothing() {
+        let Some(scratch) = scratch_tree_or_skip() else {
+            return;
+        };
+        let drafts = tempfile::tempdir_in(&scratch).unwrap();
+        let draft = drafts.path().join("body.md");
+        let team = tempfile::tempdir().unwrap();
+        let team = team.path().canonicalize().unwrap();
+        // `pattern` would match the whole draft; with `scratch_cwd` beside
+        // it, neither clause may excuse.
+        let toml = format!(
+            "version = 1\n[[terms]]\nid = \"T1\"\nterm = \"acmecorp\"\n\
+             [[terms.allow]]\nscratch_cwd = {:?}\npattern = \"acmecorp\"\n",
+            team.to_str().unwrap()
+        );
+        with_env(&toml, &[], || {
+            assert_eq!(draft_write(&draft, team.to_str()).outcome, Outcome::Block);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_cwd_never_excuses_a_post() {
+        let team = tempfile::tempdir().unwrap();
+        let team_dir = team.path().canonicalize().unwrap();
+        let toml = scratch_fixture(team_dir.to_str().unwrap());
+        with_env(&toml, &[], || {
+            for cmd in [
+                "git commit -m 'acmecorp rollout'",
+                "gh issue create -R o/r --title t --body 'acmecorp rollout'",
+            ] {
+                let r =
+                    RedactExternalContent.run(&make_bash_with_cwd(cmd, team_dir.to_str().unwrap()));
+                assert_eq!(r.outcome, Outcome::Block, "{cmd}");
+            }
+        });
+    }
+
+    // === The post reads files a substitution, redirect or piped `cat` names ===
+
+    /// A post directory holding a draft with the fixture term and a clean
+    /// one, and `sub/`. `only-sub.md` holds the term in `sub/` alone and
+    /// `only-top.md` at the top alone, so a read resolved in the wrong
+    /// directory gives the wrong verdict.
+    fn post_dir() -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("draft.md"), "rollout notes for acmecorp\n").unwrap();
+        std::fs::write(d.path().join("clean.md"), "rollout notes\n").unwrap();
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("sub/draft.md"), "acmecorp again\n").unwrap();
+        std::fs::write(d.path().join("sub/clean.md"), "nothing here\n").unwrap();
+        std::fs::write(d.path().join("only-sub.md"), "nothing here\n").unwrap();
+        std::fs::write(d.path().join("sub/only-sub.md"), "acmecorp\n").unwrap();
+        std::fs::write(d.path().join("only-top.md"), "acmecorp\n").unwrap();
+        std::fs::write(d.path().join("sub/only-top.md"), "nothing here\n").unwrap();
+        d
+    }
+
+    fn post_in(dir: &std::path::Path, cmd: &str) -> CheckResult {
+        RedactExternalContent.run(&make_bash_with_cwd(cmd, dir.to_str().unwrap()))
+    }
+
+    #[test]
+    fn a_post_built_from_a_file_scans_the_file() {
+        let d = post_dir();
+        let abs = d.path().join("draft.md");
+        let abs = abs.to_str().unwrap();
+        let gh = "gh issue create -R o/r --title t";
+        with_env(FIXTURE, &[], || {
+            for cmd in [
+                format!("{gh} --body \"$(cat draft.md)\""),
+                format!("{gh} --body \"$(cat -- draft.md)\""),
+                format!("{gh} --body \"$(cat {abs})\""),
+                format!("{gh} --body \"$(< draft.md)\""),
+                format!("{gh} --body \"`cat draft.md`\""),
+                format!("{gh} --body \"see: $(cat clean.md) and $(cat draft.md)\""),
+                "git commit -m \"$(cat draft.md)\"".to_string(),
+                format!("{gh} --body-file - < draft.md"),
+                format!("cat draft.md | {gh} --body-file -"),
+                // A leading `cd` moves where a relative file resolves.
+                format!("cd sub && {gh} --body \"$(cat only-sub.md)\""),
+                format!("cd sub && {gh} --body-file - < only-sub.md"),
+            ] {
+                assert_eq!(post_in(d.path(), &cmd).outcome, Outcome::Block, "{cmd}");
+            }
+            for cmd in [
+                format!("{gh} --body \"$(cat clean.md)\""),
+                format!("{gh} --body-file - < clean.md"),
+                format!("cat clean.md | {gh} --body-file -"),
+                format!("cd sub && {gh} --body \"$(cat only-top.md)\""),
+                format!("{gh} --body \"$(cat only-sub.md)\""),
+            ] {
+                assert_eq!(post_in(d.path(), &cmd).outcome, Outcome::Allow, "{cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_post_from_a_file_the_scan_cannot_read_is_noted_not_blocked() {
+        // ADR-0046 rule 3: no guard refuses a command for being hard to read.
+        let d = post_dir();
+        let gh = "gh issue create -R o/r --title t";
+        let unreadable = [
+            format!("{gh} --body \"$(cat missing.md)\""),
+            format!("{gh} --body \"$(cat $DRAFT)\""),
+            format!("{gh} --body \"$(cat *.md)\""),
+            format!("{gh} --body-file - < missing.md"),
+            format!("cat missing.md | {gh} --body-file -"),
+            format!("{gh} --body \"$(cat sub)\""),
+            // A `cd` the scan cannot follow: `draft.md` here holds the term,
+            // but the shell would read some other directory's `draft.md`.
+            format!("cd \"$OLDPWD\" && {gh} --body \"$(cat draft.md)\""),
+        ];
+        with_env(FIXTURE, &[], || {
+            for cmd in &unreadable {
+                assert_eq!(post_in(d.path(), cmd).outcome, Outcome::Allow, "{cmd}");
+                let (_, notes) = gather_posted(cmd, d.path().to_str().unwrap());
+                assert!(
+                    notes.iter().any(|n| n.contains("could not read")),
+                    "says what it could not read: {cmd} {notes:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_file_the_command_writes_first_is_judged_by_what_writes_it() {
+        let d = post_dir();
+        // An older, clean draft already at the path being rewritten.
+        std::fs::write(d.path().join("old.md"), "rollout notes\n").unwrap();
+        // An older draft that holds the term, about to be rewritten clean.
+        std::fs::write(d.path().join("stale.md"), "acmecorp notes\n").unwrap();
+        let gh = "gh issue create -R o/r --title t";
+        with_env(FIXTURE, &[], || {
+            for (cmd, want) in [
+                (
+                    format!(
+                        "cat > new.md <<'EOF'\nrollout notes\nEOF\n{gh} --body \"$(cat new.md)\""
+                    ),
+                    Outcome::Allow,
+                ),
+                (
+                    format!(
+                        "cat > new.md <<'EOF'\nacmecorp notes\nEOF\n{gh} --body \"$(cat new.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                // The file on disk is stale: the heredoc is what posts.
+                (
+                    format!(
+                        "cat > old.md <<'EOF'\nacmecorp notes\nEOF\n{gh} --body \"$(cat old.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                // A substitution outside the posted values is not read: an
+                // env assignment or a selector flag never reaches the post.
+                (
+                    format!("GH_TOKEN=\"$(cat stale.md)\" {gh} --body clean"),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("{gh} --body clean --assignee \"$(cat stale.md)\""),
+                    Outcome::Allow,
+                ),
+                (format!("{gh} --body \"$(cat stale.md)\""), Outcome::Block),
+                // A rewrite replaces the stale draft: the clean heredoc posts.
+                (
+                    format!(
+                        "cat > stale.md <<'EOF'\nrollout notes\nEOF\n{gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("tee stale.md <<< 'rollout notes' && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Allow,
+                ),
+                // A write after the post, on a condition, or before a `cd`
+                // does not surely replace the draft the post reads.
+                (
+                    format!("{gh} --body \"$(cat stale.md)\"; printf 'clean' > stale.md"),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "[ -f stale.md ] || printf 'clean' > stale.md; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!("printf 'clean' > stale.md; cd . && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Block,
+                ),
+                (
+                    format!("printf 'clean' > stale.md && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("printf 'clean' > stale.md && cat stale.md | {gh} --body-file -"),
+                    Outcome::Allow,
+                ),
+                // A write on a condition is not certain.
+                (
+                    format!(
+                        "grep -q TODO stale.md && printf 'clean' > stale.md; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "if false; then printf 'clean' > stale.md; fi; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "for x in; do printf 'clean' > stale.md; done; {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!("false && printf 'clean' > stale.md\n{gh} --body \"$(cat stale.md)\""),
+                    Outcome::Block,
+                ),
+                // In one `&&` chain the post runs only after the write.
+                (
+                    format!(
+                        "test -d . && printf 'clean' > stale.md && {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("cat stale.md | {gh} --body-file -; printf 'clean' > stale.md"),
+                    Outcome::Block,
+                ),
+                // An append keeps the stale text, so the disk is still read.
+                (
+                    format!(
+                        "cat >> stale.md <<'EOF'\nrollout notes\nEOF\n{gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!(
+                        "tee -a stale.md <<< 'rollout notes' && {gh} --body \"$(cat stale.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                // A writer whose text is not in view keeps the disk read.
+                (
+                    format!("cp other.md stale.md && {gh} --body \"$(cat stale.md)\""),
+                    Outcome::Block,
+                ),
+                // Only the text that feeds the writer stands in, not an
+                // unrelated heredoc elsewhere in the command.
+                (
+                    format!(
+                        "printf 'acmecorp' > new2.md; cat <<'EOF' >/dev/null\nclean\nEOF\n{gh} --body \"$(cat new2.md)\""
+                    ),
+                    Outcome::Block,
+                ),
+                (
+                    format!("tee new3.md <<< 'acmecorp' && {gh} --body \"$(cat new3.md)\""),
+                    Outcome::Block,
+                ),
+                // Written from another file the scan does not open: noted.
+                (
+                    format!("cp draft.md new4.md && {gh} --body \"$(cat new4.md)\""),
+                    Outcome::Allow,
+                ),
+            ] {
+                assert_eq!(post_in(d.path(), &cmd).outcome, want, "{cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn literal_text_that_mentions_cat_reads_nothing() {
+        // Single quotes and a quoted heredoc stop expansion: the words are
+        // posted as written, and the files they name are never opened, even
+        // a file that holds the term.
+        let d = post_dir();
+        std::fs::write(d.path().join("notes.md"), "acmecorp\n").unwrap();
+        std::fs::write(d.path().join("F"), "acmecorp\n").unwrap();
+        let gh = "gh pr create -R o/r --title t";
+        with_env(FIXTURE, &[], || {
+            for cmd in [
+                format!("{gh} --body \"$(cat <<'EOF'\nRun `cat notes.md` to see it.\nEOF\n)\""),
+                format!("{gh} --body \"$(cat <<'EOF'\nThe hook reads $(cat F) now.\nEOF\n)\""),
+                format!("{gh} --body 'reads $(cat F) now'"),
+                "git commit -m \"$(cat <<'EOF'\nfeat: read `cat F` bodies\nEOF\n)\"".to_string(),
+            ] {
+                assert_eq!(post_in(d.path(), &cmd).outcome, Outcome::Allow, "{cmd}");
+                let (_, notes) = gather_posted(&cmd, d.path().to_str().unwrap());
+                assert!(notes.is_empty(), "opened nothing: {cmd} {notes:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn redirect_shapes_read_only_the_input_file() {
+        let d = post_dir();
+        std::fs::write(d.path().join("my notes.md"), "acmecorp\n").unwrap();
+        let gh = "gh pr create -R o/r --title t";
+        with_env(FIXTURE, &[], || {
+            for (cmd, want) in [
+                // A `<` inside a quoted title is text, and the heredoc is read.
+                (
+                    format!(
+                        "{gh} --title \"use --body-file <path>\" --body-file - <<'EOF'\nclean\nEOF"
+                    ),
+                    Outcome::Allow,
+                ),
+                (
+                    format!(
+                        "{gh} --title \"use --body-file <path>\" --body-file - <<'EOF'\nacmecorp\nEOF"
+                    ),
+                    Outcome::Block,
+                ),
+                // `cat`'s own stderr redirect is not a file it reads.
+                (
+                    format!("cat clean.md 2> /dev/null | {gh} --body-file -"),
+                    Outcome::Allow,
+                ),
+                (
+                    format!("cat draft.md 2> /dev/null | {gh} --body-file -"),
+                    Outcome::Block,
+                ),
+                (
+                    format!("{gh} --body-file - < <(cat clean.md)"),
+                    Outcome::Allow,
+                ),
+                // A quoted operand with a space is one file.
+                (
+                    format!("{gh} --body \"$(cat 'my notes.md')\""),
+                    Outcome::Block,
+                ),
+            ] {
+                assert_eq!(post_in(d.path(), &cmd).outcome, want, "{cmd}");
+            }
+            // The quoted `<path>` is never taken for a file to read.
+            let titled = format!(
+                "{gh} --title \"use --body-file <path>\" --body-file - <<'EOF'\nclean\nEOF"
+            );
+            let (_, notes) = gather_posted(&titled, d.path().to_str().unwrap());
+            assert!(notes.is_empty(), "{notes:?}");
+        });
+    }
+
+    #[test]
+    fn review_round_two_shapes() {
+        let d = post_dir();
+        let gh = "gh issue create -R o/r --title t";
+        let dir = d.path().to_str().unwrap();
+        with_env(FIXTURE, &[], || {
+            // A writer whose new content is not in view (a redirect from
+            // another command) keeps the note.
+            let generated = format!("git log -1 > new5.md && {gh} --body \"$(cat new5.md)\"");
+            let (_, notes) = gather_posted(&generated, dir);
+            assert!(notes.iter().any(|n| n.contains("new5.md")), "{notes:?}");
+            for (cmd, name) in [
+                (
+                    format!("echo \"$X\" > new6.md && {gh} --body \"$(cat new6.md)\""),
+                    "new6.md",
+                ),
+                (
+                    format!(
+                        "sed s/a/b/ > new7.md <<'EOF'\nclean\nEOF\n{gh} --body \"$(cat new7.md)\""
+                    ),
+                    "new7.md",
+                ),
+                (
+                    format!("cat > new8.md <<EOF\nhi $(date)\nEOF\n{gh} --body \"$(cat new8.md)\""),
+                    "new8.md",
+                ),
+            ] {
+                let (_, notes) = gather_posted(&cmd, dir);
+                assert!(notes.iter().any(|n| n.contains(name)), "{cmd}: {notes:?}");
+            }
+            // Fully in view: no note.
+            for cmd in [
+                format!("cat > new9.md <<'EOF'\nclean\nEOF\n{gh} --body \"$(cat new9.md)\""),
+                format!("printf 'clean' > new10.md && {gh} --body \"$(cat new10.md)\""),
+            ] {
+                let (_, notes) = gather_posted(&cmd, dir);
+                assert!(notes.is_empty(), "{cmd}: {notes:?}");
+            }
+            // A `cd` after the post does not move where the post reads, and
+            // neither form opens `sub/only-top.md` (clean) for the top one.
+            for cmd in [
+                format!("{gh} --body \"$(cat only-top.md)\" && cd sub"),
+                format!("pushd sub && {gh} --body \"$(cat only-top.md)\""),
+                format!("cd && {gh} --body \"$(cat only-top.md)\""),
+                format!("builtin cd sub && {gh} --body \"$(cat only-top.md)\""),
+                format!("cd -P sub && {gh} --body \"$(cat only-top.md)\""),
+                format!("(cd sub && {gh} --body \"$(cat only-top.md)\")"),
+            ] {
+                let r = post_in(d.path(), &cmd);
+                let (_, notes) = gather_posted(&cmd, dir);
+                assert!(
+                    r.outcome == Outcome::Block || notes.iter().any(|n| n.contains("only-top.md")),
+                    "neither scanned nor noted: {cmd}"
+                );
+            }
+            // The same post text fed by two different `cat`s reads both.
+            let twice =
+                format!("cat clean.md | {gh} --body-file -; cat draft.md | {gh} --body-file -");
+            assert_eq!(post_in(d.path(), &twice).outcome, Outcome::Block);
+        });
+    }
+
+    #[test]
+    fn a_substitution_outside_a_post_reads_nothing() {
+        // The gate still comes first (#424): a non-posting segment's
+        // substitution is never opened, so a missing file there is no block.
+        let d = post_dir();
+        with_env(FIXTURE, &[], || {
+            for cmd in [
+                "echo \"$(cat missing.md)\"",
+                "printf '%s' \"$(cat draft.md)\" > out.txt",
+                "gh issue list -R o/r --search \"$(cat missing.md)\"",
+            ] {
+                assert_eq!(post_in(d.path(), cmd).outcome, Outcome::Allow, "{cmd}");
+            }
+        });
     }
 }
