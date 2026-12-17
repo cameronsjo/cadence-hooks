@@ -251,6 +251,90 @@ fn in_local_location(resolved: &Path, roots: &LocalRoots) -> bool {
         })
 }
 
+/// The writing session's canonical working directory, when `file_path` is a
+/// file the term source's `scratch_cwd` allows may judge: provably local
+/// ([`is_provably_local`]) AND inside the harness's per-user scratch tree
+/// ([`in_harness_scratch`]). `None` otherwise, and for a `cwd` that is
+/// absent, relative or does not resolve: each leaves the file judged on its
+/// own path alone.
+///
+/// The scratch tree, not every temp location: a file in shared `/tmp` or
+/// `~/.cache` can be picked up and posted by a session working somewhere
+/// else, while the per-user tree is private to the account. `cwd` is the
+/// payload's, which follows the session's `cd`: a session that moves into an
+/// allowed directory gains its scope from then on. That is the accident
+/// threat model (ADR-0003); the post that publishes the draft is scanned
+/// against its own destination.
+pub(super) fn scratch_draft_cwd(file_path: Option<&str>, cwd: Option<&str>) -> Option<PathBuf> {
+    scratch_draft_cwd_in(file_path, cwd, &LocalRoots::current())
+}
+
+fn scratch_draft_cwd_in(
+    file_path: Option<&str>,
+    cwd: Option<&str>,
+    roots: &LocalRoots,
+) -> Option<PathBuf> {
+    if !is_provably_local_in(file_path, roots) {
+        return None;
+    }
+    let resolved = resolve_deepest(Path::new(file_path?))?;
+    if !in_harness_scratch(&resolved, roots.home.as_deref()?) {
+        return None;
+    }
+    let cwd = Path::new(cwd.filter(|c| !c.is_empty())?);
+    if !cwd.is_absolute() {
+        return None;
+    }
+    cwd.canonicalize().ok()
+}
+
+/// Is the resolved path strictly inside `/private/tmp/claude-<uid>` or
+/// `/tmp/claude-<uid>`, the per-user tree Claude Code keeps its session
+/// scratchpads in? `<uid>` is the owner of the account home, and the tree
+/// must be a real directory that account owns with no group or other access
+/// (mode `0700`): a tree another account made, or one others can enter, is
+/// not private and earns nothing.
+#[cfg(unix)]
+fn in_harness_scratch(resolved: &Path, home: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(home_meta) = home.metadata() else {
+        return false;
+    };
+    let uid = home_meta.uid();
+    let name = format!("claude-{uid}");
+    ["/private/tmp", "/tmp"].iter().any(|t| {
+        let root = Path::new(t).join(&name);
+        resolved
+            .strip_prefix(&root)
+            .is_ok_and(|rest| rest.components().next().is_some())
+            && root
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+    })
+}
+
+#[cfg(not(unix))]
+fn in_harness_scratch(_resolved: &Path, _home: &Path) -> bool {
+    false
+}
+
+/// The harness scratch root for this account, when it exists in the shape
+/// [`in_harness_scratch`] accepts. Tests place fixtures under it, and skip
+/// (saying why) where it is absent.
+#[cfg(all(test, unix))]
+pub(super) fn harness_scratch_root() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let home = cadence_hooks_core::paths::account_home()?
+        .canonicalize()
+        .ok()?;
+    let uid = home.metadata().ok()?.uid();
+    let root = Path::new("/tmp")
+        .join(format!("claude-{uid}"))
+        .canonicalize()
+        .ok()?;
+    in_harness_scratch(&root.join("probe"), &home).then_some(root)
+}
+
 /// Does a scratch directory count as a system temp dir? Tests that expect an
 /// exemption for a `tempfile` path use this to skip, saying why, under a
 /// `TMPDIR` elsewhere (`/run/user/…`, `~/tmp`).
