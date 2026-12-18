@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A post that reads a file through `$(cat F)`, `$(< F)`, `` `cat F` ``, `< F` or a piped `cat F` scans the file.** These were the routes a scanned-at-Write draft took past the post-time scan. Only substitutions the shell runs count: text in single quotes or a quoted heredoc (a PR body that mentions `` `cat notes.md` ``) is posted as written and opens nothing. Relative paths resolve after a leading `cd`. A file the same command writes first through a redirect or `tee` is judged by what writes it (the heredoc or here-string feeding that segment, else its words); when that text is in view, the write replaces the file, and it runs before the post (joined by `;`, `&&`, a newline or a pipe into the post, with no `cd` between), an older draft on disk is not read, so rewriting a blocked draft clean in the same command posts. As with `--body-file`, a file the scan cannot read (missing, non-literal like `$F` or a glob, or relative after a `cd` it cannot follow: to an expansion, bare, flag-led, `pushd`, in a group, or after the post) is a stderr note where the tier is armed, never a block (ADR-0046 rule 3). Not read: a filter stage after `cat`, other readers (`head`, `jq`), `xargs`, and a post inside a script file.
 
+### Fixed
+
+- **`warn-changelog-entry` accepts an entry kept as a file under `changes/`.** A repository that keeps one file per change under a root `changes/` folder, and tells contributors not to edit `CHANGELOG.md`, got the nudge on pull requests that already had their file, asking for a `CHANGELOG.md` edit. When the base tracks a root `changes/README.md`, a file the branch adds under `changes/` now counts as the entry (a root `CHANGELOG.md` edit still counts too), and a branch with neither is nudged toward `changes/`. Editing the folder's README or an entry already on the base does not count. The nudge's first line now says "changelog entry" rather than naming `CHANGELOG.md`. (Linear CAM-3082)
+
 ## [0.143.0] - 2026-12-13
 
 ### Added

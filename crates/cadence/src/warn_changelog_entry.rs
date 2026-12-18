@@ -15,7 +15,10 @@
 //!   (cameronsjo/cadence's `docs/` root CHANGELOG.md is a session-reflection
 //!   artifact, not a plugin's).
 //! - **Root-class**: no per-plugin changelog is tracked, but a root
-//!   `CHANGELOG.md` is. The branch owes one entry there.
+//!   `CHANGELOG.md` is. The branch owes one entry there. When a root
+//!   `changes/README.md` is also tracked, the repo keeps entries as files
+//!   under `changes/`, so a file the branch adds there pays the entry too, and
+//!   the nudge names that folder (CAM-3082).
 //! - **Silent**: no changelog at all is tracked anywhere in the repo (the
 //!   meta-repo shape) — nothing to nudge toward, so this exemption falls out
 //!   of the class inference for free rather than needing a separate check.
@@ -61,6 +64,9 @@ pub enum Owed {
     PerPlugin(String),
     /// The repo's root `CHANGELOG.md` — root-class.
     RepoRoot,
+    /// A new file under the root `changes/` folder — root-class with a root
+    /// `changes/README.md` (CAM-3082).
+    Fragment,
 }
 
 impl Owed {
@@ -69,6 +75,7 @@ impl Owed {
         match self {
             Owed::PerPlugin(name) => format!("plugins/{name}/CHANGELOG.md"),
             Owed::RepoRoot => "CHANGELOG.md".to_string(),
+            Owed::Fragment => "a new file under changes/ (see changes/README.md)".to_string(),
         }
     }
 }
@@ -170,7 +177,7 @@ fn run_with(
         return CheckResult::allow();
     }
 
-    let mut msg = String::from("📓  Code changed but no CHANGELOG.md entry.\n\n");
+    let mut msg = String::from("📓  Code changed but no changelog entry.\n\n");
     msg.push_str("This branch appears to owe an entry in:\n");
     for item in &owed {
         msg.push_str(&format!("  - {}\n", item.path()));
@@ -329,7 +336,8 @@ fn parse_base_ref_name(json: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-/// Every tracked `CHANGELOG.md` path (root or `plugins/*/`) at `base`.
+/// Every tracked `CHANGELOG.md` path (root or `plugins/*/`) at `base`, plus
+/// every tracked path under the root `changes/` folder.
 ///
 /// `None` when the tree read can't be resolved — the same no-evidence contract
 /// as [`changed_files_from_base`]. A genuinely changelog-free repo resolves to
@@ -349,7 +357,9 @@ fn tracked_changelog_paths(dir: &str, base: &str) -> Option<Vec<String>> {
                 .lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty())
-                .filter(|l| l.rsplit('/').next() == Some("CHANGELOG.md"))
+                .filter(|l| {
+                    l.rsplit('/').next() == Some("CHANGELOG.md") || l.starts_with(CHANGES_DIR)
+                })
                 .map(str::to_string)
                 .collect(),
         ),
@@ -359,6 +369,12 @@ fn tracked_changelog_paths(dir: &str, base: &str) -> Option<Vec<String>> {
         | GitSpawn::TimedOut => None,
     }
 }
+
+/// The root folder a fragment-class repo keeps its entries in.
+const CHANGES_DIR: &str = "changes/";
+
+/// The file whose presence at the base marks a repo as fragment-class.
+const CHANGES_README: &str = "changes/README.md";
 
 /// True for a tracked `plugins/<name>/CHANGELOG.md` path.
 fn is_plugin_changelog(path: &str) -> bool {
@@ -393,7 +409,8 @@ fn changed_plugin_name(path: &str) -> Option<String> {
 /// paths are tracked at the merge base, which changelog entries does the
 /// branch owe and hasn't paid?
 ///
-/// No I/O — takes the output of `changed_files` and `tracked_changelog_paths`.
+/// No I/O — takes the output of `changed_files` and `tracked_changelog_paths`
+/// (which also lists the paths under the root `changes/` folder at the base).
 pub fn missing_changelogs(changed: &[String], tracked_changelogs: &[String]) -> Vec<Owed> {
     let is_monorepo_class = tracked_changelogs.iter().any(|p| is_plugin_changelog(p));
 
@@ -423,6 +440,20 @@ pub fn missing_changelogs(changed: &[String], tracked_changelogs: &[String]) -> 
 
     if changed.is_empty() || changed.iter().any(|f| f == "CHANGELOG.md") {
         return Vec::new();
+    }
+    if tracked_changelogs.iter().any(|p| p == CHANGES_README) {
+        // Fragment-class: a file under `changes/` that the base did not track
+        // is this branch's entry. Edits to the README or to an entry already on
+        // the base do not count.
+        let added_entry = changed.iter().any(|f| {
+            f.starts_with(CHANGES_DIR)
+                && f.len() > CHANGES_DIR.len()
+                && !tracked_changelogs.contains(f)
+        });
+        if added_entry {
+            return Vec::new();
+        }
+        return vec![Owed::Fragment];
     }
     vec![Owed::RepoRoot]
 }
@@ -570,6 +601,136 @@ mod tests {
         assert!(missing_changelogs(&[], &tracked).is_empty());
         let tracked_mono = s(&["plugins/cadence/CHANGELOG.md"]);
         assert!(missing_changelogs(&[], &tracked_mono).is_empty());
+    }
+
+    // --- fragment folder: root `changes/README.md` (CAM-3082) ---
+
+    #[test]
+    fn fragment_repo_new_entry_file_is_silent() {
+        let changed = s(&["src/main.rs", "changes/add-thing.md"]);
+        let tracked = s(&["CHANGELOG.md", "changes/README.md"]);
+        assert!(missing_changelogs(&changed, &tracked).is_empty());
+    }
+
+    #[test]
+    fn fragment_repo_new_entry_file_in_subfolder_is_silent() {
+        let changed = s(&["src/main.rs", "changes/unreleased/add-thing.md"]);
+        let tracked = s(&["CHANGELOG.md", "changes/README.md"]);
+        assert!(missing_changelogs(&changed, &tracked).is_empty());
+    }
+
+    #[test]
+    fn fragment_repo_without_entry_nudges_toward_the_folder() {
+        let changed = s(&["src/main.rs"]);
+        let tracked = s(&["CHANGELOG.md", "changes/README.md"]);
+        let owed = missing_changelogs(&changed, &tracked);
+        assert_eq!(owed, vec![Owed::Fragment]);
+        assert!(owed[0].path().contains("changes/"), "{}", owed[0].path());
+    }
+
+    #[test]
+    fn fragment_repo_editing_only_existing_entry_or_readme_still_nudges() {
+        // Only a NEW file pays: editing the folder's README or an entry that
+        // was already on the base is not this branch's entry.
+        let changed = s(&["src/main.rs", "changes/README.md", "changes/old.md"]);
+        let tracked = s(&["CHANGELOG.md", "changes/README.md", "changes/old.md"]);
+        assert_eq!(missing_changelogs(&changed, &tracked), vec![Owed::Fragment]);
+    }
+
+    #[test]
+    fn fragment_repo_root_changelog_edit_still_satisfies() {
+        let changed = s(&["src/main.rs", "CHANGELOG.md"]);
+        let tracked = s(&["CHANGELOG.md", "changes/README.md"]);
+        assert!(missing_changelogs(&changed, &tracked).is_empty());
+    }
+
+    #[test]
+    fn changes_folder_without_readme_is_not_a_fragment_repo() {
+        // A `changes/` folder alone is not the signal; the root README is.
+        let changed = s(&["src/main.rs", "changes/add-thing.md"]);
+        let tracked = s(&["CHANGELOG.md"]);
+        assert_eq!(missing_changelogs(&changed, &tracked), vec![Owed::RepoRoot]);
+    }
+
+    #[test]
+    fn nested_changes_readme_is_not_a_fragment_repo() {
+        let changed = s(&["src/main.rs", "docs/changes/add-thing.md"]);
+        let tracked = s(&["CHANGELOG.md", "docs/changes/README.md"]);
+        assert_eq!(missing_changelogs(&changed, &tracked), vec![Owed::RepoRoot]);
+    }
+
+    #[test]
+    fn tracked_paths_at_base_include_the_changes_folder() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.email", "t@t"]);
+        git_in(dir, &["config", "user.name", "t"]);
+        write_file(dir, "CHANGELOG.md", "# c\n");
+        write_file(dir, "changes/README.md", "entries\n");
+        write_file(dir, "changes/old.md", "- old\n");
+        write_file(dir, "src/main.rs", "fn main() {}\n");
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-q", "-m", "init"]);
+        let mut paths = tracked_changelog_paths(dir.to_str().unwrap(), "HEAD").unwrap();
+        paths.sort();
+        assert_eq!(
+            paths,
+            s(&["CHANGELOG.md", "changes/README.md", "changes/old.md"])
+        );
+    }
+
+    /// Root-class repo with a root `changes/README.md`, a bare `origin`, and a
+    /// `feat` branch that changes code and adds `changes/<slug>.md` when
+    /// `with_entry` is set.
+    fn init_fragment_repo(with_entry: bool) -> (tempfile::TempDir, tempfile::TempDir) {
+        let bare = tempfile::tempdir().unwrap();
+        git_in(bare.path(), &["init", "-q", "--bare"]);
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.email", "t@t"]);
+        git_in(dir, &["config", "user.name", "t"]);
+        git_in(dir, &["config", "core.autocrlf", "false"]);
+        git_in(
+            dir,
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+        );
+        write_file(dir, "CHANGELOG.md", "# Changelog\n");
+        write_file(dir, "changes/README.md", "One file per PR.\n");
+        write_file(dir, "src/main.rs", "fn main() {}\n");
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-q", "-m", "init"]);
+        git_in(dir, &["push", "-q", "-u", "origin", "main"]);
+        git_in(dir, &["checkout", "-q", "-b", "feat"]);
+        write_file(dir, "src/main.rs", "fn main() { println!(); }\n");
+        if with_entry {
+            write_file(dir, "changes/print-a-line.md", "- Print a line.\n");
+        }
+        git_in(dir, &["add", "."]);
+        git_in(dir, &["commit", "-q", "-m", "feat"]);
+        (work, bare)
+    }
+
+    #[test]
+    fn fragment_repo_pr_create_with_entry_file_is_silent() {
+        let (work, _bare) = init_fragment_repo(true);
+        let res = WarnChangelogEntry.run(&bash_in(work.path(), "gh pr create --title t"));
+        assert_eq!(
+            res.outcome,
+            cadence_hooks_core::Outcome::Allow,
+            "a new changes/ file is the entry: {:?}",
+            res.message
+        );
+    }
+
+    #[test]
+    fn fragment_repo_pr_create_without_entry_names_the_folder() {
+        let (work, _bare) = init_fragment_repo(false);
+        let res = WarnChangelogEntry.run(&bash_in(work.path(), "gh pr create --title t"));
+        assert_eq!(res.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = res.message.expect("nudge message");
+        assert!(msg.contains("changes/"), "{msg}");
     }
 
     // --- is_plugin_changelog / changed_plugin_name edge cases ---
