@@ -424,6 +424,34 @@ fn drift_row_without_a_tool_name_records_null() {
     assert_eq!(rows[0]["field"], "stdout");
 }
 
+/// cadence-hooks#1895: Workflow's `args` is any JSON value, so an object
+/// there writes no `schema_drift` row, while the same object under a Skill
+/// call is still drift, and its value never reaches the ledger.
+#[test]
+fn workflow_object_args_writes_no_drift_row_but_skill_object_args_does() {
+    let workflow = r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Workflow","tool_input":{"args":{"q":"never-copy-this"}}}"#;
+    let skill = r#"{"session_id":"s","hook_event_name":"PostToolUse","tool_name":"Skill","tool_input":{"skill":"x","args":{"q":"never-copy-this"}}}"#;
+    for args in [
+        &["metrics", "log-subagent"][..],
+        &["session", "persist-plan-approval"][..],
+    ] {
+        let tmp = run_with_payload(args, workflow);
+        assert!(failopen_rows(tmp.path()).is_empty(), "{args:?}");
+
+        let tmp = run_with_payload(args, skill);
+        let rows = failopen_rows(tmp.path());
+        assert_eq!(rows.len(), 1, "{args:?}: {rows:?}");
+        assert_eq!(rows[0]["reason"], "schema_drift");
+        assert_eq!(rows[0]["toolName"], "Skill", "{args:?}");
+        assert_eq!(rows[0]["field"], "args", "{args:?}");
+        let raw = std::fs::read_to_string(tmp.path().join("failopen.jsonl")).unwrap();
+        assert!(
+            !raw.contains("never-copy-this"),
+            "no args value reaches the ledger"
+        );
+    }
+}
+
 /// #364: expected per-tool variance (a non-object response) stays silent.
 #[test]
 fn non_object_tool_response_writes_no_failopen_row() {
