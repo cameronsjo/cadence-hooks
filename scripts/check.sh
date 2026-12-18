@@ -26,6 +26,13 @@
 # Exit 0 when every step passed, 1 when any failed.
 set -uo pipefail
 
+case "${1:-}" in
+  -h | --help | help)
+    sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
+    exit 0
+    ;;
+esac
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 1
 base="${1:-origin/main}"
