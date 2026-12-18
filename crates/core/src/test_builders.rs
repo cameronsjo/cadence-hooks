@@ -248,6 +248,47 @@ pub fn make_user_prompt_submit(
 // Git-fixture builders (`Scratch`, `git_in`, `init_repo`) live in the sibling
 // `git_fixtures` module — see there.
 
+/// Mark `dir` as a File Provider root, the way iCloud's Desktop & Documents
+/// sync marks `~/Documents`, by setting `com.apple.file-provider-domain-id`.
+///
+/// Returns `false`, after printing why, only when the system refuses that
+/// attribute with `EPERM`: some macOS releases (26.5.2 seen, CAM-3077) protect
+/// it, while 27.3 allows it. The caller then returns early, as
+/// it cannot build the fixture there. Any other failure panics, so a broken
+/// fixture still fails the test.
+#[cfg(target_os = "macos")]
+pub fn mark_file_provider_root(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).expect("path has no NUL");
+    let value = b"fixture";
+    // SAFETY: both strings are NUL-terminated and `value` is valid for its
+    // stated length for the duration of the call.
+    let rc = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"com.apple.file-provider-domain-id".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if rc == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EPERM) {
+        eprintln!(
+            "File Provider rows skipped: this system refuses com.apple.file-provider-domain-id ({err})"
+        );
+        return false;
+    }
+    panic!(
+        "setxattr com.apple.file-provider-domain-id on {}: {err}",
+        dir.display()
+    );
+}
+
 /// Whether load-sensitive timing assertions were explicitly requested.
 /// Set `CADENCE_TIMING_TESTS=1` for release tests with one test thread.
 /// Semantic assertions must run regardless of this setting.
