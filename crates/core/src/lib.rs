@@ -545,7 +545,10 @@ pub struct ToolInput {
     /// Skill tool: the invoked skill id (e.g. `cadence:attune`).
     pub skill: Option<String>,
     /// Skill tool: the skill's argument string. NEVER logged raw — only a
-    /// non-reversible hash of it is recorded (see `log_skill`).
+    /// non-reversible hash of it is recorded (see `log_skill`). Typed for
+    /// Skill only: another tool's non-string `args` (Workflow's is any JSON
+    /// value) is removed before parsing by [`drop_foreign_args`], so it is
+    /// neither drift nor a mistyped field (cadence-hooks#1895).
     pub args: Option<String>,
     /// ExitPlanMode tool: the plan's markdown body as carried on the CALL
     /// side. The current harness fills this at call time (live-verified
@@ -677,6 +680,29 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Remove a non-string `tool_input.args` from any tool but `Skill`
+/// (cadence-hooks#1895).
+///
+/// [`ToolInput::args`] is the Skill tool's argument string, but other tools
+/// name an input `args` too: Workflow's is any JSON value, usually an object.
+/// Left in place, that object failed the `String` type, so every Workflow call
+/// wrote a `schema_drift` row and named `args` as a mistyped field, though the
+/// payload was valid and nothing reads another tool's `args`. The value is
+/// dropped, not moved into [`ToolInput::extra`], so raw args still reach no
+/// row. A Skill payload is untouched, so a non-string Skill `args` is still
+/// drift. Runs before [`schema_drift`] and the salvage on both parse paths.
+fn drop_foreign_args(value: &mut serde_json::Value) {
+    let is_skill = value.get("tool_name").and_then(serde_json::Value::as_str) == Some("Skill");
+    if is_skill {
+        return;
+    }
+    if let Some(serde_json::Value::Object(map)) = value.get_mut("tool_input")
+        && map.get("args").is_some_and(|v| !v.is_string())
+    {
+        map.remove("args");
+    }
 }
 
 /// Payload keys whose value is a JSON object that fails its typed shape, each
@@ -1214,6 +1240,7 @@ impl HookInput {
                 value["tool_input"] = serde_json::json!({"patch": patch});
             }
         }
+        drop_foreign_args(&mut value);
         let drift = schema_drift(&value);
         let tool_input_non_object = value
             .get("tool_input")
@@ -1876,6 +1903,7 @@ impl MetricsInput {
     pub fn from_json(s: &str) -> Result<Self, String> {
         let mut value: serde_json::Value =
             serde_json::from_str(s).map_err(|e| json_parse_failure(&e, s, || None))?;
+        drop_foreign_args(&mut value);
         let drift = schema_drift(&value);
         // Same per-field salvage as `HookInput` (cadence-hooks#1087), so one
         // mistyped field does not cost a logger the whole `tool_input`.
@@ -4370,6 +4398,45 @@ mod tests {
         .unwrap();
         assert!(input.mistyped_tool_response.is_empty());
         assert!(input.schema_drift.is_empty());
+    }
+
+    #[test]
+    fn non_skill_object_args_is_not_drift_and_is_dropped() {
+        // cadence-hooks#1895: Workflow's `args` is any JSON value. It is not
+        // drift, not a mistyped field, and its value is kept nowhere.
+        let json = r#"{"tool_name":"Workflow","tool_input":{"args":{"q":"never-keep-this"},"description":"d"}}"#;
+        let hook = HookInput::from_json(json).unwrap();
+        assert!(hook.schema_drift.is_empty(), "{:?}", hook.schema_drift);
+        assert!(hook.mistyped_tool_input.is_empty());
+        let ti = hook
+            .tool_input
+            .as_ref()
+            .expect("the rest of the input reads");
+        assert_eq!(ti.description.as_deref(), Some("d"));
+        assert!(ti.args.is_none());
+        assert!(!format!("{ti:?}").contains("never-keep-this"));
+        let metrics = MetricsInput::from_json(json).unwrap();
+        assert!(
+            metrics.schema_drift.is_empty(),
+            "{:?}",
+            metrics.schema_drift
+        );
+    }
+
+    #[test]
+    fn skill_non_string_args_is_still_drift() {
+        for args in [r#"{"q":1}"#, "[1]", "7"] {
+            let json =
+                format!(r#"{{"tool_name":"Skill","tool_input":{{"skill":"s","args":{args}}}}}"#);
+            let hook = HookInput::from_json(&json).unwrap();
+            let drifted: Vec<_> = hook.schema_drift.iter().map(|d| (d.key, d.field)).collect();
+            assert_eq!(drifted, [("tool_input", "args")], "{json}");
+            assert_eq!(hook.mistyped_tool_input, ["args"], "{json}");
+            let metrics = MetricsInput::from_json(&json).unwrap();
+            assert_eq!(metrics.schema_drift.len(), 1, "{json}");
+        }
+        let ok = r#"{"tool_name":"Skill","tool_input":{"skill":"s","args":"x"}}"#;
+        assert!(HookInput::from_json(ok).unwrap().schema_drift.is_empty());
     }
 
     #[test]
