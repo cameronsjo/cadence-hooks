@@ -16689,10 +16689,26 @@ pub fn su_command_value<'a>(token: &'a str, next: Option<&'a str>) -> Option<&'a
 /// walk stops at a nested `su`/`runuser`, which the recursion answers for
 /// itself, and, after `runuser -u`, at `--`: the words after it are the
 /// command, so a `-c` there is the command's (`head -c 5 .env`).
+///
+/// When runuser's leading options carry `-u`, `-g` or `-G` (any spelling
+/// [`runuser_options`] reads), the command is everything after those options,
+/// with or without `--` (CAM-171). Under `-u` the `-c` walk stops where the
+/// command starts, so the `c` in `find . -execdir …` is `find`'s, not
+/// runuser's `-c` — reading it as one once surfaced `dir` in place of the
+/// `find`. With `-g`/`-G` and no `-u`, runuser is in su mode and the first
+/// operand may be a user whose shell gets a later `-c`, so both readings are
+/// surfaced, one per line.
 fn su_script(verb: &str, operands: &[String]) -> Option<String> {
+    let runner = (verb == "runuser")
+        .then(|| runuser_options(operands))
+        .filter(|opts| opts.user || opts.group);
     let mut user_flag = false;
+    let mut late_value = None;
     for (k, raw) in operands.iter().enumerate() {
         if matches!(command_word(raw).as_ref(), "su" | "runuser") {
+            break;
+        }
+        if runner.is_some_and(|opts| opts.user && k >= opts.command_at) {
             break;
         }
         let tok = unescape_word(raw);
@@ -16706,38 +16722,86 @@ fn su_script(verb: &str, operands: &[String]) -> Option<String> {
         }
         let next = operands.get(k + 1).map(|w| unescape_word(w).into_owned());
         if let Some(value) = su_command_value(&tok, next.as_deref()) {
-            return Some(value.to_string()).filter(|v| !v.trim().is_empty());
+            let value = Some(value.to_string()).filter(|v| !v.trim().is_empty());
+            match runner {
+                Some(opts) if k >= opts.command_at => {
+                    late_value = value;
+                    break;
+                }
+                _ => return value,
+            }
         }
+    }
+    if let Some(opts) = runner {
+        let command = operands.get(opts.command_at..).and_then(quoted_script);
+        return match (command, late_value) {
+            (Some(command), Some(value)) => Some(format!("{command}\n{value}")),
+            (command, value) => command.or(value),
+        };
     }
     if !user_flag {
         return None;
     }
-    // `runuser -u USER [opts] [--] CMD…`: the first operand that is not an
-    // option or an option's value is the command.
+    // `runuser -u USER [opts] [--] CMD…` with the `-u` past the leading
+    // options: the first operand that is not an option or an option's value
+    // is the command.
+    let at = runuser_options(operands).command_at;
+    operands.get(at..).and_then(quoted_script)
+}
+
+/// What runuser's leading options say: where its command starts (the first
+/// word that is not an option or an option's value, or the word after `--`),
+/// and whether they carry `-u`/`--user` or `-g`/`--group`/`-G`/`--supp-group`.
+#[derive(Clone, Copy)]
+struct RunuserOptions {
+    command_at: usize,
+    user: bool,
+    group: bool,
+}
+
+/// Walks runuser's leading options into a [`RunuserOptions`]. A short
+/// cluster's first value-taking letter is the option that takes the value
+/// (`-mu me`, `-ume`); the letters after it are that value.
+fn runuser_options(operands: &[String]) -> RunuserOptions {
+    let mut opts = RunuserOptions {
+        command_at: operands.len(),
+        user: false,
+        group: false,
+    };
     let mut i = 0;
     while let Some(raw) = operands.get(i) {
         let tok = unescape_word(raw);
         if tok == "--" {
-            return quoted_script(operands.get(i + 1..)?);
+            opts.command_at = i + 1;
+            return opts;
         }
         if !tok.starts_with('-') {
-            return quoted_script(&operands[i..]);
+            opts.command_at = i;
+            return opts;
         }
         i += 1;
-        if tok.starts_with("--") {
+        if let Some(long) = tok.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            opts.user |= name == "user";
+            opts.group |= name == "group" || name == "supp-group";
             if !tok.contains('=') && RUNUSER_VALUE_LONG_FLAGS.contains(&tok.as_ref()) {
                 i += 1;
             }
             continue;
         }
         let cluster = &tok[1..];
-        if let Some(at) = cluster.find(|c| RUNUSER_VALUE_SHORT_FLAGS.contains(c))
-            && at + 1 == cluster.len()
-        {
-            i += 1;
+        if let Some(at) = cluster.find(|c| RUNUSER_VALUE_SHORT_FLAGS.contains(c)) {
+            match &cluster[at..at + 1] {
+                "u" => opts.user = true,
+                "g" | "G" => opts.group = true,
+                _ => {}
+            }
+            if at + 1 == cluster.len() {
+                i += 1;
+            }
         }
     }
-    None
+    opts
 }
 
 /// runuser's options that take a value, glued or as the next word.
@@ -26573,6 +26637,63 @@ mod tests {
             segments.iter().any(|s| s.trim() == "cat .env"),
             "{segments:?}"
         );
+    }
+
+    #[test]
+    fn runuser_with_a_user_or_group_runs_everything_after_its_options() {
+        // CAM-171: with `-u`, `-g` or `-G`, runuser's command is every word
+        // after its options, with or without `--`. Without `--`, the `c` in
+        // `find`'s `-exec`/`-execdir` was once read as runuser's `-c`, which
+        // listed `rm` or `dir` and never the `find`.
+        for runner in [
+            "runuser -u me",
+            "runuser -u me --",
+            "runuser -ume",
+            "runuser --user=me",
+            "runuser --user me --",
+            "runuser -u me -g wheel",
+            "runuser -u me -G wheel --",
+            "runuser -g wheel -u me",
+            "runuser --group wheel --user me",
+            "runuser -g wheel",
+            "runuser -G wheel --",
+            "runuser --supp-group wheel",
+        ] {
+            for (action, inner) in [
+                ("-exec rm {} +", "find . -exec rm '{}' +"),
+                ("-execdir rm {} +", "find . -execdir rm '{}' +"),
+                ("-delete", "find . -delete"),
+                ("-ok rm {} +", "find . -ok rm '{}' +"),
+            ] {
+                let command = format!("{runner} find . {action}");
+                let segments = command_segments(&command);
+                assert!(
+                    segments.iter().any(|segment| segment == inner),
+                    "{command:?} must surface {inner:?}, got {segments:?}"
+                );
+            }
+        }
+        // A `-c` among the leading options is still runuser's, and with
+        // `-g`/`-G` alone (su mode) a `-c` after the user is too.
+        for (command, inner) in [
+            ("runuser -u me -c 'cat .env'", "cat .env"),
+            ("runuser -g wheel -c 'cat .env' me", "cat .env"),
+            ("runuser -g wheel me -c 'cat .env'", "cat .env"),
+            ("runuser -G wheel me --command='cat .env'", "cat .env"),
+        ] {
+            let segments = command_segments(command);
+            assert!(
+                segments.iter().any(|segment| segment == inner),
+                "{command:?} must surface {inner:?}, got {segments:?}"
+            );
+        }
+        // Past the command word under `-u`, a `-c` is the command's own.
+        let segments = command_segments("runuser -u me grep -c x .env");
+        assert!(
+            segments.iter().any(|s| s == "grep -c x .env"),
+            "{segments:?}"
+        );
+        assert!(!segments.iter().any(|s| s == "x"), "{segments:?}");
     }
 
     #[test]
