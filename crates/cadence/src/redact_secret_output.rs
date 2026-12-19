@@ -79,6 +79,13 @@
 //!    a secret (`<password>V</password>`), and the value a secret-named
 //!    `key`/`name` attribute or `<name>`/`<key>` element points at
 //!    ([`xml_spans`], #1759).
+//! 5. **Repeated values**: once any of the above masks a value, every other
+//!    occurrence of it in stdout or stderr is masked with the same marker,
+//!    whatever surrounds it ([`echo_spans`], #1666), so a secret under both a
+//!    secret-shaped and an ordinary key is masked at both. Values under
+//!    [`MIN_ECHO`] or over [`MAX_ECHO`] bytes, multi-line values and
+//!    non-values are not matched, and the matcher is capped
+//!    ([`MAX_ECHO_VALUES`], [`MAX_ECHO_BYTES`]) to stay linear.
 //!
 //! **Deliberately left alone:** names whose last segment is metadata
 //! (`KEY_ID`, `secretName`, `PASSWORD_FILE`), a bare `key` (key/value
@@ -175,8 +182,7 @@ pub fn decide(response: &ToolResponse, escape: bool) -> CheckResult {
     }
     let stdout = response.stdout.as_deref().unwrap_or("");
     let stderr = response.stderr.as_deref().unwrap_or("");
-    let new_stdout = redact(stdout);
-    let new_stderr = redact(stderr);
+    let [new_stdout, new_stderr] = redact_streams([stdout, stderr]);
     if new_stdout.is_none() && new_stderr.is_none() {
         return CheckResult::allow();
     }
@@ -357,8 +363,34 @@ fn escape_windows(text: &str, mut settled: impl FnMut(usize) -> bool) -> Vec<(us
 /// `text` with every secret value masked, or `None` when nothing was masked
 /// (or a span could not be applied safely — fail open to "no change").
 pub fn redact(text: &str) -> Option<String> {
+    let [out] = redact_streams([text]);
+    out
+}
+
+/// Each stream with every secret value masked ([`redact`]), and every other
+/// occurrence of a masked value masked too, in any of the streams
+/// ([`echo_spans`], cameronsjo/cadence-hooks#1666): a secret printed under a
+/// secret-shaped name and again under an ordinary one (`password` and
+/// `config`), or on stdout and again on stderr, is masked at both.
+fn redact_streams<const N: usize>(texts: [&str; N]) -> [Option<String>; N] {
+    let spans = texts.map(detector_spans);
+    let values = masked_values(&texts, &spans);
+    let echoes = echo_matcher(&values);
+    let mut i = 0;
+    spans.map(|mut spans| {
+        let text = texts[i];
+        i += 1;
+        if let Some((re, labels)) = &echoes {
+            echo_spans(text, re, labels, &mut spans);
+        }
+        apply(text, spans)
+    })
+}
+
+/// Every span the detectors find in `text`, unmerged.
+fn detector_spans(text: &str) -> Vec<Span> {
     if text.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut names = Names::default();
     let mut spans = view_spans(text, &strip_ansi(text), &mut names);
@@ -370,6 +402,110 @@ pub fn redact(text: &str) -> Option<String> {
     if let Some(csi) = strip_csi_only(text) {
         spans.extend(view_spans(text, &csi, &mut names));
     }
+    spans
+}
+
+/// Shortest masked value whose other occurrences are masked too. A shorter
+/// one (`abc`, `1234`) is likely to recur as an ordinary word or number, and
+/// masking every copy of it would garble everyday text around the secret.
+const MIN_ECHO: usize = 6;
+
+/// Longest masked value matched elsewhere. A longer mask is a private key, a
+/// line-start value running to the end of a long line, or a block scalar:
+/// none recurs verbatim, and a multi-megabyte literal would make building the
+/// matcher cost more than the hook's deadline allows.
+const MAX_ECHO: usize = 4096;
+
+/// At most this many distinct values, and this many bytes of them, go into the
+/// matcher, in output order, so a dump of thousands of distinct secrets keeps
+/// the pass linear. Values past either cap are still masked where the
+/// detectors found them; only their other copies are not looked for.
+const MAX_ECHO_VALUES: usize = 512;
+const MAX_ECHO_BYTES: usize = 64 * 1024;
+
+/// The distinct values masked across `texts`, each with its first span's
+/// label: the masked bytes trimmed and taken out of one pair of matching
+/// quotes, single-line, free of escape and control bytes, [`MIN_ECHO`] to
+/// [`MAX_ECHO`] bytes, and still [`maskable`]; capped by [`MAX_ECHO_VALUES`]
+/// and [`MAX_ECHO_BYTES`]. Sorted longest first, so of two values where one
+/// holds the other, the longer is matched whole.
+fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
+    let mut judged: HashMap<&str, Option<Label>> = HashMap::new();
+    let mut kept = 0usize;
+    let mut bytes = 0usize;
+    'streams: for (text, spans) in texts.iter().zip(spans) {
+        for span in spans {
+            // Room for blanks and a pair of quotes around the longest value.
+            if span.end.saturating_sub(span.start) > MAX_ECHO + 64 {
+                continue;
+            }
+            let Some(raw) = text.get(span.start..span.end) else {
+                continue;
+            };
+            let Some((a, b)) =
+                value_bounds(raw, 0, raw.len(), &mut |to| raw[..to].trim_end().len())
+            else {
+                continue;
+            };
+            let v = &raw[a..b];
+            if v.len() < MIN_ECHO || v.len() > MAX_ECHO || judged.contains_key(v) {
+                continue;
+            }
+            let ok = !v.chars().any(|c| c.is_control() || c == '\\') && maskable(v);
+            judged.insert(v, ok.then_some(span.label));
+            if ok {
+                kept += 1;
+                bytes += v.len();
+                if kept >= MAX_ECHO_VALUES || bytes >= MAX_ECHO_BYTES {
+                    break 'streams;
+                }
+            }
+        }
+    }
+    let mut values: Vec<(String, Label)> = judged
+        .into_iter()
+        .filter_map(|(v, l)| Some((v.to_string(), l?)))
+        .collect();
+    values.sort_unstable_by(|x, y| y.0.len().cmp(&x.0.len()).then_with(|| x.0.cmp(&y.0)));
+    values
+}
+
+/// One literal alternation over `values` (longest first, so leftmost-first
+/// matching prefers the longer of two values that share a start) and each
+/// value's label, or `None` when there is nothing to look for or the pattern
+/// cannot be built (fail open: the detectors' own masks still apply).
+fn echo_matcher(values: &[(String, Label)]) -> Option<(Regex, HashMap<&str, Label>)> {
+    if values.is_empty() {
+        return None;
+    }
+    let pattern = values
+        .iter()
+        .map(|(v, _)| regex::escape(v))
+        .collect::<Vec<_>>()
+        .join("|");
+    let re = regex::RegexBuilder::new(&pattern)
+        .size_limit(64 << 20)
+        .build()
+        .ok()?;
+    Some((re, values.iter().map(|(v, l)| (v.as_str(), *l)).collect()))
+}
+
+/// Every occurrence in `text` of a value masked anywhere in the output
+/// (cameronsjo/cadence-hooks#1666), added to `spans` with that value's label.
+/// An occurrence already inside a mask merges into it.
+fn echo_spans(text: &str, re: &Regex, labels: &HashMap<&str, Label>, spans: &mut Vec<Span>) {
+    for m in re.find_iter(text) {
+        spans.push(Span {
+            start: m.start(),
+            end: m.end(),
+            label: labels.get(m.as_str()).copied().unwrap_or(Label::Named),
+        });
+    }
+}
+
+/// `text` with each of `spans` replaced by its marker, or `None` when there is
+/// none or one cannot be applied on char boundaries.
+fn apply(text: &str, spans: Vec<Span>) -> Option<String> {
     if spans.is_empty() {
         return None;
     }
@@ -4888,6 +5024,71 @@ mod tests {
         assert!(!blob.contains(&b), "{blob}");
     }
 
+    /// cameronsjo/cadence-hooks#1666 gap 2: the same secret under a
+    /// secret-shaped key and an ordinary one is masked at both, in every form
+    /// that masks the first (JSON, env, YAML, a cloud parameter's `Value`).
+    #[test]
+    fn a_value_masked_under_one_key_is_masked_under_every_other() {
+        let p = pw();
+        let m = NAMED_MARK;
+        for (input, want) in [
+            (
+                format!(r#"{{"api_token": "{p}", "config": "{p}"}}"#),
+                format!(r#"{{"api_token": "{m}", "config": "{m}"}}"#),
+            ),
+            (
+                format!(r#"{{"config":"{p}","password":"{p}"}}"#),
+                format!(r#"{{"config":"{m}","password":"{m}"}}"#),
+            ),
+            (
+                format!("DB_PASSWORD={p}\nAPP_SETTING={p}\n"),
+                format!("DB_PASSWORD={m}\nAPP_SETTING={m}\n"),
+            ),
+            (
+                format!("password: {p}\nbackup: {p}\n"),
+                format!("password: {m}\nbackup: {m}\n"),
+            ),
+            (
+                format!("DATABASE_URL=postgres://app@db/x?p={p}\nsecret: {p}\n"),
+                format!("DATABASE_URL=postgres://app@db/x?p={m}\nsecret: {m}\n"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input}");
+        }
+        // A kind's label carries to the echo.
+        assert_eq!(
+            masked(&format!(
+                "DATABASE_URL=postgres://app:{p}@db/x\nconfig: {p}\n"
+            )),
+            format!(
+                "DATABASE_URL=postgres://app:[redacted: {URL_LABEL}]@db/x\n\
+                 config: [redacted: {URL_LABEL}]\n"
+            ),
+        );
+        // stdout and stderr share what was masked.
+        let r = decide(
+            &response(&format!("password={p}\n"), &format!("retrying with {p}\n")),
+            false,
+        );
+        let out = r.updated_tool_output.expect("rewrite");
+        assert_eq!(out["stderr"], format!("retrying with {m}\n"));
+    }
+
+    /// The echo pass leaves short values and non-values alone: a masked value
+    /// under [`MIN_ECHO`] bytes, or a placeholder, recurs as ordinary text.
+    #[test]
+    fn short_or_placeholder_values_are_not_echo_masked() {
+        let m = NAMED_MARK;
+        assert_eq!(
+            masked("password=abc12\nlabel: abc12\n"),
+            format!("password={m}\nlabel: abc12\n"),
+        );
+        assert_eq!(
+            masked("password: true\nenabled: true\n"),
+            "password: true\nenabled: true\n"
+        );
+    }
+
     #[test]
     fn decide_emits_full_bash_shape_only_when_masked() {
         let p = pw();
@@ -5372,6 +5573,14 @@ mod tests {
             "\\u002".repeat(5 * MB / 6),
             "hooks.slack.com/triggers/a/".repeat(5 * MB / 27),
             "webhook.office.com/webhookb2/a/IncomingWebhook/".repeat(5 * MB / 47),
+            // #1666: every masked value is looked for again. Distinct values
+            // past the caps, one masked value as long as the output, and one
+            // value masked at every match.
+            (0..5 * MB / 30)
+                .map(|i| format!("password={:012x}\nnote: {:012x}\n", i * 7919, i * 7919))
+                .collect::<String>(),
+            format!("password: {}", "x".repeat(5 * MB)),
+            format!("password={p}\n{p} ").repeat(5 * MB / 40),
         ]);
         for input in inputs {
             let started = std::time::Instant::now();
