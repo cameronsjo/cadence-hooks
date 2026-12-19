@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A payload with an empty `session_id` no longer shares one set of once-per-session markers with every other such session (#1933)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
