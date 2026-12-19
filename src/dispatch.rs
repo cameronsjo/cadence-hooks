@@ -1033,18 +1033,19 @@ fn merge_group_output(
             .iter()
             .filter(|r| r.outcome == Outcome::Block)
             .filter_map(|r| cadence_hooks_core::render_result(r, event).1)
-            .enumerate()
-            // Each block renders the batch line; one process says it once,
-            // on the first blocker (#1792).
-            .map(|(at, text)| {
-                if at == 0 {
-                    text
-                } else {
-                    text.replace(&format!("\n{}", cadence_hooks_core::BATCH_NOTE), "")
-                }
+            // Each block renders the batch line; one process says it once
+            // (#1792). It is taken out of every block and added as a part of
+            // its own, so the equal-share clamp below cannot cut it from a
+            // block's tail.
+            .map(|text| {
+                let note = cadence_hooks_core::BATCH_NOTE;
+                text.replace(&format!("\n{note}"), "").replace(note, "")
             })
             .collect();
         let mut parts: Vec<&str> = blocks.iter().map(|b| b.trim_end()).collect();
+        if event == HookEvent::PreToolUse {
+            parts.push(cadence_hooks_core::BATCH_NOTE);
+        }
         parts.extend(context.iter().copied());
         return GroupOutput {
             stdout: None,
@@ -1552,10 +1553,19 @@ mod tests {
         let block = CheckResult::block("only blocker");
         let alone = cadence_hooks_core::render_result(&block, HookEvent::PreToolUse).1;
         let out = merge_group_output(HookEvent::PreToolUse, &[block], &[]);
-        assert_eq!(
-            out.stderr.as_deref().map(str::trim_end),
-            alone.as_deref().map(str::trim_end)
-        );
+        // The group says the batch line once as its own part (#1792), so it
+        // sits after the footer rather than before it; the rest matches.
+        let note = cadence_hooks_core::BATCH_NOTE;
+        let strip = |s: Option<&str>| {
+            s.map(|s| {
+                s.replace(note, "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        assert_eq!(strip(out.stderr.as_deref()), strip(alone.as_deref()));
+        assert_eq!(out.stderr.unwrap().matches(note).count(), 1);
     }
 
     #[test]
@@ -1572,6 +1582,17 @@ mod tests {
             stderr.contains("first") && stderr.contains("second"),
             "{stderr}"
         );
+    }
+
+    /// Several blocks near the budget each get a small share of it; the batch
+    /// line is its own part, so the clamp cannot cut it from a block's tail.
+    #[test]
+    fn group_of_large_blocks_keeps_the_batch_line() {
+        let big = "x ".repeat(5_000);
+        let results: Vec<CheckResult> = (0..5).map(|_| CheckResult::block(big.clone())).collect();
+        let out = merge_group_output(HookEvent::PreToolUse, &results, &[]);
+        let stderr = out.stderr.expect("a block writes stderr");
+        assert_eq!(stderr.matches(cadence_hooks_core::BATCH_NOTE).count(), 1);
     }
 
     #[test]

@@ -2388,9 +2388,11 @@ fn render_output(
                 });
             // A PreToolUse block says the rest of its batch still ran
             // ([`BATCH_NOTE`]); a PostToolUse block's tool already ran, so it
-            // has nothing to say about siblings.
-            let batch_suffix = (event == HookEvent::PreToolUse && !msg.contains(BATCH_NOTE))
-                .then(|| format!("\n{BATCH_NOTE}"));
+            // has nothing to say about siblings. Its length is reserved
+            // either way, and whether to append it is decided on the clamped
+            // body, as for the `Fix:` line: a message carrying it mid-body can
+            // lose it to the clamp.
+            let batch_suffix = (event == HookEvent::PreToolUse).then(|| format!("\n{BATCH_NOTE}"));
             let reserved = fix_suffix.as_deref().map_or(0, display::utf16_len)
                 + batch_suffix.as_deref().map_or(0, display::utf16_len)
                 + footer.map_or(0, display::utf16_len)
@@ -2403,7 +2405,9 @@ fn render_output(
                     body.push_str(&fix);
                 }
             }
-            if let Some(batch) = batch_suffix {
+            if let Some(batch) = batch_suffix
+                && !body.contains(BATCH_NOTE)
+            {
                 body.push_str(&batch);
             }
             let mut full = apply_feedback_footer(Outcome::Block, &body, footer);
@@ -2725,6 +2729,25 @@ mod tests {
             None,
         );
         assert!(!nudge.stdout.unwrap().contains(BATCH_NOTE));
+    }
+
+    /// A message carrying the batch line mid-body that the clamp cuts still
+    /// ships the line: the check runs on the clamped body (#1792 review).
+    #[test]
+    fn a_clamped_block_still_names_the_batch() {
+        let long = "y\n".repeat(display::HOOK_OUTPUT_BUDGET_UTF16);
+        let msg = format!("head\n{long}{BATCH_NOTE}\n{long}tail");
+        let out = render_output(
+            Outcome::Block,
+            Some(&msg),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(out.matches(BATCH_NOTE).count(), 1);
+        assert!(display::utf16_len(&out) <= display::HOOK_OUTPUT_BUDGET_UTF16);
     }
 
     #[test]
