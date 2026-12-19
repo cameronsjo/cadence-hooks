@@ -3450,7 +3450,8 @@ mod tests {
             for cmd in [
                 format!("cat {PINS}"),
                 format!("grep -n VERSION {PINS}"),
-                format!("cat {}", abs.display()),
+                // Forward slashes: bash reads a backslash as an escape.
+                format!("cat {}", abs.to_string_lossy().replace('\\', "/")),
             ] {
                 assert_eq!(
                     outcome(&make_bash_with_cwd(&cmd, cwd)),
