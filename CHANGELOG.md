@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The session nudges for branch drift, commit provenance, blanket staging and branch switches now see `git -c key=val commit` and `git -c key=val checkout`. They read the config value as the git subcommand and stayed silent. (#1930)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
