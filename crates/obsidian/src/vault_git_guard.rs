@@ -545,6 +545,210 @@ fn in_vault(path: &str, vault_real: &str, vault_id: Option<(u64, u64)>) -> bool 
     is_path_under_casefold(path, vault_real)
 }
 
+/// Programs that run a quoted argument as shell code, so a `git` inside that
+/// quote is still a git call.
+const SHELL_RUNNERS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "fish",
+    "csh",
+    "tcsh",
+    "eval",
+    "ssh",
+    "su",
+    "runuser",
+    "script",
+    "watch",
+    "xargs",
+    "parallel",
+    "nix-shell",
+    "tmux",
+    "screen",
+];
+
+/// Commands that run the command after them, so a path-spelled git
+/// (`/usr/bin/git`) behind one is still in command position.
+const COMMAND_PREFIXES: &[&str] = &[
+    "command",
+    "builtin",
+    "env",
+    "nohup",
+    "sudo",
+    "doas",
+    "exec",
+    "time",
+    "xargs",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "timeout",
+    "flock",
+    "chronic",
+    "caffeinate",
+    "then",
+    "do",
+    "else",
+    "if",
+    "while",
+    "until",
+    "!",
+];
+
+fn word_base(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
+/// Decide whether the `git` word starting at `word_start` is a git call the
+/// guard should judge (#1920).
+///
+/// Inside a quoted string, it is judged only when the command holding the
+/// quote is a shell runner (`bash -c "git push"`); otherwise it is text, as in
+/// `grep "git commit" notes/`. Outside quotes, a bare `git` is judged wherever
+/// it stands, as before; a path-spelled one (`/usr/bin/git`, `Tech/git`) only
+/// when it is the command word or follows a runner prefix such as `sudo`, so
+/// `ls Tech/git` is not read as git.
+fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
+    enum Frame {
+        Code {
+            closer: Option<u8>,
+            words: Vec<String>,
+            cur: String,
+            in_word: bool,
+        },
+        Single,
+        Double,
+    }
+    fn code(closer: Option<u8>) -> Frame {
+        Frame::Code {
+            closer,
+            words: Vec::new(),
+            cur: String::new(),
+            in_word: false,
+        }
+    }
+
+    let bytes = s.as_bytes();
+    let mut stack: Vec<Frame> = vec![code(None)];
+    let mut i = 0;
+    while i < word_start {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        match stack.last_mut().expect("root frame") {
+            Frame::Single => {
+                if b == b'\'' {
+                    stack.pop();
+                }
+            }
+            Frame::Double => {
+                if b == b'\\' {
+                    i += 1;
+                } else if b == b'"' {
+                    stack.pop();
+                } else if b == b'$' && next == Some(b'(') {
+                    i += 1;
+                    stack.push(code(Some(b')')));
+                } else if b == b'`' {
+                    stack.push(code(Some(b'`')));
+                }
+            }
+            Frame::Code {
+                closer,
+                words,
+                cur,
+                in_word,
+            } => {
+                let end_word = |words: &mut Vec<String>, cur: &mut String, in_word: &mut bool| {
+                    if *in_word {
+                        words.push(std::mem::take(cur));
+                        *in_word = false;
+                    }
+                };
+                match b {
+                    b'\\' => {
+                        if let Some(n) = next {
+                            cur.push(n as char);
+                            *in_word = true;
+                            i += 1;
+                        }
+                    }
+                    b'\'' => {
+                        *in_word = true;
+                        stack.push(Frame::Single);
+                    }
+                    b'"' => {
+                        *in_word = true;
+                        stack.push(Frame::Double);
+                    }
+                    b'$' if next == Some(b'(') => {
+                        *in_word = true;
+                        i += 1;
+                        stack.push(code(Some(b')')));
+                    }
+                    b'`' if *closer == Some(b'`') => {
+                        stack.pop();
+                    }
+                    b'`' => {
+                        *in_word = true;
+                        stack.push(code(Some(b'`')));
+                    }
+                    b')' if *closer == Some(b')') => {
+                        stack.pop();
+                    }
+                    b';' | b'&' | b'|' | b'(' | b')' | b'{' | b'}' | b'\n' => {
+                        end_word(words, cur, in_word);
+                        words.clear();
+                    }
+                    b' ' | b'\t' | b'\r' => end_word(words, cur, in_word),
+                    _ => {
+                        cur.push(b as char);
+                        *in_word = true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    match stack.last().expect("root frame") {
+        Frame::Single | Frame::Double => stack
+            .iter()
+            .rev()
+            .find_map(|f| match f {
+                Frame::Code { words, cur, .. } => Some(
+                    words
+                        .iter()
+                        .chain(std::iter::once(cur))
+                        .any(|w| SHELL_RUNNERS.contains(&word_base(w))),
+                ),
+                _ => None,
+            })
+            .unwrap_or(true),
+        Frame::Code { words, .. } => {
+            !path_spelled
+                || words
+                    .iter()
+                    .find(|w| !is_assignment(w))
+                    .is_none_or(|w| COMMAND_PREFIXES.contains(&word_base(w)))
+        }
+    }
+}
+
 fn invocation_tail(s: &str, start: usize) -> &str {
     let bytes = s.as_bytes();
     let mut i = start;
@@ -748,6 +952,17 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
     let mut violations: Vec<(String, String)> = Vec::new();
 
     for m in GIT_INVOKE_RE.find_iter(scrubbed) {
+        let matched = m.as_str();
+        let git_at = matched.rfind("git").expect("match holds git");
+        let word_start = m.start()
+            + matched[..git_at]
+                .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '/')))
+                .map_or(0, |idx| idx + 1);
+        let path_spelled = matched[..git_at].ends_with('/');
+        if !git_word_is_call(scrubbed, word_start, path_spelled) {
+            continue;
+        }
+
         let tail = invocation_tail(scrubbed, m.end()).trim();
         if tail.is_empty() {
             continue;
@@ -1240,6 +1455,50 @@ mod tests {
             &make_bash_cwd("git commit --allow-empty-message .claude/foo", &v),
             &v
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_git_text_and_operand_paths_are_not_git_calls() {
+        // #1920: `git` in quoted text or as a `<dir>/git` operand ran no git.
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-1920");
+        let _ = std::fs::create_dir_all(dir.join(".claude"));
+        let v = dir.to_string_lossy().into_owned();
+        for cmd in [
+            r#"grep -rn "git commit" notes/"#,
+            r#"rg "git add" ."#,
+            r#"echo "remember to git pull later""#,
+            "echo 'git reset --hard'",
+            r#"gh issue create --title x --body "Steps: git checkout main""#,
+            r#"git log --grep="git reset""#,
+            r#"git add .claude/x.md && git commit -m "note that git add needs scoping" .claude/x.md"#,
+            "ls Tech/git Tech/rust",
+            r#"echo "$(grep 'git add' notes.md)""#,
+        ] {
+            assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_git_calls_stay_judged_beside_the_quote_rule() {
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-1920b");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        for cmd in [
+            r#"bash -c "git add .""#,
+            "sh -c 'git commit -am wip'",
+            r#"echo "$(git add .)""#,
+            "echo `git add .`",
+            "/usr/bin/git add .",
+            "FOO=1 /usr/bin/git add .",
+            "sudo -u me /usr/bin/git add .",
+            "ls && /usr/bin/git add .",
+            "xargs git add < list",
+            r#"grep -q x f && git commit -m "git add" ."#,
+        ] {
+            assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
