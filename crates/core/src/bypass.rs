@@ -171,6 +171,10 @@ pub const PROTECTED_GUARDS: &[&str] = &[
     // per-repo allowlist and originAudience, both config edits. Without this
     // line, one environment variable silently disarms the leak protection.
     "redact-external-content",
+    // Masks secret values in Bash output before the transcript keeps them.
+    // A secret that reaches the transcript is the same harm the leak guard
+    // stops, so one CADENCE_DISABLE entry must not turn masking off (#1760).
+    "redact-secret-output",
     "git-safety",
     "guard-gh-dangerous",
     "guard-gh-write",

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`CADENCE_DISABLE` can no longer switch off `redact-secret-output`.** The masking hook joins the protected guards, so a project settings `env` block naming it gets the `refusing to disable protected guard` line and secrets in Bash output stay masked. `CADENCE_BYPASS=1` and `CADENCE_ALLOW_SECRET_OUTPUT` still turn it off, and `enforcement-status` reports either. (#1760)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
