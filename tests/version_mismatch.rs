@@ -264,3 +264,76 @@ fn valid_subcommand_with_empty_input_allows() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Every clap parse error other than `--help`/`--version` fails open, not
+/// just an unknown subcommand or flag. clap's own exit for a usage error is
+/// 2, which a PreToolUse hook reads as a block (cameronsjo/cadence-hooks#1925).
+fn assert_parse_error_fails_open(args: &[std::ffi::OsString], expected_kind: &str) {
+    let (mut cmd, tmp) = cadence_hooks();
+    let output = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("failed to execute binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{args:?} must exit 1 (warn), not 2 (block).\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("will not block"),
+        "{args:?} should say it will not block: {stderr}"
+    );
+    let ledger = std::fs::read_to_string(tmp.path().join("failopen.jsonl"))
+        .expect("a failopen row is written");
+    let row: serde_json::Value =
+        serde_json::from_str(ledger.lines().next().expect("one row")).expect("valid JSON row");
+    assert_eq!(row["reason"], "version_mismatch", "{row}");
+    assert_eq!(row["error"], expected_kind, "{row}");
+}
+
+#[test]
+fn missing_option_value_fails_open() {
+    assert_parse_error_fails_open(
+        &[
+            "cadence".into(),
+            "platform-drift".into(),
+            "--baseline".into(),
+        ],
+        "InvalidValue",
+    );
+}
+
+#[test]
+fn group_without_members_fails_open() {
+    assert_parse_error_fails_open(&["group".into()], "MissingRequiredArgument");
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_option_value_fails_open() {
+    use std::os::unix::ffi::OsStringExt;
+    assert_parse_error_fails_open(
+        &[
+            "cadence".into(),
+            "guard-held-close".into(),
+            "--ledger".into(),
+            std::ffi::OsString::from_vec(b"/tmp/caf\xe9/held.txt".to_vec()),
+        ],
+        "InvalidUtf8",
+    );
+}
+
+/// A CLI action is run by hand, never as a hook, so its usage error keeps
+/// clap's exit 2 and writes no failopen row.
+#[test]
+fn cli_action_usage_error_keeps_exit_2() {
+    let (mut cmd, tmp) = cadence_hooks();
+    let output = cmd
+        .args(["manifest", "--format", "bogus"])
+        .output()
+        .expect("failed to execute binary");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!tmp.path().join("failopen.jsonl").exists());
+}

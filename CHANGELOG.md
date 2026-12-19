@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A hook given a bad option value, a non-UTF-8 argument or a missing required argument now fails open with exit 1 and a `version_mismatch` row. It used to exit 2, which blocks a PreToolUse tool call. (#1925)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
