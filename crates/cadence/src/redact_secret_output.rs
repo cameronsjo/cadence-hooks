@@ -981,6 +981,8 @@ fn is_name_tag(local: &str) -> bool {
 /// - a `<value>`/`<string>` element right after a `<name>`/`<key>` sibling
 ///   whose text is a secret name (Hadoop's `<name>fs.s3a.secret.key</name>
 ///   <value>V</value>`, plist's `<key>password</key><string>V</string>`).
+/// - XML inside an unmasked CDATA body (`<config><![CDATA[<password>V
+///   </password>]]></config>`) by the same rules.
 ///
 /// Each `<` is read once, every scan stops at the next `<` or after
 /// [`MAX_GAP`] blanks, and CDATA ends are memoized, so this is linear.
@@ -1041,9 +1043,8 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             .get(local)
             .or(attr_strength)
             .or(carried.filter(|_| is_value_tag(local)).map(|c| c.strength));
-        if let Some(strength) = strength
-            && value_masks(strength, value, false)
-        {
+        let masked = strength.is_some_and(|s| value_masks(s, value, false));
+        if masked {
             spans.push(named(a, b));
         } else if is_name_tag(local)
             && let Some(strength) = names.get(xml_local(value))
@@ -1055,8 +1056,11 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 closes: 1,
             });
         }
-        if text[gt + 1..a].contains(CDATA_OPEN) {
-            // Skip the CDATA content: a `<` inside it starts no tag.
+        if masked && text[gt + 1..a].contains(CDATA_OPEN) {
+            // Skip a masked CDATA body: its content is one span already. An
+            // unmasked one is read on, so XML held inside it (a config dump,
+            // a test report's `<system-out>`) is scanned too (#1846); a `<`
+            // there that starts no tag is passed over as anywhere else.
             p = b;
         }
     }
@@ -1127,6 +1131,12 @@ pub enum Strength {
     /// ([`first_word`]) is credential-shaped ([`secret_like`]); a quoted value
     /// keeps those rules alone.
     Tally,
+    /// A name whose last segment is `webhook` (`WEBHOOK`, `SLACK_WEBHOOK`):
+    /// a webhook's URL is its credential, so a URL-shaped value (one that
+    /// holds `://`) masks; any other value (`webhook: enabled`, `webhook:
+    /// cert-manager-webhook`) is a setting or a name and stays (#1846). A
+    /// `…WEBHOOK_URL` name is [`Strength::Strong`].
+    Hook,
 }
 
 /// Per-call memo of [`name_strength`], so a long run of the same name is
@@ -1223,10 +1233,14 @@ pub fn name_strength(name: &str) -> Option<Strength> {
     }
     let segs = &seg_buf[..n];
     let (&last, body) = segs.split_last()?;
-    // `SLACK_WEBHOOK`, `WEBHOOK`, `SLACK_WEBHOOK_URL`, `webhookUri`: a
-    // webhook's URL is its credential (the secret is in the path), so the
-    // `url` suffix does not make it metadata here (#1759).
-    if last == "webhook" || (matches!(last, "url" | "uri") && body.last() == Some(&"webhook")) {
+    // `SLACK_WEBHOOK_URL`, `webhookUri`: a webhook's URL is its credential
+    // (the secret is in the path), so the `url` suffix does not make it
+    // metadata here (#1759). A bare `WEBHOOK`/`SLACK_WEBHOOK` name may hold a
+    // setting or a name instead, so its value must be URL-shaped (#1846).
+    if last == "webhook" {
+        return Some(Strength::Hook);
+    }
+    if matches!(last, "url" | "uri") && body.last() == Some(&"webhook") {
         return Some(Strength::Strong);
     }
     // A metadata last segment describes the secret rather than holding it —
@@ -1686,6 +1700,7 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     let v = value.trim();
     match (strength, colon) {
         (Strength::Meta, _) => maskable(v) && !metadata_value(v),
+        (Strength::Hook, _) => maskable(v) && v.contains("://"),
         (Strength::Counter, colon) => !is_count(v) && value_masks(Strength::Strong, v, colon),
         // The tally exemption lives in the plain forms that read it
         // ([`short_tally_len`]); everywhere else a bare `pass` is strong.
@@ -3167,7 +3182,7 @@ fn row_span(line: &str, start: usize, table: bool, names: &mut Names, spans: &mu
         .unwrap_or("");
     if !matches!(
         names.get(first),
-        Some(Strength::Strong | Strength::Counter | Strength::Tally)
+        Some(Strength::Strong | Strength::Counter | Strength::Tally | Strength::Hook)
     ) {
         return;
     }
@@ -3199,8 +3214,9 @@ fn row_span(line: &str, start: usize, table: bool, names: &mut Names, spans: &mu
     if tabular
         && matches!(
             strength,
-            Some(Strength::Strong | Strength::Counter | Strength::Tally)
+            Some(Strength::Strong | Strength::Counter | Strength::Tally | Strength::Hook)
         )
+        && !(strength == Some(Strength::Hook) && !value.as_str().contains("://"))
         && !(strength == Some(Strength::Counter) && is_count(value.as_str()))
         && !(strength == Some(Strength::Tally) && short_tally_len(value.as_str()).is_some())
         && maskable(value.as_str())
@@ -5818,8 +5834,95 @@ mod tests {
         ] {
             assert_eq!(redact(plain), None, "{plain:?}");
         }
-        assert_eq!(name_strength("SLACK_WEBHOOK"), Some(Strength::Strong));
-        assert_eq!(name_strength("WEBHOOK"), Some(Strength::Strong));
+        assert_eq!(name_strength("SLACK_WEBHOOK"), Some(Strength::Hook));
+        assert_eq!(name_strength("WEBHOOK"), Some(Strength::Hook));
         assert_eq!(name_strength("WEBHOOK_NAME"), None);
+    }
+
+    /// #1846: a bare `webhook` name (`WEBHOOK`, `SLACK_WEBHOOK`) masks only a
+    /// URL-shaped value (one with `://`); a setting or a resource name after
+    /// it stays readable. `*WEBHOOK_URL` names mask any value, as before.
+    #[test]
+    fn bare_webhook_name_needs_a_url_value() {
+        let v = pw();
+        let m = NAMED_MARK;
+        for (input, want) in [
+            (
+                format!("webhook: https://example.com/hook/{v}"),
+                format!("webhook: {m}"),
+            ),
+            (
+                format!("{{\"webhook\": \"https://example.com/hook/{v}\"}}"),
+                format!("{{\"webhook\": \"{m}\"}}"),
+            ),
+            (
+                format!("export SLACK_WEBHOOK='https://example.com/x/{v}'"),
+                format!("export SLACK_WEBHOOK='{m}'"),
+            ),
+            (
+                format!("WEBHOOK  https://example.com/hook/{v}"),
+                format!("WEBHOOK  {m}"),
+            ),
+            (format!("WEBHOOK_URL={v}"), format!("WEBHOOK_URL={m}")),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        for plain in [
+            "webhook: enabled",
+            "webhook: cert-manager-webhook",
+            "  webhook: true",
+            "WEBHOOK=enabled",
+            "SLACK_WEBHOOK=deploys",
+            "{\"webhook\": \"cert-manager-webhook\"}",
+            "--webhook=enabled",
+            "WEBHOOK  enabled",
+            "name: webhook\nvalue: cert-manager-webhook",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
+    }
+
+    /// #1846: XML held inside an unmasked CDATA body is read by the same
+    /// rules, and ordinary XML or text in a CDATA body still passes through.
+    #[test]
+    fn xml_inside_cdata_is_scanned() {
+        let v = pw();
+        let m = NAMED_MARK;
+        for (input, want) in [
+            (
+                format!("<config><![CDATA[<password>{v}</password>]]></config>"),
+                format!("<config><![CDATA[<password>{m}</password>]]></config>"),
+            ),
+            (
+                format!(
+                    "<system-out><![CDATA[<add key=\"ClearTextPassword\" value=\"{v}\" />]]></system-out>"
+                ),
+                format!(
+                    "<system-out><![CDATA[<add key=\"ClearTextPassword\" value=\"{m}\" />]]></system-out>"
+                ),
+            ),
+            (
+                format!("<password><![CDATA[<token>{v}</token>]]></password>"),
+                format!("<password><![CDATA[<token>{m}</token>]]></password>"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        // A secret-named attribute points at a `<string>` child as it does
+        // at a `<value>` one (spec scenario "Name and value split across
+        // elements").
+        assert_eq!(
+            masked(&format!(
+                "<setting name=\"ApiKey\"><string>{v}</string></setting>"
+            )),
+            format!("<setting name=\"ApiKey\"><string>{m}</string></setting>")
+        );
+        for plain in [
+            "<config><![CDATA[<user>bob</user>]]></config>",
+            "<system-out><![CDATA[if a < b then ok]]></system-out>",
+            "<config><![CDATA[<password>${db.password}</password>]]></config>",
+        ] {
+            assert_eq!(redact(plain), None, "{plain:?}");
+        }
     }
 }
