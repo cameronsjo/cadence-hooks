@@ -223,7 +223,7 @@ pub(crate) fn published_listing(path: &Path) -> bool {
     if !listable(&name, &rel) {
         return false;
     }
-    let (Some(root), Some(real_str)) = (root.to_str(), real.to_str()) else {
+    let Some(root) = root.to_str() else {
         return false;
     };
     let Some((r, list)) = PUBLISHED_REFS.iter().find_map(|r| {
@@ -244,7 +244,9 @@ pub(crate) fn published_listing(path: &Path) -> bool {
         root,
         &["rev-parse", "--verify", "--quiet", &format!("{r}:{rel}")],
     );
-    let local = git_output_detailed(root, &["hash-object", "--no-filters", "--", real_str]);
+    // Hashed by its repo-relative path from the root, not the canonical path:
+    // on Windows that is a `\\?\` verbatim path git does not open.
+    let local = git_output_detailed(root, &["hash-object", "--no-filters", "--", &rel]);
     matches!((published, local), (GitOutput::Ok(a), GitOutput::Ok(b)) if !a.is_empty() && a == b)
 }
 
