@@ -207,6 +207,30 @@ pub fn run(
             cadence_hooks_core::outln!();
             print_text_block(reason);
         }
+        StdoutKind::Decision {
+            reason, context, ..
+        } => {
+            if let Some(reason) = reason {
+                cadence_hooks_core::outln!("Permission reason:");
+                cadence_hooks_core::outln!();
+                print_text_block(reason);
+            }
+            if let Some(context) = context {
+                cadence_hooks_core::outln!("Context injected (what Claude sees):");
+                cadence_hooks_core::outln!();
+                print_text_block(context);
+            }
+        }
+        StdoutKind::Rewrite { output, context } => {
+            cadence_hooks_core::outln!("Tool output replaced with (what Claude sees):");
+            cadence_hooks_core::outln!();
+            print_text_block(output);
+            if let Some(context) = context {
+                cadence_hooks_core::outln!("Context injected:");
+                cadence_hooks_core::outln!();
+                print_text_block(context);
+            }
+        }
         StdoutKind::OtherJson(pretty) => {
             cadence_hooks_core::outln!("Stdout:");
             print_text_block(pretty);
@@ -306,6 +330,19 @@ enum StdoutKind {
     /// Re-prompt envelope: `decision: "block"` + `reason` fed back so the
     /// model rewrites (PostToolUse LoopBlock).
     LoopBlock(String),
+    /// Permission envelope: `hookSpecificOutput.permissionDecision` (`ask`,
+    /// `deny` or `allow`), with its reason and any context riding beside it.
+    Decision {
+        decision: String,
+        reason: Option<String>,
+        context: Option<String>,
+    },
+    /// Rewrite envelope: `hookSpecificOutput.updatedToolOutput` replaces the
+    /// tool output Claude sees (PostToolUse). Pretty-printed.
+    Rewrite {
+        output: String,
+        context: Option<String>,
+    },
     /// Valid JSON without a recognized protocol shape (pretty-printed).
     OtherJson(String),
     /// Anything that isn't JSON.
@@ -330,11 +367,35 @@ fn classify_stdout(bytes: &[u8]) -> StdoutKind {
     {
         return StdoutKind::LoopBlock(reason.to_string());
     }
-    if let Some(ctx) = v
+    let context = v
         .pointer("/hookSpecificOutput/additionalContext")
         .and_then(|c| c.as_str())
+        .map(str::to_string);
+    // A permission decision or a rewrite outranks the context beside it: the
+    // decision is what Claude Code acts on (cameronsjo/cadence-hooks#1927).
+    if let Some(decision) = v
+        .pointer("/hookSpecificOutput/permissionDecision")
+        .and_then(|d| d.as_str())
     {
-        return StdoutKind::Nudge(ctx.to_string());
+        let reason = v
+            .pointer("/hookSpecificOutput/permissionDecisionReason")
+            .and_then(|r| r.as_str())
+            .map(str::to_string);
+        return StdoutKind::Decision {
+            decision: decision.to_string(),
+            reason,
+            context,
+        };
+    }
+    if let Some(output) = v.pointer("/hookSpecificOutput/updatedToolOutput") {
+        let output = match output.as_str() {
+            Some(text) => text.to_string(),
+            None => serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string()),
+        };
+        return StdoutKind::Rewrite { output, context };
+    }
+    if let Some(ctx) = context {
+        return StdoutKind::Nudge(ctx);
     }
     StdoutKind::OtherJson(serde_json::to_string_pretty(&v).unwrap_or_else(|_| trimmed.to_string()))
 }
@@ -347,6 +408,13 @@ fn outcome_label(code: i32, kind: &StdoutKind) -> &'static str {
     match (code, kind) {
         (0, StdoutKind::Nudge(_)) => "NUDGE",
         (0, StdoutKind::LoopBlock(_)) => "LOOP-BLOCK (re-prompt)",
+        (0, StdoutKind::Decision { decision, .. }) => match decision.as_str() {
+            "ask" => "ASK (permission prompt)",
+            "deny" => "DENY",
+            "allow" => "ALLOW (permission granted)",
+            _ => "ALLOW",
+        },
+        (0, StdoutKind::Rewrite { .. }) => "REWRITE (tool output replaced)",
         (0, _) => "ALLOW",
         (2, _) => "BLOCK",
         _ => "ERROR (non-blocking)",
@@ -632,6 +700,42 @@ mod tests {
             StdoutKind::LoopBlock(reason) => assert_eq!(reason, "rewrite it"),
             other => panic!("expected LoopBlock, got {other:?}"),
         }
+    }
+
+    /// An ask envelope is an ASK, not an ALLOW, even with context beside it
+    /// (cameronsjo/cadence-hooks#1927).
+    #[test]
+    fn classify_permission_decisions() {
+        let stdout = br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"confirm?","additionalContext":"note"}}"#;
+        let kind = classify_stdout(stdout);
+        assert_eq!(
+            kind,
+            StdoutKind::Decision {
+                decision: "ask".into(),
+                reason: Some("confirm?".into()),
+                context: Some("note".into()),
+            }
+        );
+        assert_eq!(outcome_label(0, &kind), "ASK (permission prompt)");
+        let deny = classify_stdout(
+            br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no"}}"#,
+        );
+        assert_eq!(outcome_label(0, &deny), "DENY");
+    }
+
+    /// A PostToolUse rewrite is named, not shown as ALLOW or NUDGE.
+    #[test]
+    fn classify_rewrite_envelope() {
+        let stdout = br#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"[REDACTED]","additionalContext":"masked a token"}}"#;
+        let kind = classify_stdout(stdout);
+        assert_eq!(
+            kind,
+            StdoutKind::Rewrite {
+                output: "[REDACTED]".into(),
+                context: Some("masked a token".into()),
+            }
+        );
+        assert_eq!(outcome_label(0, &kind), "REWRITE (tool output replaced)");
     }
 
     #[test]

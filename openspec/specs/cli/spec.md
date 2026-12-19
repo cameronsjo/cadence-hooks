@@ -50,7 +50,7 @@ The report MUST show a `CADENCE_DISABLE` entry that matches no hook only through
 - **THEN** the `enforce-worktree` entry reads `"remote":"self-disable"`
 
 ### Requirement: Try runs a hook on a sample
-`cadence-hooks try <namespace> <hook>` SHALL run the named hook as a child of the same binary with a sample payload on its stdin, print `Hook:`, `Event:`, `Payload:` and `Outcome:` lines and then the hook's decoded stdout and its stderr, and SHALL exit with the hook's own code. The outcome label MUST be `ALLOW`, `NUDGE`, `LOOP-BLOCK (re-prompt)`, `BLOCK` or `ERROR (non-blocking)`. The child SHALL write metrics to a scratch directory, never the operator's.
+`cadence-hooks try <namespace> <hook>` SHALL run the named hook as a child of the same binary with a sample payload on its stdin, print `Hook:`, `Event:`, `Payload:` and `Outcome:` lines and then the hook's decoded stdout and its stderr, and SHALL exit with the hook's own code. The outcome label SHALL follow "Try outcome labels". The child SHALL write metrics to a scratch directory, never the operator's.
 
 #### Scenario: Default sample
 - **WHEN** `cadence-hooks try cadence git-safety` runs
@@ -162,3 +162,14 @@ When `CLAUDECODE` is non-empty, `configure` without `--list` and `configure guar
 #### Scenario: Version
 - **WHEN** `cadence-hooks --version` runs
 - **THEN** it prints `cadence-hooks ` followed by the package version and exits 0
+
+### Requirement: Try outcome labels
+The `try` outcome label MUST be `ALLOW`, `NUDGE`, `LOOP-BLOCK (re-prompt)`, `ASK (permission prompt)`, `DENY`, `ALLOW (permission granted)`, `REWRITE (tool output replaced)`, `BLOCK` or `ERROR (non-blocking)`. A `permissionDecision` or an `updatedToolOutput` in the hook's stdout MUST set the label ahead of any context beside it, and its reason or replacement output SHALL be printed as text.
+
+#### Scenario: Ask shown as ASK
+- **WHEN** `try cadence guard-secret-dump` runs on a Bash `op read op://v/i/token | gh auth login --with-token` payload
+- **THEN** the outcome is `ASK (permission prompt) (exit 0)` and the permission reason is printed as text, not as the JSON envelope
+
+#### Scenario: Rewrite shown as REWRITE
+- **WHEN** a hook's stdout carries `hookSpecificOutput.updatedToolOutput` and `additionalContext`
+- **THEN** the outcome is `REWRITE (tool output replaced)` and the replacement output is printed

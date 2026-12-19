@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `try` now labels a permission prompt as `ASK`, a denial as `DENY` and a PostToolUse output rewrite as `REWRITE`. It used to report all of them as `ALLOW` or `NUDGE`. (#1927)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
