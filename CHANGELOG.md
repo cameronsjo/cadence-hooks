@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `doctor`'s slow-hook scan now counts `group` hooks, labelled by their members. It used to skip them, though groups are the hooks most likely to hit their timeout. (#1935)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
