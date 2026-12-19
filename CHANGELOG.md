@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `guard-critical-grade` no longer blocks `gh pr create` or `gh issue create` when the title or body text starts with `-`. It skips the value of each value-taking flag instead of reading it as a short-flag cluster. (#1919)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
