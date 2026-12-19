@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `persist-plan-approval` no longer drops an approved plan silently. When every file name for the plan is taken, or the write fails, it now says the plan was NOT persisted and where to save it. A plan heading with no ASCII letters or digits (such as `# 計画`) now gets its own name, `approved-plan-<hash>`, instead of every such plan sharing `approved-plan`. (#1929)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
