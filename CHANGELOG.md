@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `enforce-worktree` no longer blocks a commit or edit in a submodule checked out inside a linked worktree; a submodule of a primary checkout still blocks as before (#1937)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
