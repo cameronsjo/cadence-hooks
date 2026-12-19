@@ -1803,7 +1803,14 @@ fn read_block(cmd_word: &str, token: &str, detect: fn() -> bool) -> CheckResult 
              Fix: secrets are available to programs via direnv (`direnv allow`) — \
              run the program directly instead of reading its secret file.\n\
              Allowed: metadata-only commands (ls, stat, wc, rm, touch, …) and \
-             safe templates (.env.example, id_rsa.pub, .aws/credentials.example, …)."
+             safe templates (.env.example, id_rsa.pub, .aws/credentials.example, …).{}",
+            crate::secret_name_exceptions::listing_hint(
+                token
+                    .trim_end_matches(')')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(token)
+            )
         ),
         HintKind::Read,
         None,
@@ -3163,7 +3170,9 @@ fn bash_leaks_secrets(
         for segment in command_segments(&script) {
             let SegmentReads { reads, children } = segment_reads(&segment);
             for (verb, token) in reads {
-                if envrc_bash_read_allowed(&token, cwd, || *command_has_cd, || *envrc_replaceable) {
+                if envrc_bash_read_allowed(&token, cwd, || *command_has_cd, || *envrc_replaceable)
+                    || listed_bash_read_allowed(&token, cwd, || *command_has_cd)
+                {
                     continue;
                 }
                 return Some(read_block(&verb, &token, detect));
@@ -3209,6 +3218,45 @@ fn bash_leaks_secrets(
 fn raw_file_path(input: &HookInput) -> Option<&str> {
     let ti = input.tool_input.as_ref()?;
     ti.file_path.as_deref().or(ti.path.as_deref())
+}
+
+/// Read/Grep of a file the repository lists in its published
+/// `.cadence/secret-name-exceptions` (#1905): see
+/// [`crate::secret_name_exceptions::published_listing`]. `raw_path` is the
+/// literal tool-input path, as for the `.envrc` carve-out; a relative one
+/// resolves against the session's `cwd`.
+fn listed_read_allowed(raw_path: Option<&str>, cwd: Option<&str>) -> bool {
+    let Some(raw) = raw_path else {
+        return false;
+    };
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match cwd {
+            Some(dir) => Path::new(dir).join(path),
+            None => return false,
+        }
+    };
+    crate::secret_name_exceptions::published_listing(&resolved)
+}
+
+/// The Bash form of [`listed_read_allowed`]. A relative operand after a `cd`
+/// in the same command is not resolved (#308), so it keeps blocking.
+fn listed_bash_read_allowed(
+    token: &str,
+    cwd: Option<&str>,
+    command_has_cd: impl FnOnce() -> bool,
+) -> bool {
+    let trimmed = token.strip_prefix('@').unwrap_or(token);
+    let trimmed = trimmed.trim_end_matches(')');
+    if !trimmed.to_ascii_lowercase().ends_with(".env") {
+        return false;
+    }
+    if !Path::new(trimmed).is_absolute() && command_has_cd() {
+        return false;
+    }
+    listed_read_allowed(Some(trimmed), cwd)
 }
 
 /// Read the on-disk `.envrc` and classify it for a content-aware carve-out
@@ -3272,13 +3320,16 @@ impl Check for SecretLeaksGuard {
                 }
 
                 if is_blocked(filename, &path) {
-                    if envrc_read_allowed(filename, raw_file_path(input)) {
+                    if envrc_read_allowed(filename, raw_file_path(input))
+                        || listed_read_allowed(raw_file_path(input), input.cwd.as_deref())
+                    {
                         return CheckResult::allow();
                     }
                     return CheckResult::block(with_forgectl_hint(
                         format!(
                             "🚫 BLOCKED (Read): '{filename}' contains secrets. \
-                             Use direnv or shell env to make secrets available."
+                             Use direnv or shell env to make secrets available.{}",
+                            crate::secret_name_exceptions::listing_hint(filename)
                         ),
                         HintKind::Read,
                         Some(&path),
@@ -3310,13 +3361,16 @@ impl Check for SecretLeaksGuard {
                 }
 
                 if is_blocked(filename, &path) {
-                    if envrc_read_allowed(filename, raw_file_path(input)) {
+                    if envrc_read_allowed(filename, raw_file_path(input))
+                        || listed_read_allowed(raw_file_path(input), input.cwd.as_deref())
+                    {
                         return CheckResult::allow();
                     }
                     return CheckResult::block(with_forgectl_hint(
                         format!(
                             "🚫 BLOCKED (Grep): '{filename}' contains secrets. \
-                             Use direnv or shell env to make secrets available."
+                             Use direnv or shell env to make secrets available.{}",
+                            crate::secret_name_exceptions::listing_hint(filename)
                         ),
                         HintKind::Read,
                         Some(&path),
@@ -3363,6 +3417,72 @@ mod tests {
 
     use cadence_hooks_core::test_builders::make_bash as make_bash_input;
     use cadence_hooks_core::test_builders::make_bash_with_cwd;
+
+    // #1905: a pins file the repository lists in its published
+    // `.cadence/secret-name-exceptions` can be read; nothing else changes.
+    mod listed_pins {
+        use super::*;
+        use crate::secret_name_exceptions::EXCEPTIONS_FILE;
+        use crate::secret_name_exceptions::fixtures::{PINS, PINS_BODY, fixture};
+        use cadence_hooks_core::Outcome;
+
+        fn outcome(input: &HookInput) -> Outcome {
+            SecretLeaksGuard { detect: || false }.run(input).outcome
+        }
+
+        #[test]
+        fn a_listed_pins_file_reads_by_tool_and_shell() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let cwd = fx.work.to_str().unwrap();
+            let abs = fx.work.join(PINS);
+            assert_eq!(
+                outcome(&make_read_input(abs.to_str().unwrap())),
+                Outcome::Allow
+            );
+            for cmd in [
+                format!("cat {PINS}"),
+                format!("grep -n VERSION {PINS}"),
+                format!("cat {}", abs.display()),
+            ] {
+                assert_eq!(
+                    outcome(&make_bash_with_cwd(&cmd, cwd)),
+                    Outcome::Allow,
+                    "{cmd}"
+                );
+            }
+        }
+
+        #[test]
+        fn unlisted_moved_or_canonical_files_still_block() {
+            let fx = fixture(&[
+                (PINS, PINS_BODY),
+                (".env", "A=1\n"),
+                (EXCEPTIONS_FILE, &format!("{PINS}\n.env\n")),
+            ]);
+            let cwd = fx.work.to_str().unwrap();
+            for cmd in [
+                // The canonical dotenv file is never listable.
+                "cat .env".to_string(),
+                // A relative read after a `cd` is not resolved (#308).
+                format!("cd deploy && cat ../{PINS}"),
+            ] {
+                assert_eq!(
+                    outcome(&make_bash_with_cwd(&cmd, cwd)),
+                    Outcome::Block,
+                    "{cmd}"
+                );
+            }
+            let other = fixture(&[(PINS, PINS_BODY)]);
+            let read = make_read_input(other.work.join(PINS).to_str().unwrap());
+            let r = SecretLeaksGuard { detect: || false }.run(&read);
+            assert_eq!(r.outcome, Outcome::Block);
+            // The block names the way out for a name the list can spare...
+            assert!(r.message.unwrap_or_default().contains(EXCEPTIONS_FILE));
+            // ...and not for one it cannot.
+            let r = SecretLeaksGuard { detect: || false }.run(&make_bash_with_cwd("cat .env", cwd));
+            assert!(!r.message.unwrap_or_default().contains(EXCEPTIONS_FILE));
+        }
+    }
 
     #[test]
     fn enumerated_readers_block_literal_secret_names() {

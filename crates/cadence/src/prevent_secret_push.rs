@@ -161,9 +161,11 @@
 //! allows a found secret AND records a bypass row. A warning needs no escape.
 
 use crate::credential_scan;
+use crate::secret_name_exceptions::{
+    EXCEPTIONS_FILE, MAX_EXCEPTIONS_BYTES, bare_env_stem, listable, parse_exceptions,
+};
 use crate::secret_patterns::{
-    BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, is_blocked, is_env_family_secret_at,
-    is_key_material_name, is_safe_template, is_secret_scan_exempt, scan_secret_values,
+    is_blocked, is_safe_template, is_secret_scan_exempt, scan_secret_values,
 };
 use cadence_hooks_core::deadline::{self, BudgetState};
 use cadence_hooks_core::push::{PushInvocation, is_safe_ref, push_invocations};
@@ -215,11 +217,6 @@ const LONG_CAP: Duration = Duration::from_secs(20);
 /// Decides, from the ABSOLUTE path, whether the content scan is skipped.
 type Exempt = fn(&str) -> bool;
 
-/// The repository's list of reviewed non-secret paths, at the repo root of
-/// each outbound commit's tree.
-const EXCEPTIONS_FILE: &str = ".cadence/secret-name-exceptions";
-/// Most bytes of one exceptions list read.
-const MAX_EXCEPTIONS_BYTES: usize = 64 << 10;
 /// Most distinct commits whose exceptions list is read; past this, every
 /// secret-named hit stands.
 const MAX_EXCEPTION_COMMITS: usize = 32;
@@ -228,82 +225,6 @@ const MAX_EXCEPTION_COMMITS: usize = 32;
 /// [`EXCEPTIONS_FILE`].
 type Exceptions = std::collections::HashMap<String, std::collections::HashSet<String>>;
 
-/// Unambiguous fragments that, anywhere in a `<stem>.env` stem, say the file
-/// may hold a secret. Matched as substrings so `apikey`, `dbpassword`, and
-/// `aws-creds` are caught; a benign stem that happens to contain one
-/// (`keycloak-pins`) stays blocked, which is the safe direction.
-const SECRET_STEM_SUBSTRINGS: &[&str] = &[
-    "key",
-    "secret",
-    "token",
-    "password",
-    "passwd",
-    "passphrase",
-    "passcode",
-    "pwd",
-    "cred",
-    "private",
-    "auth",
-    "signing",
-    "jwt",
-    "cert",
-];
-
-/// Benign English words ending in `pass` that are not password stems. Any other
-/// `<prefix>pass` token (such as `dbpass`, `pgpass`, `rootpass`) stays
-/// unlistable (fail-closed).
-const BENIGN_PASS_TOKENS: &[&str] = &[
-    "compass",
-    "bypass",
-    "overpass",
-    "underpass",
-    "surpass",
-    "encompass",
-];
-
-/// Does a lowercased `<stem>.env` stem name a secret?
-///
-/// Unambiguous fragments match as substrings; shorter fragments (`pass`, `pw`,
-/// `salt`, `dsn`) match on alphanumeric tokens (with trailing digits stripped)
-/// so benign names like `compass.env`, `pwa-pins.env`, `passthrough.env`, and
-/// `basalt.env` can be listed while genuine secret stems (`dbpass.env`,
-/// `dbpassword.env`, `user_pw.env`, `dbpw.env`, `auth-salt.env`, `pg_dsn.env`,
-/// `dbdsn.env`) remain unlistable.
-fn has_secret_stem(stem: &str) -> bool {
-    if SECRET_STEM_SUBSTRINGS.iter().any(|f| stem.contains(f)) {
-        return true;
-    }
-    stem.split(|c: char| !c.is_ascii_alphanumeric())
-        .map(|tok| tok.trim_end_matches(|c: char| c.is_ascii_digit()))
-        .filter(|tok| !tok.is_empty())
-        .any(|tok| {
-            tok == "pass"
-                || (tok.ends_with("pass") && !BENIGN_PASS_TOKENS.contains(&tok))
-                || tok == "pw"
-                || tok.ends_with("pw")
-                || tok == "salt"
-                || tok == "salts"
-                || tok == "dsn"
-                || tok.ends_with("dsn")
-        })
-}
-
-/// Stems that name only an environment (`production.env`). Such a file can be
-/// listed, but a push carrying it asks the operator instead of going ahead:
-/// an environment's settings file is where real secrets usually sit, often as
-/// passwords or hex keys the token scan cannot recognize.
-const BARE_ENV_STEMS: &[&str] = &[
-    "production",
-    "prod",
-    "staging",
-    "stage",
-    "development",
-    "dev",
-    "local",
-    "test",
-    "qa",
-    "uat",
-];
 /// The `what` of a listed environment-named file: its push asks, never blocks.
 const LISTED_ENV_WHAT: &str = "listed environment-named file";
 /// The `what` of a listed path whose entry no remote has yet: the push that
@@ -314,54 +235,6 @@ const NEW_ENTRY_WHAT: &str = "list entry not yet on a remote";
 /// Does this hit ask the operator rather than block?
 fn is_ask(h: &Hit) -> bool {
     h.what == LISTED_ENV_WHAT || h.what == NEW_ENTRY_WHAT
-}
-
-/// Is this a `<stem>.env` name whose stem is only an environment name?
-fn bare_env_stem(name: &str) -> bool {
-    name.to_lowercase()
-        .strip_suffix(".env")
-        .is_some_and(|stem| BARE_ENV_STEMS.contains(&stem))
-}
-
-/// May [`EXCEPTIONS_FILE`] spare this blocked name? Only a `<stem>.env` file
-/// whose stem names no secret, such as `deploy-pins.env`. The canonical
-/// dotenv files (`.env`, `.env.local`, `.env.keys`, `.envrc`, …) hold
-/// secrets by convention, often as hex or base64 the token scan cannot
-/// recognize, and key material and credential stores are binary or base64;
-/// sparing any of those names would leave the file effectively unchecked.
-fn listable(name: &str, path: &str) -> bool {
-    let (name, path) = (name.to_lowercase(), path.to_lowercase());
-    let Some(stem) = name.strip_suffix(".env") else {
-        return false;
-    };
-    !stem.is_empty()
-        && !has_secret_stem(stem)
-        && is_env_family_secret_at(&name, Filename::Known)
-        && !BLOCKED_FILENAMES.contains(&name.as_str())
-        && !is_key_material_name(&name, Filename::Known)
-        && !BLOCKED_PATH_FRAGMENTS.iter().any(|f| path.contains(f))
-}
-
-/// The entries of an exceptions list: one repo-relative path per line, leading
-/// UTF-8 BOM stripped, whole-line `#` comments and blank lines ignored (inline
-/// comments are not stripped), one leading `./` tolerated. An entry that is
-/// absolute, holds a `..` or empty component, a backslash or a glob character
-/// (`* ? [ ] { }`) is dropped, so nothing matches more than the one path it
-/// spells.
-fn parse_exceptions(body: &str) -> std::collections::HashSet<String> {
-    body.strip_prefix('\u{feff}')
-        .unwrap_or(body)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.strip_prefix("./").unwrap_or(l))
-        .filter(|l| {
-            !l.starts_with('/')
-                && !l.contains(['*', '?', '[', ']', '{', '}', '\\'])
-                && l.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
-        })
-        .map(str::to_string)
-        .collect()
 }
 
 /// Read [`EXCEPTIONS_FILE`] from each commit's own tree. A commit whose tree
