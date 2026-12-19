@@ -6,13 +6,14 @@
 //! `prevent-secret-leaks` reads it from the remote default branch
 //! ([`published_listing`]), so an entry the agent adds and has not pushed
 //! spares nothing: the push that publishes it asks the operator first
-//! (cameronsjo/cadence-hooks#1905).
+//! (cameronsjo/cadence-hooks#1905). It also allows a read only while the file
+//! matches its published blob, so the read shows nothing not already public.
 
 use crate::secret_patterns::{
     BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, is_env_family_secret_at,
-    is_key_material_name, scan_secret_values,
+    is_key_material_name,
 };
-use cadence_hooks_core::paths::{find_git_root, read_untrusted_config};
+use cadence_hooks_core::paths::find_git_root;
 use cadence_hooks_core::shell::{GitOutput, git_output_detailed};
 use std::path::Path;
 
@@ -162,7 +163,14 @@ pub(crate) fn listing_hint(name: &str) -> String {
 
 /// The refs [`published_listing`] reads the list from, first found wins: the
 /// remote's default branch as the clone recorded it, then the usual names.
-const PUBLISHED_REFS: &[&str] = &["origin/HEAD", "origin/main", "origin/master"];
+/// Spelled in full: a short `origin/main` resolves a LOCAL branch of that
+/// name first, so one `git checkout -b origin/main` would make an unpushed
+/// list look published.
+const PUBLISHED_REFS: &[&str] = &[
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+];
 
 /// May a read of `path` go ahead because the repository lists it as a
 /// reviewed non-secret file? All of these must hold:
@@ -173,14 +181,21 @@ const PUBLISHED_REFS: &[&str] = &["origin/HEAD", "origin/main", "origin/master"]
 ///   checkout's root joined with the repo-relative path (no symlink out);
 /// - the list on the remote default branch ([`PUBLISHED_REFS`]) names that
 ///   repo-relative path. A working-tree or unpushed entry counts for nothing;
-/// - the file's current content holds no secret value the push scan would
-///   flag ([`scan_secret_values`]), so a secret pasted in locally still
-///   blocks.
+/// - the file's current content is byte-for-byte the blob that same ref
+///   holds at that path, so what the read shows is already published. A local
+///   edit, even a version bump, blocks until it is pushed; a secret typed into
+///   the file locally (a password, a hex key no token scan knows) never
+///   reaches the context.
 ///
 /// Any failure (no checkout, git unavailable, unreadable file) answers
 /// `false`, which keeps the block the name already earned.
 pub(crate) fn published_listing(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let Ok(real) = path.canonicalize() else {
+        return false;
+    };
+    // The name of the file read, not of a link to it: a `pins.env` link to
+    // `production.env` is judged as `production.env`.
+    let Some(name) = real.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let name = name.to_lowercase();
@@ -193,7 +208,7 @@ pub(crate) fn published_listing(path: &Path) -> bool {
     let Some(root) = find_git_root(parent) else {
         return false;
     };
-    let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize()) else {
+    let Ok(real_root) = root.canonicalize() else {
         return false;
     };
     let Ok(rel) = real.strip_prefix(&real_root) else {
@@ -208,15 +223,15 @@ pub(crate) fn published_listing(path: &Path) -> bool {
     if !listable(&name, &rel) {
         return false;
     }
-    let Some(root) = root.to_str() else {
+    let (Some(root), Some(real_str)) = (root.to_str(), real.to_str()) else {
         return false;
     };
-    let Some(list) = PUBLISHED_REFS.iter().find_map(|r| {
+    let Some((r, list)) = PUBLISHED_REFS.iter().find_map(|r| {
         match git_output_detailed(
             root,
             &["cat-file", "blob", &format!("{r}:{EXCEPTIONS_FILE}")],
         ) {
-            GitOutput::Ok(body) if body.len() <= MAX_EXCEPTIONS_BYTES => Some(body),
+            GitOutput::Ok(body) if body.len() <= MAX_EXCEPTIONS_BYTES => Some((*r, body)),
             _ => None,
         }
     }) else {
@@ -225,7 +240,12 @@ pub(crate) fn published_listing(path: &Path) -> bool {
     if !parse_exceptions(&list).contains(&rel) {
         return false;
     }
-    read_untrusted_config(&real).is_some_and(|text| scan_secret_values(&text).is_none())
+    let published = git_output_detailed(
+        root,
+        &["rev-parse", "--verify", "--quiet", &format!("{r}:{rel}")],
+    );
+    let local = git_output_detailed(root, &["hash-object", "--no-filters", "--", real_str]);
+    matches!((published, local), (GitOutput::Ok(a), GitOutput::Ok(b)) if !a.is_empty() && a == b)
 }
 
 #[cfg(test)]
@@ -317,6 +337,38 @@ mod tests {
         git(&fx.work, &["add", "-A"]);
         git(&fx.work, &["commit", "-qm", "list"]);
         assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn a_local_branch_named_like_the_remote_is_not_published() {
+        let fx = fixture(&[(PINS, PINS_BODY)]);
+        write(&fx.work, &[(EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        git(&fx.work, &["add", "-A"]);
+        git(&fx.work, &["commit", "-qm", "list"]);
+        git(&fx.work, &["branch", "origin/main"]);
+        git(&fx.work, &["branch", "origin/HEAD"]);
+        assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn a_local_edit_blocks_until_pushed() {
+        let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        write(
+            &fx.work,
+            &[(PINS, "CHART_VERSION=1.1.0\nDB_PASSWORD=hunter2\n")],
+        );
+        assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_judged_by_the_name_it_points_at() {
+        let fx = fixture(&[
+            ("production.env", "A=1\n"),
+            (EXCEPTIONS_FILE, "production.env\n"),
+        ]);
+        std::os::unix::fs::symlink("production.env", fx.work.join("pins.env")).unwrap();
+        assert!(!published_listing(&fx.work.join("pins.env")));
     }
 
     #[test]

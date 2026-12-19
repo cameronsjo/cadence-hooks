@@ -117,7 +117,7 @@
 //!   checks. The list is read only when a name check would block (at most
 //!   [`MAX_EXCEPTION_COMMITS`] commits), so pushes without one pay nothing.
 //!   A listed name whose stem is only an environment (`production.env`,
-//!   `dev.env`; [`BARE_ENV_STEMS`]) asks the operator instead of going
+//!   `dev.env`; [`crate::secret_name_exceptions::BARE_ENV_STEMS`]) asks the operator instead of going
 //!   ahead, since that is where real secrets usually sit.
 //!   An entry no remote has yet ([`NEW_ENTRY_WHAT`]) asks too: the list is
 //!   the one allow source here the agent can write, so the push that adds an

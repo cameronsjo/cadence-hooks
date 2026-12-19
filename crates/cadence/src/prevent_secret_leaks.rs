@@ -3171,7 +3171,12 @@ fn bash_leaks_secrets(
             let SegmentReads { reads, children } = segment_reads(&segment);
             for (verb, token) in reads {
                 if envrc_bash_read_allowed(&token, cwd, || *command_has_cd, || *envrc_replaceable)
-                    || listed_bash_read_allowed(&token, cwd, || *command_has_cd)
+                    || listed_bash_read_allowed(
+                        &token,
+                        cwd,
+                        || *command_has_cd,
+                        || *envrc_replaceable,
+                    )
                 {
                     continue;
                 }
@@ -3242,15 +3247,18 @@ fn listed_read_allowed(raw_path: Option<&str>, cwd: Option<&str>) -> bool {
 }
 
 /// The Bash form of [`listed_read_allowed`]. A relative operand after a `cd`
-/// in the same command is not resolved (#308), so it keeps blocking.
+/// in the same command is not resolved (#308), so it keeps blocking. So does
+/// a command another segment of which could rewrite the file before the read
+/// ([`command_may_replace_envrc`]): the file judged now is not the file read.
 fn listed_bash_read_allowed(
     token: &str,
     cwd: Option<&str>,
     command_has_cd: impl FnOnce() -> bool,
+    may_be_replaced: impl FnOnce() -> bool,
 ) -> bool {
     let trimmed = token.strip_prefix('@').unwrap_or(token);
     let trimmed = trimmed.trim_end_matches(')');
-    if !trimmed.to_ascii_lowercase().ends_with(".env") {
+    if !trimmed.to_ascii_lowercase().ends_with(".env") || may_be_replaced() {
         return false;
     }
     if !Path::new(trimmed).is_absolute() && command_has_cd() {
@@ -3465,6 +3473,8 @@ mod tests {
                 "cat .env".to_string(),
                 // A relative read after a `cd` is not resolved (#308).
                 format!("cd deploy && cat ../{PINS}"),
+                // Another segment could rewrite the file before the read.
+                format!("printf 'A=2' > {PINS} && cat {PINS}"),
             ] {
                 assert_eq!(
                     outcome(&make_bash_with_cwd(&cmd, cwd)),
