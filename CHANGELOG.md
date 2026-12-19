@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `/clear` no longer triggers the loose-ends backstop. The session after a clear continues the same work, so `backstop-record` now skips a SessionEnd with reason `clear` (a `group` member now receives the payload's `reason`), and `backstop-warn` stays silent and keeps the marker on a `clear` or `compact` start. (#1928)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added

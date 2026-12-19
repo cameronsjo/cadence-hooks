@@ -72,14 +72,28 @@ fn run(w: &World, args: &[&str], event: &str) -> Ran {
 }
 
 fn run_env(w: &World, args: &[&str], event: &str, env: &[(&str, &str)]) -> Ran {
+    run_payload(w, args, event, env, &[])
+}
+
+/// `run_env` with extra top-level payload fields, which override the defaults.
+fn run_payload(
+    w: &World,
+    args: &[&str],
+    event: &str,
+    env: &[(&str, &str)],
+    fields: &[(&str, &str)],
+) -> Ran {
     // Built with serde so a Windows path's backslashes are escaped.
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "session_id": SESSION,
         "hook_event_name": event,
         "source": "startup",
         "cwd": w.repo.to_str().expect("UTF-8 temp path"),
-    })
-    .to_string();
+    });
+    for (key, value) in fields {
+        payload[*key] = serde_json::Value::from(*value);
+    }
+    let payload = payload.to_string();
     let mut child = cadence_hooks()
         .args(args)
         .current_dir(&w.repo)
@@ -215,6 +229,33 @@ fn session_end_group_deregisters_the_session() {
         !registry_file(&w).exists(),
         "session/end removed the record"
     );
+}
+
+/// `/clear` ends the session id but not the work: the grouped backstop-record
+/// sees the SessionEnd `reason` and leaves no loose-ends marker, while a real
+/// exit in the same dirty tree still leaves one (#1928).
+#[test]
+fn backstop_record_in_a_group_skips_a_clear() {
+    let w = world();
+    std::fs::write(w.repo.join("dirty.txt"), "x").unwrap();
+    let marker = w.repo.join(".claude").join("sessions").join(".loose-ends");
+    let end = ["group", "session/end", "session/backstop-record"];
+
+    run(&w, &["session", "start"], "SessionStart");
+    let ran = run_payload(&w, &end, "SessionEnd", &[], &[("reason", "clear")]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(!marker.exists(), "a clear must not record loose ends");
+
+    run(&w, &["session", "start"], "SessionStart");
+    let ran = run_payload(
+        &w,
+        &end,
+        "SessionEnd",
+        &[],
+        &[("reason", "prompt_input_exit")],
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(marker.is_file(), "a real exit records loose ends");
 }
 
 /// A logger outside the lifecycle set is skipped with a notice, and the rest of

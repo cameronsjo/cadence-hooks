@@ -193,6 +193,7 @@ impl Check for LoggerMember {
             cwd: input.cwd.clone(),
             source: input.source.clone(),
             model: input.model.clone(),
+            reason: input.reason.clone(),
             ..Default::default()
         });
         CheckResult::allow()
