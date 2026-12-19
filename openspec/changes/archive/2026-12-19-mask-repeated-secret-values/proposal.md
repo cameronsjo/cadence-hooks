@@ -6,7 +6,7 @@ Gap 1 of the same issue (a value under an ordinary key name with no secret-named
 
 ## What Changes
 
-- After the detectors run on stdout and stderr, every distinct masked value (trimmed, out of one pair of matching quotes, single-line, no control byte or backslash, at least 6 bytes, and not a placeholder, boolean or variable reference) is looked up across both streams, and every other occurrence is masked with the same marker.
+- After the detectors run on stdout and stderr, every distinct masked value (trimmed, out of one pair of matching quotes, single-line, no control byte or backslash, 6 to 4096 bytes, and not a placeholder, boolean or variable reference; at most 512 distinct values and 64 KiB of them, in output order) is looked up across both streams, and every other occurrence is masked with the same marker.
 - ADD "Output masking covers repeated values" to `secret-reads`.
 
 ## Capabilities

@@ -83,7 +83,9 @@
 //!    occurrence of it in stdout or stderr is masked with the same marker,
 //!    whatever surrounds it ([`echo_spans`], #1666), so a secret under both a
 //!    secret-shaped and an ordinary key is masked at both. Values under
-//!    [`MIN_ECHO`] bytes, multi-line values and non-values are not matched.
+//!    [`MIN_ECHO`] or over [`MAX_ECHO`] bytes, multi-line values and
+//!    non-values are not matched, and the matcher is capped
+//!    ([`MAX_ECHO_VALUES`], [`MAX_ECHO_BYTES`]) to stay linear.
 //!
 //! **Deliberately left alone:** names whose last segment is metadata
 //! (`KEY_ID`, `secretName`, `PASSWORD_FILE`), a bare `key` (key/value
@@ -408,15 +410,35 @@ fn detector_spans(text: &str) -> Vec<Span> {
 /// masking every copy of it would garble everyday text around the secret.
 const MIN_ECHO: usize = 6;
 
-/// The distinct values masked across `texts`, each with its span's label:
-/// the masked bytes trimmed and taken out of one pair of matching quotes,
-/// single-line, free of escape and control bytes, at least [`MIN_ECHO`]
-/// bytes, and still [`maskable`]. Sorted longest first, so of two values
-/// where one holds the other, the longer is matched whole.
+/// Longest masked value matched elsewhere. A longer mask is a private key, a
+/// line-start value running to the end of a long line, or a block scalar:
+/// none recurs verbatim, and a multi-megabyte literal would make building the
+/// matcher cost more than the hook's deadline allows.
+const MAX_ECHO: usize = 4096;
+
+/// At most this many distinct values, and this many bytes of them, go into the
+/// matcher, in output order, so a dump of thousands of distinct secrets keeps
+/// the pass linear. Values past either cap are still masked where the
+/// detectors found them; only their other copies are not looked for.
+const MAX_ECHO_VALUES: usize = 512;
+const MAX_ECHO_BYTES: usize = 64 * 1024;
+
+/// The distinct values masked across `texts`, each with its first span's
+/// label: the masked bytes trimmed and taken out of one pair of matching
+/// quotes, single-line, free of escape and control bytes, [`MIN_ECHO`] to
+/// [`MAX_ECHO`] bytes, and still [`maskable`]; capped by [`MAX_ECHO_VALUES`]
+/// and [`MAX_ECHO_BYTES`]. Sorted longest first, so of two values where one
+/// holds the other, the longer is matched whole.
 fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
-    let mut seen: HashMap<&str, Label> = HashMap::new();
-    for (text, spans) in texts.iter().zip(spans) {
+    let mut judged: HashMap<&str, Option<Label>> = HashMap::new();
+    let mut kept = 0usize;
+    let mut bytes = 0usize;
+    'streams: for (text, spans) in texts.iter().zip(spans) {
         for span in spans {
+            // Room for blanks and a pair of quotes around the longest value.
+            if span.end.saturating_sub(span.start) > MAX_ECHO + 64 {
+                continue;
+            }
             let Some(raw) = text.get(span.start..span.end) else {
                 continue;
             };
@@ -426,15 +448,24 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
                 continue;
             };
             let v = &raw[a..b];
-            if v.len() < MIN_ECHO || v.chars().any(|c| c.is_control() || c == '\\') || !maskable(v)
-            {
+            if v.len() < MIN_ECHO || v.len() > MAX_ECHO || judged.contains_key(v) {
                 continue;
             }
-            seen.entry(v).or_insert(span.label);
+            let ok = !v.chars().any(|c| c.is_control() || c == '\\') && maskable(v);
+            judged.insert(v, ok.then_some(span.label));
+            if ok {
+                kept += 1;
+                bytes += v.len();
+                if kept >= MAX_ECHO_VALUES || bytes >= MAX_ECHO_BYTES {
+                    break 'streams;
+                }
+            }
         }
     }
-    let mut values: Vec<(String, Label)> =
-        seen.into_iter().map(|(v, l)| (v.to_string(), l)).collect();
+    let mut values: Vec<(String, Label)> = judged
+        .into_iter()
+        .filter_map(|(v, l)| Some((v.to_string(), l?)))
+        .collect();
     values.sort_unstable_by(|x, y| y.0.len().cmp(&x.0.len()).then_with(|| x.0.cmp(&y.0)));
     values
 }
@@ -5542,6 +5573,14 @@ mod tests {
             "\\u002".repeat(5 * MB / 6),
             "hooks.slack.com/triggers/a/".repeat(5 * MB / 27),
             "webhook.office.com/webhookb2/a/IncomingWebhook/".repeat(5 * MB / 47),
+            // #1666: every masked value is looked for again. Distinct values
+            // past the caps, one masked value as long as the output, and one
+            // value masked at every match.
+            (0..5 * MB / 30)
+                .map(|i| format!("password={:012x}\nnote: {:012x}\n", i * 7919, i * 7919))
+                .collect::<String>(),
+            format!("password: {}", "x".repeat(5 * MB)),
+            format!("password={p}\n{p} ").repeat(5 * MB / 40),
         ]);
         for input in inputs {
             let started = std::time::Instant::now();

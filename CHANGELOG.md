@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **`redact-secret-output` masks every copy of a secret it masks.** A value printed under a secret-shaped key and again under an ordinary one (`{"api_token": "V", "config": "V"}`), or on stdout and again on stderr, was masked only where its name gave it away. Once any occurrence is masked, every other occurrence in either stream is masked with the same marker. Values shorter than 6 bytes, multi-line values, placeholders, booleans and variable references are not matched elsewhere, so short values keep the old behavior. A value under an ordinary key with no secret-named twin is still left alone (gap 1 of cameronsjo/cadence-hooks#1666, open). (cameronsjo/cadence-hooks#1666)
+- **`redact-secret-output` masks every copy of a secret it masks.** A value printed under a secret-shaped key and again under an ordinary one (`{"api_token": "V", "config": "V"}`), or on stdout and again on stderr, was masked only where its name gave it away. Once any occurrence is masked, every other occurrence in either stream is masked with the same marker. Values shorter than 6 bytes or longer than 4 KiB, values past the first 512 distinct ones (or 64 KiB of them), multi-line values, placeholders, booleans and variable references are not matched elsewhere, so short values keep the old behavior. A value under an ordinary key with no secret-named twin is still left alone (gap 1 of cameronsjo/cadence-hooks#1666, open). (cameronsjo/cadence-hooks#1666)
 
 ## [0.143.0] - 2026-12-13
 
