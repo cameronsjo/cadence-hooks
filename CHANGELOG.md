@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.144.0] - 2026-12-18
+
 ### Added
 
 - **A term-source allow entry can excuse a scratch draft by the session's working directory: `scratch_cwd`.** Claude Code writes drafts in its per-user scratch tree (`/private/tmp/claude-<uid>/…`), whose path names no project, so a `path` allow for the project never fired there and issue and PR drafts from allowed projects blocked at Write. An entry `scratch_cwd = "~/work/team"` (or an absolute directory) excuses a Write/Edit to a provably-local file inside that tree (a real directory the account owns, mode `0700`) when the session's canonical working directory is that directory or below it, matched component-wise, so `~/work/team2` does not match. The clause stands alone: mixed with `path`, `pattern` or `destinations` it excuses nothing, and `redact-scan --validate-config` names that, and a relative, `..`, root or bare-home value. Shared locations (`/tmp` outside the tree, `~/.cache`), posts, commit messages and MCP calls ignore it. The working directory follows the session's `cd`.
