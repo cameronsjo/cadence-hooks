@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`git-safety` nudges a forced branch switch.** `git checkout -f <branch>`, `git switch -f <branch>` and `git switch --discard-changes <branch>` drop uncommitted edits to tracked files, like `git checkout -- .`, but were allowed in silence. They now get the history nudge, which says to run `git stash` first to keep the edits. A nudge, not a block. (#1531)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added

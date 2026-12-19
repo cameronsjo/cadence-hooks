@@ -56,9 +56,40 @@ fn git_subcommand<'a>(tokens: &[&'a str]) -> Option<&'a str> {
     tokens.get(git_pos + 1).copied()
 }
 
+/// True when a normalized segment is a forced `git checkout` / `git switch`.
+fn is_forced_switch_segment(tokens: &[&str]) -> bool {
+    let Some(git_pos) = tokens.iter().position(|t| is_git_word(t)) else {
+        return false;
+    };
+    match tokens.get(git_pos + 1) {
+        Some(sub) => forced_switch(sub, &tokens[git_pos + 2..]),
+        None => false,
+    }
+}
+
 /// Appended to the history nudge when a segment rebases: the way back.
 const REBASE_RECOVERY: &str =
     "\nIf the rebase goes wrong, run `git reflog` to find the commit from before it.";
+
+/// Appended to the history nudge when a segment switches branches with force:
+/// the way to keep the edits.
+const STASH_FIRST: &str = "\nA forced switch drops uncommitted edits to tracked files. To keep them, run `git stash` first.";
+
+/// True when a `git checkout` / `git switch` segment switches with force
+/// (`-f`, `--force`, a short cluster carrying `f`, or switch's
+/// `--discard-changes`), which throws away uncommitted edits to tracked files
+/// (#1531). Only flags before a `--` count; what follows it is a pathspec.
+fn forced_switch(subcommand: &str, args: &[&str]) -> bool {
+    let mut flags = args.iter().take_while(|a| **a != "--");
+    match subcommand {
+        "checkout" | "switch" => flags.any(|a| {
+            *a == "--force"
+                || short_flags_contain(a, 'f')
+                || (subcommand == "switch" && *a == "--discard-changes")
+        }),
+        _ => false,
+    }
+}
 
 /// Normalize a single command segment into matchable tokens.
 ///
@@ -611,6 +642,15 @@ impl GitSafetyGuard {
                 {
                     return Some("git checkout (overwrites local changes to named paths)".into());
                 }
+                if forced_switch("checkout", args) {
+                    return Some("git checkout --force (drops uncommitted edits)".into());
+                }
+                None
+            }
+            "switch" => {
+                if forced_switch("switch", args) {
+                    return Some("git switch --force (drops uncommitted edits)".into());
+                }
                 None
             }
             "reset" => Some("git reset (may lose uncommitted work)".into()),
@@ -694,6 +734,8 @@ impl Check for GitSafetyGuard {
         // A rebase nudge names the way back (ADR-0046 rule 3: a nudge names
         // a concrete action).
         let mut warned_rebase = false;
+        // A forced checkout/switch nudge names `git stash` (#1531).
+        let mut warned_forced_switch = false;
         // Current-branch resolution for bare-HEAD force pushes (#71): lazy
         // (only when such a segment appears) and memoized across segments.
         let mut resolved_branch: Option<BranchResolution> = None;
@@ -738,11 +780,18 @@ impl Check for GitSafetyGuard {
             if self.check_warned(&tokens).is_some() {
                 should_warn = true;
                 warned_rebase |= git_subcommand(&tokens) == Some("rebase");
+                warned_forced_switch |= is_forced_switch_segment(&tokens);
             }
         }
 
         if should_warn {
-            let action = if warned_rebase { REBASE_RECOVERY } else { "" };
+            let mut action = String::new();
+            if warned_rebase {
+                action.push_str(REBASE_RECOVERY);
+            }
+            if warned_forced_switch {
+                action.push_str(STASH_FIRST);
+            }
             return CheckResult::nudge(format!(
                 "Git operation may modify history or lose work: {command}{action}"
             ));
@@ -2215,6 +2264,54 @@ mod tests {
     fn checkout_new_branch_allowed() {
         let result = GitSafetyGuard.run(&make_bash_input("git checkout -b new"));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    // #1531: a forced branch switch drops uncommitted edits — nudge, name stash
+    #[test]
+    fn forced_switch_nudges_and_names_stash() {
+        for cmd in [
+            "git checkout -f feature",
+            "git checkout --force feature",
+            "git checkout -qf feature",
+            "git switch -f feature",
+            "git switch --force feature",
+            "git switch --discard-changes feature",
+            "git -C repo switch --discard-changes main",
+        ] {
+            let result = GitSafetyGuard.run(&make_bash_input(cmd));
+            assert_eq!(
+                result.outcome,
+                cadence_hooks_core::Outcome::Nudge,
+                "{cmd} must nudge"
+            );
+            let msg = result.message.unwrap_or_default();
+            assert!(
+                msg.contains("git stash"),
+                "{cmd} nudge must name git stash: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn unforced_switch_and_force_after_dashdash_stay_allowed() {
+        for cmd in [
+            "git switch feature",
+            "git switch -c feature",
+            "git checkout -b feature",
+            "git checkout --discard-changes feature",
+        ] {
+            let result = GitSafetyGuard.run(&make_bash_input(cmd));
+            assert_eq!(
+                result.outcome,
+                cadence_hooks_core::Outcome::Allow,
+                "{cmd} must allow"
+            );
+        }
+        // `-f` after `--` is a pathspec; the named-path nudge still applies
+        // but must not claim a forced switch.
+        let result = GitSafetyGuard.run(&make_bash_input("git checkout -- -f"));
+        let msg = result.message.unwrap_or_default();
+        assert!(!msg.contains("git stash"), "{msg}");
     }
 
     #[test]
