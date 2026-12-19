@@ -92,12 +92,13 @@ fn run_env(w: &World, args: &[&str], event: &str, env: &[(&str, &str)]) -> Ran {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn cadence-hooks");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
+    // A member set the group rejects exits before reading stdin, so the
+    // pipe can close mid-write. That BrokenPipe is expected (#59).
+    match child.stdin.take().unwrap().write_all(payload.as_bytes()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("failed to write to child stdin: {e}"),
+    }
     let out = child.wait_with_output().unwrap();
     Ran {
         code: out.status.code(),
