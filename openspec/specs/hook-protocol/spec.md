@@ -133,7 +133,7 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 - **THEN** it is bypassed, because `try` is not in the subcommand position
 
 ### Requirement: Selective disable
-`CADENCE_DISABLE` SHALL be read per invocation as a comma-separated list of exact hook names. A named hook that is not protected MUST exit 0 before reading stdin, print `'<hook>' disabled via CADENCE_DISABLE` to stderr, and append a `global_disable` row to `bypasses.jsonl`. A named protected guard MUST still run and SHALL print `refusing to disable protected guard '<hook>'` to stderr.
+`CADENCE_DISABLE` SHALL be read per invocation as a list of exact hook names separated by commas or whitespace. A named hook that is not protected MUST exit 0 before reading stdin, print `'<hook>' disabled via CADENCE_DISABLE` to stderr, and append a `global_disable` row to `bypasses.jsonl`. A named protected guard MUST still run and SHALL print `refusing to disable protected guard '<hook>'` to stderr.
 
 #### Scenario: Protected guard keeps running
 - **WHEN** `CADENCE_DISABLE=git-safety` and `cadence git-safety` receives `git reset --hard`
@@ -146,6 +146,10 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 #### Scenario: The protected set
 - **WHEN** `CADENCE_DISABLE` names `prevent-secret-leaks`, `prevent-secret-writes`, `prevent-secret-push`, `redact-external-content`, `git-safety`, `guard-gh-dangerous`, `guard-gh-write`, `guard-op-vault-scan`, `guard-sops-decrypt`, `guard-runbook-scrub`, `guard-browser-device`, `guard-dotfiles`, `guard-read-model`, `trash-guard` or `enforcement-status`
 - **THEN** that hook still runs
+
+#### Scenario: Space-separated list
+- **WHEN** `CADENCE_DISABLE="warn-main-branch enforce-worktree"` and `guardrails warn-main-branch` runs
+- **THEN** it exits 0 without reading stdin, as with the comma-separated form
 
 ### Requirement: Session-start enforcement report
 `cadence-hooks guardrails enforcement-status` SHALL run at SessionStart, MUST NOT block, and neither switch can silence it. It SHALL nudge with a report prefixed `[cadence-hooks enforcement-status]` when `CADENCE_BYPASS=1` is set, when `CADENCE_DISABLE` names a protected guard, or when an armed allow-switch is non-empty, and SHALL stay silent otherwise. It MUST print the `CADENCE_DISABLE` value only when it is a plain hook-name list of at most 120 characters, else `(value withheld)`.

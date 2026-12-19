@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `CADENCE_DISABLE` now accepts hook names separated by spaces as well as commas, so a space-separated list no longer disables nothing (#1932)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
