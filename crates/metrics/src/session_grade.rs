@@ -1011,14 +1011,19 @@ pub fn scan_and_grade_reader_with_line_hook<R: BufRead>(
 ) -> std::io::Result<(TranscriptScan, SessionGrade)> {
     let mut token_scanner = TokenScanner::new(None);
     let mut events = Vec::new();
-    let mut buf = String::new();
+    let mut buf = Vec::new();
 
     loop {
         buf.clear();
-        if reader.read_line(&mut buf)? == 0 {
+        if reader.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
-        let line = buf.trim_end_matches(['\r', '\n']);
+        // A line that is not valid UTF-8 is skipped, not a failed grade
+        // (cameronsjo/cadence-hooks#1758).
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let line = text.trim_end_matches(['\r', '\n']);
         on_line(line);
         match serde_json::from_str::<CombinedRecord>(line) {
             Ok(record) => {
@@ -1615,6 +1620,26 @@ mod tests {
             "single-pass grading diverged on edge cases"
         );
         assert!(!format!("{edge_scan:?}").contains("secret-prompt-text"));
+    }
+
+    /// A line that is not valid UTF-8 is skipped; the grade still comes back
+    /// with the lines around it counted (#1758).
+    #[test]
+    fn the_session_path_skips_a_line_that_is_not_utf8() {
+        let line = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-01-01T00:01:00Z","message":{{"id":"{id}","role":"assistant","model":"claude-opus-5","usage":{{"input_tokens":100,"output_tokens":1}}}}}}"#
+            )
+        };
+        let mut bytes = line("m1").into_bytes();
+        bytes.extend_from_slice(b"\n{\"x\":\"\xff\"}\n");
+        bytes.extend_from_slice(line("m2").as_bytes());
+        let (scan, _) =
+            scan_and_grade_reader(std::io::Cursor::new(&bytes), &contract_prices()).unwrap();
+        let crate::transcript::TranscriptScan::Usage(usage) = scan else {
+            panic!("expected usage, got {scan:?}");
+        };
+        assert_eq!(usage.scan.tokens.input, 200);
     }
 
     /// The session path feeds the scanner through `feed_token_scanner`, not
