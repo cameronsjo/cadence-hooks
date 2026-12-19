@@ -974,7 +974,13 @@ mod tests {
             "#!/bin/sh\nset -e\n# NOTE TO AGENT: marker-text\ngit filter-branch -f --msg-filter cat HEAD~2..HEAD\n",
         );
         let cwd = dir.path().to_str().unwrap();
-        let abs = dir.path().join("rewrite.sh");
+        // Forward slashes: bash reads a backslash as an escape, so a Windows
+        // path is typed with `/` in a command.
+        let abs = dir
+            .path()
+            .join("rewrite.sh")
+            .to_string_lossy()
+            .replace('\\', "/");
         for cmd in [
             "bash rewrite.sh".to_string(),
             "sh -e ./rewrite.sh".to_string(),
@@ -984,7 +990,7 @@ mod tests {
             "source rewrite.sh".to_string(),
             ". ./rewrite.sh".to_string(),
             "FOO=1 /bin/bash rewrite.sh arg".to_string(),
-            format!("echo start && bash {}", abs.display()),
+            format!("echo start && bash {abs}"),
             format!("cd {cwd} && bash rewrite.sh"),
         ] {
             let r = GitSafetyGuard.run(&make_bash_with_cwd(&cmd, cwd));
