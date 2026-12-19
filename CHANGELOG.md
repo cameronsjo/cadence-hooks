@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `verify-pr-autoclose-wait` no longer closes the issues of a PR merged into a branch other than the default branch. GitHub leaves those open on purpose until the work reaches the default branch, so the hook now does nothing there. (#1923)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
