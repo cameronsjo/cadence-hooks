@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `memory-guard` no longer blocks an edit that shrinks a `MEMORY.md` already over 200 lines; it nudges instead. Moving, renaming or deleting the file is allowed. Growing it past the limit still blocks. (#1922)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
