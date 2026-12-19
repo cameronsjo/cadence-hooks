@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `warn-shell-gate-traps` no longer gives its zsh-only advice (`${PIPESTATUS[0]}` is empty, `$NAME:x` modifiers, a leading `=`, `$VAR` as a command) when the Bash tool runs bash, as on Linux and in cloud sessions. It reads `SHELL` to tell, and falls back to macOS when `SHELL` is unset. (#1936)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
