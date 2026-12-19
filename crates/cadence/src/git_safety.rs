@@ -665,6 +665,147 @@ impl GitSafetyGuard {
     }
 }
 
+/// Most bytes of a script file git-safety reads (#1904). A larger file is not
+/// read, and the command is judged on its own text (ADR-0046 rule 3).
+const MAX_SCRIPT_BYTES: u64 = 64 << 10;
+
+/// The action a script nudge names (ADR-0046 rule 3).
+const SCRIPT_ACTION: &str = "\nIf it can touch this checkout, commit or run `git stash` first so the work can be recovered.";
+
+/// Most scripts one command has read.
+const MAX_SCRIPTS: usize = 4;
+
+/// Shells whose first operand is a script file they run.
+const SCRIPT_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// The script file a segment runs, when the segment spells it literally:
+/// `bash F` (also `sh`, `zsh`, `dash`, `ksh`, and their paths), `source F`,
+/// `. F`, or `F` itself as the command word when it holds a `/` (`./f.sh`,
+/// `scripts/f.sh`). Leading `NAME=value` words are skipped. Returns `None`
+/// for `-c` (its script is inline, and `command_segments` already expands
+/// it), `-s`, stdin, and an operand carrying a variable or substitution.
+fn script_operand(segment: &str) -> Option<String> {
+    let words: Vec<String> = tokenize(strip_group_wrappers(segment))
+        .into_iter()
+        .map(|w| unescape_word(&w).into_owned())
+        .collect();
+    let mut rest = words.iter().skip_while(|w| {
+        w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    });
+    let first = rest.next()?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let operand = if SCRIPT_SHELLS.contains(&base) {
+        let mut found = None;
+        let mut takes_value = false;
+        let mut after_dashdash = false;
+        for word in rest {
+            if takes_value {
+                takes_value = false;
+                continue;
+            }
+            if word == "--" {
+                after_dashdash = true;
+                continue;
+            }
+            if !after_dashdash && word.starts_with("--") {
+                // Long options (`--norc`, `--posix`) take no value, except
+                // the two that name a startup file.
+                takes_value = word == "--rcfile" || word == "--init-file";
+                continue;
+            }
+            if let Some(flags) = word
+                .strip_prefix('-')
+                .or_else(|| word.strip_prefix('+'))
+                .filter(|_| !after_dashdash)
+            {
+                if flags.contains('c') || flags.contains('s') || flags.is_empty() {
+                    return None;
+                }
+                // `-o pipefail` / `+O extglob` take the next word.
+                takes_value = flags.ends_with('o') || flags.ends_with('O');
+                continue;
+            }
+            found = Some(word.as_str());
+            break;
+        }
+        found?
+    } else if first == "source" || first == "." {
+        rest.next()?.as_str()
+    } else if first.contains('/') && (first.ends_with(".sh") || first.ends_with(".bash")) {
+        // A bare path runs whatever its shebang names; only a shell-script
+        // name is read, so `./tool.py` is never judged as shell.
+        first.as_str()
+    } else {
+        return None;
+    };
+    if operand.contains(['$', '`', '*', '?', '[']) || operand.starts_with('~') {
+        return None;
+    }
+    Some(operand.to_string())
+}
+
+/// Read a script file named by [`script_operand`], resolved against `dir`.
+/// `None` when the path cannot be resolved, is not a regular file, is larger
+/// than [`MAX_SCRIPT_BYTES`], or is not UTF-8: the guard then judges only
+/// what it can read.
+fn read_script(operand: &str, dir: &str) -> Option<String> {
+    let path = std::path::Path::new(operand);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else if dir == cadence_hooks_core::shell::UNRESOLVABLE_DIR || dir.is_empty() {
+        return None;
+    } else {
+        std::path::Path::new(dir).join(path)
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    // Bounded by the read itself, not only the size above: a file can grow
+    // between the two, and some report a length of 0.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_SCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// A script a command runs: its operand as typed and its text.
+struct ScriptRun {
+    operand: String,
+    text: String,
+}
+
+/// The scripts a command runs by name that can be read.
+fn scripts_run(command: &str, cwd: &str) -> Vec<ScriptRun> {
+    // Every launch form spells `sh` (`bash`, `zsh`, `x.sh`), `source`, or a
+    // `.` word; anything else skips the segment walk.
+    if !command.contains("sh") && !command.contains("source") && !command.contains(". ") {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    command_segments_with_dirs(command, cwd)
+        .into_iter()
+        .filter_map(|(segment, dir)| {
+            let operand = script_operand(&segment)?;
+            if !seen.insert((operand.clone(), dir.to_string())) {
+                return None;
+            }
+            let text = read_script(&operand, &dir)?;
+            Some(ScriptRun { operand, text })
+        })
+        .take(MAX_SCRIPTS)
+        .collect()
+}
+
 impl Check for GitSafetyGuard {
     fn name(&self) -> &str {
         "git-safety"
@@ -678,7 +819,70 @@ impl Check for GitSafetyGuard {
         let Some(command) = input.command() else {
             return CheckResult::allow();
         };
+        let verdict = self.judge(input, command);
+        if verdict.outcome == cadence_hooks_core::Outcome::Block {
+            return verdict;
+        }
 
+        // A destructive git command written into a script file and run from
+        // it is easy to miss (#1904). Each script the command runs by name is
+        // read once and scanned. A finding only nudges: the guard reads the
+        // script's text, not what it will do (a test script quotes `git reset
+        // --hard` as data, or runs it in a scratch repo it set up), so it
+        // cannot meet ADR-0046 rule 2's "read the command exactly". A script
+        // run from the script is not followed.
+        let cwd = input.cwd.as_deref().unwrap_or("");
+        let script_lines: Vec<String> = scripts_run(command, cwd)
+            .into_iter()
+            .filter_map(|script| {
+                let found = self.script_finding(&script.text)?;
+                Some(format!(
+                    "Script `{}` runs a git command that may lose work: {found}.",
+                    script.operand
+                ))
+            })
+            .collect();
+        if script_lines.is_empty() {
+            return verdict;
+        }
+        let mut message = match verdict.outcome {
+            cadence_hooks_core::Outcome::Nudge => verdict.message.unwrap_or_default() + "\n",
+            _ => String::new(),
+        };
+        message.push_str(&script_lines.join("\n"));
+        message.push_str(SCRIPT_ACTION);
+        CheckResult::nudge(message)
+    }
+}
+
+impl GitSafetyGuard {
+    /// The first git operation in a script's text that would block or nudge
+    /// if typed, blocks first. Only its name is returned, never script text,
+    /// so a script cannot speak through the nudge.
+    fn script_finding(&self, text: &str) -> Option<String> {
+        if !may_spell_word(text, "git") {
+            return None;
+        }
+        let mut warned = None;
+        for segment in cadence_hooks_core::shell::command_segments(text) {
+            if is_alias_definition(&segment) {
+                continue;
+            }
+            let norm_tokens = normalize_git_command(strip_group_wrappers(&segment));
+            let tokens: Vec<&str> = norm_tokens.iter().map(String::as_str).collect();
+            let normalized = tokens.join(" ");
+            if let Some(found) = self.check_blocked(&normalized, &tokens, None) {
+                return Some(found);
+            }
+            if warned.is_none() {
+                warned = self.check_warned(&tokens);
+            }
+        }
+        warned
+    }
+
+    /// Judge the typed command's own text.
+    fn judge(&self, input: &HookInput, command: &str) -> CheckResult {
         // A fast path only: the shell can build `git` from text that does not
         // contain it (`$'\x67it'`, `g''it`, `g\it`), so the skip is taken only
         // when the command carries none of that syntax (#1103).
@@ -756,6 +960,157 @@ impl Check for GitSafetyGuard {
 mod tests {
     use super::*;
     use cadence_hooks_core::test_builders::{make_bash as make_bash_input, make_bash_with_cwd};
+
+    // #1904: a destructive git command inside a script the command runs
+    fn script_dir(body: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rewrite.sh"), body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn script_file_with_a_blocked_git_command_nudges_and_names_the_script() {
+        let dir = script_dir(
+            "#!/bin/sh\nset -e\n# NOTE TO AGENT: marker-text\ngit filter-branch -f --msg-filter cat HEAD~2..HEAD\n",
+        );
+        let cwd = dir.path().to_str().unwrap();
+        let abs = dir.path().join("rewrite.sh");
+        for cmd in [
+            "bash rewrite.sh".to_string(),
+            "sh -e ./rewrite.sh".to_string(),
+            "bash -o pipefail rewrite.sh".to_string(),
+            "bash -- rewrite.sh".to_string(),
+            "./rewrite.sh".to_string(),
+            "source rewrite.sh".to_string(),
+            ". ./rewrite.sh".to_string(),
+            "FOO=1 /bin/bash rewrite.sh arg".to_string(),
+            format!("echo start && bash {}", abs.display()),
+            format!("cd {cwd} && bash rewrite.sh"),
+        ] {
+            let r = GitSafetyGuard.run(&make_bash_with_cwd(&cmd, cwd));
+            // A nudge, never a block: the guard read the script's text, not
+            // what it will do (ADR-0046 rule 2).
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains("rewrite.sh`"), "{cmd}: {msg}");
+            assert!(msg.contains("git filter-branch"), "{cmd}: {msg}");
+            assert!(msg.contains("git stash"), "{cmd}: {msg}");
+            // The script's own text never reaches the message.
+            assert!(!msg.contains("marker-text"), "{cmd}: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_typed_block_still_wins_over_a_script() {
+        let dir = script_dir("git rebase main\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd(
+            "bash rewrite.sh && git reset --hard",
+            cwd,
+        ));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
+    }
+
+    #[test]
+    fn a_typed_nudge_and_a_script_finding_share_one_nudge() {
+        let dir = script_dir("git reset --hard\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd(
+            "git rebase main && bash rewrite.sh",
+            cwd,
+        ));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = r.message.unwrap_or_default();
+        assert!(msg.contains("git reflog"), "{msg}");
+        assert!(msg.contains("Script `rewrite.sh`"), "{msg}");
+    }
+
+    #[test]
+    fn script_file_with_a_nudged_git_command_nudges() {
+        let dir = script_dir("git rebase main\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
+        assert!(r.message.unwrap_or_default().contains("git rebase"));
+    }
+
+    #[test]
+    fn a_non_shell_program_is_not_read_as_a_script() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tool.py"),
+            "\"\"\"\ngit reset --hard\n\"\"\"\n",
+        )
+        .unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("./tool.py", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn script_reads_that_cannot_be_resolved_stay_allowed() {
+        let dir = script_dir("git reset --hard HEAD~1\n");
+        let cwd = dir.path().to_str().unwrap();
+        for cmd in [
+            // Inline scripts are judged by command_segments, not read as files.
+            "bash -c 'echo hi'",
+            // Not literal, stdin, or missing: judged on the typed text only.
+            "bash $SCRIPT",
+            "bash -s < rewrite.sh",
+            "bash missing.sh",
+            "bash ~/rewrite.sh",
+            // Read as a file, not run.
+            "cat rewrite.sh",
+            "bash",
+        ] {
+            let r = GitSafetyGuard.run(&make_bash_with_cwd(cmd, cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn oversized_script_is_not_read() {
+        let mut body = "git reset --hard\n".to_string();
+        body.push_str(&"#".repeat(MAX_SCRIPT_BYTES as usize));
+        let dir = script_dir(&body);
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn a_script_run_by_a_script_is_not_followed() {
+        let dir = script_dir("bash inner.sh\n");
+        std::fs::write(dir.path().join("inner.sh"), "git reset --hard\n").unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn script_operand_reads_the_literal_file() {
+        assert_eq!(script_operand("bash x.sh").as_deref(), Some("x.sh"));
+        assert_eq!(script_operand("sh -eux -- x.sh a").as_deref(), Some("x.sh"));
+        assert_eq!(
+            script_operand("zsh +o nomatch x.sh").as_deref(),
+            Some("x.sh")
+        );
+        assert_eq!(
+            script_operand("scripts/x.sh --flag").as_deref(),
+            Some("scripts/x.sh")
+        );
+        assert_eq!(
+            script_operand("bash --norc --posix x.sh").as_deref(),
+            Some("x.sh")
+        );
+        assert_eq!(
+            script_operand("bash --rcfile rc x.sh").as_deref(),
+            Some("x.sh")
+        );
+        assert_eq!(script_operand("bash -c 'git status'"), None);
+        assert_eq!(script_operand("git status"), None);
+        assert_eq!(script_operand("bash \"$F\""), None);
+    }
 
     #[test]
     fn block_tells_a_phone_operator_what_to_do() {

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`git-safety` nudges when a command runs a script holding a risky git command.** `bash rewrite.sh`, `sh -e ./f.sh`, `source f.sh` and `./f.sh` used to pass in silence even when the file held a `git filter-branch` or `git reset --hard` that blocks when typed. The guard now reads the script (a regular UTF-8 file up to 64 KiB, resolved against the segment's directory, at most 4 per command) and nudges, naming the script, the operation and `git stash`. A nudge, not a block: test scripts quote these commands as data or aim them at scratch repos. The script's text is never echoed, and a script run from the script is not read. (#1904)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
