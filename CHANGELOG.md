@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `vault-git-guard` no longer blocks `git config get <key>`, `git config list`, `git archive` or `git difftool` in a vault. None of them changes the repository. (#1921)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
