@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A post that reads a file through `$(cat F)`, `$(< F)`, `` `cat F` ``, `< F` or a piped `cat F` scans the file.** These were the routes a scanned-at-Write draft took past the post-time scan. Only substitutions the shell runs count: text in single quotes or a quoted heredoc (a PR body that mentions `` `cat notes.md` ``) is posted as written and opens nothing. Relative paths resolve after a leading `cd`. A file the same command writes first through a redirect or `tee` is judged by what writes it (the heredoc or here-string feeding that segment, else its words); when that text is in view, the write replaces the file, and it runs before the post (joined by `;`, `&&`, a newline or a pipe into the post, with no `cd` between), an older draft on disk is not read, so rewriting a blocked draft clean in the same command posts. As with `--body-file`, a file the scan cannot read (missing, non-literal like `$F` or a glob, or relative after a `cd` it cannot follow: to an expansion, bare, flag-led, `pushd`, in a group, or after the post) is a stderr note where the tier is armed, never a block (ADR-0046 rule 3). Not read: a filter stage after `cat`, other readers (`head`, `jq`), `xargs`, and a post inside a script file.
 
+### Removed
+
+- **`trash-guard` no longer judges an `apply_patch` or `Edit` delete; its delete branch runs only for an MCP delete tool.** The `operation: "delete"` branch was reached by two shapes: an `mcp__*delete*`/`*remove*` call and a Codex `apply_patch` `*** Delete File:` normalized into an `Edit`. The PreToolUse matcher is `^Bash$|^mcp__…` plus `Write`, with no `Edit` (cameronsjo/cadence#2449), so the patch leg had no caller. The MCP delete route still blocks and is now tested, and `trash-guard-liveness` probes it in place of an `Edit` payload. (cameronsjo/cadence-hooks#1802)
+
 ## [0.143.0] - 2026-12-13
 
 ### Added
