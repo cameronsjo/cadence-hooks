@@ -222,7 +222,7 @@ fn migrate_claude_dir(claude_dir: &Path) -> Result<MigrateReport, String> {
 /// wider mode than the file it replaces ([`create_temp`]). The temp name is
 /// unique per process and instant, the parent directory is fsynced after the
 /// rename (unix, best effort), and the temp file is removed on any failure.
-fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();

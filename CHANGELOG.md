@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `configure guardrails` now writes through a symlinked settings.json instead of replacing the link with a plain file, and keeps the file's permissions, so a `0600` file stays `0600`. (#1926)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
