@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **A hook a plugin wires but this binary lacks says so once a day, not on every call.** A plugin newer than the binary made every matching tool call exit 1, which Claude Code shows as "hook failed". The notice now shows the first time each day for each hook or group member; later calls that day pass silently. A group's notice now says the member did not run and points at `cadence-hooks doctor` for the update command. The `version_mismatch` row is unchanged. (#1848)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added

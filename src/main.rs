@@ -1713,19 +1713,6 @@ fn main() {
                     // fuller "already current" detection.
                     clap::error::ErrorKind::InvalidSubcommand
                     | clap::error::ErrorKind::UnknownArgument => {
-                        eprintln!(
-                            "cadence-hooks v{installed}: unrecognized subcommand or arguments.\n\
-                             \n\
-                             This usually means a plugin expects a newer version of cadence-hooks.\n\
-                             \n\
-                             To update:\n\
-                             \x20 cargo install --git https://github.com/cameronsjo/cadence-hooks.git\n\
-                             \n\
-                             Or download the latest release:\n\
-                             \x20 https://github.com/cameronsjo/cadence-hooks/releases/latest\n\
-                             \n\
-                             Underlying error: {e}"
-                        );
                         // Best-effort argv re-read, same as the panic hook — a
                         // clap parse failure means `cli`/`hook_name` were never
                         // computed, so the raw argv position is all we have.
@@ -1743,6 +1730,32 @@ fn main() {
                             installed,
                             Some(&format!("{:?}", e.kind())),
                             None,
+                        );
+                        // A plugin wired to a hook this binary lacks fires on
+                        // every matching tool call, and Claude Code shows each
+                        // exit 1 as "hook failed". Say it once a day per hook;
+                        // later calls pass silently (#1848).
+                        if !cadence_hooks_metrics::claim_version_mismatch_notice(
+                            installed,
+                            namespace.as_deref(),
+                            subcommand.as_deref(),
+                        ) {
+                            process::exit(0);
+                        }
+                        eprintln!(
+                            "cadence-hooks v{installed}: unrecognized subcommand or arguments.\n\
+                             \n\
+                             This usually means a plugin expects a newer version of cadence-hooks.\n\
+                             \n\
+                             To update:\n\
+                             \x20 cargo install --git https://github.com/cameronsjo/cadence-hooks.git\n\
+                             \n\
+                             Or download the latest release:\n\
+                             \x20 https://github.com/cameronsjo/cadence-hooks/releases/latest\n\
+                             \n\
+                             This notice shows once a day for this hook; later calls pass silently.\n\
+                             \n\
+                             Underlying error: {e}"
                         );
                         process::exit(1);
                     }

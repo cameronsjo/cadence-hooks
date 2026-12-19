@@ -96,26 +96,38 @@ fn unknown_subcommand_writes_version_mismatch_row() {
 #[test]
 fn repeated_unknown_subcommand_writes_one_version_mismatch_row_per_pair() {
     let tmp = tempfile::tempdir().unwrap();
-    let run = |ns: &str, sub: &str| {
+    // The first call of a pair today shows the notice and exits 1; a repeat
+    // exits 0 with nothing on stderr, so Claude Code stops showing "hook
+    // failed" on every matching call (#1848).
+    let run = |ns: &str, sub: &str, first: bool| {
         let out = cadence_hooks()
             .args([ns, sub])
             .env("CADENCE_METRICS_DIR", tmp.path())
             .output()
             .expect("failed to execute binary");
-        // Dropping the row never changes the exit code or the stderr notice.
-        assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if first {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{stderr}");
+            assert!(stderr.is_empty(), "a repeat is silent: {stderr}");
+        }
     };
-    for _ in 0..3 {
-        run("future-plugin", "some-hook");
+    for call in 0..3 {
+        run("future-plugin", "some-hook", call == 0);
     }
     assert_eq!(failopen_rows(tmp.path()).len(), 1, "same pair: one row");
-    // The marker lives beside the ledger it rate-limits, not in the config dir.
+    // The markers live beside the ledger they rate-limit, not in the config
+    // dir: one for the row, one for the notice.
     let markers = std::fs::read_dir(tmp.path().join("state"))
         .expect("the claim writes under <metrics_dir>/state")
         .count();
-    assert_eq!(markers, 1, "one marker for the one pair");
-    run("future-plugin", "other-hook");
+    assert_eq!(
+        markers, 2,
+        "a row marker and a notice marker for the one pair"
+    );
+    run("future-plugin", "other-hook", true);
     let rows = failopen_rows(tmp.path());
     assert_eq!(rows.len(), 2, "a second pair gets its own row: {rows:?}");
     assert_eq!(rows[1]["subcommand"], "other-hook");

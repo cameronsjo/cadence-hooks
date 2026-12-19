@@ -298,3 +298,43 @@ fn a_bypass_exempt_member_is_rejected_and_named_under_bypass() {
     );
     assert!(registry_file(&w).is_file(), "session/start still ran");
 }
+
+/// A member this binary does not know (a plugin newer than the binary) gets
+/// its notice once a day. The group runs on every matching tool call, and a
+/// notice alone exits 1, which Claude Code shows as "hook failed" each time
+/// (#1848). Later calls that day pass silently.
+#[test]
+fn an_unknown_member_is_named_once_a_day() {
+    let w = world();
+    let args = ["group", "cadence/no-such-hook"];
+    let first = run(&w, &args, "SessionStart");
+    assert_eq!(first.code, Some(1), "{}", first.stderr);
+    assert!(
+        first.stderr.contains("cadence/no-such-hook"),
+        "{}",
+        first.stderr
+    );
+    assert!(
+        first.stderr.contains("cadence-hooks doctor"),
+        "{}",
+        first.stderr
+    );
+    for _ in 0..2 {
+        let again = run(&w, &args, "SessionStart");
+        assert_eq!(again.code, Some(0), "{}", again.stderr);
+        assert!(
+            again.stderr.is_empty(),
+            "a repeat is silent: {}",
+            again.stderr
+        );
+        assert!(again.stdout.is_empty(), "{}", again.stdout);
+    }
+    // Another unknown member still gets its own notice the same day.
+    let other = run(&w, &["group", "cadence/other-hook"], "SessionStart");
+    assert_eq!(other.code, Some(1), "{}", other.stderr);
+    assert!(
+        other.stderr.contains("cadence/other-hook"),
+        "{}",
+        other.stderr
+    );
+}
