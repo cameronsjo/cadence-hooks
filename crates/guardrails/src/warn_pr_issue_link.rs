@@ -9,7 +9,10 @@
 //! is not false-flagged.
 
 use crate::issue_refs::has_closing_keyword;
-use cadence_hooks_core::shell::{gh_pr_segments, gh_pr_subcommand, tokenize};
+use cadence_hooks_core::gh_bodies::read_body_file;
+use cadence_hooks_core::shell::{
+    command_segments_with_dirs, gh_pr_segments, gh_pr_subcommand, tokenize,
+};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
 /// True when an executable segment invokes the literal `pr create` subcommand
@@ -92,6 +95,25 @@ fn nudge_message() -> String {
         .to_string()
 }
 
+/// The `--body-file`/`-F` of the first `gh pr create` segment in `command`,
+/// read relative to the directory that segment runs in. A directory the walk
+/// cannot read makes the read fail, which stays silent.
+fn pr_create_body_file(command: &str, cwd: &str) -> BodyFile {
+    let Some((segment, dir)) = command_segments_with_dirs(command, cwd)
+        .into_iter()
+        .find(|(segment, _)| is_gh_pr_create(segment))
+    else {
+        return BodyFile::Absent;
+    };
+    match extract_body_file_path(&segment) {
+        None => BodyFile::Absent,
+        Some(path) => match read_body_file(&path, &dir) {
+            Ok(contents) => BodyFile::Contents(contents),
+            Err(_) => BodyFile::Unreadable,
+        },
+    }
+}
+
 /// Nudges on `gh pr create` when no closing keyword is found in the PR body.
 pub struct WarnPrIssueLink;
 
@@ -110,14 +132,13 @@ impl Check for WarnPrIssueLink {
             return CheckResult::allow();
         }
 
-        // Resolve the body file (if any) into the three-state BodyFile.
-        let body_file = match extract_body_file_path(command) {
-            None => BodyFile::Absent,
-            Some(path) => match std::fs::read_to_string(&path) {
-                Ok(contents) => BodyFile::Contents(contents),
-                Err(_) => BodyFile::Unreadable,
-            },
-        };
+        // Resolve the body file (if any) into the three-state BodyFile. Only
+        // the `gh pr create` segment's own flag counts, so a `git commit -F`
+        // earlier in the command is never read as the PR body, and a relative
+        // path resolves where that segment runs: the payload cwd, moved by
+        // any `cd` before it (#1931).
+        let cwd = input.cwd.as_deref().unwrap_or(".");
+        let body_file = pr_create_body_file(command, cwd);
 
         match judge_pr_create(command, &body_file) {
             Some(msg) => CheckResult::nudge(msg),
@@ -436,6 +457,39 @@ mod tests {
             "gh pr create -t x --body-file /nonexistent/dir/body-that-cannot-exist.md",
         ));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    // A `-F` on another command is not the PR body, and a relative body file
+    // resolves against the payload cwd and a leading `cd` (#1931).
+    #[test]
+    fn check_reads_the_pr_create_segments_body_file() {
+        use cadence_hooks_core::test_builders::make_bash_with_cwd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("msg.txt"), "tidy").unwrap();
+        std::fs::write(root.join("body.md"), "Closes #5").unwrap();
+        std::fs::write(root.join("sub/body.md"), "Closes #6").unwrap();
+        let root_s = root.to_str().unwrap();
+        let msg = root.join("msg.txt");
+        let body = root.join("body.md");
+        for cmd in [
+            format!(
+                "git commit -F {} && gh pr create --title t --body-file {}",
+                msg.display(),
+                body.display()
+            ),
+            "gh pr create --title t --body-file body.md".to_string(),
+            "cd sub && gh pr create --title t -F body.md".to_string(),
+        ] {
+            let result = WarnPrIssueLink.run(&make_bash_with_cwd(&cmd, root_s));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow, "{cmd}");
+        }
+        let result = WarnPrIssueLink.run(&make_bash_with_cwd(
+            "gh pr create --title t --body-file msg.txt",
+            root_s,
+        ));
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
