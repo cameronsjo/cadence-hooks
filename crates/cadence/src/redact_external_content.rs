@@ -2779,11 +2779,8 @@ fn build_identity_message(
     // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
     // warn mode or the bypass this call itself runs, so "did not run" is false.
     if mode == identity::Mode::Enforce && !bypassed {
-        out.push_str(
-            "\nThis call did not run. Other tool calls sent in the same message were not \
-             stopped by this block and may already have run; check any that depended on this \
-             one (a deploy, a commit, a push) before you retry.",
-        );
+        out.push('\n');
+        out.push_str(cadence_hooks_core::BATCH_NOTE);
     }
     out
 }

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Every PreToolUse block now says the rest of its batch still ran.** A block stops only the call it judged; other tool calls in the same message still run. Each block's message now ends, before the feedback footer, with the line `redact-external-content`'s identity block already used: this call did not run, and others sent in the same message may already have run. A group with several blockers says it once; a PostToolUse block does not say it. (#1792)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added

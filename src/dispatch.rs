@@ -1033,6 +1033,16 @@ fn merge_group_output(
             .iter()
             .filter(|r| r.outcome == Outcome::Block)
             .filter_map(|r| cadence_hooks_core::render_result(r, event).1)
+            .enumerate()
+            // Each block renders the batch line; one process says it once,
+            // on the first blocker (#1792).
+            .map(|(at, text)| {
+                if at == 0 {
+                    text
+                } else {
+                    text.replace(&format!("\n{}", cadence_hooks_core::BATCH_NOTE), "")
+                }
+            })
             .collect();
         let mut parts: Vec<&str> = blocks.iter().map(|b| b.trim_end()).collect();
         parts.extend(context.iter().copied());
@@ -1545,6 +1555,22 @@ mod tests {
         assert_eq!(
             out.stderr.as_deref().map(str::trim_end),
             alone.as_deref().map(str::trim_end)
+        );
+    }
+
+    #[test]
+    fn group_of_two_blocks_says_the_batch_line_once() {
+        let results = [CheckResult::block("first"), CheckResult::block("second")];
+        let out = merge_group_output(HookEvent::PreToolUse, &results, &[]);
+        let stderr = out.stderr.expect("a block writes stderr");
+        assert_eq!(
+            stderr.matches(cadence_hooks_core::BATCH_NOTE).count(),
+            1,
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("first") && stderr.contains("second"),
+            "{stderr}"
         );
     }
 
