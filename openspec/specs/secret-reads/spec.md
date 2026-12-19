@@ -359,30 +359,37 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers webhook URLs
-`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`webhook.office.com/webhookb2/…/IncomingWebhook/`, the rest of the path) webhook URL, and the whole value of a name whose last segment is `webhook`, or `url`/`uri` after `webhook`. Scheme, host and ids SHALL stay readable.
+`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`webhook.office.com/webhookb2/…/IncomingWebhook/`, the rest of the path) webhook URL, the value of a name ending in `url`/`uri` after `webhook`, and a URL-shaped value (holding `://`) of a name whose last segment is `webhook`. Scheme, host and ids SHALL stay readable.
 
 #### Scenario: Webhook URLs
 - **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://hooks.slack.com/triggers/T0001/123456/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, a Teams `…/IncomingWebhook/<value>` URL, `WEBHOOK_URL=https://example.com/hook/<value>`, or `SLACK_WEBHOOK=https://example.com/x/<value>`
 - **THEN** the hook masks `<value>`
 
 #### Scenario: Webhook metadata
-- **WHEN** a Bash command prints `webhook_id: 12345` or `WEBHOOK_NAME=deploys`
+- **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, or `webhook: cert-manager-webhook`
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers XML-shaped secrets
-`redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
+`redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` or `<string>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
 
 #### Scenario: Element and attribute secrets
 - **WHEN** a Bash command prints `<password>V</password>`, `<password><![CDATA[V]]></password>`, Maven's `<server><id>x</id><password>V</password></server>`, NuGet's `<add key="ClearTextPassword" value="V" />`, or `<property name="password" value="V"/>`
 - **THEN** the hook masks `V`
 
 #### Scenario: Name and value split across elements
-- **WHEN** a Bash command prints `<entry key="db.password">V</entry>`, `<setting name="ApiKey"><value>V</value></setting>`, Hadoop's `<name>fs.s3a.secret.key</name><value>V</value>`, or plist's `<key>password</key><string>V</string>`
+- **WHEN** a Bash command prints `<entry key="db.password">V</entry>`, `<setting name="ApiKey"><value>V</value></setting>`, `<setting name="ApiKey"><string>V</string></setting>`, Hadoop's `<name>fs.s3a.secret.key</name><value>V</value>`, or plist's `<key>password</key><string>V</string>`
 - **THEN** the hook masks `V`
 
 #### Scenario: Ordinary XML
 - **WHEN** a Bash command prints `<user>name</user>`, `<Key>photos/a.jpg</Key>`, `<passwordFile>/etc/secret</passwordFile>`, `<property name="url">x</property>`, `<key>CFBundleName</key><string>App</string>`, or `<property name="password" value="${db.password}"/>`
 - **THEN** the hook leaves the output unchanged
+
+### Requirement: Output masking reads XML inside CDATA
+`redact-secret-output` SHALL read XML held inside a CDATA body that is not itself masked by the rules of the XML-shaped secrets requirement. A masked CDATA body SHALL stay one masked span.
+
+#### Scenario: XML inside CDATA
+- **WHEN** a Bash command prints `<config><![CDATA[<password>V</password>]]></config>` or a CDATA `<system-out>` holding NuGet's `<add key="ClearTextPassword" value="V" />`
+- **THEN** the hook masks `V`
 
 ### Requirement: Output masking escape and limits
 `redact-secret-output` SHALL pass output through unmasked when `CADENCE_ALLOW_SECRET_OUTPUT` is truthy (`1`, `true`, `yes`) in the hook's environment, recording a bypass row only when it would have masked something. It SHALL act on the Bash tool only, and a hook failure, a timeout, or a span it cannot map safely MUST leave the raw output in place (fail open).
