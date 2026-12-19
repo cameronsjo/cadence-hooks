@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A post that reads a file through `$(cat F)`, `$(< F)`, `` `cat F` ``, `< F` or a piped `cat F` scans the file.** These were the routes a scanned-at-Write draft took past the post-time scan. Only substitutions the shell runs count: text in single quotes or a quoted heredoc (a PR body that mentions `` `cat notes.md` ``) is posted as written and opens nothing. Relative paths resolve after a leading `cd`. A file the same command writes first through a redirect or `tee` is judged by what writes it (the heredoc or here-string feeding that segment, else its words); when that text is in view, the write replaces the file, and it runs before the post (joined by `;`, `&&`, a newline or a pipe into the post, with no `cd` between), an older draft on disk is not read, so rewriting a blocked draft clean in the same command posts. As with `--body-file`, a file the scan cannot read (missing, non-literal like `$F` or a glob, or relative after a `cd` it cannot follow: to an expansion, bare, flag-led, `pushd`, in a group, or after the post) is a stderr note where the tier is armed, never a block (ADR-0046 rule 3). Not read: a filter stage after `cat`, other readers (`head`, `jq`), `xargs`, and a post inside a script file.
 
+### Fixed
+
+- **`redact-secret-output` masks every copy of a secret it masks.** A value printed under a secret-shaped key and again under an ordinary one (`{"api_token": "V", "config": "V"}`), or on stdout and again on stderr, was masked only where its name gave it away. Once any occurrence is masked, every other occurrence in either stream is masked with the same marker. Values shorter than 6 bytes, multi-line values, placeholders, booleans and variable references are not matched elsewhere, so short values keep the old behavior. A value under an ordinary key with no secret-named twin is still left alone (gap 1 of cameronsjo/cadence-hooks#1666, open). (cameronsjo/cadence-hooks#1666)
+
 ## [0.143.0] - 2026-12-13
 
 ### Added
