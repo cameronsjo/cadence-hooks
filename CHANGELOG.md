@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `verify-pr-autoclose` and `verify-pr-autoclose-wait` no longer read a closing keyword inside an HTML comment, a code span or a code block. GitHub ignores those, so the merge flow used to close such an issue as a straggler. (#1924)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added

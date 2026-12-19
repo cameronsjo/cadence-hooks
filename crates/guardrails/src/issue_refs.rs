@@ -36,9 +36,14 @@ pub fn has_closing_keyword(text: &str) -> bool {
 ///
 /// Finds all `closes #N`, `fixes #N`, `resolves #N` (and inflected variants),
 /// case-insensitively. Returns issue numbers sorted ascending with duplicates removed.
+///
+/// HTML comments, fenced code and inline code spans are skipped: GitHub
+/// does not read a closing keyword there, so a template comment or a code
+/// example never names an issue to verify or close (#1924).
 pub fn extract_refs(text: &str) -> Vec<u64> {
+    let prose = NOT_PROSE_RE.replace_all(text, " ");
     let mut nums: Vec<u64> = CLOSING_KW_RE
-        .captures_iter(text)
+        .captures_iter(&prose)
         // Same-repo only: a cross-repo `owner/repo#N` number would be closed
         // against the PR's own repo, closing the wrong repo's issue.
         .filter(|cap| cap.name("repo").is_none())
@@ -53,6 +58,12 @@ pub fn extract_refs(text: &str) -> Vec<u64> {
 /// is text, not a reference.
 static CODE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)```.*?```|`[^`\n]*`").expect("pattern should compile"));
+
+/// [`CODE_RE`] plus HTML comments: the text GitHub never scans for closing
+/// keywords.
+static NOT_PROSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<!--.*?-->|```.*?```|`[^`\n]*`").expect("pattern should compile")
+});
 
 /// A bare `#N`: not glued to a word, path, `#`, `&` (an HTML entity), `.` or `-`
 /// before it, so `owner/repo#N` never matches. One to five digits, so a
@@ -189,6 +200,18 @@ mod tests {
         assert!(!has_closing_keyword("this discloses #2 publicly"));
         assert!(!has_closing_keyword("prefixes #3 with a dash"));
         assert!(extract_refs("discloses #2 and prefixes #3").is_empty());
+    }
+
+    #[test]
+    fn extract_refs_skips_code_and_html_comments() {
+        assert!(extract_refs("Example: `Closes #12`").is_empty());
+        assert!(extract_refs("<!-- e.g. Closes #123 -->").is_empty());
+        assert!(extract_refs("<!--\nFixes #4\n-->").is_empty());
+        assert!(extract_refs("```\nFixes #12\n```").is_empty());
+        assert_eq!(
+            extract_refs("<!-- Closes #1 --> Closes #2 `fixes #3`\n```\nfix #4\n```\nresolves #5"),
+            vec![2, 5]
+        );
     }
 
     #[test]
