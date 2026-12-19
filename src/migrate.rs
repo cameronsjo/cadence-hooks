@@ -64,6 +64,49 @@ impl MigrateReport {
     fn is_noop(&self) -> bool {
         self.written.is_empty() && self.renamed.is_empty()
     }
+
+    /// Legacy files found but not migrated: every skip except "no legacy
+    /// file". Each one is a file the unified loader does not read.
+    fn left_in_place(&self) -> usize {
+        self.skipped
+            .iter()
+            .filter(|(_, reason)| !matches!(reason, SkipReason::NoLegacy))
+            .count()
+    }
+
+    /// The closing summary line, without color. "No legacy config found" only
+    /// when no legacy file was there at all: a skipped file is legacy config
+    /// that is not in effect (cameronsjo/cadence-hooks#1934).
+    fn summary(&self, claude_dir: &Path) -> String {
+        let left = self.left_in_place();
+        if self.is_noop() && left == 0 {
+            return format!(
+                "migrate-config: nothing to migrate — no legacy config found under {}",
+                claude_dir.display()
+            );
+        }
+        let mut line = format!(
+            "migrate-config: {} section(s) written, {} legacy file(s) renamed",
+            self.written.len(),
+            self.renamed.len()
+        );
+        if left > 0 {
+            line.push_str(&format!(
+                ", {left} legacy file(s) skipped and left in place — they are not read until migrated"
+            ));
+        }
+        line
+    }
+
+    /// 1 when a rename failed or a legacy file could not be read (its
+    /// settings are not in effect and a re-run will not fix it), else 0.
+    fn exit_code(&self) -> u8 {
+        let unreadable = self
+            .skipped
+            .iter()
+            .any(|(_, reason)| matches!(reason, SkipReason::Unreadable));
+        u8::from(unreadable || !self.rename_failures.is_empty())
+    }
 }
 
 /// Merge legacy config files under `claude_dir` into `claude_dir/cadence.json`.
@@ -387,27 +430,15 @@ pub fn run() -> u8 {
                 );
             }
 
-            if report.is_noop() {
-                cadence_hooks_core::outln!(
-                    "{}·{} migrate-config: nothing to migrate — no legacy config found under {}",
-                    p.dim,
-                    p.reset,
-                    claude_dir.display()
-                );
+            let (mark, color) = if report.left_in_place() > 0 {
+                ("⚠", p.yellow)
+            } else if report.is_noop() {
+                ("·", p.dim)
             } else {
-                cadence_hooks_core::outln!(
-                    "{}✓{} migrate-config: {} section(s) written, {} legacy file(s) renamed",
-                    p.green,
-                    p.reset,
-                    report.written.len(),
-                    report.renamed.len()
-                );
-            }
-            if report.rename_failures.is_empty() {
-                0
-            } else {
-                1
-            }
+                ("✓", p.green)
+            };
+            cadence_hooks_core::outln!("{color}{mark}{} {}", p.reset, report.summary(&claude_dir));
+            report.exit_code()
         }
         Err(msg) => {
             eprintln!("cadence-hooks migrate-config: {msg}");
@@ -538,6 +569,61 @@ mod tests {
         let report = migrate_claude_dir(&claude).unwrap();
         assert!(report.is_noop());
         assert!(!claude.join("cadence.json").exists());
+    }
+
+    /// A skipped legacy file is not "no legacy config": the summary names it,
+    /// and an unreadable one exits 1 (cameronsjo/cadence-hooks#1934).
+    #[test]
+    fn skipped_legacy_files_are_named_in_the_summary() {
+        let dir = seed(
+            &[
+                ("terminology.json", r#"{"terms":[]}"#),
+                ("redaction.json", "{bad"),
+            ],
+            Some(r#"{"version":1,"terminology":{}}"#),
+        );
+        let claude = dir.path().join(".claude");
+        let report = migrate_claude_dir(&claude).unwrap();
+        assert!(report.is_noop());
+        assert_eq!(report.left_in_place(), 2);
+        let summary = report.summary(&claude);
+        assert!(!summary.contains("no legacy config found"), "{summary}");
+        assert!(
+            summary.contains("2 legacy file(s) skipped and left in place"),
+            "{summary}"
+        );
+        assert_eq!(report.exit_code(), 1, "an unreadable legacy file exits 1");
+    }
+
+    /// Only an already-present section skipped: named, but exit 0, since the
+    /// section in cadence.json is in effect.
+    #[test]
+    fn already_present_skip_is_named_and_exits_zero() {
+        let dir = seed(
+            &[("terminology.json", r#"{"terms":[]}"#)],
+            Some(r#"{"version":1,"terminology":{}}"#),
+        );
+        let claude = dir.path().join(".claude");
+        let report = migrate_claude_dir(&claude).unwrap();
+        assert!(
+            report
+                .summary(&claude)
+                .contains("1 legacy file(s) skipped and left in place")
+        );
+        assert_eq!(report.exit_code(), 0);
+    }
+
+    #[test]
+    fn no_legacy_summary_says_nothing_to_migrate() {
+        let dir = seed(&[], None);
+        let claude = dir.path().join(".claude");
+        let report = migrate_claude_dir(&claude).unwrap();
+        assert!(
+            report
+                .summary(&claude)
+                .contains("nothing to migrate — no legacy config found")
+        );
+        assert_eq!(report.exit_code(), 0);
     }
 
     #[test]

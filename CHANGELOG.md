@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `migrate-config` no longer says "no legacy config found" when it skipped a legacy file. The summary now counts skipped files, and an unreadable legacy file makes it exit 1. (#1934)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
