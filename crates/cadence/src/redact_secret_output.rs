@@ -2575,6 +2575,14 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // before it is kept, and a line that ends in a tag
                     // (`<p><b>DB pass:</b> <secret></p>`) is not read as a
                     // placeholder from `</b>` to `</p>`.
+                    // A bare `webhook` value that is not URL-shaped masks
+                    // nothing: spend only its first word, as above, so a
+                    // secret-named field later on the line is still read
+                    // (`INFO webhook: enabled password: <secret>`, #1910).
+                    if strength == Strength::Hook && !url_first_word(rest) {
+                        done = start + first_word(rest).map_or(rest.len(), |(_, end)| end);
+                        continue;
+                    }
                     let mut from = 0;
                     if weak_pass {
                         match first_word(rest) {
@@ -5943,6 +5951,21 @@ mod tests {
             "https://acme.webhook.office.com/webhookb2/a-b@c/IncomingWebhook/",
         ] {
             assert_eq!(redact(plain), None, "{plain:?}");
+        }
+        // A rejected bare-webhook value does not hide a later field on its
+        // line (#1910 review).
+        let v = pw();
+        for (input, want) in [
+            (
+                format!("INFO webhook: enabled password: {v}"),
+                format!("INFO webhook: enabled password: {NAMED_MARK}"),
+            ),
+            (
+                format!("INFO webhook: cert-manager-webhook token: {v}"),
+                format!("INFO webhook: cert-manager-webhook token: {NAMED_MARK}"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
         }
         assert_eq!(name_strength("SLACK_WEBHOOK"), Some(Strength::Hook));
         assert_eq!(name_strength("WEBHOOK"), Some(Strength::Hook));
