@@ -86,6 +86,10 @@
 //!    [`MIN_ECHO`] or over [`MAX_ECHO`] bytes, multi-line values and
 //!    non-values are not matched, and the matcher is capped
 //!    ([`MAX_ECHO_VALUES`], [`MAX_ECHO_BYTES`]) to stay linear.
+//!    Matching is by substring, not by word or value shape: a secret-named
+//!    value that is an ordinary word (`password: production`) masks that word
+//!    elsewhere too (`env: production`). Requiring [`secret_like`] would leave
+//!    a weak password's second copy in the clear, the leak this closes.
 //!
 //! **Deliberately left alone:** names whose last segment is metadata
 //! (`KEY_ID`, `secretName`, `PASSWORD_FILE`), a bare `key` (key/value
@@ -5064,6 +5068,12 @@ mod tests {
                 "DATABASE_URL=postgres://app:[redacted: {URL_LABEL}]@db/x\n\
                  config: [redacted: {URL_LABEL}]\n"
             ),
+        );
+        // The stated tradeoff: an ordinary-word value masks that word
+        // elsewhere, since matching is by substring, not by value shape.
+        assert_eq!(
+            masked("password: production\nenv: production\n"),
+            format!("password: {m}\nenv: {m}\n"),
         );
         // stdout and stderr share what was masked.
         let r = decide(
