@@ -359,14 +359,14 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers webhook URLs
-`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`webhook.office.com/webhookb2/…/IncomingWebhook/`, the rest of the path) webhook URL, the value of a name ending in `url`/`uri` after `webhook`, and a URL-shaped value (holding `://`) of a name whose last segment is `webhook`. Scheme, host and ids SHALL stay readable.
+`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`webhook.office.com/webhookb2/…/IncomingWebhook/`, the rest of the path) webhook URL, the value of a name ending in `url`/`uri` after `webhook`, and a URL-shaped value (its first word holds `://`) of a name whose last segment is `webhook`. Scheme, host and ids SHALL stay readable.
 
 #### Scenario: Webhook URLs
 - **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://hooks.slack.com/triggers/T0001/123456/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, a Teams `…/IncomingWebhook/<value>` URL, `WEBHOOK_URL=https://example.com/hook/<value>`, or `SLACK_WEBHOOK=https://example.com/x/<value>`
 - **THEN** the hook masks `<value>`
 
 #### Scenario: Webhook metadata
-- **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, or `webhook: cert-manager-webhook`
+- **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, `webhook: cert-manager-webhook`, or `webhook: enabled  # docs: https://example.com`
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers XML-shaped secrets

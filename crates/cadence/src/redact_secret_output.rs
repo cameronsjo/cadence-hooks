@@ -1700,7 +1700,7 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     let v = value.trim();
     match (strength, colon) {
         (Strength::Meta, _) => maskable(v) && !metadata_value(v),
-        (Strength::Hook, _) => maskable(v) && v.contains("://"),
+        (Strength::Hook, _) => maskable(v) && url_first_word(v),
         (Strength::Counter, colon) => !is_count(v) && value_masks(Strength::Strong, v, colon),
         // The tally exemption lives in the plain forms that read it
         // ([`short_tally_len`]); everywhere else a bare `pass` is strong.
@@ -1714,6 +1714,17 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
         (Strength::Weak, true) => secret_like(v),
         (_, false) => maskable(v),
     }
+}
+
+/// Is `value`'s first blank-separated word URL-shaped (holds `://`)? The
+/// value test for a bare `webhook` name ([`Strength::Hook`]): only the first
+/// word counts, so a trailing note (`webhook: enabled  # docs: https://…`)
+/// does not make a setting look like a URL (#1846).
+fn url_first_word(value: &str) -> bool {
+    value
+        .split([' ', '\t'])
+        .find(|w| !w.is_empty())
+        .is_some_and(|w| w.contains("://"))
 }
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
@@ -2342,10 +2353,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // whole; `WEBHOOK=enabled # see https://…` stays (#1846).
                     let to_end = match strength {
                         Strength::Strong | Strength::Counter | Strength::Tally => true,
-                        Strength::Hook => text[start..eol]
-                            .split([' ', '\t'])
-                            .next()
-                            .is_some_and(|w| w.contains("://")),
+                        Strength::Hook => url_first_word(&text[start..eol]),
                         _ => false,
                     };
                     let stop = |c: char| match lead {
@@ -3218,7 +3226,7 @@ fn row_span(line: &str, start: usize, table: bool, names: &mut Names, spans: &mu
             strength,
             Some(Strength::Strong | Strength::Counter | Strength::Tally | Strength::Hook)
         )
-        && !(strength == Some(Strength::Hook) && !value.as_str().contains("://"))
+        && !(strength == Some(Strength::Hook) && !url_first_word(value.as_str()))
         && !(strength == Some(Strength::Counter) && is_count(value.as_str()))
         && !(strength == Some(Strength::Tally) && short_tally_len(value.as_str()).is_some())
         && maskable(value.as_str())
@@ -5889,6 +5897,11 @@ mod tests {
             "--webhook=enabled",
             "WEBHOOK  enabled",
             "env WEBHOOK=enabled # see https://example.com/docs",
+            // Only the value's first word is tested for `://`, in every form.
+            "webhook: enabled  # docs: https://example.com",
+            "WEBHOOK=enabled # see https://example.com/docs",
+            "Error: webhook: enabled, see https://example.com/docs",
+            "WEBHOOK  enabled https://example.com",
             "name: webhook\nvalue: cert-manager-webhook",
         ] {
             assert_eq!(redact(plain), None, "{plain:?}");
