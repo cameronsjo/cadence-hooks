@@ -381,7 +381,8 @@ pub struct HookInput {
     pub mistyped_top_level: Vec<&'static str>,
     /// An MCP call's `tool_input` exactly as the payload sent it, captured by
     /// [`Self::from_json`] before the per-field salvage drops anything that
-    /// fails [`ToolInput`]'s typed shape (Linear CAM-714, cameronsjo/cadence-hooks#1623). A
+    /// fails [`ToolInput`]'s typed shape (Linear CAM-714, cameronsjo/cadence-hooks#1623)
+    /// and before [`drop_foreign_args`] removes a non-string `args`. A
     /// third-party server's `content` can be an array of blocks or its
     /// `description` an object, and the salvage would remove either from the
     /// typed view; a guard that must read every string the call publishes
@@ -692,7 +693,9 @@ where
 /// payload was valid and nothing reads another tool's `args`. The value is
 /// dropped, not moved into [`ToolInput::extra`], so raw args still reach no
 /// row. A Skill payload is untouched, so a non-string Skill `args` is still
-/// drift. Runs before [`schema_drift`] and the salvage on both parse paths.
+/// drift. Runs before [`schema_drift`] and the salvage on both parse paths,
+/// and after [`HookInput::mcp_tool_input`] is captured, so an MCP call's
+/// object `args` still reaches the guards that scan that snapshot.
 fn drop_foreign_args(value: &mut serde_json::Value) {
     let is_skill = value.get("tool_name").and_then(serde_json::Value::as_str) == Some("Skill");
     if is_skill {
@@ -1240,17 +1243,19 @@ impl HookInput {
                 value["tool_input"] = serde_json::json!({"patch": patch});
             }
         }
-        drop_foreign_args(&mut value);
-        let drift = schema_drift(&value);
-        let tool_input_non_object = value
-            .get("tool_input")
-            .is_some_and(|v| !v.is_null() && !v.is_object());
-        // Before the salvage below can drop a mistyped field from it.
+        // Before `drop_foreign_args` and the salvage below can drop a field
+        // from it: an MCP call's object `args` still reaches the guards that
+        // read every string the call publishes.
         let mcp_tool_input = tool_name
             .starts_with("mcp__")
             .then(|| value.get("tool_input").cloned())
             .flatten()
             .filter(|v| !v.is_null());
+        drop_foreign_args(&mut value);
+        let drift = schema_drift(&value);
+        let tool_input_non_object = value
+            .get("tool_input")
+            .is_some_and(|v| !v.is_null() && !v.is_object());
         let mistyped = salvage_tool_input(&mut value);
         let mistyped_response = salvage_tool_response(&mut value);
         let mistyped_top_level = salvage_top_level::<HookInput>(&mut value);
@@ -4421,6 +4426,18 @@ mod tests {
             "{:?}",
             metrics.schema_drift
         );
+    }
+
+    #[test]
+    fn mcp_object_args_stays_in_the_raw_snapshot() {
+        // PR #1901 review: the args drop must not hide an MCP call's nested
+        // strings from the guards that scan `mcp_tool_input`.
+        let json = r#"{"tool_name":"mcp__github__create_issue","tool_input":{"title":"t","args":{"body":"nested-term"}}}"#;
+        let hook = HookInput::from_json(json).unwrap();
+        let raw = hook.mcp_tool_input.as_ref().expect("an MCP snapshot");
+        assert_eq!(raw["args"]["body"], "nested-term");
+        assert!(hook.tool_input.as_ref().unwrap().args.is_none());
+        assert!(hook.schema_drift.is_empty());
     }
 
     #[test]
