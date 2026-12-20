@@ -86,10 +86,12 @@
 //!    [`MIN_ECHO`] or over [`MAX_ECHO`] bytes, multi-line values and
 //!    non-values are not matched, and the matcher is capped
 //!    ([`MAX_ECHO_VALUES`], [`MAX_ECHO_BYTES`]) to stay linear.
-//!    Matching is by substring, not by word or value shape: a secret-named
-//!    value that is an ordinary word (`password: production`) masks that word
-//!    elsewhere too (`env: production`). Requiring [`secret_like`] would leave
-//!    a weak password's second copy in the clear, the leak this closes.
+//!    A copy counts only as a whole word (a letter or digit at the value's
+//!    edge may not touch another), so `postgres` leaves `postgresql` alone.
+//!    Matching is not by value shape: a secret-named value that is an
+//!    ordinary word (`password: production`) masks that whole word elsewhere
+//!    too (`env: production`). Requiring [`secret_like`] would leave a weak
+//!    password's second copy in the clear, the leak this closes.
 //!
 //! **Deliberately left alone:** names whose last segment is metadata
 //! (`KEY_ID`, `secretName`, `PASSWORD_FILE`), a bare `key` (key/value
@@ -494,15 +496,26 @@ fn echo_matcher(values: &[(String, Label)]) -> Option<(Regex, HashMap<&str, Labe
     Some((re, values.iter().map(|(v, l)| (v.as_str(), *l)).collect()))
 }
 
-/// Every occurrence in `text` of a value masked anywhere in the output
-/// (cameronsjo/cadence-hooks#1666), added to `spans` with that value's label.
-/// An occurrence already inside a mask merges into it.
+/// Every whole-word occurrence in `text` of a value masked anywhere in the
+/// output (cameronsjo/cadence-hooks#1666), added to `spans` with that value's
+/// label. A copy whose first or last char is a letter or digit counts only
+/// when the char beside it is not one, so a value of `postgres` masks
+/// `postgres://` and `psql postgres` but leaves `postgresql` alone. An
+/// occurrence already inside a mask merges into it.
 fn echo_spans(text: &str, re: &Regex, labels: &HashMap<&str, Label>, spans: &mut Vec<Span>) {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     for m in re.find_iter(text) {
+        let v = m.as_str();
+        let before = text[..m.start()].chars().next_back();
+        let after = text[m.end()..].chars().next();
+        if (word(v.chars().next()) && word(before)) || (word(v.chars().next_back()) && word(after))
+        {
+            continue;
+        }
         spans.push(Span {
             start: m.start(),
             end: m.end(),
-            label: labels.get(m.as_str()).copied().unwrap_or(Label::Named),
+            label: labels.get(v).copied().unwrap_or(Label::Named),
         });
     }
 }
@@ -5069,11 +5082,21 @@ mod tests {
                  config: [redacted: {URL_LABEL}]\n"
             ),
         );
-        // The stated tradeoff: an ordinary-word value masks that word
-        // elsewhere, since matching is by substring, not by value shape.
+        // The stated tradeoff: an ordinary-word value masks that whole word
+        // elsewhere, since matching is not by value shape.
         assert_eq!(
             masked("password: production\nenv: production\n"),
             format!("password: {m}\nenv: {m}\n"),
+        );
+        // A copy inside a longer word is not that value (#1908 review):
+        // `postgres` masks `postgres://` and `psql postgres`, not `postgresql`.
+        assert_eq!(
+            masked("DB_PASSWORD=postgres\npsql postgres postgresql://h/xpostgres\n"),
+            format!("DB_PASSWORD={m}\npsql {m} postgresql://h/xpostgres\n"),
+        );
+        assert_eq!(
+            masked("password: production\nenv: productions\n"),
+            format!("password: {m}\nenv: productions\n"),
         );
         // stdout and stderr share what was masked.
         let r = decide(
