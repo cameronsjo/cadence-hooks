@@ -386,8 +386,8 @@ fn redact_streams<const N: usize>(texts: [&str; N]) -> [Option<String>; N] {
     spans.map(|mut spans| {
         let text = texts[i];
         i += 1;
-        if let Some((re, labels)) = &echoes {
-            echo_spans(text, re, labels, &mut spans);
+        if let Some(echoes) = &echoes {
+            echo_spans(text, echoes, &mut spans);
         }
         apply(text, spans)
     })
@@ -440,7 +440,11 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
     let mut kept = 0usize;
     let mut bytes = 0usize;
     'streams: for (text, spans) in texts.iter().zip(spans) {
-        for span in spans {
+        // Detectors emit out of output order (glued keys come last), so the
+        // caps take values in the order the output shows them.
+        let mut order: Vec<&Span> = spans.iter().collect();
+        order.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
+        for span in order {
             // Room for blanks and a pair of quotes around the longest value.
             if span.end.saturating_sub(span.start) > MAX_ECHO + 64 {
                 continue;
@@ -457,7 +461,9 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
             if v.len() < MIN_ECHO || v.len() > MAX_ECHO || judged.contains_key(v) {
                 continue;
             }
-            let ok = !v.chars().any(|c| c.is_control() || c == '\\') && maskable(v);
+            let ok = !v.chars().any(|c| c.is_control() || c == '\\')
+                && maskable(v)
+                && bytes + v.len() <= MAX_ECHO_BYTES;
             judged.insert(v, ok.then_some(span.label));
             if ok {
                 kept += 1;
@@ -476,11 +482,20 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
     values
 }
 
-/// One literal alternation over `values` (longest first, so leftmost-first
-/// matching prefers the longer of two values that share a start) and each
-/// value's label, or `None` when there is nothing to look for or the pattern
-/// cannot be built (fail open: the detectors' own masks still apply).
-fn echo_matcher(values: &[(String, Label)]) -> Option<(Regex, HashMap<&str, Label>)> {
+/// The matcher [`echo_spans`] runs: one literal alternation over every value,
+/// each value's label, and for each value the shorter values that are its
+/// prefixes, longest first.
+struct Echoes<'a> {
+    re: Regex,
+    labels: HashMap<&'a str, Label>,
+    prefixes: HashMap<&'a str, Vec<&'a str>>,
+}
+
+/// The [`Echoes`] for `values` (longest first, so leftmost-first matching
+/// prefers the longer of two values that share a start), or `None` when
+/// there is nothing to look for or the pattern cannot be built (fail open:
+/// the detectors' own masks still apply).
+fn echo_matcher(values: &[(String, Label)]) -> Option<Echoes<'_>> {
     if values.is_empty() {
         return None;
     }
@@ -493,30 +508,62 @@ fn echo_matcher(values: &[(String, Label)]) -> Option<(Regex, HashMap<&str, Labe
         .size_limit(64 << 20)
         .build()
         .ok()?;
-    Some((re, values.iter().map(|(v, l)| (v.as_str(), *l)).collect()))
+    let labels: HashMap<&str, Label> = values.iter().map(|(v, l)| (v.as_str(), *l)).collect();
+    let mut lens: Vec<usize> = values.iter().map(|(v, _)| v.len()).collect();
+    lens.dedup();
+    let mut prefixes: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (v, _) in values {
+        let shorter: Vec<&str> = lens
+            .iter()
+            .filter(|&&n| n < v.len() && v.is_char_boundary(n))
+            .map(|&n| &v[..n])
+            .filter(|p| labels.contains_key(p))
+            .collect();
+        if !shorter.is_empty() {
+            prefixes.insert(v.as_str(), shorter);
+        }
+    }
+    Some(Echoes {
+        re,
+        labels,
+        prefixes,
+    })
 }
 
 /// Every whole-word occurrence in `text` of a value masked anywhere in the
 /// output (cameronsjo/cadence-hooks#1666), added to `spans` with that value's
 /// label. A copy whose first or last char is a letter or digit counts only
 /// when the char beside it is not one, so a value of `postgres` masks
-/// `postgres://` and `psql postgres` but leaves `postgresql` alone. An
-/// occurrence already inside a mask merges into it.
-fn echo_spans(text: &str, re: &Regex, labels: &HashMap<&str, Label>, spans: &mut Vec<Span>) {
+/// `postgres://` and `psql postgres` but leaves `postgresql` alone. When the
+/// longest value at an offset fails that test, the shorter values that start
+/// there are tried, longest first. An occurrence already inside a mask merges
+/// into it.
+fn echo_spans(text: &str, echoes: &Echoes<'_>, spans: &mut Vec<Span>) {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    for m in re.find_iter(text) {
-        let v = m.as_str();
-        let before = text[..m.start()].chars().next_back();
-        let after = text[m.end()..].chars().next();
-        if (word(v.chars().next()) && word(before)) || (word(v.chars().next_back()) && word(after))
-        {
-            continue;
+    let whole = |start: usize, v: &str| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + v.len()..].chars().next();
+        !((word(v.chars().next()) && word(before)) || (word(v.chars().next_back()) && word(after)))
+    };
+    let mut at = 0;
+    while let Some(m) = echoes.re.find_at(text, at) {
+        let start = m.start();
+        let longest = m.as_str();
+        let hit = std::iter::once(longest)
+            .chain(echoes.prefixes.get(longest).into_iter().flatten().copied())
+            .find(|v| whole(start, v));
+        // A rejected match resumes after itself, as a plain scan would; an
+        // accepted one resumes after the copy it masked. Either way the scan
+        // moves forward by at least one value, so it stays linear.
+        at = m.end();
+        if let Some(v) = hit {
+            spans.push(Span {
+                start,
+                end: start + v.len(),
+                label: echoes.labels.get(v).copied().unwrap_or(Label::Named),
+            });
+            at = start + v.len();
         }
-        spans.push(Span {
-            start: m.start(),
-            end: m.end(),
-            label: labels.get(v).copied().unwrap_or(Label::Named),
-        });
     }
 }
 
@@ -551,7 +598,11 @@ fn apply(text: &str, spans: Vec<Span>) -> Option<String> {
 fn view_spans(text: &str, plain: &View<'_>, names: &mut Names) -> Vec<Span> {
     let mut spans = Vec::new();
     collect_mapped(text, plain, names, &mut spans);
-    let plain_masks = merge(std::mem::take(&mut spans));
+    // The merged masks only decide which escapes are settled; the spans
+    // returned stay unmerged, so a value nested in another mask (a URL
+    // password inside a secret-named URL) is still its own echo candidate.
+    let raw = std::mem::take(&mut spans);
+    let plain_masks = merge(raw.clone());
     // An escape adds nothing when decoded if one plain-pass mask runs from it
     // to the end of its line: every character from the escape on, where the
     // decoded text differs and a pair it starts would sit, is masked already.
@@ -581,7 +632,7 @@ fn view_spans(text: &str, plain: &View<'_>, names: &mut Names) -> Vec<Span> {
             .is_some_and(|last| mask.end > last)
     };
     let windows = escape_windows(&plain.text, settled);
-    spans = plain_masks;
+    spans = raw;
     // A glued key's mask settles no escape. Its weak `=` value runs to the
     // first blank, so `+auth=abc\npassword: x` would cover the `\n` whose
     // decoded window reads `password: x` (#1537).
@@ -5105,6 +5156,58 @@ mod tests {
         );
         let out = r.updated_tool_output.expect("rewrite");
         assert_eq!(out["stderr"], format!("retrying with {m}\n"));
+    }
+
+    /// #1908 review (CodeRabbit): a value nested inside another mask, a
+    /// shorter value sharing a start with a longer one, and an early value in
+    /// a large output are each still looked for elsewhere.
+    #[test]
+    fn nested_prefix_and_early_values_are_echo_masked() {
+        let p = pw();
+        let m = NAMED_MARK;
+        // A URL password inside a secret-named value is a value of its own.
+        let r = decide(
+            &response(
+                &format!("DB_PASSWORD=postgres://app:{p}@db/x\n"),
+                &format!("config: {p}\n"),
+            ),
+            false,
+        );
+        let out = r.updated_tool_output.expect("rewrite");
+        assert!(!out["stderr"].as_str().unwrap().contains(&p), "{out}");
+        // `postgres-prod` fails the word check in `postgres-production`, but
+        // `postgres` at the same offset passes it.
+        assert_eq!(
+            masked("password: postgres\ntoken: postgres-prod\nlabel: postgres-production\n"),
+            format!("password: {m}\ntoken: {m}\nlabel: {m}-production\n"),
+        );
+        // A glued key's value comes first in the output, so it is within the
+        // cap even though its detector runs last.
+        let mut out = "+password: earlyvalue1\n".to_string();
+        for i in 0..MAX_ECHO_VALUES + 8 {
+            out.push_str(&format!("password={i:012x}\n"));
+        }
+        let r = decide(&response(&out, "copy: earlyvalue1\n"), false);
+        let o = r.updated_tool_output.expect("rewrite");
+        assert_eq!(o["stderr"], format!("copy: {m}\n"));
+    }
+
+    /// The byte cap holds before a value is kept, not after.
+    #[test]
+    fn echo_byte_cap_is_checked_before_keeping_a_value() {
+        // Sixteen values one byte short of the longest leave 16 bytes: a
+        // longest value no longer fits, a 16-byte value fits exactly.
+        let mut vals: Vec<String> = (0..16u8)
+            .map(|i| format!("{}{}", (b'a' + i) as char, "x".repeat(MAX_ECHO - 2)))
+            .collect();
+        vals.push(format!("z{}", "y".repeat(MAX_ECHO - 1)));
+        vals.push("exactfit16bytes!".to_string());
+        let text: String = vals.iter().map(|v| format!("password={v}\n")).collect();
+        let spans = detector_spans(&text);
+        let kept = masked_values(&[text.as_str()], &[spans]);
+        let total: usize = kept.iter().map(|(v, _)| v.len()).sum();
+        assert!(total <= MAX_ECHO_BYTES, "{total}");
+        assert_eq!(total, MAX_ECHO_BYTES, "values that fit exactly are kept");
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value

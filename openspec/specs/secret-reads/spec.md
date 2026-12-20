@@ -577,6 +577,10 @@ Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL
 - **WHEN** a Bash command prints `password=abc12` and `label: abc12`
 - **THEN** the hook masks the password and leaves `label: abc12` readable
 
+#### Scenario: A password nested in a masked value
+- **WHEN** a Bash command prints `DB_PASSWORD=postgres://app:<secret>@db/x` on stdout and `config: <secret>` on stderr
+- **THEN** the hook masks `<secret>` on stderr too
+
 #### Scenario: A value inside a longer word
 - **WHEN** a Bash command prints `DB_PASSWORD=postgres`, `psql postgres` and `postgresql://h/db`
 - **THEN** the hook masks `postgres` in the first two and leaves `postgresql://h/db` readable
