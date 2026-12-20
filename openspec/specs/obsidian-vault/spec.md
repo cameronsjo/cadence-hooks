@@ -84,7 +84,7 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **THEN** the hook exits 0
 
 ### Requirement: Empty writes and harness deletes
-`trash-guard` SHALL block a Write whose content is empty or only Unicode whitespace when the target, read lexically or through a symlinked parent, is an existing vault file. A Write with real content, or to a file that does not exist yet, MUST be allowed. It SHALL block an `mcp__` tool whose name contains `delete` or `remove` when it names a vault path, and MUST NOT treat a rename, a move, or another tool's `operation: "delete"` as a delete.
+`trash-guard` SHALL block a Write whose content is empty or only Unicode whitespace when the target, read lexically or through a symlinked parent, is an existing vault file. A Write with real content, or to a file that does not exist yet, MUST be allowed. It SHALL block an `mcp__` tool whose name contains `delete` or `remove` when it names a vault path. An `mcp__` `move` or `rename` tool, which the matcher also reaches, and another tool's `operation: "delete"` MUST be allowed.
 
 #### Scenario: Empty Write over a note
 - **WHEN** a Write of `""` targets an existing `/vault/note.md`
