@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`redact-secret-output` leaves a bare `webhook` setting readable, and reads XML held in a CDATA body.** A name whose last segment is `webhook` (`webhook:`, `SLACK_WEBHOOK=`) now masks only a URL-shaped value (one holding `://`), so `webhook: enabled` and `webhook: cert-manager-webhook` pass through; a `*WEBHOOK_URL` name masks any value as before. XML inside an unmasked CDATA body (`<config><![CDATA[<password>V</password>]]></config>`, a NuGet `ClearTextPassword` in a JUnit `<system-out>`) is now scanned by the same rules. The secret-reads spec also names the `<string>` child a secret-named attribute masks. (#1846)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
@@ -15,10 +19,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **A post that reads a file through `$(cat F)`, `$(< F)`, `` `cat F` ``, `< F` or a piped `cat F` scans the file.** These were the routes a scanned-at-Write draft took past the post-time scan. Only substitutions the shell runs count: text in single quotes or a quoted heredoc (a PR body that mentions `` `cat notes.md` ``) is posted as written and opens nothing. Relative paths resolve after a leading `cd`. A file the same command writes first through a redirect or `tee` is judged by what writes it (the heredoc or here-string feeding that segment, else its words); when that text is in view, the write replaces the file, and it runs before the post (joined by `;`, `&&`, a newline or a pipe into the post, with no `cd` between), an older draft on disk is not read, so rewriting a blocked draft clean in the same command posts. As with `--body-file`, a file the scan cannot read (missing, non-literal like `$F` or a glob, or relative after a `cd` it cannot follow: to an expansion, bare, flag-led, `pushd`, in a group, or after the post) is a stderr note where the tier is armed, never a block (ADR-0046 rule 3). Not read: a filter stage after `cat`, other readers (`head`, `jq`), `xargs`, and a post inside a script file.
-
-### Fixed
-
-- **`redact-secret-output` leaves a bare `webhook` setting readable, and reads XML held in a CDATA body.** A name whose last segment is `webhook` (`webhook:`, `SLACK_WEBHOOK=`) now masks only a URL-shaped value (one holding `://`), so `webhook: enabled` and `webhook: cert-manager-webhook` pass through; a `*WEBHOOK_URL` name masks any value as before. XML inside an unmasked CDATA body (`<config><![CDATA[<password>V</password>]]></config>`, a NuGet `ClearTextPassword` in a JUnit `<system-out>`) is now scanned by the same rules. The secret-reads spec also names the `<string>` child a secret-named attribute masks. (#1846)
 
 ## [0.143.0] - 2026-12-13
 
