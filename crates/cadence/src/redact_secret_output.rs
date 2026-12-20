@@ -2337,16 +2337,21 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // A strong name masks to the end of the line (a password
                     // with spaces is still one password); a weak one, or a
                     // value inside a quoted/query context, stops at its delimiter.
+                    // A bare `webhook` name reads as strong once its first word
+                    // is URL-shaped, so a URL with a blank or `&` in it masks
+                    // whole; `WEBHOOK=enabled # see https://…` stays (#1846).
+                    let to_end = match strength {
+                        Strength::Strong | Strength::Counter | Strength::Tally => true,
+                        Strength::Hook => text[start..eol]
+                            .split([' ', '\t'])
+                            .next()
+                            .is_some_and(|w| w.contains("://")),
+                        _ => false,
+                    };
                     let stop = |c: char| match lead {
                         Some(q @ ('"' | '\'')) => c == q,
                         Some('?' | '&') => c == '&' || c.is_whitespace(),
-                        _ if matches!(
-                            strength,
-                            Strength::Strong | Strength::Counter | Strength::Tally
-                        ) =>
-                        {
-                            false
-                        }
+                        _ if to_end => false,
                         _ => c.is_whitespace() || matches!(c, '&' | '"' | '\''),
                     };
                     // A plain `… pass=5` (#1342): not a `--pass=` flag, not a
@@ -2364,10 +2369,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                         && !matches!(lead, Some('"' | '\'' | '?' | '&')))
                     .then(|| tally_len(&text[start..eol]))
                     .flatten();
-                    let to_eol = matches!(
-                        strength,
-                        Strength::Strong | Strength::Counter | Strength::Tally
-                    ) && !matches!(lead, Some('"' | '\'' | '?' | '&'));
+                    let to_eol = to_end && !matches!(lead, Some('"' | '\'' | '?' | '&'));
                     let len = tally.unwrap_or_else(|| {
                         if to_eol {
                             eol - start
@@ -5864,6 +5866,16 @@ mod tests {
                 format!("WEBHOOK  {m}"),
             ),
             (format!("WEBHOOK_URL={v}"), format!("WEBHOOK_URL={m}")),
+            // Mid-line, a URL value masks to the end of the line as a strong
+            // name's does, past a blank or `&` in it.
+            (
+                format!("env WEBHOOK=https://example.com/a b/{v}"),
+                format!("env WEBHOOK={m}"),
+            ),
+            (
+                format!("env SLACK_WEBHOOK=https://example.com/h?a=1&t={v}"),
+                format!("env SLACK_WEBHOOK={m}"),
+            ),
         ] {
             assert_eq!(masked(&input), want, "{input:?}");
         }
@@ -5876,6 +5888,7 @@ mod tests {
             "{\"webhook\": \"cert-manager-webhook\"}",
             "--webhook=enabled",
             "WEBHOOK  enabled",
+            "env WEBHOOK=enabled # see https://example.com/docs",
             "name: webhook\nvalue: cert-manager-webhook",
         ] {
             assert_eq!(redact(plain), None, "{plain:?}");
