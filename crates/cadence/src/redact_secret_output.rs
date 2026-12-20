@@ -130,6 +130,11 @@
 //!   fails the parse, and the raw output stands.
 //! - A token printed in an encoded form (base64 of a `ghp_…`), and names
 //!   spelled with non-ASCII letters (`PASSWÖRD=…`), are not recognized.
+//! - A repeated value's copy that overlaps a longer rejected match is found
+//!   by rescanning inside that match, within a budget of twice the stream's
+//!   length; past it the scan resumes after each rejected match, so in output
+//!   with that many dense rejections (crafted periodic text) such an overlapping
+//!   copy can stay in the clear. The budget keeps the pass linear.
 //! - Anything the model reconstructs from the command text itself.
 
 use crate::credential_scan::{self, PEM_END_RE, PEM_KIND};
