@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **A Workflow call's object `args` no longer writes a `schema_drift` row.** `tool_input.args` is typed as the Skill tool's argument string, and the Workflow tool's `args` is any JSON value, so every Workflow call logged a false `schema_drift` fail-open row (named under whichever hook ran, such as `persist-plan-approval`) and `doctor` warned about it. The parser now expects a string `args` only on Skill calls and drops another tool's non-string `args` before the check, keeping its value nowhere. A Skill call with a non-string `args` is still drift. (cadence-hooks#1895)
+- **A Workflow call's object `args` no longer writes a `schema_drift` row.** `tool_input.args` is typed as the Skill tool's argument string, and the Workflow tool's `args` is any JSON value, so every Workflow call logged a false `schema_drift` fail-open row (named under whichever hook ran, such as `persist-plan-approval`) and `doctor` warned about it. The parser now expects a string `args` only on Skill calls and drops another tool's non-string `args` from the typed input before the check, and never logs it; an MCP call's value stays in the raw snapshot the external-posting guard scans. A Skill call with a non-string `args` is still drift. (cadence-hooks#1895)
 
 ## [0.144.0] - 2026-12-18
 
