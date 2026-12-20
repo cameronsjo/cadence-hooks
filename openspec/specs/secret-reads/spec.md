@@ -369,6 +369,10 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, `webhook: cert-manager-webhook`, or `webhook: enabled  # docs: https://example.com`
 - **THEN** the hook leaves the output unchanged
 
+#### Scenario: Scheme-less webhook value is a stated limit
+- **WHEN** a Bash command prints a bare webhook name with a value that has no URL scheme, such as `SLACK_WEBHOOK=123456/<token>` (a Discord id and token pair) or `AUTH_WEBHOOK=<token>`
+- **THEN** the hook leaves the output unchanged: only a `scheme://` value, a strong word before `webhook`, or a `webhook_url` name masks, so a webhook secret printed without its URL is not caught
+
 ### Requirement: Output masking covers XML-shaped secrets
 `redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` or `<string>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
 

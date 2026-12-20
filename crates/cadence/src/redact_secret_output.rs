@@ -5952,6 +5952,11 @@ mod tests {
             "WEBHOOK=enabled # see https://example.com/docs",
             "Error: webhook: enabled, see https://example.com/docs",
             "WEBHOOK  enabled https://example.com",
+            // A stated limit (spec "Scheme-less webhook value"): a webhook
+            // secret printed without its URL is not caught, as the price of
+            // reading `webhook: <setting>` lines (#1910 review).
+            "SLACK_WEBHOOK=123456789/Zq9vKhunter7Xw",
+            "AUTH_WEBHOOK=Zq9vKhunter7Xw",
             "name: webhook\nvalue: cert-manager-webhook",
         ] {
             assert_eq!(redact(plain), None, "{plain:?}");
