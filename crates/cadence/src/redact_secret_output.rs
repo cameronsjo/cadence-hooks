@@ -895,19 +895,26 @@ impl CdataEnds {
 /// that body is the element's only content: plain text up to the next `<`,
 /// or one CDATA section, then `</name>`. Returns the trimmed value's bounds
 /// and the offset of the closing tag, or `None` for an empty body, child
-/// elements, or a body the matching close tag does not follow.
+/// elements, or a body the matching close tag does not follow. The last item
+/// is the CDATA section's end when the body is one. A CDATA body ending at
+/// `skip_end` (a suffix of one already judged) is `None` before it is
+/// trimmed, so nested openings sharing one end stay linear.
 fn xml_text_body(
     text: &str,
     gt: usize,
     name: &str,
     cdata: &mut CdataEnds,
-) -> Option<(usize, usize, usize)> {
+    skip_end: usize,
+) -> Option<(usize, usize, usize, Option<usize>)> {
     let bytes = text.as_bytes();
     let body = gt + 1;
     let lead = skip_blanks(bytes, body);
     let (value_from, value_to, close_at) = if text[lead..].starts_with(CDATA_OPEN) {
         let inner = lead + CDATA_OPEN.len();
         let end = cdata.next(text, inner)?;
+        if end == skip_end {
+            return None;
+        }
         let after = end + CDATA_CLOSE.len();
         let close = skip_blanks(bytes, after);
         (inner, end, close)
@@ -932,7 +939,8 @@ fn xml_text_body(
         return None;
     }
     let a = value_from + (value.len() - value.trim_start().len());
-    Some((a, a + trimmed.len(), close_at))
+    let cdata_end = (value_from != body).then_some(value_to);
+    Some((a, a + trimmed.len(), close_at, cdata_end))
 }
 
 /// The most blanks read between a tag and its body, or a body and its close
@@ -1029,7 +1037,9 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         if self_closing {
             continue;
         }
-        let Some((a, b, close_at)) = xml_text_body(text, gt, name, &mut cdata) else {
+        let Some((a, b, close_at, cdata_end)) =
+            xml_text_body(text, gt, name, &mut cdata, last_cdata_end)
+        else {
             // Child elements: a secret-named `key`/`name` attribute points at
             // the `<value>` child that comes next.
             if let Some(strength) = attr_strength {
@@ -1041,10 +1051,7 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             }
             continue;
         };
-        let in_cdata = text[gt + 1..a].contains(CDATA_OPEN);
-        if in_cdata && b == last_cdata_end {
-            continue;
-        }
+        let in_cdata = cdata_end.is_some();
         let value = &text[a..b];
         let strength = names
             .get(local)
@@ -1071,8 +1078,8 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             // scanned too (#1846); a `<` there that starts no tag is passed
             // over as anywhere else.
             p = b;
-        } else if in_cdata {
-            last_cdata_end = b;
+        } else if let Some(end) = cdata_end {
+            last_cdata_end = end;
         }
     }
 }
@@ -1744,8 +1751,30 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
 /// https://…`) does not make a setting look like a URL (#1846). It reads at
 /// most [`MAX_SCHEME`] bytes past the blanks, so a long line of short
 /// `webhook=` values stays linear.
+///
+/// A short wrapper before the scheme is passed over first: up to
+/// [`MAX_WRAP`] of `[`, `(`, `{`, `<`, a backtick, `$` or a quote (`["https://…"]`,
+/// `$'https://…'`), and one YAML `!tag` or `&anchor` word and its blanks
+/// (#1910 security review). Every skip is bounded, so the test stays O(1).
 fn url_first_word(value: &str) -> bool {
-    let v = value.trim_start_matches([' ', '\t']).as_bytes();
+    let mut v = value.trim_start_matches([' ', '\t']).as_bytes();
+    v = skip_wrap(v);
+    if let Some(&(b'!' | b'&')) = v.first() {
+        let word = v
+            .iter()
+            .take(MAX_SCHEME + 1)
+            .take_while(|b| !matches!(b, b' ' | b'\t'))
+            .count();
+        let blanks = v[word..]
+            .iter()
+            .take(MAX_WRAP + 1)
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        if word > MAX_SCHEME || blanks == 0 || blanks > MAX_WRAP {
+            return false;
+        }
+        v = skip_wrap(&v[word + blanks..]);
+    }
     let scheme = v
         .iter()
         .take(MAX_SCHEME + 1)
@@ -1758,6 +1787,19 @@ fn url_first_word(value: &str) -> bool {
 
 /// The longest URL scheme [`url_first_word`] reads.
 const MAX_SCHEME: usize = 32;
+
+/// The most wrapper bytes [`url_first_word`] passes over at once.
+const MAX_WRAP: usize = 4;
+
+/// `v` past at most [`MAX_WRAP`] opening wrapper bytes.
+fn skip_wrap(v: &[u8]) -> &[u8] {
+    let n = v
+        .iter()
+        .take(MAX_WRAP)
+        .take_while(|b| matches!(b, b'[' | b'(' | b'{' | b'<' | b'`' | b'$' | b'"' | b'\''))
+        .count();
+    &v[n..]
+}
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
 /// `Access denied for user 'u'@'h' (using password: YES)` reports whether a
@@ -2325,6 +2367,10 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         // stops at the next field: read to the end of the line, it could hide
         // a later field that a whole-run skip still read (`(sensitive value)`).
         let mut read_ahead = 0;
+        // The next plain stop (blank, `&`, quote) at or after `.0`, found at
+        // `.1`: a run of short values before one far stop (`,auth=a,auth=a…`
+        // before a placeholder) reads that stretch once, not once per match.
+        let mut stop_cache = (usize::MAX, 0usize);
         let mut it = INLINE_EQ.find_iter(text).peekable();
         while let Some(m) = it.next() {
             let head = m.as_str();
@@ -2413,6 +2459,13 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     let len = tally.unwrap_or_else(|| {
                         if to_eol {
                             eol - start
+                        } else if !to_end && !matches!(lead, Some('"' | '\'' | '?' | '&')) {
+                            // The plain stop set: cached across matches.
+                            if !(stop_cache.0 <= start && start <= stop_cache.1) {
+                                let at = text[start..eol].find(stop).map_or(eol, |i| start + i);
+                                stop_cache = (start, at);
+                            }
+                            stop_cache.1.min(eol) - start
                         } else {
                             text[start..eol].find(stop).unwrap_or(eol - start)
                         }
@@ -5438,6 +5491,13 @@ mod tests {
             format!("{}]]></webhook>", "<webhook><![CDATA[".repeat(5 * MB / 18)),
             format!("{}]]></name>", "<name><![CDATA[".repeat(5 * MB / 15)),
             format!("{}]]></key>", "<key><![CDATA[password".repeat(5 * MB / 22)),
+            format!(
+                "{}{}]]></x>",
+                "<x><![CDATA[".repeat(MB / 12),
+                " ".repeat(4 * MB)
+            ),
+            format!("{},password=****", ",webhook=a".repeat(5 * MB / 10)),
+            format!("{},password=****", ",auth=a".repeat(5 * MB / 7)),
         ]);
         for input in inputs {
             let started = std::time::Instant::now();
@@ -5936,6 +5996,20 @@ mod tests {
             ),
         ] {
             assert_eq!(masked(&input), want, "{input:?}");
+        }
+        // A wrapper or a YAML tag/anchor before the URL (#1910 security
+        // review): the secret is masked; the span may take in the wrapper.
+        for input in [
+            format!("webhook = [\"https://example.com/h/{v}\"]"),
+            format!("webhook: [\"https://example.com/h/{v}\"]"),
+            format!("SLACK_WEBHOOK=$'https://example.com/h/{v}'"),
+            format!("webhook: `https://example.com/h/{v}`"),
+            format!("webhook: !secret https://example.com/h/{v}"),
+            format!("webhook: &hook https://example.com/h/{v}"),
+            format!("x WEBHOOK=(https://example.com/h/{v})"),
+        ] {
+            let out = masked(&input);
+            assert!(!out.contains(&v) && out.contains(m), "{input:?} -> {out:?}");
         }
         for plain in [
             "webhook: enabled",
