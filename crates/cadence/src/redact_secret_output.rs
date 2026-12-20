@@ -993,6 +993,9 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
     let bytes = text.as_bytes();
     let mut cdata = CdataEnds::default();
     let mut carry: Option<XmlCarry> = None;
+    // End of the last unmasked CDATA body read: a nested opening sharing it
+    // (`<a><![CDATA[<a><![CDATA[…]]>`) is a suffix already judged.
+    let mut last_cdata_end = usize::MAX;
     let mut p = 0;
     while let Some(off) = text[p..].find('<') {
         let lt = p + off;
@@ -1038,6 +1041,10 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             }
             continue;
         };
+        let in_cdata = text[gt + 1..a].contains(CDATA_OPEN);
+        if in_cdata && b == last_cdata_end {
+            continue;
+        }
         let value = &text[a..b];
         let strength = names
             .get(local)
@@ -1056,12 +1063,16 @@ fn xml_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 closes: 1,
             });
         }
-        if masked && text[gt + 1..a].contains(CDATA_OPEN) {
-            // Skip a masked CDATA body: its content is one span already. An
-            // unmasked one is read on, so XML held inside it (a config dump,
-            // a test report's `<system-out>`) is scanned too (#1846); a `<`
-            // there that starts no tag is passed over as anywhere else.
+        if in_cdata && (masked || carry.is_some()) {
+            // Skip a CDATA body that was masked (its content is one span
+            // already) or that names the next sibling's secret (the carry
+            // starts at its close tag). Any other one is read on, so XML held
+            // inside it (a config dump, a test report's `<system-out>`) is
+            // scanned too (#1846); a `<` there that starts no tag is passed
+            // over as anywhere else.
             p = b;
+        } else if in_cdata {
+            last_cdata_end = b;
         }
     }
 }
@@ -1237,8 +1248,19 @@ pub fn name_strength(name: &str) -> Option<Strength> {
     // (the secret is in the path), so the `url` suffix does not make it
     // metadata here (#1759). A bare `WEBHOOK`/`SLACK_WEBHOOK` name may hold a
     // setting or a name instead, so its value must be URL-shaped (#1846).
+    // A strong word before it (`SECRET_WEBHOOK`, `GITHUB_TOKEN_WEBHOOK`)
+    // keeps the name strong, whatever the value.
     if last == "webhook" {
-        return Some(Strength::Hook);
+        return Some(
+            if matches!(
+                classify(body),
+                Some(Strength::Strong | Strength::Counter | Strength::Tally)
+            ) {
+                Strength::Strong
+            } else {
+                Strength::Hook
+            },
+        );
     }
     if matches!(last, "url" | "uri") && body.last() == Some(&"webhook") {
         return Some(Strength::Strong);
@@ -1700,7 +1722,7 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     let v = value.trim();
     match (strength, colon) {
         (Strength::Meta, _) => maskable(v) && !metadata_value(v),
-        (Strength::Hook, _) => maskable(v) && url_first_word(v),
+        (Strength::Hook, _) => url_first_word(v) && maskable(v),
         (Strength::Counter, colon) => !is_count(v) && value_masks(Strength::Strong, v, colon),
         // The tally exemption lives in the plain forms that read it
         // ([`short_tally_len`]); everywhere else a bare `pass` is strong.
@@ -1716,16 +1738,26 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     }
 }
 
-/// Is `value`'s first blank-separated word URL-shaped (holds `://`)? The
-/// value test for a bare `webhook` name ([`Strength::Hook`]): only the first
-/// word counts, so a trailing note (`webhook: enabled  # docs: https://…`)
-/// does not make a setting look like a URL (#1846).
+/// Does `value`, past leading blanks, start with a URL scheme and `://`
+/// (`https://…`)? The value test for a bare `webhook` name
+/// ([`Strength::Hook`]): a trailing note (`webhook: enabled  # docs:
+/// https://…`) does not make a setting look like a URL (#1846). It reads at
+/// most [`MAX_SCHEME`] bytes past the blanks, so a long line of short
+/// `webhook=` values stays linear.
 fn url_first_word(value: &str) -> bool {
-    value
-        .split([' ', '\t'])
-        .find(|w| !w.is_empty())
-        .is_some_and(|w| w.contains("://"))
+    let v = value.trim_start_matches([' ', '\t']).as_bytes();
+    let scheme = v
+        .iter()
+        .take(MAX_SCHEME + 1)
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        .count();
+    (1..=MAX_SCHEME).contains(&scheme)
+        && v[0].is_ascii_alphabetic()
+        && v[scheme..].starts_with(b"://")
 }
+
+/// The longest URL scheme [`url_first_word`] reads.
+const MAX_SCHEME: usize = 32;
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
 /// `Access denied for user 'u'@'h' (using password: YES)` reports whether a
@@ -5398,6 +5430,14 @@ mod tests {
             "\\u002".repeat(5 * MB / 6),
             "hooks.slack.com/triggers/a/".repeat(5 * MB / 27),
             "webhook.office.com/webhookb2/a/IncomingWebhook/".repeat(5 * MB / 47),
+            // #1910 security review: short bare-webhook values on one line,
+            // and nested CDATA openings sharing one end.
+            "&webhook=a".repeat(5 * MB / 10),
+            "\"webhook=a\" ".repeat(5 * MB / 12),
+            "+webhook=a".repeat(5 * MB / 10),
+            format!("{}]]></webhook>", "<webhook><![CDATA[".repeat(5 * MB / 18)),
+            format!("{}]]></name>", "<name><![CDATA[".repeat(5 * MB / 15)),
+            format!("{}]]></key>", "<key><![CDATA[password".repeat(5 * MB / 22)),
         ]);
         for input in inputs {
             let started = std::time::Instant::now();
@@ -5874,6 +5914,16 @@ mod tests {
                 format!("WEBHOOK  {m}"),
             ),
             (format!("WEBHOOK_URL={v}"), format!("WEBHOOK_URL={m}")),
+            // A strong word before `webhook` keeps the name strong (#1910).
+            (format!("SECRET_WEBHOOK={v}"), format!("SECRET_WEBHOOK={m}")),
+            (
+                format!("STRIPE_SECRET_WEBHOOK: {v}"),
+                format!("STRIPE_SECRET_WEBHOOK: {m}"),
+            ),
+            (
+                format!("GITHUB_TOKEN_WEBHOOK={v}"),
+                format!("GITHUB_TOKEN_WEBHOOK={m}"),
+            ),
             // Mid-line, a URL value masks to the end of the line as a strong
             // name's does, past a blank or `&` in it.
             (
@@ -5930,6 +5980,24 @@ mod tests {
             (
                 format!("<password><![CDATA[<token>{v}</token>]]></password>"),
                 format!("<password><![CDATA[<token>{m}</token>]]></password>"),
+            ),
+        ] {
+            assert_eq!(masked(&input), want, "{input:?}");
+        }
+        // #1910 security review: a secret name in a CDATA `<name>`/`<key>`
+        // body still points at the next sibling's value.
+        for (input, want) in [
+            (
+                format!("<name><![CDATA[db.password]]></name><value>{v}</value>"),
+                format!("<name><![CDATA[db.password]]></name><value>{m}</value>"),
+            ),
+            (
+                format!("<name><![CDATA[db.password]]></name><value><![CDATA[{v}]]></value>"),
+                format!("<name><![CDATA[db.password]]></name><value><![CDATA[{m}]]></value>"),
+            ),
+            (
+                format!("<key><![CDATA[password]]></key><string>{v}</string>"),
+                format!("<key><![CDATA[password]]></key><string>{m}</string>"),
             ),
         ] {
             assert_eq!(masked(&input), want, "{input:?}");

@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **`redact-secret-output` leaves a bare `webhook` setting readable, and reads XML held in a CDATA body.** A name whose last segment is `webhook` (`webhook:`, `SLACK_WEBHOOK=`) now masks only a URL-shaped value (one holding `://`), so `webhook: enabled` and `webhook: cert-manager-webhook` pass through; a `*WEBHOOK_URL` name masks any value as before. XML inside an unmasked CDATA body (`<config><![CDATA[<password>V</password>]]></config>`, a NuGet `ClearTextPassword` in a JUnit `<system-out>`) is now scanned by the same rules. The secret-reads spec also names the `<string>` child a secret-named attribute masks. (#1846)
+- **`redact-secret-output` leaves a bare `webhook` setting readable, and reads XML held in a CDATA body.** A name whose last segment is `webhook` (`webhook:`, `SLACK_WEBHOOK=`) now masks only a value that starts with a URL scheme and `://`, so `webhook: enabled`, `webhook: cert-manager-webhook` and `webhook: enabled  # docs: https://…` pass through; a strong word before it (`SECRET_WEBHOOK`) or a `*WEBHOOK_URL` name masks any value as before. XML inside an unmasked CDATA body (`<config><![CDATA[<password>V</password>]]></config>`, a NuGet `ClearTextPassword` in a JUnit `<system-out>`) is now scanned by the same rules. The secret-reads spec also names the `<string>` child a secret-named attribute masks. (#1846)
 
 ## [0.144.0] - 2026-12-18
 
