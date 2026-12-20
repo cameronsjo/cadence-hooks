@@ -504,8 +504,12 @@ fn echo_matcher(values: &[(String, Label)]) -> Option<Echoes<'_>> {
         .map(|(v, _)| regex::escape(v))
         .collect::<Vec<_>>()
         .join("|");
+    // A long literal over periodic text (`aa-aa-…` against a 4 KiB value)
+    // thrashes the default 2 MiB lazy-DFA cache and falls back to a slow
+    // engine: 27 s on 5 MB. 8 MiB keeps that case at about 40 ms.
     let re = regex::RegexBuilder::new(&pattern)
         .size_limit(64 << 20)
+        .dfa_size_limit(8 << 20)
         .build()
         .ok()?;
     let labels: HashMap<&str, Label> = values.iter().map(|(v, l)| (v.as_str(), *l)).collect();
@@ -536,8 +540,9 @@ fn echo_matcher(values: &[(String, Label)]) -> Option<Echoes<'_>> {
 /// when the char beside it is not one, so a value of `postgres` masks
 /// `postgres://` and `psql postgres` but leaves `postgresql` alone. When the
 /// longest value at an offset fails that test, the shorter values that start
-/// there are tried, longest first. An occurrence already inside a mask merges
-/// into it.
+/// there are tried, longest first, and the scan resumes at the next word
+/// start inside the rejected match, so a copy overlapping it is still found.
+/// An occurrence already inside a mask merges into it.
 fn echo_spans(text: &str, echoes: &Echoes<'_>, spans: &mut Vec<Span>) {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let whole = |start: usize, v: &str| {
@@ -545,6 +550,8 @@ fn echo_spans(text: &str, echoes: &Echoes<'_>, spans: &mut Vec<Span>) {
         let after = text[start + v.len()..].chars().next();
         !((word(v.chars().next()) && word(before)) || (word(v.chars().next_back()) && word(after)))
     };
+    let budget = text.len() * 2;
+    let mut rescan = 0usize;
     let mut at = 0;
     while let Some(m) = echoes.re.find_at(text, at) {
         let start = m.start();
@@ -552,10 +559,27 @@ fn echo_spans(text: &str, echoes: &Echoes<'_>, spans: &mut Vec<Span>) {
         let hit = std::iter::once(longest)
             .chain(echoes.prefixes.get(longest).into_iter().flatten().copied())
             .find(|v| whole(start, v));
-        // A rejected match resumes after itself, as a plain scan would; an
-        // accepted one resumes after the copy it masked. Either way the scan
-        // moves forward by at least one value, so it stays linear.
         at = m.end();
+        if hit.is_none() {
+            // A whole-word copy can start inside the rejected match, but only
+            // where a word starts: after a char that is not a letter or digit,
+            // or on such a char. Resume at the first such place. Those
+            // rescans share a budget of twice the text, after which a
+            // rejected match resumes after itself, so the pass stays linear.
+            let inner = text[start..m.end()]
+                .char_indices()
+                .skip(1)
+                .find(|&(i, c)| {
+                    !c.is_alphanumeric() || !word(text[..start + i].chars().next_back())
+                })
+                .map(|(i, _)| start + i);
+            if let Some(p) = inner
+                && rescan + (m.end() - p) <= budget
+            {
+                rescan += m.end() - p;
+                at = p;
+            }
+        }
         if let Some(v) = hit {
             spans.push(Span {
                 start,
@@ -5181,6 +5205,12 @@ mod tests {
             masked("password: postgres\ntoken: postgres-prod\nlabel: postgres-production\n"),
             format!("password: {m}\ntoken: {m}\nlabel: {m}-production\n"),
         );
+        // A whole-word copy can start inside a longer match that failed the
+        // check: `alpha-beta` fails in `alpha-beta123`, `beta123` passes.
+        assert_eq!(
+            masked("password: alpha-beta\ntoken: beta123\nlabel: alpha-beta123\n"),
+            format!("password: {m}\ntoken: {m}\nlabel: alpha-{m}\n"),
+        );
         // A glued key's value comes first in the output, so it is within the
         // cap even though its detector runs last.
         let mut out = "+password: earlyvalue1\n".to_string();
@@ -5717,6 +5747,15 @@ mod tests {
                 .collect::<String>(),
             format!("password: {}", "x".repeat(5 * MB)),
             format!("password={p}\n{p} ").repeat(5 * MB / 40),
+            // #1908: every rejected match resumes at a word start inside it.
+            format!("password: a-aa-aa-aa-a\n{}", "aa-".repeat(5 * MB / 3)),
+            // A value near the length cap, found at every third byte and
+            // rejected each time, with its rescans inside each match.
+            format!(
+                "password: a-{}a\n{}",
+                "aa-".repeat(1360),
+                "aa-".repeat(5 * MB / 3)
+            ),
         ]);
         for input in inputs {
             let started = std::time::Instant::now();
