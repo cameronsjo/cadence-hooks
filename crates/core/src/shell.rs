@@ -16762,6 +16762,7 @@ struct RunuserOptions {
 /// Walks runuser's leading options into a [`RunuserOptions`]. A short
 /// cluster's first value-taking letter is the option that takes the value
 /// (`-mu me`, `-ume`); the letters after it are that value.
+/// Redirections among the options are skipped ([`skip_redirect`]).
 fn runuser_options(operands: &[String]) -> RunuserOptions {
     let mut opts = RunuserOptions {
         command_at: operands.len(),
@@ -16770,6 +16771,14 @@ fn runuser_options(operands: &[String]) -> RunuserOptions {
     };
     let mut i = 0;
     while let Some(raw) = operands.get(i) {
+        // A redirection among the options (`runuser -u me 2>/dev/null CMD`)
+        // is the shell's, not runuser's: it is no option and no command word.
+        // Quotes are already gone from these words, so a quoted `'2>x'` is
+        // skipped too; that only surfaces more of the line to inspect.
+        if let Some(next) = skip_redirect(operands, i) {
+            i = next;
+            continue;
+        }
         let tok = unescape_word(raw);
         if tok == "--" {
             opts.command_at = i + 1;
@@ -26687,6 +26696,30 @@ mod tests {
                 "{command:?} must surface {inner:?}, got {segments:?}"
             );
         }
+        // A redirection before the command word is the shell's, attached or
+        // split, and does not become the command.
+        for (command, inner) in [
+            ("runuser -u root 2>/dev/null sh -c 'cat .env'", "cat .env"),
+            ("runuser -u me 2>/dev/null cat .env", "cat .env"),
+            ("runuser -u me 2> /dev/null cat .env", "cat .env"),
+            ("runuser -u me >/tmp/log -- cat .env", "cat .env"),
+            ("runuser 2>&1 -u me cat .env", "cat .env"),
+            (
+                "runuser -u me 2>/dev/null find . -execdir rm {} +",
+                "find . -execdir rm '{}' +",
+            ),
+        ] {
+            let segments = command_segments(command);
+            assert!(
+                segments.iter().any(|segment| segment == inner),
+                "{command:?} must surface {inner:?}, got {segments:?}"
+            );
+        }
+        // Quotes are gone by the time runuser's words are read, so a quoted
+        // redirect-shaped word is skipped like a real one; that surfaces more
+        // of the line, never less.
+        let segments = command_segments("runuser -u me '2>x' cat .env");
+        assert!(segments.iter().any(|s| s == "cat .env"), "{segments:?}");
         // Past the command word under `-u`, a `-c` is the command's own.
         let segments = command_segments("runuser -u me grep -c x .env");
         assert!(

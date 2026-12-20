@@ -2461,6 +2461,7 @@ mod tests {
             "runuser -G wheel -u me --",
             "runuser -g wheel",
             "runuser -G wheel --",
+            "runuser -u me 2>/dev/null",
         ] {
             for action in [
                 "-exec rm {} +",
