@@ -669,8 +669,36 @@ impl GitSafetyGuard {
 /// read, and the command is judged on its own text (ADR-0046 rule 3).
 const MAX_SCRIPT_BYTES: u64 = 64 << 10;
 
-/// The action a script nudge names (ADR-0046 rule 3).
-const SCRIPT_ACTION: &str = "\nIf it can touch this checkout, commit first (`git commit -am wip`), or run `git stash`, so the work can be recovered.";
+/// The action a script nudge names (ADR-0046 rule 3) for a finding on git
+/// `subcommand`: what keeps the thing that operation destroys. One line per
+/// kind, because one advice for all is wrong for some: `git commit -am` skips
+/// the untracked files `git clean` deletes, a stash made now is the first thing
+/// `git stash clear` drops, and `filter-repo` rewrites a wip commit with the
+/// rest.
+fn script_action(subcommand: &str) -> &'static str {
+    match subcommand {
+        "clean" => {
+            "commit untracked files first (`git add -A && git commit -m wip`); ignored files are not saved by that"
+        }
+        "stash" => {
+            "put a branch on each stash you need first (`git branch keep stash@{0}`); a commit does not save it"
+        }
+        "reflog" | "gc" => {
+            "put a branch on each unreferenced commit you need first (`git branch keep <sha>`)"
+        }
+        "filter-branch" | "filter-repo" => {
+            "commit, then copy the repo first (`git clone --mirror . <backup-dir>`)"
+        }
+        "push" => {
+            "run `git fetch` and note the remote branch's SHA first, so it can be pushed back"
+        }
+        "branch" | "update-ref" => {
+            "note the branch's SHA first (`git rev-parse <branch>`), so it can be recreated"
+        }
+        "remote" => "note the remote's URL first (`git remote -v`)",
+        _ => "commit first (`git add -A && git commit -m wip`), so the work can be recovered",
+    }
+}
 
 /// Most scripts one command has read.
 const MAX_SCRIPTS: usize = 4;
@@ -835,9 +863,10 @@ impl Check for GitSafetyGuard {
         let script_lines: Vec<String> = scripts_run(command, cwd)
             .into_iter()
             .filter_map(|script| {
-                let found = self.script_finding(&script.text)?;
+                let (found, action) = self.script_finding(&script.text)?;
                 Some(format!(
-                    "Script `{}` runs a git command that may lose work: {found}.",
+                    "Script `{}` runs a git command that may lose work: {found}. \
+                     If it can touch this checkout, {action}.",
                     script.operand
                 ))
             })
@@ -850,16 +879,16 @@ impl Check for GitSafetyGuard {
             _ => String::new(),
         };
         message.push_str(&script_lines.join("\n"));
-        message.push_str(SCRIPT_ACTION);
         CheckResult::nudge(message)
     }
 }
 
 impl GitSafetyGuard {
     /// The first git operation in a script's text that would block or nudge
-    /// if typed, blocks first. Only its name is returned, never script text,
-    /// so a script cannot speak through the nudge.
-    fn script_finding(&self, text: &str) -> Option<String> {
+    /// if typed, blocks first, with the action that keeps what it destroys
+    /// ([`script_action`]). Only the operation's name is returned, never script
+    /// text, so a script cannot speak through the nudge.
+    fn script_finding(&self, text: &str) -> Option<(String, &'static str)> {
         if !may_spell_word(text, "git") {
             return None;
         }
@@ -871,11 +900,12 @@ impl GitSafetyGuard {
             let norm_tokens = normalize_git_command(strip_group_wrappers(&segment));
             let tokens: Vec<&str> = norm_tokens.iter().map(String::as_str).collect();
             let normalized = tokens.join(" ");
+            let action = script_action(git_subcommand(&tokens).unwrap_or_default());
             if let Some(found) = self.check_blocked(&normalized, &tokens, None) {
-                return Some(found);
+                return Some((found, action));
             }
             if warned.is_none() {
-                warned = self.check_warned(&tokens);
+                warned = self.check_warned(&tokens).map(|found| (found, action));
             }
         }
         warned
@@ -1000,14 +1030,48 @@ mod tests {
             let msg = r.message.unwrap_or_default();
             assert!(msg.contains("rewrite.sh`"), "{cmd}: {msg}");
             assert!(msg.contains("git filter-branch"), "{cmd}: {msg}");
-            let commit = msg.find("git commit -am wip");
-            let stash = msg.find("git stash");
-            assert!(
-                commit.is_some() && stash.is_some() && commit < stash,
-                "{cmd}: a wip commit must come before git stash: {msg}"
-            );
+            assert!(msg.contains("git clone --mirror"), "{cmd}: {msg}");
             // The script's own text never reaches the message.
             assert!(!msg.contains("marker-text"), "{cmd}: {msg}");
+        }
+    }
+
+    #[test]
+    fn script_nudge_names_an_action_that_keeps_what_the_script_destroys() {
+        let wip = "`git add -A && git commit -m wip`";
+        for (body, says) in [
+            ("git clean -fd\n", wip),
+            ("git clean -fdx\n", "ignored files are not saved"),
+            ("git reset --hard\n", wip),
+            ("git checkout -- a.txt\n", wip),
+            ("git restore .\n", wip),
+            ("git rebase main\n", wip),
+            ("git stash clear\n", "`git branch keep stash@{0}`"),
+            ("git stash drop\n", "a commit does not save it"),
+            (
+                "git reflog expire --expire=now --all\n",
+                "`git branch keep <sha>`",
+            ),
+            ("git gc --prune=now\n", "`git branch keep <sha>`"),
+            ("git filter-repo --path x\n", "git clone --mirror"),
+            ("git push --force origin main\n", "`git fetch`"),
+            ("git branch -D topic\n", "`git rev-parse <branch>`"),
+            (
+                "git update-ref -d refs/heads/topic\n",
+                "`git rev-parse <branch>`",
+            ),
+            ("git remote remove origin\n", "`git remote -v`"),
+        ] {
+            let dir = script_dir(body);
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{body}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(says), "{body}: {msg}");
+            // `-am` skips untracked files, and a new stash is what a
+            // `git stash clear` in the script would drop.
+            assert!(!msg.contains("commit -am"), "{body}: {msg}");
+            assert!(!msg.contains("run `git stash`"), "{body}: {msg}");
         }
     }
 
