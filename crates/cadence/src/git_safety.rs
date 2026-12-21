@@ -205,11 +205,13 @@ fn force_pushes_bare_head(tokens: &[&str]) -> bool {
 
 /// Current-branch resolution for bare-`HEAD` force pushes.
 ///
-/// `Unresolvable` (git answered, no branch — e.g. not a repo) stays a block:
-/// that fail-safe is deliberate. `TimedOut` (the probe hit the #271 subprocess
-/// deadline) must NOT block — a slow host is the guard's own infrastructure
-/// failing, and converting that into a false block on routine
-/// feature-branch force pushes is the regression this distinction prevents.
+/// Only a branch read exactly as protected blocks (cadence-ecosystem
+/// ADR-0046 rule 2, cameronsjo/cadence-hooks#1638). `Unresolvable` (git
+/// answered with no branch: not a repo, a detached `HEAD`, past
+/// [`MAX_BRANCH_DIRS`]) falls through to the routine force-push nudge. So
+/// does `TimedOut` (the probe hit the #271 subprocess deadline), which is
+/// also recorded as a suppressed block, since that probe might have read a
+/// protected branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BranchResolution {
     Branch(String),
@@ -219,7 +221,8 @@ enum BranchResolution {
 
 /// Most distinct directories [`resolve_current_branch`] looks a branch up
 /// in. Each is a git spawn, and a lookup that runs past the deadline fails
-/// open, so past the cap the branch reads as unresolvable, which blocks.
+/// open, so past the cap the branch reads as unresolvable, which does not
+/// block.
 const MAX_BRANCH_DIRS: usize = 16;
 
 /// Resolve the current branch where the bare-`HEAD` force push runs,
@@ -272,13 +275,13 @@ fn branch_in(work_dir: &str) -> BranchResolution {
 }
 
 /// The resolution [`GitSafetyGuard::check_push_blocked`] judges most
-/// strictly: a protected branch, then an unresolvable one (both block),
-/// then a timeout (a suppressed block), then any other branch.
+/// strictly: a protected branch (a block), then a timeout (a suppressed
+/// block), then an unresolvable one, then any other branch.
 fn sharpest_branch(resolutions: impl IntoIterator<Item = BranchResolution>) -> BranchResolution {
     let rank = |resolution: &BranchResolution| match resolution {
         BranchResolution::Branch(branch) if is_protected_branch(branch) => 3,
-        BranchResolution::Unresolvable => 2,
-        BranchResolution::TimedOut => 1,
+        BranchResolution::TimedOut => 2,
+        BranchResolution::Unresolvable => 1,
         BranchResolution::Branch(_) => 0,
     };
     resolutions
@@ -400,27 +403,21 @@ impl GitSafetyGuard {
                 return Some("Force push to protected branch".into());
             }
 
-            // A bare `HEAD` target pushes the current branch (#71). Block when
-            // it resolves to a protected branch, and when git answers but the
-            // branch cannot be determined (fail safe — a push from a non-repo
-            // dir fails anyway). A resolution that hit the #271 subprocess
-            // deadline is the guard's OWN failure — never a block (ADR-0001);
-            // it degrades to the fall-through and is recorded loudly as a
-            // suppressed fail-closed block. A resolved feature branch falls
-            // through to the routine force-push nudge: `git push --force
-            // origin HEAD` on a feature branch is normal rebase workflow and
-            // is never statically blocked.
+            // A bare `HEAD` target pushes the current branch (#71). Block only
+            // when it resolves to a protected branch (ADR-0046 rule 2, #1638).
+            // A branch git could not name (not a repo, detached `HEAD`) is not
+            // read exactly, so it falls through to the routine force-push
+            // nudge, as a feature branch does. A resolution that hit the #271
+            // subprocess deadline is the guard's OWN failure (ADR-0001); it
+            // falls through too and is recorded as a suppressed block.
             if forces_head {
                 match current_branch {
                     Some(BranchResolution::Branch(branch)) if is_protected_branch(branch) => {
                         return Some("Force push of HEAD while on protected branch".into());
                     }
-                    Some(BranchResolution::Branch(_)) => {}
+                    Some(BranchResolution::Branch(_) | BranchResolution::Unresolvable) | None => {}
                     Some(BranchResolution::TimedOut) => {
                         cadence_hooks_core::deadline::note_suppressed_block();
-                    }
-                    Some(BranchResolution::Unresolvable) | None => {
-                        return Some("Force push of HEAD with unresolvable current branch".into());
                     }
                 }
             }
@@ -2006,14 +2003,16 @@ mod tests {
     }
 
     #[test]
-    fn bare_head_force_push_unresolvable_blocked_unit() {
-        // Injected resolution: git answered, branch unknown → fail safe, block.
+    fn bare_head_force_push_unresolvable_allowed_unit() {
+        // Injected resolution: git answered, branch unknown. Not read
+        // exactly, so no block (ADR-0046 rule 2, #1638).
         let args = ["--force", "origin", "head"];
         assert!(
             GitSafetyGuard
                 .check_push_blocked(&args, Some(&BranchResolution::Unresolvable))
-                .is_some()
+                .is_none()
         );
+        assert!(GitSafetyGuard.check_push_blocked(&args, None).is_none());
     }
 
     #[test]
@@ -2045,14 +2044,20 @@ mod tests {
     }
 
     #[test]
-    fn force_push_bare_head_outside_repo_blocked() {
-        // Unresolvable current branch fails safe: blocked. (A push from a
-        // non-repo dir fails anyway, so the block costs nothing.)
+    fn force_push_bare_head_outside_repo_not_blocked() {
+        // No branch to read: the guard judges what it read and allows
+        // (ADR-0046 rule 3, #1638). A push from a non-repo dir fails anyway.
         let result = GitSafetyGuard.run(&make_bash_with_cwd(
             "git push --force origin HEAD",
             "/nonexistent/definitely-not-a-repo",
         ));
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        // It gets the routine force-push nudge, not silence or a block.
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        let message = result.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("git push --force origin HEAD"),
+            "the nudge names the command: {message}"
+        );
     }
 
     // ---------------------------------------------------------------
@@ -2545,7 +2550,7 @@ mod tests {
     }
 
     #[test]
-    fn sharpest_branch_ranks_protected_then_unresolvable_then_timeout() {
+    fn sharpest_branch_ranks_protected_then_timeout_then_unresolvable() {
         use BranchResolution::{Branch, TimedOut, Unresolvable};
         let feat = || Branch("feat".to_string());
         let main = || Branch("main".to_string());
@@ -2553,7 +2558,7 @@ mod tests {
             (vec![feat(), main()], main()),
             (vec![main(), Unresolvable], main()),
             (vec![feat(), Unresolvable], Unresolvable),
-            (vec![TimedOut, Unresolvable], Unresolvable),
+            (vec![TimedOut, Unresolvable], TimedOut),
             (vec![feat(), TimedOut], TimedOut),
             (vec![feat(), Branch("other".to_string())], feat()),
             (vec![], Unresolvable),
