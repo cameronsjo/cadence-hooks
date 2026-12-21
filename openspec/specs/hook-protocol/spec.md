@@ -371,7 +371,7 @@ An unknown flag, or an unknown subcommand run without a hook payload on stdin (J
 - **THEN** both runs exit 1 with the notice
 
 ### Requirement: Argument parse errors fail open
-On a hook invocation, every argument parse error except `--help` and `--version` display MUST exit 1, never 2. This covers a missing or invalid option value, a non-UTF-8 argument and a missing required argument, as well as an unknown subcommand or flag. The one exception is a repeat of an unknown subcommand the same day, which exits 0 silently (Version-mismatch notice once a day). Stderr SHALL otherwise name the parse error, and a `version_mismatch` row naming the error kind SHALL be recorded in `failopen.jsonl`. A CLI action (any command that is not a hook, `cadence redact-scan` included) keeps exit 2 for a usage error.
+On a hook invocation, every argument parse error MUST exit 1, never 2, except `--help`, `--version` and a same-day repeat of an unknown subcommand. This covers a missing or invalid option value, a non-UTF-8 or missing argument, and an unknown subcommand or flag. Stderr SHALL then name the error, and a `version_mismatch` row naming the error kind SHALL be recorded in `failopen.jsonl`. A CLI action (any command that is not a hook, `cadence redact-scan` included) keeps exit 2 for a usage error.
 
 #### Scenario: Option value missing
 - **WHEN** a plugin runs `cadence-hooks cadence platform-drift --baseline` with no value
