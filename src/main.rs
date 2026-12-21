@@ -1560,6 +1560,47 @@ fn stdin_is_hook_payload() -> bool {
     }
 }
 
+/// The first two argv tokens, lossily decoded. `args_os`, because the parse
+/// failure being handled may be a non-UTF-8 argument, and `std::env::args`
+/// panics on one.
+fn argv_head_lossy() -> (Option<String>, Option<String>) {
+    let mut argv = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned());
+    (argv.next(), argv.next())
+}
+
+/// True when argv names a CLI action rather than a hook: a top-level CLI
+/// command, or a namespaced one from [`is_known_cli_action`] (which includes
+/// `cadence redact-scan` and the `dismiss-*` commands, absent from the
+/// bypass-exempt list).
+fn argv_is_cli_action() -> bool {
+    let (first, second) = argv_head_lossy();
+    match (first.as_deref(), second.as_deref()) {
+        (Some("list" | "manifest" | "configure" | "doctor" | "try" | "migrate-config"), _) => true,
+        (Some(namespace), Some(subcommand)) => is_known_cli_action(namespace, subcommand),
+        _ => false,
+    }
+}
+
+/// Write the `version_mismatch` failopen row for a clap parse failure.
+///
+/// Best-effort argv re-read, same as the panic hook: a clap parse failure
+/// means `cli`/`hook_name` were never computed, so the raw argv position is
+/// all we have. The row carries the clap error *kind*, not the full error: that is
+/// multi-line and ANSI-colored, and the kind is the whole diagnostic here.
+fn log_clap_failopen(installed: &str, kind: clap::error::ErrorKind) {
+    let (namespace, subcommand) = argv_head_lossy();
+    cadence_hooks_metrics::log_failopen(
+        "version_mismatch",
+        namespace.as_deref(),
+        subcommand.as_deref(),
+        installed,
+        Some(&format!("{kind:?}")),
+        None,
+    );
+}
+
 fn main() {
     // Restore the default SIGPIPE disposition before anything can write to
     // stdout. Rust leaves SIGPIPE ignored, which turns `cadence-hooks … | head`
@@ -1734,24 +1775,8 @@ fn main() {
                     // fuller "already current" detection.
                     clap::error::ErrorKind::InvalidSubcommand
                     | clap::error::ErrorKind::UnknownArgument => {
-                        // Best-effort argv re-read, same as the panic hook — a
-                        // clap parse failure means `cli`/`hook_name` were never
-                        // computed, so the raw argv position is all we have.
-                        let mut argv = std::env::args().skip(1);
-                        let namespace = argv.next();
-                        let subcommand = argv.next();
-                        // The clap error *kind* ("InvalidSubcommand" /
-                        // "UnknownArgument"), not the full error — that is
-                        // multi-line and ANSI-colored, and the kind is the whole
-                        // diagnostic here anyway.
-                        cadence_hooks_metrics::log_failopen(
-                            "version_mismatch",
-                            namespace.as_deref(),
-                            subcommand.as_deref(),
-                            installed,
-                            Some(&format!("{:?}", e.kind())),
-                            None,
-                        );
+                        let (namespace, subcommand) = argv_head_lossy();
+                        log_clap_failopen(installed, e.kind());
                         // A plugin wired to a hook this binary lacks fires on
                         // every matching tool call, and Claude Code shows each
                         // exit 1 as "hook failed". Say it once a day per hook;
@@ -1793,9 +1818,29 @@ fn main() {
                         );
                         process::exit(1);
                     }
-                    // Everything else (--help, --version, other clap errors) uses
-                    // clap's default behavior.
-                    _ => e.exit(),
+                    // `--help` and `--version` are not errors: clap prints them
+                    // and exits 0.
+                    clap::error::ErrorKind::DisplayHelp
+                    | clap::error::ErrorKind::DisplayVersion => e.exit(),
+                    // A CLI action (`doctor`, `try`, `metrics cat`, …) is run
+                    // by hand or by a script, never as a hook, so its usage
+                    // errors keep clap's exit 2.
+                    _ if argv_is_cli_action() => e.exit(),
+                    // Every other parse error on a hook invocation (a missing
+                    // or invalid option value, a non-UTF-8 argument, a missing
+                    // required argument) fails open too. clap's own exit is 2,
+                    // which a PreToolUse hook reads as a block
+                    // (cameronsjo/cadence-hooks#1925).
+                    kind => {
+                        eprintln!(
+                            "cadence-hooks v{installed}: could not parse the arguments \
+                             ({kind:?}). This hook will not block your operation.\n\
+                             \n\
+                             Underlying error: {e}"
+                        );
+                        log_clap_failopen(installed, kind);
+                        process::exit(1);
+                    }
                 }
             }
         }
