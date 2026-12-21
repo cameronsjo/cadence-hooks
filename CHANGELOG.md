@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A transcript line that is not valid UTF-8 no longer drops a commit, session or subagent row.** The token scan, the session grader and the subagent transcript read each the file as text, and one undecodable line failed the whole scan. They now skip that line like any other malformed line and keep going; byte offsets still count it. The `metrics grade` and `metrics price` CLI actions still exit with an error on such a file. (#1758)
 - The session nudges for branch drift, commit provenance, blanket staging and branch switches now see `git -c key=val commit` and `git -c key=val checkout`. They read the config value as the git subcommand and stayed silent. (#1930)
 - `guard-critical-grade` no longer blocks `gh pr create` or `gh issue create` when the title or body text starts with `-`. It skips the value of each value-taking flag instead of reading it as a short-flag cluster. (#1919)
+- `CADENCE_DISABLE` now accepts hook names separated by spaces as well as commas, so a space-separated list no longer disables nothing (#1932)
 
 ## [0.144.0] - 2026-12-18
 

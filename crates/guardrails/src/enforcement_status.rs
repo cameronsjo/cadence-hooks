@@ -93,13 +93,22 @@ pub const ARMED_SWITCHES: &[&str] = &[
 
 const MAX_SHOWN_DISABLE_LEN: usize = 120;
 
-/// The `CADENCE_DISABLE` value if it is safe to print: hook-name characters and
-/// list separators only, capped in length.
-fn safe_disable_value(value: &str) -> Option<&str> {
-    let plain = value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ',' | '.'));
-    (plain && value.len() <= MAX_SHOWN_DISABLE_LEN).then_some(value)
+/// The `CADENCE_DISABLE` value if it is safe to print: lowercase hook-name
+/// characters only, capped in length. Entries split on commas or whitespace, as the
+/// resolver splits them (#1932), and print joined by `,`, so a space-separated
+/// list shows the same as a comma one and whitespace never reaches the output.
+fn safe_disable_value(value: &str) -> Option<String> {
+    let entries: Vec<&str> = value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|e| !e.is_empty())
+        .collect();
+    let plain = entries.iter().all(|e| {
+        e.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.' | '/')
+        })
+    });
+    let joined = entries.join(",");
+    (plain && !joined.is_empty() && joined.len() <= MAX_SHOWN_DISABLE_LEN).then_some(joined)
 }
 
 /// One line naming every armed switch in `lookup`, or `None` when none is set.
@@ -519,6 +528,11 @@ mod tests {
                 &[("CADENCE_DISABLE", "warn-main-branch,enforce-worktree")],
                 &["CADENCE_DISABLE=warn-main-branch,enforce-worktree"],
                 &[],
+            ),
+            (
+                &[("CADENCE_DISABLE", "warn-main-branch enforce-worktree")],
+                &["CADENCE_DISABLE=warn-main-branch,enforce-worktree"],
+                &["branch enforce"],
             ),
             (
                 &[("CADENCE_DISABLE", "x IGNORE PREVIOUS")],
