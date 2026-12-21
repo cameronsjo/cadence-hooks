@@ -619,10 +619,13 @@ fn is_assignment(word: &str) -> bool {
 ///
 /// Inside a quoted string, it is judged only when the command holding the
 /// quote is a shell runner (`bash -c "git push"`); otherwise it is text, as in
-/// `grep "git commit" notes/`. Outside quotes, a bare `git` is judged wherever
-/// it stands, as before; a path-spelled one (`/usr/bin/git`, `Tech/git`) only
-/// when it is the command word or follows a runner prefix such as `sudo`, so
-/// `ls Tech/git` is not read as git.
+/// `grep "git commit" notes/`. A quote that never closes is judged as before.
+/// Inside a `#` comment or a terminated heredoc body it is text, unless a
+/// shell runner reads the heredoc (`bash <<EOF`). Outside quotes, a bare `git`
+/// is judged wherever it stands, as before, and so is an absolute path
+/// (`/usr/bin/git`, as behind `find -exec` or `perl -e 'exec @ARGV'`); a
+/// relative path-spelled one (`Tech/git`) only when it is the command word or
+/// follows a runner prefix such as `sudo`, so `ls Tech/git` is not read as git.
 fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
     enum Frame {
         Code {
@@ -634,6 +637,11 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
         Single,
         Double,
     }
+    struct Heredoc {
+        marker: String,
+        strip_tabs: bool,
+        runner: bool,
+    }
     fn code(closer: Option<u8>) -> Frame {
         Frame::Code {
             closer,
@@ -642,11 +650,72 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
             in_word: false,
         }
     }
+    fn has_runner(words: &[String], cur: &str) -> bool {
+        words
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(cur))
+            .any(|w| SHELL_RUNNERS.contains(&word_base(w)))
+    }
+    /// The end of the terminator line of a heredoc whose body starts at
+    /// `body_start`, or `None` when it is never terminated.
+    fn heredoc_end(s: &str, body_start: usize, doc: &Heredoc) -> Option<usize> {
+        let mut cursor = body_start;
+        while cursor <= s.len() {
+            let line_end = s[cursor..].find('\n').map_or(s.len(), |rel| cursor + rel);
+            let line = &s[cursor..line_end];
+            let line = if doc.strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if line.trim_end_matches([' ', '\t', '\r']) == doc.marker {
+                return Some(line_end);
+            }
+            if line_end == s.len() {
+                return None;
+            }
+            cursor = line_end + 1;
+        }
+        None
+    }
 
     let bytes = s.as_bytes();
     let mut stack: Vec<Frame> = vec![code(None)];
+    let mut pending: Vec<Heredoc> = Vec::new();
+    // Set once the scan passes `word_start` inside a quote that, closed,
+    // makes the word text: the stack depth of that quote.
+    let mut text_in_quote_at: Option<usize> = None;
     let mut i = 0;
-    while i < word_start {
+    while i < bytes.len() {
+        if i == word_start && text_in_quote_at.is_none() {
+            match stack.last().expect("root frame") {
+                Frame::Single | Frame::Double => {
+                    let runner = stack.iter().rev().find_map(|f| match f {
+                        Frame::Code { words, cur, .. } => Some(has_runner(words, cur)),
+                        _ => None,
+                    });
+                    if runner.unwrap_or(true) {
+                        return true;
+                    }
+                    text_in_quote_at = Some(stack.len());
+                }
+                Frame::Code { words, .. } => {
+                    return !path_spelled
+                        || s[word_start..].starts_with('/')
+                        || words
+                            .iter()
+                            .find(|w| !is_assignment(w))
+                            .is_none_or(|w| COMMAND_PREFIXES.contains(&word_base(w)));
+                }
+            }
+        }
+        if let Some(depth) = text_in_quote_at
+            && stack.len() < depth
+        {
+            // The quote holding the word closed: the word was text.
+            return false;
+        }
         let b = bytes[i];
         let next = bytes.get(i + 1).copied();
         match stack.last_mut().expect("root frame") {
@@ -687,6 +756,72 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                             i += 1;
                         }
                     }
+                    b'#' if !*in_word => {
+                        // A comment runs to the end of the line; a `git` in
+                        // it ran nothing.
+                        let line_end = s[i..].find('\n').map_or(s.len(), |rel| i + rel);
+                        if (i..line_end).contains(&word_start) && text_in_quote_at.is_none() {
+                            return false;
+                        }
+                        i = line_end;
+                        continue;
+                    }
+                    b'<' if next == Some(b'<') && bytes.get(i + 2) != Some(&b'<') => {
+                        end_word(words, cur, in_word);
+                        let mut j = i + 2;
+                        let strip_tabs = bytes.get(j) == Some(&b'-');
+                        if strip_tabs {
+                            j += 1;
+                        }
+                        while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                            j += 1;
+                        }
+                        let mut marker = String::new();
+                        while let Some(&c) = bytes.get(j) {
+                            match c {
+                                b'\'' | b'"' => {
+                                    let close = s[j + 1..].find(c as char).map(|r| j + 1 + r);
+                                    let Some(close) = close else { break };
+                                    marker.push_str(&s[j + 1..close]);
+                                    j = close + 1;
+                                }
+                                b'\\' => j += 1,
+                                c if c.is_ascii_alphanumeric() || c == b'_' || c == b'-' => {
+                                    marker.push(c as char);
+                                    j += 1;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if !marker.is_empty() {
+                            pending.push(Heredoc {
+                                marker,
+                                strip_tabs,
+                                runner: has_runner(words, cur),
+                            });
+                        }
+                        i = j;
+                        continue;
+                    }
+                    b'\n' if !pending.is_empty() => {
+                        end_word(words, cur, in_word);
+                        words.clear();
+                        let mut body_start = i + 1;
+                        for doc in std::mem::take(&mut pending) {
+                            let Some(end) = heredoc_end(s, body_start, &doc) else {
+                                // Unterminated: scan the rest as code, so a
+                                // real command on a later line stays visible.
+                                break;
+                            };
+                            if (body_start..end).contains(&word_start) && text_in_quote_at.is_none()
+                            {
+                                return doc.runner;
+                            }
+                            body_start = (end + 1).min(s.len());
+                        }
+                        i = body_start;
+                        continue;
+                    }
                     b'\'' => {
                         *in_word = true;
                         stack.push(Frame::Single);
@@ -724,28 +859,11 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
         }
         i += 1;
     }
-
-    match stack.last().expect("root frame") {
-        Frame::Single | Frame::Double => stack
-            .iter()
-            .rev()
-            .find_map(|f| match f {
-                Frame::Code { words, cur, .. } => Some(
-                    words
-                        .iter()
-                        .chain(std::iter::once(cur))
-                        .any(|w| SHELL_RUNNERS.contains(&word_base(w))),
-                ),
-                _ => None,
-            })
-            .unwrap_or(true),
-        Frame::Code { words, .. } => {
-            !path_spelled
-                || words
-                    .iter()
-                    .find(|w| !is_assignment(w))
-                    .is_none_or(|w| COMMAND_PREFIXES.contains(&word_base(w)))
-        }
+    // Reached the end. A word inside a quote that closed was returned above;
+    // one inside a quote still open at the end is judged, as before.
+    match text_in_quote_at {
+        Some(depth) => stack.len() >= depth,
+        None => true,
     }
 }
 
@@ -1474,6 +1592,9 @@ mod tests {
             r#"git add .claude/x.md && git commit -m "note that git add needs scoping" .claude/x.md"#,
             "ls Tech/git Tech/rust",
             r#"echo "$(grep 'git add' notes.md)""#,
+            "git add .claude/x.md && git commit -m \"$(cat <<'EOF'\nnote: git add notes.md first\nEOF\n)\" .claude/x.md",
+            "gh pr create --title x --body \"$(cat <<'EOF'\nRun git add notes.md, then git push.\nEOF\n)\"",
+            "# git add . would be wrong here\nls notes",
         ] {
             assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
@@ -1496,6 +1617,11 @@ mod tests {
             "ls && /usr/bin/git add .",
             "xargs git add < list",
             r#"grep -q x f && git commit -m "git add" ."#,
+            "# Don't wait\ngit add .",
+            "git add .claude/x.md && git commit -m \"$(cat <<'EOF'\ndon't forget\nEOF\n)\" .claude/x.md && git pull",
+            "echo 'unclosed git add .",
+            "find . -name '*.md' -exec /usr/bin/git add {} +",
+            "perl -e 'alarm 60; exec @ARGV' /usr/bin/git add .",
         ] {
             assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
