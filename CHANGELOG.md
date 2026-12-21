@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `vault-git-guard` no longer blocks commands that only mention git in quoted text, such as `grep "git commit" notes/` or a commit message, or that name a `<dir>/git` folder as an argument. A quoted git run by a shell (`bash -c "git push"`) is still judged. (#1920)
+- `vault-git-guard` no longer blocks commands that only mention git in quoted text, such as `grep "git commit" notes/` or a commit message, or that name a `<dir>/git` folder as an argument. A quoted git run by a shell (`bash -c "git push"`) is still judged, and so is one between two heredocs that end with the same marker. (#1920)
 
 ## [0.144.0] - 2026-12-18
 

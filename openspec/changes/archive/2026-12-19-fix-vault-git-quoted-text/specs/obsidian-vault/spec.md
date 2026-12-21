@@ -14,3 +14,7 @@
 #### Scenario: Git named in a heredoc commit message
 - **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git commit -m "$(cat <<'EOF' ... EOF)" .claude/x.md` whose body mentions `git add notes.md`
 - **THEN** the hook exits 0
+
+#### Scenario: Git between two heredocs with one marker
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call writes a file from a heredoc ending in `EOF`, then runs `git add .`, then `git commit` with a second `EOF` heredoc message
+- **THEN** the hook exits 2 for the `git add .`

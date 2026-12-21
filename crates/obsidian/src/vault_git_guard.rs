@@ -271,7 +271,10 @@ fn read_only_subcommands(verb: &str) -> Option<&'static [&'static str]> {
 
 /// Strip terminated heredoc bodies so literal `git` text inside `<<EOF ... EOF`
 /// is not misread as a local git command. Unterminated heredocs are kept intact
-/// so a real command on a later line cannot be hidden.
+/// so a real command on a later line cannot be hidden. The end marker stays, on
+/// a line of its own: [`git_word_is_call`] pairs each opener with the next
+/// matching end line, so an opener left without one would run on to a later
+/// heredoc's end and hide every command between them.
 fn strip_heredocs(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut pos = 0;
@@ -318,7 +321,10 @@ fn strip_heredocs(s: &str) -> String {
         }
 
         match closed_at {
-            Some(end) => pos = end,
+            Some(end) => {
+                out.push_str(marker);
+                pos = end;
+            }
             None => {
                 // Unterminated heredoc: keep remainder so later lines stay visible.
                 out.push_str(&s[body_start..]);
@@ -1624,6 +1630,28 @@ mod tests {
             "perl -e 'alarm 60; exec @ARGV' /usr/bin/git add .",
         ] {
             assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_between_two_heredocs_with_one_marker_is_judged() {
+        // The first heredoc's end line has to survive the body strip, or its
+        // opener pairs with the second one's end and hides the `git add .`.
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-1920c");
+        let _ = std::fs::create_dir_all(dir.join(".claude"));
+        let v = dir.to_string_lossy().into_owned();
+        for opener in ["<<'EOF'", "<<EOF", "<<-EOF"] {
+            let cmd = |add: &str| {
+                format!(
+                    "cat > .claude/x.md {opener}\nnote: git add notes.md\nEOF\n{add}\n\
+                     git commit -m \"$(cat <<'EOF'\nadd a note\nEOF\n)\" .claude/x.md"
+                )
+            };
+            let bad = cmd("git add .");
+            assert!(is_block(&judge(&make_bash_cwd(&bad, &v), &v)), "{bad}");
+            let good = cmd("git add .claude/x.md");
+            assert!(!is_block(&judge(&make_bash_cwd(&good, &v), &v)), "{good}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
