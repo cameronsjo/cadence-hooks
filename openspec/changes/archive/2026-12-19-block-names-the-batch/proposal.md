@@ -6,7 +6,8 @@ A PreToolUse block stops only the call it blocks; other tool calls in the same a
 
 - Design call taken: one shared line, added where core renders a block, rather than one line per guard. It is the text the identity block already uses.
 - Only PreToolUse blocks get it. A PostToolUse block's tool already ran.
-- A message that already carries it (the identity block) keeps one copy. A group with several blockers says it once, on the first.
+- A message that already carries it (the identity block) keeps one copy. A group with several blockers says it once, at the end, reserving only its own length from the output budget.
+- The blocks dispatch writes itself, for a payload no guard could read, carry it too.
 
 ## Impact
 
