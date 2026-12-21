@@ -229,6 +229,10 @@ enum Commands {
     },
 
     /// Convert legacy .claude/{redaction,terminology}.json into the unified .claude/cadence.json (#153)
+    ///
+    /// Exits 1 when a legacy file is there but cannot be read or parsed, or a
+    /// rename fails; it keeps exiting 1 on re-runs until that file is fixed or
+    /// removed.
     MigrateConfig,
 }
 

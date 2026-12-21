@@ -166,7 +166,17 @@ fn migrate_claude_dir(claude_dir: &Path) -> Result<MigrateReport, String> {
         let legacy_path = claude_dir.join(legacy_name);
 
         let Some(content) = read_untrusted_config(&legacy_path) else {
-            report.skipped.push((section, SkipReason::NoLegacy));
+            // `None` also covers a file that is there but rejected (not a
+            // regular file, over 1 MiB, or not UTF-8). `symlink_metadata`
+            // (no follow) tells that apart from a truly absent file, so a
+            // present-but-unreadable legacy file is reported, not hidden as
+            // "no legacy config" (cameronsjo/cadence-hooks#1934).
+            let reason = if std::fs::symlink_metadata(&legacy_path).is_ok() {
+                SkipReason::Unreadable
+            } else {
+                SkipReason::NoLegacy
+            };
+            report.skipped.push((section, reason));
             continue;
         };
 
@@ -364,7 +374,9 @@ fn skip_text(reason: &SkipReason) -> &'static str {
     match reason {
         SkipReason::NoLegacy => "no legacy file",
         SkipReason::AlreadyPresent => "already present in cadence.json — left untouched",
-        SkipReason::Unreadable => "legacy file unreadable or invalid JSON — left in place",
+        SkipReason::Unreadable => {
+            "legacy file unreadable (not a regular file, over 1 MiB, not UTF-8) or invalid JSON — left in place"
+        }
     }
 }
 
@@ -670,6 +682,37 @@ mod tests {
                 .skipped
                 .contains(&("terminology", SkipReason::Unreadable))
         );
+        assert!(claude.join("terminology.json").exists());
+    }
+
+    #[test]
+    fn non_utf8_legacy_is_unreadable_not_absent() {
+        let dir = seed(&[], None);
+        let claude = dir.path().join(".claude");
+        std::fs::write(claude.join("redaction.json"), [0xff, 0xfe, b'{', b'}']).unwrap();
+        let report = migrate_claude_dir(&claude).unwrap();
+        assert!(
+            report
+                .skipped
+                .contains(&("redaction", SkipReason::Unreadable))
+        );
+        assert_eq!(report.exit_code(), 1);
+        assert!(!report.summary(&claude).contains("nothing to migrate"));
+    }
+
+    #[test]
+    fn oversized_legacy_is_unreadable_not_absent() {
+        let dir = seed(&[], None);
+        let claude = dir.path().join(".claude");
+        let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(1024 * 1024 + 1));
+        std::fs::write(claude.join("terminology.json"), big).unwrap();
+        let report = migrate_claude_dir(&claude).unwrap();
+        assert!(
+            report
+                .skipped
+                .contains(&("terminology", SkipReason::Unreadable))
+        );
+        assert_eq!(report.exit_code(), 1);
         assert!(claude.join("terminology.json").exists());
     }
 
