@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `doctor`'s slow-hook scan now counts `group` hooks, labelled by their members. It used to skip them, though groups are the hooks most likely to hit their timeout. (#1935)
 - `warn-shell-gate-traps` no longer gives its zsh-only advice (`${PIPESTATUS[0]}` is empty, `$NAME:x` modifiers, a leading `=`, `$VAR` as a command) when the Bash tool runs bash, as on Linux and in cloud sessions. It reads `SHELL` to tell, and falls back to macOS when `SHELL` is unset. (#1936)
 - A payload with an empty `session_id` no longer shares one set of once-per-session markers with every other such session (#1933)
+- `persist-plan-approval` no longer drops an approved plan silently. When every file name for the plan is taken, or the write fails, it now says the plan was NOT persisted and where to save it. A plan heading with no ASCII letters or digits (such as `# 計画`) now gets its own name, `approved-plan-<hash>`, instead of every such plan sharing `approved-plan`. (#1929)
 
 ## [0.144.0] - 2026-12-18
 
