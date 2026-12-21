@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`git-safety` nudges when a command runs a script holding a risky git command.** `bash rewrite.sh`, `sh -e ./f.sh`, `source f.sh` and `./f.sh` used to pass in silence even when the file held a `git filter-branch` or `git reset --hard` that blocks when typed. The guard now reads the script (a regular UTF-8 file up to 64 KiB, resolved against the segment's directory, at most 4 per command) and nudges, naming the script, the operation, and how to keep what it destroys (for `git clean`, a commit that includes untracked files; for `git stash clear`, a branch on the stash). A nudge, not a block: test scripts quote these commands as data or aim them at scratch repos. The script's text is never echoed, and a script run from the script is not read. (#1904)
 
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
