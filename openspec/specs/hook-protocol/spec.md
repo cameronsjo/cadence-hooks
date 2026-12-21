@@ -341,7 +341,7 @@ When a payload's `tool_response` is an object and one of its modeled fields has 
 - **THEN** the parsed response keeps `isAgent` and the plan, drops `filePath`, and a `schema_drift` row naming `filePath` is still written
 
 ### Requirement: A PreToolUse block names the rest of its batch
-Every PreToolUse block (exit 2) SHALL end its stderr, before the feedback footer, with one line saying that this call did not run and that other tool calls sent in the same message were not stopped and may already have run. A message that already carries the line MUST NOT get a second one, and a `group` with several blockers SHALL say it once. A PostToolUse block, a nudge and an ask MUST NOT carry it.
+Every PreToolUse block (exit 2) SHALL carry one line in its stderr (a standalone block puts it before the feedback footer; a `group` puts it once, after the members' footers) saying that this call did not run and that other tool calls sent in the same message were not stopped and may already have run. A message that already carries the line MUST NOT get a second one, and a `group` with several blockers SHALL say it once. A PostToolUse block, a nudge and an ask MUST NOT carry it.
 
 #### Scenario: Any guard blocks a call
 - **WHEN** a guard blocks a PreToolUse call

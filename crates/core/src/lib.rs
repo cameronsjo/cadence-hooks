@@ -2203,8 +2203,9 @@ fn should_skip_for_effort(skip_levels: &[&str], current: Option<&str>) -> bool {
 
 /// The line a PreToolUse block carries about the rest of its batch. A block
 /// stops only the call it judged; other tool calls in the same assistant
-/// message still run (measured across transcripts: of 73 sibling calls after
-/// a blocked one, 61 ran and none was cancelled, cameronsjo/cadence-hooks#1792).
+/// message still run (measured locally across session transcripts, not
+/// recorded in this repo: of 73 sibling calls after a blocked one, 61 ran and
+/// none was cancelled; cameronsjo/cadence-hooks#1792).
 /// Without it, "blocked" reads as "nothing happened". [`render_output`] adds
 /// it once per block unless the message already carries it.
 pub const BATCH_NOTE: &str = "This call did not run. Other tool calls sent in the same message \
