@@ -2201,6 +2201,17 @@ fn should_skip_for_effort(skip_levels: &[&str], current: Option<&str>) -> bool {
     skip_levels.contains(&effective)
 }
 
+/// The line a PreToolUse block carries about the rest of its batch. A block
+/// stops only the call it judged; other tool calls in the same assistant
+/// message still run (measured locally across session transcripts, not
+/// recorded in this repo: of 73 sibling calls after a blocked one, 61 ran and
+/// none was cancelled; cameronsjo/cadence-hooks#1792).
+/// Without it, "blocked" reads as "nothing happened". [`render_output`] adds
+/// it once per block unless the message already carries it.
+pub const BATCH_NOTE: &str = "This call did not run. Other tool calls sent in the same message \
+were not stopped by this block and may already have run; check any that depended on this one \
+(a deploy, a commit, a push) before you retry.";
+
 /// The feedback-channel footer appended to hard blocks. Points the user at the
 /// `cadence:feedback` skill so a false-positive block becomes one structured
 /// issue on the meta-repo instead of silent friction.
@@ -2376,7 +2387,15 @@ fn render_output(
                         display::take_utf16(&meta.fix, display::MAX_BLOCK_FIX_UTF16)
                     )
                 });
+            // A PreToolUse block says the rest of its batch still ran
+            // ([`BATCH_NOTE`]); a PostToolUse block's tool already ran, so it
+            // has nothing to say about siblings. Its length is reserved
+            // either way, and whether to append it is decided on the clamped
+            // body, as for the `Fix:` line: a message carrying it mid-body can
+            // lose it to the clamp.
+            let batch_suffix = (event == HookEvent::PreToolUse).then(|| format!("\n{BATCH_NOTE}"));
             let reserved = fix_suffix.as_deref().map_or(0, display::utf16_len)
+                + batch_suffix.as_deref().map_or(0, display::utf16_len)
                 + footer.map_or(0, display::utf16_len)
                 + 1; // the trailing newline added below
             let body_budget = display::HOOK_OUTPUT_BUDGET_UTF16.saturating_sub(reserved);
@@ -2386,6 +2405,11 @@ fn render_output(
                 if !has_fix_line {
                     body.push_str(&fix);
                 }
+            }
+            if let Some(batch) = batch_suffix
+                && !body.contains(BATCH_NOTE)
+            {
+                body.push_str(&batch);
             }
             let mut full = apply_feedback_footer(Outcome::Block, &body, footer);
             if !full.ends_with('\n') {
@@ -2661,6 +2685,72 @@ pub trait Logger {
 
 #[cfg(test)]
 mod tests {
+    /// A PreToolUse block says the rest of its batch still ran, once, before
+    /// the footer; a PostToolUse block and a non-block do not (#1792).
+    #[test]
+    fn a_pre_tool_use_block_names_the_batch_once() {
+        let footer = Some("\n\nFOOTER");
+        let pre = render_output(
+            Outcome::Block,
+            Some("nope"),
+            None,
+            HookEvent::PreToolUse,
+            footer,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(pre.matches(BATCH_NOTE).count(), 1, "{pre}");
+        assert!(pre.find(BATCH_NOTE) < pre.find("FOOTER"), "{pre}");
+        let carried = format!("nope\n{BATCH_NOTE}");
+        let again = render_output(
+            Outcome::Block,
+            Some(&carried),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(again.matches(BATCH_NOTE).count(), 1, "{again}");
+        let post = render_output(
+            Outcome::Block,
+            Some("nope"),
+            None,
+            HookEvent::PostToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert!(!post.contains(BATCH_NOTE), "{post}");
+        let nudge = render_output(
+            Outcome::Nudge,
+            Some("hm"),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        );
+        assert!(!nudge.stdout.unwrap().contains(BATCH_NOTE));
+    }
+
+    /// A message carrying the batch line mid-body that the clamp cuts still
+    /// ships the line: the check runs on the clamped body (#1792 review).
+    #[test]
+    fn a_clamped_block_still_names_the_batch() {
+        let long = "y\n".repeat(display::HOOK_OUTPUT_BUDGET_UTF16);
+        let msg = format!("head\n{long}{BATCH_NOTE}\n{long}tail");
+        let out = render_output(
+            Outcome::Block,
+            Some(&msg),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(out.matches(BATCH_NOTE).count(), 1);
+        assert!(display::utf16_len(&out) <= display::HOOK_OUTPUT_BUDGET_UTF16);
+    }
+
     #[test]
     fn feedback_footer_env_or_config_suppresses() {
         let rows: &[(bool, Option<bool>, bool)] = &[

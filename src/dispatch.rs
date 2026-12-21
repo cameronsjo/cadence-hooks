@@ -301,6 +301,31 @@ fn any_security_critical(hook_names: &[&str]) -> bool {
         .any(|name| crate::registry::is_security_critical(name))
 }
 
+/// The block message for an `apply_patch` body whose targets cannot be listed.
+const UNENUMERABLE_PATCH_MESSAGE: &str = "cadence-hooks: blocked because security-critical patch \
+targets could not be enumerated. Review the patch and retry with a parseable operation, or apply \
+it yourself.";
+
+/// Block a payload no guard could judge: `message` on stderr, then the batch
+/// line every PreToolUse block carries (#1792), and exit 2.
+///
+/// The event is the payload's own when this binary models it, else the first
+/// hook's registered one: a payload that did not parse names no event.
+fn block_unjudged(message: &str, hook_names: &[&str], payload_event: Option<&str>) -> ! {
+    eprintln!("{message}");
+    let event = payload_event.and_then(HookEvent::from_name).or_else(|| {
+        let first = hook_names.first()?;
+        crate::registry::HOOKS
+            .iter()
+            .find(|hook| hook.name == *first)?
+            .event()
+    });
+    if event == Some(HookEvent::PreToolUse) {
+        eprintln!("{}", cadence_hooks_core::BATCH_NOTE);
+    }
+    process::exit(2);
+}
+
 /// Parse the stdin payload once and normalize it, or exit.
 ///
 /// A parse or normalization failure is recorded against **every** hook in
@@ -340,20 +365,16 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
             // Ordinary malformed JSON still fails open (ADR-0001), and
             // non-critical hooks fail open on all parse failures.
             if unenumerable_patch && any_security_critical(hook_names) {
-                eprintln!(
-                    "cadence-hooks: blocked because security-critical patch targets \
-                     could not be enumerated. Review the patch and retry with a \
-                     parseable operation, or apply it yourself."
-                );
-                process::exit(2);
+                block_unjudged(UNENUMERABLE_PATCH_MESSAGE, hook_names, None);
             }
             if nesting_depth_exceeded && any_security_critical(hook_names) {
-                eprintln!(
+                block_unjudged(
                     "cadence-hooks: blocked because hook input JSON exceeded the \
                      nesting depth limit and could not be inspected by a \
-                     security-critical guard. Retry with a shallower payload."
+                     security-critical guard. Retry with a shallower payload.",
+                    hook_names,
+                    None,
                 );
-                process::exit(2);
             }
             process::exit(0);
         }
@@ -392,8 +413,11 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                 input.session_id(),
             );
         }
-        eprintln!("{}", unreadable_operation_message(&unreadable));
-        process::exit(2);
+        block_unjudged(
+            &unreadable_operation_message(&unreadable),
+            hook_names,
+            input.hook_event_name.as_deref(),
+        );
     }
     let mut expanded_inputs = match input.normalized_inputs_if_expanded() {
         Ok(inputs) => inputs,
@@ -431,12 +455,11 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
             // guard's OWN failure. This is the input being unparseable, so the
             // guard cannot prove the operation safe and says so.
             if any_security_critical(hook_names) {
-                eprintln!(
-                    "cadence-hooks: blocked because security-critical patch targets \
-                     could not be enumerated. Review the patch and retry with a \
-                     parseable operation, or apply it yourself."
+                block_unjudged(
+                    UNENUMERABLE_PATCH_MESSAGE,
+                    hook_names,
+                    input.hook_event_name.as_deref(),
                 );
-                process::exit(2);
             }
             process::exit(0);
         }
@@ -947,13 +970,18 @@ struct GroupOutput {
 /// process, so the members share one budget. Equal shares keep one long
 /// message from crowding out the rest: every part is guaranteed its head.
 fn join_within_budget(parts: &[&str]) -> String {
-    use cadence_hooks_core::display::{HOOK_OUTPUT_BUDGET_UTF16, clamp_hook_output};
+    join_within(parts, cadence_hooks_core::display::HOOK_OUTPUT_BUDGET_UTF16)
+}
+
+/// [`join_within_budget`] for a caller that has reserved part of the budget.
+fn join_within(parts: &[&str], budget: usize) -> String {
+    use cadence_hooks_core::display::clamp_hook_output;
     if parts.is_empty() {
         return String::new();
     }
     // Leave room for the "\n\n" separators, two UTF-16 units each.
     let separators = 2 * (parts.len() - 1);
-    let share = HOOK_OUTPUT_BUDGET_UTF16.saturating_sub(separators) / parts.len();
+    let share = budget.saturating_sub(separators) / parts.len();
     parts
         .iter()
         .map(|part| clamp_hook_output(part, share, None).into_owned())
@@ -1033,12 +1061,35 @@ fn merge_group_output(
             .iter()
             .filter(|r| r.outcome == Outcome::Block)
             .filter_map(|r| cadence_hooks_core::render_result(r, event).1)
+            // Each block renders the batch line; one process says it once
+            // (#1792). It is taken out of every block and appended after the
+            // clamp below, which then cannot cut it from a block's tail.
+            .map(|text| {
+                let note = cadence_hooks_core::BATCH_NOTE;
+                text.replace(&format!("\n{note}"), "").replace(note, "")
+            })
             .collect();
         let mut parts: Vec<&str> = blocks.iter().map(|b| b.trim_end()).collect();
         parts.extend(context.iter().copied());
+        // Only the line's own length is reserved. As one more equal share it
+        // would halve what a lone block may say.
+        let batch = (event == HookEvent::PreToolUse).then_some(cadence_hooks_core::BATCH_NOTE);
+        let reserved = batch.map_or(0, |note| {
+            cadence_hooks_core::display::utf16_len(note) + 2 // its "\n\n" separator
+        });
+        let members = join_within(
+            &parts,
+            cadence_hooks_core::display::HOOK_OUTPUT_BUDGET_UTF16.saturating_sub(reserved),
+        );
+        let text = (!parts.is_empty())
+            .then_some(members.as_str())
+            .into_iter()
+            .chain(batch)
+            .collect::<Vec<_>>()
+            .join("\n\n");
         return GroupOutput {
             stdout: None,
-            stderr: (!parts.is_empty()).then(|| format!("{}\n", join_within_budget(&parts))),
+            stderr: (!text.is_empty()).then(|| format!("{text}\n")),
             code: Outcome::Block.code(),
         };
     }
@@ -1542,10 +1593,60 @@ mod tests {
         let block = CheckResult::block("only blocker");
         let alone = cadence_hooks_core::render_result(&block, HookEvent::PreToolUse).1;
         let out = merge_group_output(HookEvent::PreToolUse, &[block], &[]);
+        // The group says the batch line once, after the members (#1792), so it
+        // sits after the footer rather than before it; the rest matches.
+        let note = cadence_hooks_core::BATCH_NOTE;
+        let strip = |s: Option<&str>| {
+            s.map(|s| {
+                s.replace(note, "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        assert_eq!(strip(out.stderr.as_deref()), strip(alone.as_deref()));
+        assert_eq!(out.stderr.unwrap().matches(note).count(), 1);
+    }
+
+    #[test]
+    fn group_of_two_blocks_says_the_batch_line_once() {
+        let results = [CheckResult::block("first"), CheckResult::block("second")];
+        let out = merge_group_output(HookEvent::PreToolUse, &results, &[]);
+        let stderr = out.stderr.expect("a block writes stderr");
         assert_eq!(
-            out.stderr.as_deref().map(str::trim_end),
-            alone.as_deref().map(str::trim_end)
+            stderr.matches(cadence_hooks_core::BATCH_NOTE).count(),
+            1,
+            "{stderr}"
         );
+        assert!(
+            stderr.contains("first") && stderr.contains("second"),
+            "{stderr}"
+        );
+    }
+
+    /// The batch line costs a lone block only its own length, not half the
+    /// budget: 8,000 units of block text arrive whole.
+    #[test]
+    fn group_of_one_long_block_keeps_its_full_text() {
+        use cadence_hooks_core::display::{HOOK_OUTPUT_BUDGET_UTF16, utf16_len};
+        let long: String = (0..400).map(|n| format!("detail line {n:07}\n")).collect();
+        assert_eq!(utf16_len(&long), 8_000);
+        let out = merge_group_output(HookEvent::PreToolUse, &[CheckResult::block(&long)], &[]);
+        let stderr = out.stderr.expect("a block writes stderr");
+        assert!(stderr.contains(long.trim_end()), "{stderr}");
+        assert_eq!(stderr.matches(cadence_hooks_core::BATCH_NOTE).count(), 1);
+        assert!(utf16_len(stderr.trim_end()) <= HOOK_OUTPUT_BUDGET_UTF16);
+    }
+
+    /// Several blocks near the budget each get a small share of it; the batch
+    /// line is added after the clamp, which cannot cut it from a block's tail.
+    #[test]
+    fn group_of_large_blocks_keeps_the_batch_line() {
+        let big = "x ".repeat(5_000);
+        let results: Vec<CheckResult> = (0..5).map(|_| CheckResult::block(big.clone())).collect();
+        let out = merge_group_output(HookEvent::PreToolUse, &results, &[]);
+        let stderr = out.stderr.expect("a block writes stderr");
+        assert_eq!(stderr.matches(cadence_hooks_core::BATCH_NOTE).count(), 1);
     }
 
     #[test]
