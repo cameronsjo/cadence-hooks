@@ -4983,7 +4983,13 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", dir.path().join(".claude/cadence.json")).unwrap();
         let cmd = "gh pr create --body \"see cadence:attune\"";
         let input = make_bash_with_cwd(cmd, dir.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        // Under the shared env lock with the ambient post env cleared: an
+        // ambient `CADENCE_AUDIENCE=owned-internal` (an operator shell, or a
+        // concurrent test's `with_env` read mid-write) silences the skill-id
+        // nudge and turns this into an Allow. The likely cause of the one
+        // parallel-run failure (CAM-3210).
+        let outcome = with_terms_cleared(|| RedactExternalContent.run(&input).outcome);
+        assert_eq!(outcome, Outcome::Nudge);
     }
 
     // --- Never blocks ---
