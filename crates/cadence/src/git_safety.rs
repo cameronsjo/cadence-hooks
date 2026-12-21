@@ -938,15 +938,18 @@ impl GitSafetyGuard {
             let tokens: Vec<&str> = norm_tokens.iter().map(String::as_str).collect();
             let normalized = tokens.join(" ");
             let action = script_action(git_subcommand(&tokens).unwrap_or_default());
-            // A script's branch is not looked up, so a bare-`HEAD` force push
-            // reads as an ordinary branch: it falls through to the routine
-            // force-push nudge instead of claiming the branch is unresolvable.
-            let unknown_branch = BranchResolution::Branch(String::new());
-            if let Some(found) = self.check_blocked(&normalized, &tokens, Some(&unknown_branch)) {
+            if let Some(found) = self.check_blocked(&normalized, &tokens, None) {
                 return Some((found, action));
             }
             if warned.is_none() {
-                warned = self.check_warned(&tokens).map(|found| (found, action));
+                // A script's branch is not looked up, so a bare-`HEAD` force
+                // push cannot be called non-protected.
+                let found = if force_pushes_bare_head(&tokens) {
+                    Some("Force push of HEAD (branch not checked)".into())
+                } else {
+                    self.check_warned(&tokens)
+                };
+                warned = found.map(|found| (found, action));
             }
         }
         warned
@@ -1173,14 +1176,29 @@ mod tests {
     }
 
     #[test]
-    fn script_bare_head_force_push_gets_the_routine_nudge() {
-        let dir = script_dir("git push --force origin HEAD\n");
-        let cwd = dir.path().to_str().unwrap();
-        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
-        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
-        let msg = r.message.unwrap_or_default();
-        assert!(!msg.contains("unresolvable"), "{msg}");
-        assert!(msg.contains("Force push"), "{msg}");
+    fn script_bare_head_force_push_nudge_says_the_branch_was_not_checked() {
+        for (body, says) in [
+            (
+                "git push --force origin HEAD\n",
+                "Force push of HEAD (branch not checked)",
+            ),
+            (
+                "git push origin +HEAD\n",
+                "Force push of HEAD (branch not checked)",
+            ),
+            // A named branch was read, so the message may call it non-protected.
+            (
+                "git push --force origin topic\n",
+                "Force push (non-protected branch)",
+            ),
+        ] {
+            let dir = script_dir(body);
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{body}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(says), "{body}: {msg}");
+        }
     }
 
     #[test]
