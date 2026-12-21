@@ -150,3 +150,14 @@ When a command runs text `git-safety` cannot read (a script file, a sourced scri
 #### Scenario: Script beside a destructive git command
 - **WHEN** a Bash command is `bash x.sh && git reset --hard`
 - **THEN** the hook blocks
+
+### Requirement: Forced branch switch nudges
+`git-safety` SHALL nudge with the history nudge when no segment blocks and some segment runs `git checkout` with `-f`, `--force` or a short flag cluster carrying `f`, or `git switch` with `-f`, `--force` or `--discard-changes`. Only flags before `--` count. To keep the edits, the nudge MUST name a wip commit first and `git stash` second.
+
+#### Scenario: Forced branch switch
+- **WHEN** a Bash command is `git switch --discard-changes feature`
+- **THEN** the hook exits 0 with the history nudge, and the nudge names a wip commit, then `git stash`
+
+#### Scenario: Force flag after the separator
+- **WHEN** a Bash command is `git checkout -- -f`
+- **THEN** the nudge does not mention `git stash`
