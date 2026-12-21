@@ -349,6 +349,10 @@ pub struct HookInput {
     /// every other event. Deserializes to `None` when absent, so existing
     /// PreToolUse/PostToolUse/SessionStart hooks are unaffected.
     pub prompt: Option<String>,
+    /// SessionEnd exit reason (`clear`, `prompt_input_exit`, `other`, ...),
+    /// absent on every other event. Mirrors [`MetricsInput::reason`], so a
+    /// logger run as a `group` member sees it too (#1928).
+    pub reason: Option<String>,
     /// Payload keys whose value was a JSON *object* that still failed its typed
     /// shape, and so degraded to `None` through `lenient_option`, each with the
     /// first field to blame ([`SchemaDrift`]). Derived by
@@ -424,6 +428,7 @@ struct StrictHookInput {
     agent_id: Option<String>,
     tool_use_id: Option<String>,
     prompt: Option<String>,
+    reason: Option<String>,
 }
 
 impl From<StrictHookInput> for HookInput {
@@ -444,6 +449,7 @@ impl From<StrictHookInput> for HookInput {
             agent_id: s.agent_id,
             tool_use_id: s.tool_use_id,
             prompt: s.prompt,
+            reason: s.reason,
             schema_drift: Vec::new(),
             mistyped_tool_input: Vec::new(),
             mistyped_tool_response: Vec::new(),
@@ -931,6 +937,7 @@ const HOOK_INPUT_KEYS: &[&str] = &[
     "to_model",
     "agent_id",
     "prompt",
+    "reason",
 ];
 
 /// Top-level keys whose loss leaves the operation unjudgeable: without a
