@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `persist-plan-approval` no longer drops an approved plan silently. When every file name for the plan is taken, or the write fails, it now says the plan was NOT persisted and where to save it. A plan heading with no ASCII letters or digits (such as `# 計画`) now gets its own name, `approved-plan-<hash>`, instead of every such plan sharing `approved-plan`. (#1929)
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
 
 ## [0.144.0] - 2026-12-18
 
