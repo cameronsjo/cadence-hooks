@@ -2051,7 +2051,13 @@ mod tests {
             "git push --force origin HEAD",
             "/nonexistent/definitely-not-a-repo",
         ));
-        assert_ne!(result.outcome, cadence_hooks_core::Outcome::Block);
+        // It gets the routine force-push nudge, not silence or a block.
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        let message = result.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("git push --force origin HEAD"),
+            "the nudge names the command: {message}"
+        );
     }
 
     // ---------------------------------------------------------------

@@ -39,7 +39,7 @@ Guards on Bash commands that run git: `cadence-hooks cadence git-safety` blocks 
 - **THEN** the hook exits 2 naming a force push to a protected branch
 
 #### Scenario: Force push of HEAD where git cannot name the branch
-- **WHEN** a Bash command is `git push --force origin HEAD` and git cannot name the current branch (not a repository, or a detached `HEAD`)
+- **WHEN** a Bash command is `git push --force origin HEAD` and git cannot name the current branch (not a repository, a detached `HEAD`, or past the 16-directory lookup cap)
 - **THEN** the command is not blocked
 
 ### Requirement: Force push of other branches nudges
