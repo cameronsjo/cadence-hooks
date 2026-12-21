@@ -337,3 +337,20 @@ fn cli_action_usage_error_keeps_exit_2() {
     assert_eq!(output.status.code(), Some(2));
     assert!(!tmp.path().join("failopen.jsonl").exists());
 }
+
+/// `cadence redact-scan` is a CLI action outside the bypass-exempt list: a
+/// usage error keeps exit 2 (exit 1 is its "hits found" code) and writes no
+/// failopen row.
+#[test]
+fn redact_scan_usage_error_keeps_exit_2() {
+    let (mut cmd, tmp) = cadence_hooks();
+    let output = cmd
+        .args(["cadence", "redact-scan", "--audience"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("failed to execute binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(!stderr.contains("will not block"), "stderr: {stderr}");
+    assert!(!tmp.path().join("failopen.jsonl").exists());
+}

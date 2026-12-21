@@ -1549,12 +1549,17 @@ fn argv_head_lossy() -> (Option<String>, Option<String>) {
     (argv.next(), argv.next())
 }
 
-/// True when argv names a CLI action rather than a hook: the bypass-exempt
-/// commands, less the one hook among them (`guardrails enforcement-status`).
+/// True when argv names a CLI action rather than a hook: a top-level CLI
+/// command, or a namespaced one from [`is_known_cli_action`] (which includes
+/// `cadence redact-scan` and the `dismiss-*` commands, absent from the
+/// bypass-exempt list).
 fn argv_is_cli_action() -> bool {
     let (first, second) = argv_head_lossy();
-    let (first, second) = (first.as_deref(), second.as_deref());
-    is_bypass_exempt(first, second) && first != Some("guardrails")
+    match (first.as_deref(), second.as_deref()) {
+        (Some("list" | "manifest" | "configure" | "doctor" | "try" | "migrate-config"), _) => true,
+        (Some(namespace), Some(subcommand)) => is_known_cli_action(namespace, subcommand),
+        _ => false,
+    }
 }
 
 /// Write the `version_mismatch` failopen row for a clap parse failure.
@@ -1780,10 +1785,8 @@ fn main() {
                     // (cameronsjo/cadence-hooks#1925).
                     kind => {
                         eprintln!(
-                            "cadence-hooks v{installed}: could not parse the arguments. \
-                             This hook will not block your operation.\n\
-                             \n\
-                             A plugin may expect a newer version of cadence-hooks.\n\
+                            "cadence-hooks v{installed}: could not parse the arguments \
+                             ({kind:?}). This hook will not block your operation.\n\
                              \n\
                              Underlying error: {e}"
                         );

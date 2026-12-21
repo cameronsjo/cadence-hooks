@@ -341,7 +341,7 @@ When a payload's `tool_response` is an object and one of its modeled fields has 
 - **THEN** the parsed response keeps `isAgent` and the plan, drops `filePath`, and a `schema_drift` row naming `filePath` is still written
 
 ### Requirement: Argument parse errors fail open
-On a hook invocation, every argument parse error except `--help` and `--version` display MUST exit 1, never 2. This covers a missing or invalid option value, a non-UTF-8 argument and a missing required argument, as well as an unknown subcommand or flag. Stderr SHALL name the parse error, and a `version_mismatch` row naming the error kind SHALL be recorded in `failopen.jsonl`. A CLI action (`doctor`, `try`, `metrics cat` and the other bypass-exempt commands) keeps exit 2 for a usage error.
+On a hook invocation, every argument parse error except `--help` and `--version` display MUST exit 1, never 2. This covers a missing or invalid option value, a non-UTF-8 argument and a missing required argument, as well as an unknown subcommand or flag. Stderr SHALL name the parse error, and a `version_mismatch` row naming the error kind SHALL be recorded in `failopen.jsonl`. A CLI action (`doctor`, `try`, `metrics cat`, `cadence redact-scan`, the `dismiss-*` commands and the other CLI commands) keeps exit 2 for a usage error.
 
 #### Scenario: Option value missing
 - **WHEN** a plugin runs `cadence-hooks cadence platform-drift --baseline` with no value
