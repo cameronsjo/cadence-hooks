@@ -670,7 +670,7 @@ impl GitSafetyGuard {
 const MAX_SCRIPT_BYTES: u64 = 64 << 10;
 
 /// The action a script nudge names (ADR-0046 rule 3).
-const SCRIPT_ACTION: &str = "\nIf it can touch this checkout, commit or run `git stash` first so the work can be recovered.";
+const SCRIPT_ACTION: &str = "\nIf it can touch this checkout, commit first (`git commit -am wip`), or run `git stash`, so the work can be recovered.";
 
 /// Most scripts one command has read.
 const MAX_SCRIPTS: usize = 4;
@@ -1000,7 +1000,12 @@ mod tests {
             let msg = r.message.unwrap_or_default();
             assert!(msg.contains("rewrite.sh`"), "{cmd}: {msg}");
             assert!(msg.contains("git filter-branch"), "{cmd}: {msg}");
-            assert!(msg.contains("git stash"), "{cmd}: {msg}");
+            let commit = msg.find("git commit -am wip");
+            let stash = msg.find("git stash");
+            assert!(
+                commit.is_some() && stash.is_some() && commit < stash,
+                "{cmd}: a wip commit must come before git stash: {msg}"
+            );
             // The script's own text never reaches the message.
             assert!(!msg.contains("marker-text"), "{cmd}: {msg}");
         }
@@ -1051,6 +1056,24 @@ mod tests {
         let cwd = dir.path().to_str().unwrap();
         let r = GitSafetyGuard.run(&make_bash_with_cwd("./tool.py", cwd));
         assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn script_comment_and_heredoc_body_are_not_git_commands() {
+        for body in [
+            "#!/bin/bash\n# git reset --hard HEAD~1\necho done\n",
+            "cat <<'EOF'\ngit reset --hard HEAD~1\nEOF\n",
+        ] {
+            let dir = script_dir(body);
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(
+                r.outcome,
+                cadence_hooks_core::Outcome::Allow,
+                "{body:?}: {:?}",
+                r.message
+            );
+        }
     }
 
     #[test]
