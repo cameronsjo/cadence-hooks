@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **`warn-changelog-entry` accepts an entry kept as a file under `changes/`.** A repository that keeps one file per change under a root `changes/` folder, and tells contributors not to edit `CHANGELOG.md`, got the nudge on pull requests that already had their file, asking for a `CHANGELOG.md` edit. When the base tracks a root `changes/README.md`, a file the branch adds under `changes/` now counts as the entry (a root `CHANGELOG.md` edit still counts too), and a branch with neither is nudged toward `changes/`. Editing the folder's README or an entry already on the base does not count. The nudge's first line now says "changelog entry" rather than naming `CHANGELOG.md`. (Linear CAM-3082)
+- **`warn-changelog-entry` accepts an entry kept as a file under `changes/`.** A repository that keeps one file per change under a root `changes/` folder, and tells contributors not to edit `CHANGELOG.md`, got the nudge on pull requests that already had their file, asking for a `CHANGELOG.md` edit. When the base tracks a root `changes/README.md`, a file the branch adds under `changes/` now counts as the entry (a root `CHANGELOG.md` edit still counts too), and a branch with neither is nudged toward `changes/`. In a monorepo with per-plugin changelogs, a file added under `changes/<plugin>/` pays that plugin, and the nudge names `changes/<plugin>/`. Editing the folder's README or an entry already on the base does not count. The nudge's first line now says "changelog entry" rather than naming `CHANGELOG.md`. (Linear CAM-3082)
 
 ## [0.144.0] - 2026-12-18
 

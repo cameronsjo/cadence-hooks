@@ -6,8 +6,9 @@ CAM-3082: `warn-changelog-entry` nudges on pull requests that already carry thei
 
 - In a root-class repository (no `plugins/*/CHANGELOG.md` tracked, a root `CHANGELOG.md` tracked), a root `changes/README.md` tracked at the base makes a file the branch adds under `changes/` count as the entry. Edits to `changes/README.md` or to an entry already on the base do not count. A root `CHANGELOG.md` edit still counts.
 - When such a branch has no entry, the nudge names `a new file under changes/ (see changes/README.md)` instead of `CHANGELOG.md`.
+- In a monorepo-class repository (`plugins/*/CHANGELOG.md` tracked) whose base also tracks a root `changes/README.md`, a file the branch adds under `changes/<name>/` pays plugin `<name>`, and the nudge names `changes/<name>/` when it is missing. A root `CHANGELOG.md` edit still never pays a plugin.
 - The nudge's first line reads `Code changed but no changelog entry.` rather than naming `CHANGELOG.md`.
-- Monorepo-class repositories and repositories with no tracked `CHANGELOG.md` behave as before.
+- Monorepo-class repositories without `changes/README.md`, and repositories with no tracked `CHANGELOG.md`, behave as before.
 - ADD "Changelog entry kept as a file", which names the root-class case of "Changelog nudge" it narrows.
 
 ## Capabilities

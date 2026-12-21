@@ -87,7 +87,7 @@ Rules for wiring:
 | `memory-guard` | PreToolUse (Write, Edit) | Enforce MEMORY.md line limits | run |
 | `git-safety` | PreToolUse (Bash) | Block force-push to main, reset --hard, etc. | run |
 | `warn-docs-update` | PreToolUse (Bash) | Nudge to review docs when creating a PR (`gh pr create`) | run |
-| `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes. A repo that tracks a root `changes/README.md` keeps entries as files: a file the branch adds under `changes/` counts, and the nudge names that folder | run |
+| `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes. A repo that tracks a root `changes/README.md` keeps entries as files: a file the branch adds under `changes/` (under `changes/<plugin>/` for a plugin in a monorepo) counts, and the nudge names that folder | run |
 | `warn-overshare` | PreToolUse (Bash, Write, Edit) | Nudge to audit about-to-ship content for personal-context overshare | run |
 | `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/polish` (cadence-forge:polish) before `gh pr create` | run |
 | `guard-held-close` | PreToolUse (Bash) | Block `gh issue close` when a candidate target is on the HELD ledger (`--ledger <file>` of `owner/repo#N` entries; `CADENCE_DRAIN_HELD` overrides). Errs toward blocking: every issue-shaped operand counts, an unreadable repo matches the number anywhere on the ledger. Confirm tier: the same command again in the same session passes once ([confirm tier](configuration.md#confirming-a-blocked-action-the-confirm-tier)) | run |

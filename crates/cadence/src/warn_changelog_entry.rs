@@ -13,7 +13,9 @@
 //!   base. Every plugin the branch touched owes its OWN `plugins/<name>/
 //!   CHANGELOG.md` entry — a root `CHANGELOG.md` edit never satisfies that
 //!   (cameronsjo/cadence's `docs/` root CHANGELOG.md is a session-reflection
-//!   artifact, not a plugin's).
+//!   artifact, not a plugin's). When a root `changes/README.md` is also
+//!   tracked, a new file under `changes/<name>/` pays plugin `<name>` too, and
+//!   the nudge names that folder.
 //! - **Root-class**: no per-plugin changelog is tracked, but a root
 //!   `CHANGELOG.md` is. The branch owes one entry there. When a root
 //!   `changes/README.md` is also tracked, the repo keeps entries as files
@@ -67,6 +69,9 @@ pub enum Owed {
     /// A new file under the root `changes/` folder — root-class with a root
     /// `changes/README.md` (CAM-3082).
     Fragment,
+    /// A new file under `changes/<name>/` — monorepo-class with a root
+    /// `changes/README.md`, one per touched plugin.
+    PluginFragment(String),
 }
 
 impl Owed {
@@ -76,6 +81,9 @@ impl Owed {
             Owed::PerPlugin(name) => format!("plugins/{name}/CHANGELOG.md"),
             Owed::RepoRoot => "CHANGELOG.md".to_string(),
             Owed::Fragment => "a new file under changes/ (see changes/README.md)".to_string(),
+            Owed::PluginFragment(name) => {
+                format!("a new file under changes/{name}/ (see changes/README.md)")
+            }
         }
     }
 }
@@ -414,6 +422,15 @@ fn changed_plugin_name(path: &str) -> Option<String> {
 pub fn missing_changelogs(changed: &[String], tracked_changelogs: &[String]) -> Vec<Owed> {
     let is_monorepo_class = tracked_changelogs.iter().any(|p| is_plugin_changelog(p));
 
+    let keeps_fragments = tracked_changelogs.iter().any(|p| p == CHANGES_README);
+    // A file under `prefix` that the base did not track is a new entry.
+    // Edits to the README or to an entry already on the base do not count.
+    let added_entry_under = |prefix: &str| {
+        changed.iter().any(|f| {
+            f.starts_with(prefix) && f.len() > prefix.len() && !tracked_changelogs.contains(f)
+        })
+    };
+
     if is_monorepo_class {
         let mut owed = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -425,8 +442,13 @@ pub fn missing_changelogs(changed: &[String], tracked_changelogs: &[String]) -> 
                 continue;
             }
             let expected = format!("plugins/{name}/CHANGELOG.md");
-            if !changed.iter().any(|c| c == &expected) {
+            if changed.iter().any(|c| c == &expected) {
+                continue;
+            }
+            if !keeps_fragments {
                 owed.push(Owed::PerPlugin(name));
+            } else if !added_entry_under(&format!("{CHANGES_DIR}{name}/")) {
+                owed.push(Owed::PluginFragment(name));
             }
         }
         return owed;
@@ -441,16 +463,8 @@ pub fn missing_changelogs(changed: &[String], tracked_changelogs: &[String]) -> 
     if changed.is_empty() || changed.iter().any(|f| f == "CHANGELOG.md") {
         return Vec::new();
     }
-    if tracked_changelogs.iter().any(|p| p == CHANGES_README) {
-        // Fragment-class: a file under `changes/` that the base did not track
-        // is this branch's entry. Edits to the README or to an entry already on
-        // the base do not count.
-        let added_entry = changed.iter().any(|f| {
-            f.starts_with(CHANGES_DIR)
-                && f.len() > CHANGES_DIR.len()
-                && !tracked_changelogs.contains(f)
-        });
-        if added_entry {
+    if keeps_fragments {
+        if added_entry_under(CHANGES_DIR) {
             return Vec::new();
         }
         return vec![Owed::Fragment];
@@ -642,6 +656,83 @@ mod tests {
         let changed = s(&["src/main.rs", "CHANGELOG.md"]);
         let tracked = s(&["CHANGELOG.md", "changes/README.md"]);
         assert!(missing_changelogs(&changed, &tracked).is_empty());
+    }
+
+    #[test]
+    fn monorepo_fragment_entry_under_plugin_folder_pays_that_plugin() {
+        let changed = s(&[
+            "plugins/cadence/skills/attune/SKILL.md",
+            "changes/cadence/add-thing.md",
+        ]);
+        let tracked = s(&["plugins/cadence/CHANGELOG.md", "changes/README.md"]);
+        assert!(missing_changelogs(&changed, &tracked).is_empty());
+    }
+
+    #[test]
+    fn monorepo_fragment_repo_without_entry_names_the_plugin_folder() {
+        let changed = s(&["plugins/cadence/skills/attune/SKILL.md"]);
+        let tracked = s(&["plugins/cadence/CHANGELOG.md", "changes/README.md"]);
+        let owed = missing_changelogs(&changed, &tracked);
+        assert_eq!(owed, vec![Owed::PluginFragment("cadence".to_string())]);
+        assert!(
+            owed[0].path().contains("changes/cadence/"),
+            "{}",
+            owed[0].path()
+        );
+    }
+
+    #[test]
+    fn monorepo_fragment_entry_for_another_plugin_does_not_pay() {
+        let changed = s(&[
+            "plugins/cadence/skills/attune/SKILL.md",
+            "changes/other/add-thing.md",
+            "changes/add-thing.md",
+        ]);
+        let tracked = s(&["plugins/cadence/CHANGELOG.md", "changes/README.md"]);
+        assert_eq!(
+            missing_changelogs(&changed, &tracked),
+            vec![Owed::PluginFragment("cadence".to_string())]
+        );
+    }
+
+    #[test]
+    fn monorepo_fragment_repo_existing_entry_edit_does_not_pay() {
+        let changed = s(&[
+            "plugins/cadence/skills/attune/SKILL.md",
+            "changes/cadence/old.md",
+        ]);
+        let tracked = s(&[
+            "plugins/cadence/CHANGELOG.md",
+            "changes/README.md",
+            "changes/cadence/old.md",
+        ]);
+        assert_eq!(
+            missing_changelogs(&changed, &tracked),
+            vec![Owed::PluginFragment("cadence".to_string())]
+        );
+    }
+
+    #[test]
+    fn monorepo_fragment_repo_plugin_changelog_edit_still_pays() {
+        let changed = s(&[
+            "plugins/cadence/skills/attune/SKILL.md",
+            "plugins/cadence/CHANGELOG.md",
+        ]);
+        let tracked = s(&["plugins/cadence/CHANGELOG.md", "changes/README.md"]);
+        assert!(missing_changelogs(&changed, &tracked).is_empty());
+    }
+
+    #[test]
+    fn monorepo_without_fragment_readme_ignores_changes_folder() {
+        let changed = s(&[
+            "plugins/cadence/skills/attune/SKILL.md",
+            "changes/cadence/add-thing.md",
+        ]);
+        let tracked = s(&["plugins/cadence/CHANGELOG.md"]);
+        assert_eq!(
+            missing_changelogs(&changed, &tracked),
+            vec![Owed::PerPlugin("cadence".to_string())]
+        );
     }
 
     #[test]
