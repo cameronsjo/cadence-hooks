@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A hook a plugin wires but this binary lacks says so once a day, not on every call.** A plugin newer than the binary made every matching tool call exit 1, which Claude Code shows as "hook failed". The notice now shows the first time each day for each hook or group member; later calls that day pass silently. This applies only when a hook payload is on stdin: an unknown flag, or a hand-typed unknown command, still exits 1 with the notice every time. A group's notice now says the member did not run and points at `cadence-hooks doctor` for the update command. The `version_mismatch` row is unchanged. (#1848)
 
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
