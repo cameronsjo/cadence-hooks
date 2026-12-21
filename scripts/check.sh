@@ -103,12 +103,20 @@ check_changelog() {
 }
 
 # CI runs the localize script on a clean checkout and fails on any diff. Here
-# the tree may hold uncommitted work, so compare the diff before and after.
+# the tree may hold uncommitted or untracked work, so compare a snapshot of the
+# tracked diff plus untracked file contents before and after.
+localize_snapshot() {
+  git diff --no-ext-diff -- .claude .agents/skills || return 1
+  git ls-files -o --exclude-standard -z -- .claude .agents/skills |
+    xargs -0 shasum -- 2>/dev/null
+  return 0
+}
+
 check_openspec_localize() {
   local before after
-  before="$(git diff --no-ext-diff -- .claude .agents/skills)" || return 1
+  before="$(localize_snapshot)" || return 1
   bash scripts/openspec-localize.sh || return 1
-  after="$(git diff --no-ext-diff -- .claude .agents/skills)" || return 1
+  after="$(localize_snapshot)" || return 1
   if [[ "$before" != "$after" ]]; then
     echo "    generated OpenSpec skills are not localized to the pinned CLI;"
     echo "    scripts/openspec-localize.sh rewrote them: review and commit the result"
