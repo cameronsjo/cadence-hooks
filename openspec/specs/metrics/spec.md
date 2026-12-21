@@ -853,3 +853,10 @@ The metrics loggers SHALL open a transcript only when its path resolves to a reg
 #### Scenario: Unrelated state files
 - **WHEN** `state/` holds old files named `failopen-version-mismatch`, `failopen-version-mismatch-short`, an uppercase-hex marker name, and a marker-named directory or symlink
 - **THEN** `metrics rotate` leaves every one of them, and the symlink's target, in place
+
+### Requirement: A transcript line that is not UTF-8 is skipped
+The `log-commit`, `log-session` and `log-subagent` transcript scans SHALL skip a line that is not valid UTF-8, as they skip any other malformed line, and keep scanning. Such a line MUST NOT fail the scan or drop the row. Byte offsets the scan reports SHALL still count the skipped line's bytes. The `metrics grade` and `metrics price` CLI actions still refuse such a file with an error.
+
+#### Scenario: One bad line in a transcript
+- **WHEN** a transcript holds two assistant messages with a line of invalid UTF-8 between them
+- **THEN** the scan counts both messages and the row is written
