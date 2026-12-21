@@ -10,3 +10,7 @@
 #### Scenario: Closing keyword in a comment or code
 - **WHEN** a merged PR's body is ``<!-- e.g. Closes #123 --> Example: `Closes #12` `` and issues 12 and 123 are OPEN
 - **THEN** neither hook reads a closing reference, and neither issue is closed
+
+#### Scenario: Code between a keyword and a number
+- **WHEN** a merged PR's body says ``Fixes `memory-guard` #12 regression`` and issue 12 is OPEN
+- **THEN** neither hook reads a closing reference, and issue 12 is not closed

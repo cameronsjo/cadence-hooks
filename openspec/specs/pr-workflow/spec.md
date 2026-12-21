@@ -122,6 +122,10 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 - **WHEN** a merged PR's body is ``<!-- e.g. Closes #123 --> Example: `Closes #12` `` and issues 12 and 123 are OPEN
 - **THEN** neither hook reads a closing reference, and neither issue is closed
 
+#### Scenario: Code between a keyword and a number
+- **WHEN** a merged PR's body says ``Fixes `memory-guard` #12 regression`` and issue 12 is OPEN
+- **THEN** neither hook reads a closing reference, and issue 12 is not closed
+
 ### Requirement: Merge auto-close wait in the background
 `verify-pr-autoclose-wait` (PostToolUse, Bash, wired `asyncRewake`) SHALL act only after `gh pr merge` of a PR GitHub reports MERGED within 10 minutes in `origin`'s repository. It SHALL resolve the PR from the payload's command and cwd once, before any wait, then check the referenced issues every 2 s with one `gh api graphql` call for up to `GH_AUTOCLOSE_WAIT_SECONDS` (default 10, at most 15), and stop silently when all read CLOSED. Its whole flow SHALL stop within 25 s.
 
