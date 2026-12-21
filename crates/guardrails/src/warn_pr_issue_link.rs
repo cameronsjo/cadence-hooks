@@ -8,8 +8,12 @@
 //! present, the file's contents are also scanned so a keyword inside the file
 //! is not false-flagged.
 
-use crate::issue_refs::{body_has_closing_keyword, has_closing_keyword};
-use cadence_hooks_core::shell::{gh_pr_segments, gh_pr_subcommand, tokenize};
+use crate::issue_refs::{body_has_closing_keyword, count_closing_keywords, has_closing_keyword};
+use cadence_hooks_core::gh_bodies::read_body_file;
+use cadence_hooks_core::shell::{
+    command_segments_with_dirs, command_word, executable_tokens, gh_pr_segments, gh_pr_subcommand,
+    skip_git_global_options, skip_transparent_prefixes, split_segments, tokenize,
+};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
 /// True when an executable segment invokes the literal `pr create` subcommand
@@ -92,6 +96,66 @@ fn nudge_message() -> String {
         .to_string()
 }
 
+/// The first `gh pr create` segment of `command` and its `--body-file`/`-F`,
+/// read relative to the directory that segment runs in. A directory the walk
+/// cannot read makes the read fail, which stays silent. `None` when no
+/// segment is a `gh pr create`.
+fn pr_create_segment(command: &str, cwd: &str) -> Option<(String, BodyFile)> {
+    let (segment, dir) = command_segments_with_dirs(command, cwd)
+        .into_iter()
+        .find(|(segment, _)| is_gh_pr_create(segment))?;
+    let body_file = match extract_body_file_path(&segment) {
+        None => BodyFile::Absent,
+        Some(path) => match read_body_file(&path, &dir) {
+            Ok(contents) => BodyFile::Contents(contents),
+            Err(_) => BodyFile::Unreadable,
+        },
+    };
+    Some((segment, body_file))
+}
+
+/// True when `segment` runs `git commit`.
+fn is_git_commit(segment: &str) -> bool {
+    let tokens = executable_tokens(segment);
+    let Some((head, args)) = skip_transparent_prefixes(&tokens).split_first() else {
+        return false;
+    };
+    command_word(head).as_ref() == "git"
+        && skip_git_global_options(args)
+            .first()
+            .is_some_and(|sub| sub == "commit")
+}
+
+/// True when the PR body may be taken from a commit message: `gh pr create
+/// --fill` (and its variants) in `create`, or a `git log`/`git show` anywhere
+/// in `command`.
+fn body_may_come_from_a_commit(command: &str, create: &str) -> bool {
+    command.contains("git log")
+        || command.contains("git show")
+        || tokenize(create)
+            .iter()
+            .any(|token| token == "-f" || token.starts_with("--fill"))
+}
+
+/// True when `command` holds a closing keyword that can reach the PR body: one
+/// anywhere but in a `git commit`. The body is often built before the create
+/// (`BODY="Closes #5"`, `echo "Closes #5" >> body.md`, a heredoc), and this
+/// check reads neither variables nor pending writes, so any such keyword counts.
+///
+/// Compared by count, because a heredoc body is in `command` but in no segment.
+fn has_keyword_outside_commits(command: &str, create: &str) -> bool {
+    let total = count_closing_keywords(command);
+    if total == 0 || body_may_come_from_a_commit(command, create) {
+        return total > 0;
+    }
+    let in_commits: usize = split_segments(command)
+        .iter()
+        .filter(|segment| is_git_commit(segment))
+        .map(|segment| count_closing_keywords(segment))
+        .sum();
+    total > in_commits
+}
+
 /// Nudges on `gh pr create` when no closing keyword is found in the PR body.
 pub struct WarnPrIssueLink;
 
@@ -110,16 +174,21 @@ impl Check for WarnPrIssueLink {
             return CheckResult::allow();
         }
 
-        // Resolve the body file (if any) into the three-state BodyFile.
-        let body_file = match extract_body_file_path(command) {
-            None => BodyFile::Absent,
-            Some(path) => match std::fs::read_to_string(&path) {
-                Ok(contents) => BodyFile::Contents(contents),
-                Err(_) => BodyFile::Unreadable,
-            },
-        };
+        // Resolve the body file (if any) into the three-state BodyFile. Only
+        // the `gh pr create` segment's own flag counts, so a `git commit -F`
+        // earlier in the command is never read as the PR body, and a relative
+        // path resolves where that segment runs: the payload cwd, moved by
+        // any `cd` before it (#1931).
+        // A `git commit -m "Fixes #3"` before it does not silence the nudge; a
+        // keyword anywhere else in the command does.
+        let cwd = input.cwd.as_deref().unwrap_or(".");
+        let (segment, body_file) = pr_create_segment(command, cwd)
+            .unwrap_or_else(|| (command.to_string(), BodyFile::Absent));
+        if has_keyword_outside_commits(command, &segment) {
+            return CheckResult::allow();
+        }
 
-        match judge_pr_create(command, &body_file) {
+        match judge_pr_create(&segment, &body_file) {
             Some(msg) => CheckResult::nudge(msg),
             None => CheckResult::allow(),
         }
@@ -436,6 +505,85 @@ mod tests {
             "gh pr create -t x --body-file /nonexistent/dir/body-that-cannot-exist.md",
         ));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    // A `-F` on another command is not the PR body, and a relative body file
+    // resolves against the payload cwd and a leading `cd` (#1931).
+    #[test]
+    fn check_reads_the_pr_create_segments_body_file() {
+        use cadence_hooks_core::test_builders::make_bash_with_cwd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("msg.txt"), "tidy").unwrap();
+        std::fs::write(root.join("body.md"), "Closes #5").unwrap();
+        // Same names, opposite contents in root and sub: reading the wrong
+        // directory changes the verdict.
+        std::fs::write(root.join("linked.md"), "tidy").unwrap();
+        std::fs::write(root.join("sub/linked.md"), "Closes #6").unwrap();
+        std::fs::write(root.join("nolink.md"), "Closes #7").unwrap();
+        std::fs::write(root.join("sub/nolink.md"), "tidy").unwrap();
+        let root_s = root.to_str().unwrap();
+        let msg = root.join("msg.txt");
+        let body = root.join("body.md");
+        for cmd in [
+            format!(
+                "git commit -F {} && gh pr create --title t --body-file {}",
+                msg.display(),
+                body.display()
+            ),
+            "gh pr create --title t --body-file body.md".to_string(),
+            "cd sub && gh pr create --title t -F linked.md".to_string(),
+            "gh pr create --title t --body \"$(cat <<'EOF'\nCloses #8\nEOF\n)\"".to_string(),
+        ] {
+            let result = WarnPrIssueLink.run(&make_bash_with_cwd(&cmd, root_s));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow, "{cmd}");
+        }
+        for cmd in [
+            "gh pr create --title t --body-file msg.txt",
+            "cd sub && gh pr create --title t -F nolink.md",
+            "gh pr create --title t --body-file linked.md",
+            r#"git commit -m "Fixes #3" && gh pr create --title t --body "tidy""#,
+        ] {
+            let result = WarnPrIssueLink.run(&make_bash_with_cwd(cmd, root_s));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+        }
+    }
+
+    // The keyword can reach the body without standing in the create segment: a
+    // variable set earlier, a body file this same command appends to or
+    // writes, or the commit message itself under `--fill` (#1931 review).
+    #[test]
+    fn check_allows_a_keyword_that_reaches_the_body_from_an_earlier_command() {
+        use cadence_hooks_core::test_builders::make_bash_with_cwd;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("body.md"), "tidy").unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let nudged: Vec<&str> = [
+            r#"BODY="Closes #5"; gh pr create --title t --body "$BODY""#,
+            r#"git commit -m "Fixes #3" && BODY="Closes #5" && gh pr create --title t --body "$BODY""#,
+            r#"echo "Closes #5" >> body.md && gh pr create --title t -F body.md"#,
+            "cat > body.md <<'EOF'\nCloses #5\nEOF\ngh pr create --title t -F body.md",
+            r#"git commit -m "Fixes #3" && gh pr create --fill"#,
+            r#"git commit -m "Fixes #3" && gh pr create --title t --body "$(git log -1 --format=%b)""#,
+        ]
+        .into_iter()
+        .filter(|cmd| {
+            WarnPrIssueLink.run(&make_bash_with_cwd(cmd, cwd)).outcome
+                != cadence_hooks_core::Outcome::Allow
+        })
+        .collect();
+        assert!(nudged.is_empty(), "false nudges: {nudged:#?}");
+        // Controls: a keyword only in the commit message still nudges.
+        for cmd in [
+            r#"BODY="tidy"; gh pr create --title t --body "$BODY""#,
+            r#"echo "tidy" >> body.md && gh pr create --title t -F body.md"#,
+            r#"git -C . commit -m "Fixes #3" && gh pr create --title t --body "tidy""#,
+            "git commit -m \"$(cat <<'EOF'\nFixes #3\nEOF\n)\" && gh pr create --title t --body tidy",
+        ] {
+            let result = WarnPrIssueLink.run(&make_bash_with_cwd(cmd, cwd));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+        }
     }
 
     #[test]
