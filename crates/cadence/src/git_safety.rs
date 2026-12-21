@@ -901,7 +901,11 @@ impl GitSafetyGuard {
             let tokens: Vec<&str> = norm_tokens.iter().map(String::as_str).collect();
             let normalized = tokens.join(" ");
             let action = script_action(git_subcommand(&tokens).unwrap_or_default());
-            if let Some(found) = self.check_blocked(&normalized, &tokens, None) {
+            // A script's branch is not looked up, so a bare-`HEAD` force push
+            // reads as an ordinary branch: it falls through to the routine
+            // force-push nudge instead of claiming the branch is unresolvable.
+            let unknown_branch = BranchResolution::Branch(String::new());
+            if let Some(found) = self.check_blocked(&normalized, &tokens, Some(&unknown_branch)) {
                 return Some((found, action));
             }
             if warned.is_none() {
@@ -1120,6 +1124,17 @@ mod tests {
         let cwd = dir.path().to_str().unwrap();
         let r = GitSafetyGuard.run(&make_bash_with_cwd("./tool.py", cwd));
         assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn script_bare_head_force_push_gets_the_routine_nudge() {
+        let dir = script_dir("git push --force origin HEAD\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = r.message.unwrap_or_default();
+        assert!(!msg.contains("unresolvable"), "{msg}");
+        assert!(msg.contains("Force push"), "{msg}");
     }
 
     #[test]
