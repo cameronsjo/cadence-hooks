@@ -32,6 +32,11 @@ pub fn has_closing_keyword(text: &str) -> bool {
     CLOSING_KW_RE.is_match(text)
 }
 
+/// How many closing-keyword issue references `text` contains.
+pub fn count_closing_keywords(text: &str) -> usize {
+    CLOSING_KW_RE.find_iter(text).count()
+}
+
 /// Extract sorted, deduplicated issue numbers from closing-keyword references.
 ///
 /// Finds all `closes #N`, `fixes #N`, `resolves #N` (and inflected variants),

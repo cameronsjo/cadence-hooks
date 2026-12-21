@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `warn-pr-issue-link` reads the body file of the `gh pr create` itself, not the first `-F` anywhere in the command (such as `git commit -F`). A relative body-file path now resolves against the session's working directory and any `cd` before it. (#1931)
+- `warn-pr-issue-link` reads the body file of the `gh pr create` itself, not the first `-F` anywhere in the command (such as `git commit -F`). A relative body-file path now resolves against the session's working directory and any `cd` before it. A closing keyword in a `git commit` message no longer counts as the PR body's, unless the body is taken from the commit (`--fill`). (#1931)
 
 ## [0.144.0] - 2026-12-18
 

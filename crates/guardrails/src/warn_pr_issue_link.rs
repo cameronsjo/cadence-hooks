@@ -8,10 +8,11 @@
 //! present, the file's contents are also scanned so a keyword inside the file
 //! is not false-flagged.
 
-use crate::issue_refs::has_closing_keyword;
+use crate::issue_refs::{count_closing_keywords, has_closing_keyword};
 use cadence_hooks_core::gh_bodies::read_body_file;
 use cadence_hooks_core::shell::{
-    command_segments_with_dirs, gh_pr_segments, gh_pr_subcommand, tokenize,
+    command_segments_with_dirs, command_word, executable_tokens, gh_pr_segments, gh_pr_subcommand,
+    skip_git_global_options, skip_transparent_prefixes, split_segments, tokenize,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
@@ -113,6 +114,48 @@ fn pr_create_segment(command: &str, cwd: &str) -> Option<(String, BodyFile)> {
     Some((segment, body_file))
 }
 
+/// True when `segment` runs `git commit`.
+fn is_git_commit(segment: &str) -> bool {
+    let tokens = executable_tokens(segment);
+    let Some((head, args)) = skip_transparent_prefixes(&tokens).split_first() else {
+        return false;
+    };
+    command_word(head).as_ref() == "git"
+        && skip_git_global_options(args)
+            .first()
+            .is_some_and(|sub| sub == "commit")
+}
+
+/// True when the PR body may be taken from a commit message: `gh pr create
+/// --fill` (and its variants) in `create`, or a `git log`/`git show` anywhere
+/// in `command`.
+fn body_may_come_from_a_commit(command: &str, create: &str) -> bool {
+    command.contains("git log")
+        || command.contains("git show")
+        || tokenize(create)
+            .iter()
+            .any(|token| token == "-f" || token.starts_with("--fill"))
+}
+
+/// True when `command` holds a closing keyword that can reach the PR body: one
+/// anywhere but in a `git commit`. The body is often built before the create
+/// (`BODY="Closes #5"`, `echo "Closes #5" >> body.md`, a heredoc), and this
+/// check reads neither variables nor pending writes, so any such keyword counts.
+///
+/// Compared by count, because a heredoc body is in `command` but in no segment.
+fn has_keyword_outside_commits(command: &str, create: &str) -> bool {
+    let total = count_closing_keywords(command);
+    if total == 0 || body_may_come_from_a_commit(command, create) {
+        return total > 0;
+    }
+    let in_commits: usize = split_segments(command)
+        .iter()
+        .filter(|segment| is_git_commit(segment))
+        .map(|segment| count_closing_keywords(segment))
+        .sum();
+    total > in_commits
+}
+
 /// Nudges on `gh pr create` when no closing keyword is found in the PR body.
 pub struct WarnPrIssueLink;
 
@@ -136,11 +179,14 @@ impl Check for WarnPrIssueLink {
         // earlier in the command is never read as the PR body, and a relative
         // path resolves where that segment runs: the payload cwd, moved by
         // any `cd` before it (#1931).
-        // The inline keyword is read from that segment too, so a
-        // `git commit -m "Fixes #3"` before it does not silence the nudge.
+        // A `git commit -m "Fixes #3"` before it does not silence the nudge; a
+        // keyword anywhere else in the command does.
         let cwd = input.cwd.as_deref().unwrap_or(".");
         let (segment, body_file) = pr_create_segment(command, cwd)
             .unwrap_or_else(|| (command.to_string(), BodyFile::Absent));
+        if has_keyword_outside_commits(command, &segment) {
+            return CheckResult::allow();
+        }
 
         match judge_pr_create(&segment, &body_file) {
             Some(msg) => CheckResult::nudge(msg),
@@ -500,6 +546,42 @@ mod tests {
             r#"git commit -m "Fixes #3" && gh pr create --title t --body "tidy""#,
         ] {
             let result = WarnPrIssueLink.run(&make_bash_with_cwd(cmd, root_s));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+        }
+    }
+
+    // The keyword can reach the body without standing in the create segment: a
+    // variable set earlier, a body file this same command appends to or
+    // writes, or the commit message itself under `--fill` (#1931 review).
+    #[test]
+    fn check_allows_a_keyword_that_reaches_the_body_from_an_earlier_command() {
+        use cadence_hooks_core::test_builders::make_bash_with_cwd;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("body.md"), "tidy").unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let nudged: Vec<&str> = [
+            r#"BODY="Closes #5"; gh pr create --title t --body "$BODY""#,
+            r#"git commit -m "Fixes #3" && BODY="Closes #5" && gh pr create --title t --body "$BODY""#,
+            r#"echo "Closes #5" >> body.md && gh pr create --title t -F body.md"#,
+            "cat > body.md <<'EOF'\nCloses #5\nEOF\ngh pr create --title t -F body.md",
+            r#"git commit -m "Fixes #3" && gh pr create --fill"#,
+            r#"git commit -m "Fixes #3" && gh pr create --title t --body "$(git log -1 --format=%b)""#,
+        ]
+        .into_iter()
+        .filter(|cmd| {
+            WarnPrIssueLink.run(&make_bash_with_cwd(cmd, cwd)).outcome
+                != cadence_hooks_core::Outcome::Allow
+        })
+        .collect();
+        assert!(nudged.is_empty(), "false nudges: {nudged:#?}");
+        // Controls: a keyword only in the commit message still nudges.
+        for cmd in [
+            r#"BODY="tidy"; gh pr create --title t --body "$BODY""#,
+            r#"echo "tidy" >> body.md && gh pr create --title t -F body.md"#,
+            r#"git -C . commit -m "Fixes #3" && gh pr create --title t --body "tidy""#,
+            "git commit -m \"$(cat <<'EOF'\nFixes #3\nEOF\n)\" && gh pr create --title t --body tidy",
+        ] {
+            let result = WarnPrIssueLink.run(&make_bash_with_cwd(cmd, cwd));
             assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
         }
     }

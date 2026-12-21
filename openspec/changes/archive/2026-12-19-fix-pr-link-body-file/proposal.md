@@ -5,6 +5,7 @@
 ## What Changes
 
 - The hook reads the `--body-file`/`-F` of the `gh pr create` segment only, and resolves a relative path against the payload `cwd` and any `cd` before that segment.
+- A closing keyword in a `git commit` no longer counts as the PR body's, unless the body may come from the commit (`--fill`, `git log`, `git show`). One anywhere else in the command still counts, since the body is often built in a variable or file first.
 - ADD "Closing keyword reminder reads the PR's own body file".
 
 ## Capabilities
