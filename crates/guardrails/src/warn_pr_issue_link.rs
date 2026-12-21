@@ -95,23 +95,22 @@ fn nudge_message() -> String {
         .to_string()
 }
 
-/// The `--body-file`/`-F` of the first `gh pr create` segment in `command`,
+/// The first `gh pr create` segment of `command` and its `--body-file`/`-F`,
 /// read relative to the directory that segment runs in. A directory the walk
-/// cannot read makes the read fail, which stays silent.
-fn pr_create_body_file(command: &str, cwd: &str) -> BodyFile {
-    let Some((segment, dir)) = command_segments_with_dirs(command, cwd)
+/// cannot read makes the read fail, which stays silent. `None` when no
+/// segment is a `gh pr create`.
+fn pr_create_segment(command: &str, cwd: &str) -> Option<(String, BodyFile)> {
+    let (segment, dir) = command_segments_with_dirs(command, cwd)
         .into_iter()
-        .find(|(segment, _)| is_gh_pr_create(segment))
-    else {
-        return BodyFile::Absent;
-    };
-    match extract_body_file_path(&segment) {
+        .find(|(segment, _)| is_gh_pr_create(segment))?;
+    let body_file = match extract_body_file_path(&segment) {
         None => BodyFile::Absent,
         Some(path) => match read_body_file(&path, &dir) {
             Ok(contents) => BodyFile::Contents(contents),
             Err(_) => BodyFile::Unreadable,
         },
-    }
+    };
+    Some((segment, body_file))
 }
 
 /// Nudges on `gh pr create` when no closing keyword is found in the PR body.
@@ -137,10 +136,13 @@ impl Check for WarnPrIssueLink {
         // earlier in the command is never read as the PR body, and a relative
         // path resolves where that segment runs: the payload cwd, moved by
         // any `cd` before it (#1931).
+        // The inline keyword is read from that segment too, so a
+        // `git commit -m "Fixes #3"` before it does not silence the nudge.
         let cwd = input.cwd.as_deref().unwrap_or(".");
-        let body_file = pr_create_body_file(command, cwd);
+        let (segment, body_file) = pr_create_segment(command, cwd)
+            .unwrap_or_else(|| (command.to_string(), BodyFile::Absent));
 
-        match judge_pr_create(command, &body_file) {
+        match judge_pr_create(&segment, &body_file) {
             Some(msg) => CheckResult::nudge(msg),
             None => CheckResult::allow(),
         }
@@ -469,7 +471,12 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         std::fs::write(root.join("msg.txt"), "tidy").unwrap();
         std::fs::write(root.join("body.md"), "Closes #5").unwrap();
-        std::fs::write(root.join("sub/body.md"), "Closes #6").unwrap();
+        // Same names, opposite contents in root and sub: reading the wrong
+        // directory changes the verdict.
+        std::fs::write(root.join("linked.md"), "tidy").unwrap();
+        std::fs::write(root.join("sub/linked.md"), "Closes #6").unwrap();
+        std::fs::write(root.join("nolink.md"), "Closes #7").unwrap();
+        std::fs::write(root.join("sub/nolink.md"), "tidy").unwrap();
         let root_s = root.to_str().unwrap();
         let msg = root.join("msg.txt");
         let body = root.join("body.md");
@@ -480,16 +487,21 @@ mod tests {
                 body.display()
             ),
             "gh pr create --title t --body-file body.md".to_string(),
-            "cd sub && gh pr create --title t -F body.md".to_string(),
+            "cd sub && gh pr create --title t -F linked.md".to_string(),
+            "gh pr create --title t --body \"$(cat <<'EOF'\nCloses #8\nEOF\n)\"".to_string(),
         ] {
             let result = WarnPrIssueLink.run(&make_bash_with_cwd(&cmd, root_s));
             assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow, "{cmd}");
         }
-        let result = WarnPrIssueLink.run(&make_bash_with_cwd(
+        for cmd in [
             "gh pr create --title t --body-file msg.txt",
-            root_s,
-        ));
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+            "cd sub && gh pr create --title t -F nolink.md",
+            "gh pr create --title t --body-file linked.md",
+            r#"git commit -m "Fixes #3" && gh pr create --title t --body "tidy""#,
+        ] {
+            let result = WarnPrIssueLink.run(&make_bash_with_cwd(cmd, root_s));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+        }
     }
 
     #[test]
