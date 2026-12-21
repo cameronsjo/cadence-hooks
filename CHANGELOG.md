@@ -26,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `CADENCE_DISABLE` now accepts hook names separated by spaces as well as commas, so a space-separated list no longer disables nothing (#1932)
 - `verify-pr-autoclose-wait` no longer closes the issues of a PR merged into a branch other than the default branch. GitHub leaves those open on purpose until the work reaches the default branch, so the hook now does nothing there. (#1923)
 - `verify-pr-autoclose` and `verify-pr-autoclose-wait` no longer read a closing keyword inside an HTML comment, a code span or a code block. GitHub ignores those, so the merge flow used to close such an issue as a straggler. (#1924)
+- `vault-git-guard` no longer blocks `git config get <key>`, `git config list`, `git archive` or `git difftool` in a vault. None of them changes the repository. (#1921)
 
 ## [0.144.0] - 2026-12-18
 

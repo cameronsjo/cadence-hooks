@@ -93,6 +93,8 @@ static READ_ONLY_VERBS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "interpret-trailers",
         "request-pull",
         "column",
+        "archive",
+        "difftool",
     ]
     .into_iter()
     .collect()
@@ -133,7 +135,6 @@ static WRITE_VERBS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "submodule",
         "lfs",
         "bisect",
-        "archive",
         "checkout-index",
         "sparse-checkout",
         "read-tree",
@@ -148,7 +149,6 @@ static WRITE_VERBS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "unpack-objects",
         "index-pack",
         "instaweb",
-        "difftool",
         "credential",
     ]
     .into_iter()
@@ -256,6 +256,30 @@ static TAG_LISTING_FLAGS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     .into_iter()
     .collect()
 });
+
+/// The first positional word of a `git config` call, skipping options and the
+/// values of the options that take one (`--file F get x` reads `get`).
+fn config_subcommand(args: &[String]) -> Option<&str> {
+    let mut iter = args.iter();
+    while let Some(tok) = iter.next() {
+        if tok == "--" {
+            return iter.next().map(String::as_str);
+        }
+        if tok.starts_with('-') {
+            if !tok.contains('=')
+                && matches!(
+                    tok.as_str(),
+                    "-f" | "--file" | "--blob" | "--type" | "--default" | "--comment" | "--value"
+                )
+            {
+                iter.next();
+            }
+            continue;
+        }
+        return Some(tok.as_str());
+    }
+    None
+}
 
 fn read_only_subcommands(verb: &str) -> Option<&'static [&'static str]> {
     match verb {
@@ -863,10 +887,6 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
             }
         }
 
-        if verb == "archive" && arg_tokens.iter().any(|t| t == "-l" || t == "--list") {
-            continue;
-        }
-
         if verb == "fetch" {
             if arg_tokens
                 .iter()
@@ -958,6 +978,10 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
                 .iter()
                 .any(|t| t.starts_with("--get") || t == "--list" || t == "-l")
             {
+                continue;
+            }
+            // git 2.46+ subcommand form: `git config get <key>`, `git config list`.
+            if config_subcommand(arg_tokens).is_some_and(|sub| matches!(sub, "get" | "list")) {
                 continue;
             }
             if arg_tokens.iter().any(|t| {
@@ -1240,6 +1264,36 @@ mod tests {
             &make_bash_cwd("git commit --allow-empty-message .claude/foo", &v),
             &v
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_config_archive_and_difftool_are_allowed() {
+        // #1921: these read the repository and change nothing in it.
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-1921");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "git config get user.name",
+            "git config --global get user.name",
+            "git config --file .git/config get core.bare",
+            "git config list",
+            "git config list --show-origin",
+            "git config --get user.name",
+            "git archive HEAD -o /tmp/x.tar",
+            "git archive --list",
+            "git difftool HEAD~1",
+        ] {
+            assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        for cmd in [
+            "git config set user.name x",
+            "git config user.name x",
+            "git config unset user.name",
+            "git config --unset user.name",
+        ] {
+            assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
