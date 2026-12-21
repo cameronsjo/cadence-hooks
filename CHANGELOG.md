@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `warn-shell-gate-traps` no longer gives its zsh-only advice (`${PIPESTATUS[0]}` is empty, `$NAME:x` modifiers, a leading `=`, `$VAR` as a command) when the Bash tool runs bash, as on Linux and in cloud sessions. It reads `SHELL` to tell, and falls back to macOS when `SHELL` is unset. (#1936)
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
 
 ## [0.144.0] - 2026-12-18
 
