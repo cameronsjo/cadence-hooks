@@ -84,6 +84,8 @@
 //! `CADENCE_ALLOW_SENSITIVE_TERMS` downgrades `redact-external-content`'s
 //! identity-tier block to a nudge, and that guard is in [`PROTECTED_GUARDS`]:
 //! no bypass banner prints, only a provenance row in `bypasses.jsonl`.
+//! `CADENCE_ALLOW_SECRET_OUTPUT` turns off `redact-secret-output`'s masking,
+//! though that hook is in [`PROTECTED_GUARDS`] too.
 //! `CADENCE_METRICS_DIR` relocates that ledger, so one `env` block setting
 //! both leaves no durable record where the operator's tooling reads
 //! (cadence-hooks#963 holds the design call). `CADENCE_ALLOW_MAIN` and

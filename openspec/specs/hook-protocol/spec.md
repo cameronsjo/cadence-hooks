@@ -159,7 +159,7 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 - **THEN** the context names every protected guard as switched off and says to check `.claude/settings.json`
 
 #### Scenario: Armed allow-switches
-- **WHEN** any of `CADENCE_ALLOW_SENSITIVE_TERMS`, `CADENCE_ALLOW_MAIN`, `CADENCE_NO_ENFORCE_WORKTREE`, `CADENCE_BYPASS`, `CADENCE_DISABLE`, `CADENCE_MARKER_DIR` or `CADENCE_METRICS_DIR` is non-empty
+- **WHEN** any of `CADENCE_ALLOW_SENSITIVE_TERMS`, `CADENCE_ALLOW_SECRET_OUTPUT`, `CADENCE_ALLOW_MAIN`, `CADENCE_NO_ENFORCE_WORKTREE`, `CADENCE_BYPASS`, `CADENCE_DISABLE`, `CADENCE_MARKER_DIR` or `CADENCE_METRICS_DIR` is non-empty
 - **THEN** one line names each armed switch
 
 #### Scenario: Normal session
