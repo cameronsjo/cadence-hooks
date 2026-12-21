@@ -100,11 +100,11 @@ fn repeated_unknown_subcommand_writes_one_version_mismatch_row_per_pair() {
     // exits 0 with nothing on stderr, so Claude Code stops showing "hook
     // failed" on every matching call (#1848).
     let run = |ns: &str, sub: &str, first: bool| {
-        let out = cadence_hooks()
-            .args([ns, sub])
-            .env("CADENCE_METRICS_DIR", tmp.path())
-            .output()
-            .expect("failed to execute binary");
+        let out = run_with_stdin(
+            &[ns, sub],
+            tmp.path(),
+            br#"{"hook_event_name":"PreToolUse","session_id":"s"}"#,
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
         if first {
             assert_eq!(out.status.code(), Some(1), "{stderr}");
@@ -131,6 +131,47 @@ fn repeated_unknown_subcommand_writes_one_version_mismatch_row_per_pair() {
     let rows = failopen_rows(tmp.path());
     assert_eq!(rows.len(), 2, "a second pair gets its own row: {rows:?}");
     assert_eq!(rows[1]["subcommand"], "other-hook");
+}
+
+/// Run the binary with `stdin` piped in, against `metrics_dir`.
+fn run_with_stdin(args: &[&str], metrics_dir: &std::path::Path, stdin: &[u8]) -> Output {
+    let mut child = cadence_hooks()
+        .args(args)
+        .env("CADENCE_METRICS_DIR", metrics_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn binary");
+    if let Some(mut pipe) = child.stdin.take() {
+        match pipe.write_all(stdin) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("failed to write child stdin: {e}"),
+        }
+    }
+    child.wait_with_output().expect("failed to wait on binary")
+}
+
+/// A hand run that clap rejects fails every time: an unknown flag on a known
+/// command (`redact-scan --bad-flag`) and an unknown subcommand with no hook
+/// payload on stdin. A silent exit 0 there reads as a clean run (#1917 review).
+#[test]
+fn a_cli_typo_fails_every_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["cadence", "redact-scan", "--no-such-flag"][..],
+        &["cadence", "redact-scan", "--other-bad-flag"][..],
+        &["future-plugin", "some-hook"][..],
+    ] {
+        for _ in 0..2 {
+            let out = run_with_stdin(args, tmp.path(), b"some text to scan");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("unrecognized"), "{args:?}: {stderr}");
+            assert!(!stderr.contains("once a day"), "{args:?}: {stderr}");
+        }
+    }
 }
 
 #[test]

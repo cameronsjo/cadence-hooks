@@ -220,7 +220,7 @@ pub fn run(
 
 /// What `try` found on a non-terminal stdin.
 #[derive(Debug, PartialEq)]
-enum Piped {
+pub(crate) enum Piped {
     /// A payload: anything but whitespace.
     Payload(String),
     /// Nothing, or only whitespace (stdin is `/dev/null`, or closed at once).
@@ -246,7 +246,7 @@ enum ReadEvent {
 /// dropping its bytes would run the sample in place of the payload. On a
 /// timeout the thread is left blocked on the read; the process exits when
 /// `try` finishes, which ends it.
-fn read_piped<R: Read + Send + 'static>(mut reader: R, wait: Duration) -> Piped {
+pub(crate) fn read_piped<R: Read + Send + 'static>(mut reader: R, wait: Duration) -> Piped {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];

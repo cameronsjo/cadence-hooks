@@ -1539,6 +1539,27 @@ fn argv_hook_label(argv: &[String]) -> Option<String> {
     (!tokens.is_empty()).then(|| tokens.join(" "))
 }
 
+/// True when stdin carries a Claude Code hook payload (a JSON object with a
+/// non-empty `hook_event_name`). Waits at most a second for the first byte; a
+/// terminal, empty stdin or anything else reads as a hand run.
+fn stdin_is_hook_payload() -> bool {
+    use std::io::IsTerminal as _;
+    if std::io::stdin().is_terminal() {
+        return false;
+    }
+    match try_hook::read_piped(std::io::stdin(), std::time::Duration::from_secs(1)) {
+        try_hook::Piped::Payload(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .ok()
+            .and_then(|v| {
+                v.get("hook_event_name")
+                    .and_then(|h| h.as_str())
+                    .map(|h| !h.is_empty())
+            })
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
 fn main() {
     // Restore the default SIGPIPE disposition before anything can write to
     // stdout. Rust leaves SIGPIPE ignored, which turns `cadence-hooks … | head`
@@ -1734,12 +1755,21 @@ fn main() {
                         // A plugin wired to a hook this binary lacks fires on
                         // every matching tool call, and Claude Code shows each
                         // exit 1 as "hook failed". Say it once a day per hook;
-                        // later calls pass silently (#1848).
-                        if !cadence_hooks_metrics::claim_version_mismatch_notice(
-                            installed,
-                            namespace.as_deref(),
-                            subcommand.as_deref(),
-                        ) {
+                        // later calls pass silently (#1848). Only for an
+                        // unknown hook name run with a hook payload on stdin:
+                        // a CLI typo (`redact-scan --bad-flag`) or an unknown
+                        // flag must fail every time, or a caller reading
+                        // "exit 0, empty stderr" as success acts on a run that
+                        // never happened.
+                        let rate_limited = e.kind() == clap::error::ErrorKind::InvalidSubcommand
+                            && stdin_is_hook_payload();
+                        if rate_limited
+                            && !cadence_hooks_metrics::claim_version_mismatch_notice(
+                                installed,
+                                namespace.as_deref(),
+                                subcommand.as_deref(),
+                            )
+                        {
                             process::exit(0);
                         }
                         eprintln!(
@@ -1753,9 +1783,13 @@ fn main() {
                              Or download the latest release:\n\
                              \x20 https://github.com/cameronsjo/cadence-hooks/releases/latest\n\
                              \n\
-                             This notice shows once a day for this hook; later calls pass silently.\n\
-                             \n\
-                             Underlying error: {e}"
+                             {repeat}\
+                             Underlying error: {e}",
+                            repeat = if rate_limited {
+                                "This notice shows once a day for this hook; later calls pass silently.\n\n"
+                            } else {
+                                ""
+                            }
                         );
                         process::exit(1);
                     }
