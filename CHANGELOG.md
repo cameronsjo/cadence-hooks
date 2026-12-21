@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `guard-critical-grade` no longer blocks `gh pr create` or `gh issue create` when the title or body text starts with `-`. It skips the value of each value-taking flag instead of reading it as a short-flag cluster. (#1919)
 - `CADENCE_DISABLE` now accepts hook names separated by spaces as well as commas, so a space-separated list no longer disables nothing (#1932)
 - `verify-pr-autoclose-wait` no longer closes the issues of a PR merged into a branch other than the default branch. GitHub leaves those open on purpose until the work reaches the default branch, so the hook now does nothing there. (#1923)
+- `verify-pr-autoclose` and `verify-pr-autoclose-wait` no longer read a closing keyword inside an HTML comment, a code span or a code block. GitHub ignores those, so the merge flow used to close such an issue as a straggler. (#1924)
 
 ## [0.144.0] - 2026-12-18
 

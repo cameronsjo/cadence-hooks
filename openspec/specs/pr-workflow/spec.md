@@ -127,11 +127,19 @@ This narrows "Changelog nudge" when the PR's base tracks a root `changes/README.
 - **THEN** the hook nudges `PR body has no closing keyword`
 
 ### Requirement: Auto-close verification and straggler close
-`verify-pr-autoclose` (PostToolUse, Bash) SHALL, after `gh pr create`, read the PR at the URL gh printed and nudge when a closing reference names an issue that is CLOSED or unreadable. On `gh pr merge` it SHALL exit 0 without running `git` or `gh`.
+`verify-pr-autoclose` (PostToolUse, Bash) SHALL, after `gh pr create`, read the PR at the URL gh printed and nudge when a closing reference names an issue that is CLOSED or unreadable. On `gh pr merge` it SHALL exit 0 without running `git` or `gh`. A closing reference inside an HTML comment, a fenced code block or an inline code span MUST NOT count, in this hook or in `verify-pr-autoclose-wait`, because GitHub does not read one there.
 
 #### Scenario: Merge on the sync half
 - **WHEN** `gh pr merge 7` runs
 - **THEN** `verify-pr-autoclose` exits 0 with no output and spawns no process
+
+#### Scenario: Closing keyword in a comment or code
+- **WHEN** a merged PR's body is ``<!-- e.g. Closes #123 --> Example: `Closes #12` `` and issues 12 and 123 are OPEN
+- **THEN** neither hook reads a closing reference, and neither issue is closed
+
+#### Scenario: Code between a keyword and a number
+- **WHEN** a merged PR's body says ``Fixes `memory-guard` #12 regression`` and issue 12 is OPEN
+- **THEN** neither hook reads a closing reference, and issue 12 is not closed
 
 ### Requirement: Merge auto-close wait in the background
 `verify-pr-autoclose-wait` (PostToolUse, Bash, wired `asyncRewake`) SHALL act only after `gh pr merge` of a PR GitHub reports MERGED within 10 minutes in `origin`'s repository. It SHALL resolve the PR from the payload's command and cwd once, before any wait, then check the referenced issues every 2 s with one `gh api graphql` call for up to `GH_AUTOCLOSE_WAIT_SECONDS` (default 10, at most 15), and stop silently when all read CLOSED. Its whole flow SHALL stop within 25 s.

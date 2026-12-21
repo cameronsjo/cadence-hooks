@@ -8,7 +8,7 @@
 //! present, the file's contents are also scanned so a keyword inside the file
 //! is not false-flagged.
 
-use crate::issue_refs::has_closing_keyword;
+use crate::issue_refs::{body_has_closing_keyword, has_closing_keyword};
 use cadence_hooks_core::shell::{gh_pr_segments, gh_pr_subcommand, tokenize};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
@@ -73,7 +73,7 @@ pub(crate) fn judge_pr_create(command: &str, body_file: &BodyFile) -> Option<Str
 
     match body_file {
         // File read and contains a keyword — silent.
-        BodyFile::Contents(contents) if has_closing_keyword(contents) => None,
+        BodyFile::Contents(contents) if body_has_closing_keyword(contents) => None,
         // File read but no keyword anywhere — nudge.
         BodyFile::Contents(_) => Some(nudge_message()),
         // Flag present but the file could not be read — stay silent (ADR-0001).
