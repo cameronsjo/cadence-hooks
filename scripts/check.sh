@@ -2,40 +2,54 @@
 # Run the fast local subset of CI (.github/workflows/ci.yml) and list what failed.
 #
 # CI stays the authority, with its own pinned toolchain. This is the subset a
-# laptop can run before pushing, and the check a forgectl worker's Stop gate
-# calls. Every step runs even after one fails, so one run lists every failure.
+# laptop can run before pushing. Every step runs even after one fails, so one
+# run lists every failure. The full cargo test suite takes over an hour on a
+# loaded machine; --no-test skips it for a fast check (fmt, clippy, scripts).
 #
 # Runs (ci.yml job in brackets):
 #   tools           cargo, rustfmt, clippy, git, python3, node, npm present
 #   fmt             cargo fmt --all -- --check                      [check]
-#   clippy          cargo clippy --workspace --all-targets -D warnings  [check]
-#   test            cargo test --workspace --no-fail-fast           [check]
+#   clippy          cargo clippy --workspace --all-targets -- -D warnings  [check]
+#   test            cargo test --workspace --no-fail-fast (not with --no-test)  [check]
 #   metrics-check-test  scripts/test-check-metrics-isolation.sh     [check]
 #   changelog-test  scripts/test-check-changelog-sections.sh        [changelog]
 #   changelog       scripts/check-changelog-sections.sh <base>      [changelog]
 #   openspec        scripts/openspec.sh validate --all --strict     [openspec]
+#                   (the first run does an npm ci of the pinned CLI, so needs network)
 #   rea-generator   python3 -I scripts/test_generate_rea_local_tools.py  [openspec]
 #   openspec-localize  scripts/openspec-localize.sh changes nothing [openspec]
+#                   (runs in place: it can rewrite .claude and .agents/skills)
 #
 # Left to CI: the Windows leg, the release-profile timing budgets
 # (CADENCE_TIMING_TESTS=1, a full --release build), and
 # check-metrics-isolation.sh against the default config dir, which only means
 # something on a runner that started with no ledgers.
 #
-# Usage: scripts/check.sh [BASE]   (BASE for the changelog check, default origin/main)
+# Usage: scripts/check.sh [--no-test] [BASE]
+#   BASE is the changelog check's base ref, default origin/main.
 # Exit 0 when every step passed, 1 when any failed.
 set -uo pipefail
 
-case "${1:-}" in
-  -h | --help | help)
-    sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
-    exit 0
-    ;;
-esac
+run_test_suite=1
+base=origin/main
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h | --help | help)
+      sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    --no-test) run_test_suite=0 ;;
+    -*)
+      echo "check.sh: unknown option: $1 (see --help)" >&2
+      exit 2
+      ;;
+    *) base="$1" ;;
+  esac
+  shift
+done
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 1
-base="${1:-origin/main}"
 
 # rustup installs cargo here, and a non-login shell may not have it on PATH.
 PATH="${HOME:-}/.cargo/bin:${PATH}"
@@ -105,7 +119,11 @@ check_openspec_localize() {
 step tools check_tools
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
-step test run_tests
+if [[ $run_test_suite -eq 1 ]]; then
+  step test run_tests
+else
+  printf '==> test\n    skipped (--no-test)\n'
+fi
 step metrics-check-test bash scripts/test-check-metrics-isolation.sh
 step changelog-test bash scripts/test-check-changelog-sections.sh
 step changelog check_changelog
