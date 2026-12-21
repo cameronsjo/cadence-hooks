@@ -73,7 +73,7 @@ const REBASE_RECOVERY: &str =
 
 /// Appended to the history nudge when a segment switches branches with force:
 /// the way to keep the edits.
-const STASH_FIRST: &str = "\nA forced switch drops uncommitted edits to tracked files. To keep them, run `git stash` first.";
+const STASH_FIRST: &str = "\nA forced switch drops uncommitted edits to tracked files. To keep them, commit them first (`git commit -am wip`), or run `git stash`.";
 
 /// True when a `git checkout` / `git switch` segment switches with force
 /// (`-f`, `--force`, a short cluster carrying `f`, or switch's
@@ -2285,9 +2285,11 @@ mod tests {
                 "{cmd} must nudge"
             );
             let msg = result.message.unwrap_or_default();
+            let commit = msg.find("git commit -am wip");
+            let stash = msg.find("git stash");
             assert!(
-                msg.contains("git stash"),
-                "{cmd} nudge must name git stash: {msg}"
+                commit.is_some() && stash.is_some() && commit < stash,
+                "{cmd} nudge must name a wip commit, then git stash: {msg}"
             );
         }
     }
