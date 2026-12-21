@@ -1003,7 +1003,10 @@ pub fn scan_and_grade_reader<R: BufRead>(
 }
 
 /// Like [`scan_and_grade_reader`], invoking `on_line` for every raw trimmed
-/// transcript line during the same streaming pass.
+/// transcript line during the same streaming pass. A line that is not UTF-8
+/// is skipped before `on_line`, so the hook can see fewer lines than the
+/// file holds; its one caller (`log_session`'s scanners) reads each line on
+/// its own and keeps no line count.
 pub fn scan_and_grade_reader_with_line_hook<R: BufRead>(
     mut reader: R,
     prices: &Prices,

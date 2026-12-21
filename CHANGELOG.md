@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **A transcript line that is not valid UTF-8 no longer drops a commit row or session grade.** The token scan and the session grader read each line as text, and one undecodable line failed the whole scan. They now skip that line like any other malformed line and keep going; byte offsets still count it. (#1758)
+- **A transcript line that is not valid UTF-8 no longer drops a commit, session or subagent row.** The token scan, the session grader and the subagent transcript read each the file as text, and one undecodable line failed the whole scan. They now skip that line like any other malformed line and keep going; byte offsets still count it. The `metrics grade` and `metrics price` CLI actions still exit with an error on such a file. (#1758)
 
 ## [0.144.0] - 2026-12-18
 
