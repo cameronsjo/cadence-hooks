@@ -10,6 +10,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`git-safety` no longer blocks `git push --force origin HEAD` when git cannot name the branch.** Outside a repository, on a detached `HEAD`, or when the command runs the push in more than 16 directories (past the lookup cap), the guard did not read a protected branch, so the push now gets the routine force-push nudge instead (cadence-ecosystem ADR-0046 rule 2). A push of `HEAD` while on `main` or `master` still blocks. (#1638)
 
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
