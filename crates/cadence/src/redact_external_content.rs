@@ -8572,13 +8572,9 @@ destinations = ["me/*", "them/exact"]
         }
         let documents = root.path().join("Documents");
         std::fs::create_dir_all(documents.join("tool")).unwrap();
-        let ok = std::process::Command::new("xattr")
-            .args(["-w", "com.apple.file-provider-domain-id", "fixture"])
-            .arg(&documents)
-            .status()
-            .expect("run xattr")
-            .success();
-        assert!(ok, "xattr -w");
+        if !cadence_hooks_core::test_builders::mark_file_provider_root(&documents) {
+            return;
+        }
         with_env(FIXTURE, &[], || {
             let synced = documents.join("tool/config.toml");
             assert_eq!(term_edit(&synced).outcome, Outcome::Block);

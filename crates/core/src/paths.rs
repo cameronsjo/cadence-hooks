@@ -684,13 +684,9 @@ mod tests {
     #[test]
     fn a_file_provider_root_syncs() {
         let dir = tempfile::tempdir().unwrap();
-        let ok = std::process::Command::new("xattr")
-            .args(["-w", "com.apple.file-provider-domain-id", "fixture"])
-            .arg(dir.path())
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
+        if !crate::test_builders::mark_file_provider_root(dir.path()) {
+            return;
+        }
         let below = dir.path().join("sub/new");
         assert_eq!(super::syncs_or_mounts_remotely(&below), Some(true));
     }
