@@ -7193,12 +7193,12 @@ mod tests {
             cadence_hooks_core::Outcome::Block,
             "a read runuser or su runs",
         );
-        // Without `--`, getopt permutes, takes `head`'s `-c` as runuser's
-        // own and refuses it beside `-u`: nothing runs.
+        // Without `--`, a permuting getopt refuses this line, but one that
+        // does not permute (`POSIXLY_CORRECT`) runs `head`: read it fail-closed.
         assert_bash(
             &["runuser -u app head -c 5 .env"],
-            cadence_hooks_core::Outcome::Allow,
-            "a runuser command line runuser refuses",
+            cadence_hooks_core::Outcome::Block,
+            "a runuser command line that runs its command without `--`",
         );
         // Control: runuser runs this, and the file is not a secret.
         assert_bash(
