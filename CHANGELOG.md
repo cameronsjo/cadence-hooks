@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `verify-pr-autoclose` and `verify-pr-autoclose-wait` no longer read a closing keyword inside an HTML comment, a code span or a code block. GitHub ignores those, so the merge flow used to close such an issue as a straggler. (#1924)
 - `vault-git-guard` no longer blocks `git config get <key>`, `git config list`, `git archive` or `git difftool` in a vault. None of them changes the repository. (#1921)
 - `vault-git-guard` no longer blocks commands that only mention git in quoted text, such as `grep "git commit" notes/` or a commit message, or that name a `<dir>/git` folder as an argument. A quoted git run by a shell (`bash -c "git push"`) is still judged, and so is one between two heredocs that end with the same marker. (#1920)
+- `memory-guard` no longer blocks an edit that shrinks a `MEMORY.md` already over 200 lines; it nudges instead. Moving, renaming or deleting the file is allowed. Growing it past the limit still blocks. (#1922)
 
 ## [0.144.0] - 2026-12-18
 
