@@ -34,6 +34,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `migrate-config` no longer says "no legacy config found" when it skipped a legacy file. The summary now counts skipped files, and an unreadable legacy file makes it exit 1. (#1934)
 - `warn-pr-issue-link` reads the body file of the `gh pr create` itself, not the first `-F` anywhere in the command (such as `git commit -F`). A relative body-file path now resolves against the session's working directory and any `cd` before it. A closing keyword in a `git commit` message no longer counts as the PR body's, unless the body is taken from the commit (`--fill`). (#1931)
 - `/clear` no longer triggers the loose-ends backstop. The session after a clear continues the same work, so `backstop-record` now skips a SessionEnd with reason `clear` (a `group` member now receives the payload's `reason`), and `backstop-warn` stays silent and keeps the marker on a `clear` or `compact` start. (#1928)
+- `doctor`'s slow-hook scan now counts `group` hooks, labelled by their members. It used to skip them, though groups are the hooks most likely to hit their timeout. (#1935)
 
 ## [0.144.0] - 2026-12-18
 
