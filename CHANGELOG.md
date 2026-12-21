@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - **A transcript line that is not valid UTF-8 no longer drops a commit, session or subagent row.** The token scan, the session grader and the subagent transcript read each the file as text, and one undecodable line failed the whole scan. They now skip that line like any other malformed line and keep going; byte offsets still count it. The `metrics grade` and `metrics price` CLI actions still exit with an error on such a file. (#1758)
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
 
 ## [0.144.0] - 2026-12-18
 
