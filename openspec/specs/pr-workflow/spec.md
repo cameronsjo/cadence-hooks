@@ -68,7 +68,7 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 - **THEN** it exits 1 and writes nothing
 
 ### Requirement: Polish record options and exit codes
-`record-polish` SHALL accept `--scope full|code|docs`, repeatable `--arm NAME=STATE`, `--arm-model NAME=FAMILY` and `--arm-report NAME=PATH` (each only beside `--arm` for that name), `--fresh` to replace rather than merge the prior roster, and `--skip <reason>` alone. It MUST exit 0 when a marker was written, 1 when nothing was written, and 2 on a usage error. `CADENCE_DISABLE` MUST NOT affect it; under `CADENCE_BYPASS=1` it SHALL exit 0 writing nothing.
+`record-polish` SHALL accept `--scope full|code|docs`, repeatable `--arm NAME=STATE`, `--arm-model NAME=FAMILY` and `--arm-report NAME=PATH` (each only beside `--arm` for that name), `--fresh` to replace rather than merge the prior roster, and `--skip <reason>` alone. It MUST exit 0 when a marker was written, 1 when nothing was written or on an unknown flag, and 2 on any other usage error. `CADENCE_DISABLE` MUST NOT affect it; under `CADENCE_BYPASS=1` it SHALL exit 0 writing nothing.
 
 #### Scenario: Unknown scope
 - **WHEN** `record-polish --scope everything` runs

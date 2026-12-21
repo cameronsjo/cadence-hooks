@@ -25,14 +25,14 @@ A hook subcommand SHALL read one JSON payload on stdin and answer with one verdi
 - **THEN** it exits 0 with no stdout and no stderr
 
 ### Requirement: Not run by hand
-A hook subcommand whose stdin is an interactive terminal SHALL print guidance naming `cadence-hooks try <ns> <hook>` and a sample payload, and MUST exit 1 without waiting for input. A bare `cadence-hooks`, or a namespace with no hook, MUST exit 1 saying hooks are invoked by Claude Code plugins. An unknown subcommand or flag MUST exit 1, never 2, saying a plugin likely expects a newer cadence-hooks, and SHALL record a `version_mismatch` row in `failopen.jsonl`.
+A hook subcommand whose stdin is a terminal SHALL print a `cadence-hooks try <ns> <hook>` hint with a sample payload and MUST exit 1 without waiting. A bare `cadence-hooks`, or a namespace with no hook, MUST exit 1 saying hooks are invoked by Claude Code plugins. An unknown subcommand or flag MUST exit 1, never 2, saying a plugin likely expects a newer cadence-hooks, and SHALL record a `version_mismatch` row in `failopen.jsonl`; a hook's same-day repeat of an unknown subcommand exits 0 silently.
 
 #### Scenario: Bare run in a terminal
 - **WHEN** an operator runs `cadence-hooks cadence git-safety` at a terminal with nothing piped
 - **THEN** it prints the `cadence-hooks try` hint to stderr and exits 1
 
 #### Scenario: Plugin newer than the binary
-- **WHEN** a plugin runs `cadence-hooks future-ns hook`
+- **WHEN** a plugin runs `cadence-hooks future-ns hook` for the first time that day
 - **THEN** the exit status is 1, stderr says `unrecognized subcommand or arguments`, and the tool call proceeds
 
 ### Requirement: Fail open on the binary's own failure
@@ -371,7 +371,7 @@ An unknown flag, or an unknown subcommand run without a hook payload on stdin (J
 - **THEN** both runs exit 1 with the notice
 
 ### Requirement: Argument parse errors fail open
-On a hook invocation, every argument parse error MUST exit 1, never 2, except `--help`, `--version` and a same-day repeat of an unknown subcommand. This covers a missing or invalid option value, a non-UTF-8 or missing argument, and an unknown subcommand or flag. Stderr SHALL then name the error, and a `version_mismatch` row naming the error kind SHALL be recorded in `failopen.jsonl`. A CLI action (any command that is not a hook, `cadence redact-scan` included) keeps exit 2 for a usage error.
+On a hook invocation, every argument parse error MUST exit 1, never 2, except `--help`, `--version` and a same-day repeat of an unknown subcommand. This covers a missing or invalid option value, a non-UTF-8 or missing argument, and an unknown subcommand or flag. Stderr SHALL then name the error, and `failopen.jsonl` SHALL gain a `version_mismatch` row naming its kind. A CLI action (not a hook, such as `cadence redact-scan`) exits 1 on an unknown subcommand or flag and 2 on any other usage error.
 
 #### Scenario: Option value missing
 - **WHEN** a plugin runs `cadence-hooks cadence platform-drift --baseline` with no value

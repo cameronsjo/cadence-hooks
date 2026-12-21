@@ -799,11 +799,11 @@ When a check returns `Allow`, the dispatch seam SHALL increment a private (`0700
 - **THEN** yesterday's counts are appended to `rollups/hook-calls-daily.jsonl`, yesterday's state directory is removed, and today's live state directory stays in place
 
 ### Requirement: Version-mismatch rows are limited to one per version pair per day
-`failopen.jsonl` SHALL gain at most one `version_mismatch` row per (binary version, namespace, subcommand) per UTC day. A repeat the same day MUST write no row and MUST NOT change the exit code or the stderr notice. A marker under `state/` records each pair, and a marker that cannot be written MUST NOT suppress the row. Other `reason` values are not limited.
+`failopen.jsonl` SHALL gain at most one `version_mismatch` row per (binary version, namespace, subcommand) per UTC day. A repeat the same day MUST write no row. The row limit MUST NOT change the exit code or the stderr notice, which follow their own once-a-day rule (hook-protocol, Version-mismatch notice once a day). A marker under `state/` records each pair, and a marker that cannot be written MUST NOT suppress the row. Other `reason` values are not limited.
 
 #### Scenario: Same unknown subcommand called repeatedly
-- **WHEN** `cadence-hooks future-plugin some-hook` runs three times in one UTC day
-- **THEN** `failopen.jsonl` holds one `version_mismatch` row for it, and each run exits 1 with the same stderr notice
+- **WHEN** `cadence-hooks future-plugin some-hook` runs three times in one UTC day with a hook payload on stdin
+- **THEN** `failopen.jsonl` holds one `version_mismatch` row for it, the first run exits 1 with the stderr notice, and the other two exit 0 silently
 
 #### Scenario: A second pair
 - **WHEN** `cadence-hooks future-plugin other-hook` runs the same day
