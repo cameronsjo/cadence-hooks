@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `vault-git-guard` no longer blocks commands that only mention git in quoted text, such as `grep "git commit" notes/` or a commit message, or that name a `<dir>/git` folder as an argument. A quoted git run by a shell (`bash -c "git push"`) is still judged, and so is one between two heredocs that end with the same marker. (#1920)
 - `memory-guard` no longer blocks an edit that shrinks a `MEMORY.md` already over 200 lines; it nudges instead. Moving, renaming or deleting the file is allowed. Growing it past the limit still blocks. (#1922)
 - `configure guardrails` now writes through a symlinked settings.json instead of replacing the link with a plain file, and keeps the file's permissions, so a `0600` file stays `0600`. (#1926)
+- `try` now labels a permission prompt as `ASK`, a denial as `DENY` and a PostToolUse output rewrite as `REWRITE`. It used to report all of them as `ALLOW` or `NUDGE`. (#1927)
 
 ## [0.144.0] - 2026-12-18
 
