@@ -82,6 +82,7 @@ pub const REPORT_PREFIX: &str = "[cadence-hooks enforcement-status]";
 /// reported; only `CADENCE_DISABLE` shows a value.
 pub const ARMED_SWITCHES: &[&str] = &[
     "CADENCE_ALLOW_SENSITIVE_TERMS",
+    "CADENCE_ALLOW_SECRET_OUTPUT",
     "CADENCE_ALLOW_MAIN",
     "CADENCE_NO_ENFORCE_WORKTREE",
     bypass::BYPASS_VAR,

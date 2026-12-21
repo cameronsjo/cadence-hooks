@@ -952,7 +952,7 @@ mod tests {
     /// `PROTECTED_GUARDS` and `SECURITY_CRITICAL_HOOKS` are two lists about the
     /// same risk, kept in different crates, and this module is the only place
     /// that sees both alongside the registry. Neither is a superset of the
-    /// other today, and the three divergences are named here so a **new** one —
+    /// other today, and the four divergences are named here so a **new** one —
     /// a guard classified security-critical that `CADENCE_DISABLE` can switch
     /// off — goes red instead of landing silently.
     #[test]
@@ -961,12 +961,16 @@ mod tests {
         /// A workflow guard over recoverable state, with a legitimate reason
         /// to be switched off per session.
         const CRITICAL_BUT_UNPROTECTED: &[&str] = &["enforce-worktree"];
-        /// Protected from `CADENCE_DISABLE` but not security-critical. Two
-        /// different reasons, one per entry:
+        /// Protected from `CADENCE_DISABLE` but not security-critical. Three
+        /// entries, two reasons:
         ///
         /// - `redact-external-content` carries a fail-closed identity tier
         ///   alongside advisory ones, so protection is broader than the
         ///   criticality classification.
+        /// - `redact-secret-output` masks PostToolUse output and blocks
+        ///   nothing. Classing it security-critical would make dispatch exit 2
+        ///   on an unparseable payload, an error with no tool call left to
+        ///   stop. Protection keeps masking on; failing open stays right.
         /// - `enforcement-status` is a **detector**, not a guard. It is
         ///   protected because hiding it is the harm — it reports whether the
         ///   guards are switched off — while it must stay advisory in every
@@ -975,8 +979,11 @@ mod tests {
         ///   security-critical hook on an unparseable or unenumerable payload,
         ///   which would turn a SessionStart advisory into a blocker. The test
         ///   below pins that.
-        const PROTECTED_BUT_NOT_CRITICAL: &[&str] =
-            &["redact-external-content", "enforcement-status"];
+        const PROTECTED_BUT_NOT_CRITICAL: &[&str] = &[
+            "redact-external-content",
+            "redact-secret-output",
+            "enforcement-status",
+        ];
 
         // The two records above are claims about the source lists, so assert
         // them against those lists before using either as an exemption. A
