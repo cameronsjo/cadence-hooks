@@ -240,6 +240,8 @@ pub mod warn_cron_datetime;
 pub mod warn_entry_posture;
 /// Pre-flight checklist nudge before `gh pr merge` (draft, worktree, verify).
 pub mod warn_gh_merge_preflight;
+/// Nudge on `hc send`, which presses Enter after it pastes.
+pub mod warn_hc_send;
 /// Nudge when `gh issue create` targets an owned repo other than the canonical issue tracker.
 pub mod warn_issue_tracker;
 /// Warn when editing files directly on main/master branch.
