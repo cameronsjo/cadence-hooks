@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value under 6 or over 4096 bytes, spanning lines, holding a control byte or backslash, a non-value, unquoted source code (a type or a secret-named identifier), or past the first 512 distinct values or 64 KiB.
+Once `redact-secret-output` masks a value that looks like a credential (one word of 8+ characters, not a plain word, number, duration or identifier) in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value over 4096 bytes, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
@@ -15,21 +15,21 @@ Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL
 - **WHEN** a Bash command prints `password=abc12` and `label: abc12`
 - **THEN** the hook masks the password and leaves `label: abc12` readable
 
+#### Scenario: An ordinary-word password
+- **WHEN** a Bash command prints `DB_PASSWORD=postgres` and `psql postgres`
+- **THEN** the hook masks the password and leaves `psql postgres` readable
+
 #### Scenario: A password nested in a masked value
 - **WHEN** a Bash command prints `DB_PASSWORD=postgres://app:<secret>@db/x` on stdout and `config: <secret>` on stderr
 - **THEN** the hook masks `<secret>` on stderr too
 
 #### Scenario: A value inside a longer word
-- **WHEN** a Bash command prints `DB_PASSWORD=postgres`, `psql postgres` and `postgresql://h/db`
-- **THEN** the hook masks `postgres` in the first two and leaves `postgresql://h/db` readable
+- **WHEN** a Bash command prints `DB_PASSWORD=pg-2xK9q`, `psql pg-2xK9q` and `pg-2xK9qz://h/db`
+- **THEN** the hook masks `pg-2xK9q` in the first two and leaves `pg-2xK9qz://h/db` readable
 
 #### Scenario: Source code
-- **WHEN** a Bash command prints a Go struct with `Secret []byte` and later `func open(a []byte)`, or an object literal ending `password: password` and later `function login(password)`
-- **THEN** the hook leaves the later `[]byte` and `password` readable
-
-#### Scenario: A quoted or assigned value shaped like code
-- **WHEN** a Bash command prints `DB_PASSWORD=Salt&Pepper` or `{"password": "number"}` on stdout and the same value on stderr
-- **THEN** the hook masks the stderr copy
+- **WHEN** a Bash command prints a Go struct with `Token string` or `Secret []byte` and later uses `string` or `[]byte`, or an object literal ending `password: password` and later `function login(password)`
+- **THEN** the hook leaves the later `string`, `[]byte` and `password` readable
 
 #### Scenario: Many distinct values
 - **WHEN** a Bash command prints more than 512 distinct secret-named values

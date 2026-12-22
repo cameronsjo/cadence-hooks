@@ -233,10 +233,7 @@ pub fn is_branch_switch(command: &str) -> bool {
         // Skip git's own flags/options (e.g. `git -C /path checkout x`). The
         // guard keeps `-C` here on purpose: a `-C <path>` may resolve to cwd,
         // so the lane nudge stays conservative.
-        let mut idx = 1;
-        while idx < tokens.len() && (tokens[idx].starts_with('-') || tokens[idx - 1] == "-C") {
-            idx += 1;
-        }
+        let idx = git_subcommand_index(&tokens, 1);
         let Some(subcommand) = tokens.get(idx) else {
             continue;
         };
@@ -267,6 +264,21 @@ pub fn is_branch_switch(command: &str) -> bool {
     false
 }
 
+/// Index of git's subcommand in `tokens`, scanning from `start` (the token
+/// after `git`). Skips git's own options, and the value of each global option
+/// that takes a separate one: `-C <path>` and `-c <key=val>`. Without the `-c`
+/// skip, `git -c commit.gpgsign=false commit` read the config value as the
+/// subcommand (#1930). Returns `tokens.len()` when no subcommand follows.
+pub(crate) fn git_subcommand_index(tokens: &[&str], start: usize) -> usize {
+    let mut idx = start;
+    while idx < tokens.len()
+        && (tokens[idx].starts_with('-') || matches!(tokens[idx - 1], "-C" | "-c"))
+    {
+        idx += 1;
+    }
+    idx
+}
+
 /// True when the command stages or commits with a blanket flag:
 /// `git add -A`, `git add --all`, `git add .`, `git commit -a`/`-am`/`--all`.
 pub fn is_blanket_add(command: &str) -> bool {
@@ -275,10 +287,7 @@ pub fn is_blanket_add(command: &str) -> bool {
         let Some(git_pos) = tokens.iter().position(|t| *t == "git") else {
             continue;
         };
-        let mut idx = git_pos + 1;
-        while idx < tokens.len() && (tokens[idx].starts_with('-') || tokens[idx - 1] == "-C") {
-            idx += 1;
-        }
+        let idx = git_subcommand_index(&tokens, git_pos + 1);
         let Some(subcommand) = tokens.get(idx) else {
             continue;
         };
@@ -745,6 +754,10 @@ mod tests {
     #[test]
     fn branch_switch_detection() {
         assert!(is_branch_switch("git checkout main"));
+        assert!(is_branch_switch(
+            "git -c advice.detachedHead=false checkout main"
+        )); // #1930
+        assert!(!is_branch_switch("git -c core.pager=cat status"));
         assert!(is_branch_switch("git switch feat/x"));
         assert!(is_branch_switch("git checkout -b new-branch"));
         assert!(is_branch_switch("git switch -c new-branch"));
@@ -789,6 +802,10 @@ mod tests {
     #[test]
     fn blanket_add_detection() {
         assert!(is_blanket_add("git add -A"));
+        assert!(is_blanket_add("git -c core.autocrlf=false add -A")); // #1930
+        assert!(is_blanket_add(
+            "git -c commit.gpgsign=false commit -am 'msg'"
+        ));
         assert!(is_blanket_add("git add ."));
         assert!(is_blanket_add("git commit -am 'msg'"));
         assert!(!is_blanket_add("git add src/main.rs"));

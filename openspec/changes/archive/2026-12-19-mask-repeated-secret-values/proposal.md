@@ -6,7 +6,7 @@ Gap 1 of the same issue (a value under an ordinary key name with no secret-named
 
 ## What Changes
 
-- After the detectors run on stdout and stderr, every distinct masked value (trimmed, out of one pair of matching quotes, single-line, no control byte or backslash, 6 to 4096 bytes, and not a placeholder, boolean or variable reference; at most 512 distinct values and 64 KiB of them, in output order) is looked up across both streams, and every other whole-word occurrence is masked with the same marker.
+- After the detectors run on stdout and stderr, every distinct masked value that itself looks like a credential (`secret_like`: one word of 8+ characters, not a plain word, number, duration or identifier; trimmed, out of one pair of matching quotes, single-line, at most 4096 bytes; at most 512 distinct values and 64 KiB of them, in output order) is looked up across both streams, and every other whole-word occurrence is masked with the same marker. An ordinary-word password is masked only where its name gives it away (maintainer decision on #1908).
 - ADD "Output masking covers repeated values" to `secret-reads`.
 
 ## Capabilities
@@ -21,5 +21,5 @@ None.
 
 ## Impact
 
-- `cadence-hooks cadence redact-secret-output`: more of an output can be masked, never less. A masked value shorter than 6 bytes is not echo-masked, so short values keep the old behavior.
+- `cadence-hooks cadence redact-secret-output`: more of an output can be masked, never less. A masked value that does not look like a credential (short, a plain word, a number or an identifier) is not echo-masked, so it keeps the old behavior.
 - No `hooks.json` change in cameronsjo/cadence.

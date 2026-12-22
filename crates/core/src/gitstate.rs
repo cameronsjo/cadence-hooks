@@ -130,7 +130,11 @@ impl GitState {
             } else {
                 canonicalize_or(&raw_common)
             };
-            let kind = if canon_git_dir == canon_common {
+            // A submodule inside a linked worktree also has no `commondir`,
+            // but it is not a primary checkout (cadence-hooks#1937).
+            let kind = if canon_git_dir == canon_common
+                && !crate::worktree::is_linked_worktree_submodule(&canon_git_dir)
+            {
                 WorktreeKind::Primary
             } else {
                 WorktreeKind::Linked
