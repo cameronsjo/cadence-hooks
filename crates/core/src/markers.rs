@@ -162,9 +162,11 @@ fn harden_marker_dir(dir: &Path) -> io::Result<()> {
 /// with its own key). The pre-CP0 `PPID` env read is
 /// gone — `PPID` is never exported into a hook's environment (the very bug #133
 /// fixed), so it only ever fell through to `process::id()` anyway.
+///
+/// An empty or whitespace-only `session_id` counts as missing: it would hash to
+/// one constant and make every such session share each marker.
 fn session_scope(input: &HookInput) -> String {
-    input
-        .session_id()
+    non_blank(input.session_id())
         .map(str::to_string)
         .unwrap_or_else(|| std::process::id().to_string())
 }
@@ -1625,9 +1627,15 @@ pub(crate) fn create_exclusive(path: &Path) -> io::Result<()> {
 }
 
 /// The session key for the dedupe gate: `session_id`, else `transcript_path`.
-/// `None` when the payload carries neither — the fail-open case.
+/// `None` when the payload carries neither — the fail-open case. A blank value
+/// counts as missing, or every session sending one would share a key.
 fn dedupe_session_key(input: &HookInput) -> Option<&str> {
-    input.session_id().or_else(|| input.transcript_path())
+    non_blank(input.session_id()).or_else(|| non_blank(input.transcript_path()))
+}
+
+/// `value`, or `None` when it is absent, empty or whitespace only.
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.filter(|v| !v.trim().is_empty())
 }
 
 /// A stable string identifying *this tool call*, so two events that differ
@@ -2014,6 +2022,20 @@ mod tests {
             let a = session_marker(&input_with_session("sid-a"), "kind", Some("/tmp/repo"));
             let b = session_marker(&input_with_session("sid-b"), "kind", Some("/tmp/repo"));
             assert_ne!(a, b, "distinct sessions must not share a marker");
+        });
+    }
+
+    #[test]
+    fn session_marker_treats_a_blank_session_id_as_missing() {
+        // A blank id must take the per-process fallback, not hash to one
+        // constant shared by every session that sends it (#1933).
+        let marker_tmp = tempfile::tempdir().unwrap();
+        with_marker_dir(marker_tmp.path(), || {
+            let missing = session_marker(&HookInput::default(), "kind", Some("/tmp/repo"));
+            for blank in ["", "   "] {
+                let got = session_marker(&input_with_session(blank), "kind", Some("/tmp/repo"));
+                assert_eq!(got, missing, "session_id {blank:?} must count as missing");
+            }
         });
     }
 
@@ -3396,6 +3418,34 @@ mod tests {
             assert!(
                 !claim_tool_event_nudge(&keyed, PRE, "warn-overshare", "advisory"),
                 "transcript_path must key the gate when session_id is absent"
+            );
+        });
+    }
+
+    #[test]
+    fn claim_tool_event_nudge_fails_open_with_a_blank_session_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_marker_dir(tmp.path(), || {
+            // A blank session_id and transcript_path are no key at all (#1933).
+            let input = HookInput {
+                session_id: Some(String::new()),
+                transcript_path: Some(" ".into()),
+                tool_name: Some("Bash".into()),
+                tool_input: Some(crate::ToolInput {
+                    command: Some("git push".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(claim_tool_event_nudge(
+                &input,
+                PRE,
+                "warn-overshare",
+                "advisory"
+            ));
+            assert!(
+                claim_tool_event_nudge(&input, PRE, "warn-overshare", "advisory"),
+                "a blank session key must never suppress"
             );
         });
     }

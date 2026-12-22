@@ -6,8 +6,9 @@
 //! tests that existed only to pin those went with it.
 //!
 //! `crates/core/src/patch.rs` stayed. It normalizes an `apply_patch` body into
-//! one Claude-shaped input per target, which is what lets `prevent-secret-writes`,
-//! `guard-dotfiles`, and `trash-guard` judge a patched file at all.
+//! one Claude-shaped input per target, which is what lets `prevent-secret-writes`
+//! and `guard-dotfiles` judge a patched file at all (`trash-guard` no longer does:
+//! no matcher of its fires on `apply_patch`, cameronsjo/cadence-hooks#1802).
 //! `patch.rs` has only 7 unit tests and none spawn the binary, so this file is
 //! that path's sole end-to-end coverage — which is why it was split rather than
 //! deleted with the rest.
@@ -17,7 +18,7 @@
 
 mod support;
 
-use cadence_hooks_core::{HookInput, MetricsInput};
+use cadence_hooks_core::{BATCH_NOTE, HookInput, MetricsInput};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -196,41 +197,49 @@ fn codex_local_function_call_reaches_a_security_critical_guard() {
     assert!(stderr.contains("git-safety"));
 }
 
-/// `ObsidianTrashGuard`'s delete-detection branch, driven through the binary.
-///
-/// The guard's new `operation() == Some("delete")` arm was unit-tested only at
-/// the `check_delete_in_vault` helper — the pre-existing-shaped half — so the
-/// dispatch wiring this PR actually changed (a patch normalizing into an `Edit`
-/// carrying `operation: "delete"`, reaching `run()`) was never exercised end to
-/// end.
+/// `ObsidianTrashGuard`'s delete branch judges MCP delete tools only, driven
+/// through the binary. No trash-guard matcher fires on `apply_patch` or `Edit`
+/// (cameronsjo/cadence#2449), so a patch `*** Delete File:` is not judged there
+/// (cameronsjo/cadence-hooks#1802); an `mcp__*delete*` call, normalized to the
+/// same `operation: "delete"`, still blocks.
 #[test]
-fn patch_delete_inside_a_vault_reaches_the_trash_guard() {
+fn trash_guard_judges_mcp_deletes_but_not_patch_deletes() {
     let vault = tempfile::tempdir().expect("temp vault");
     let vault_path = vault.path().to_string_lossy().into_owned();
-    let patch =
-        format!("*** Begin Patch\n*** Delete File: {vault_path}/notes/todo.md\n*** End Patch");
-    let payload = serde_json::json!({
-        "tool_name": "apply_patch",
+    let env = [("OBSIDIAN_VAULT", vault_path.as_str())];
+
+    let mcp = serde_json::json!({
+        "tool_name": "mcp__obsidian__delete_note",
         "cwd": &vault_path,
-        "tool_input": patch,
+        "tool_input": { "path": format!("{vault_path}/notes/todo.md") },
     })
     .to_string();
-
-    let (code, stderr) = run_hook(
-        &["obsidian", "trash-guard"],
-        &[("OBSIDIAN_VAULT", vault_path.as_str())],
-        &payload,
-    );
-    assert_eq!(code, Some(2), "a patch delete in the vault must block");
+    let (code, stderr) = run_hook(&["obsidian", "trash-guard"], &env, &mcp);
+    assert_eq!(code, Some(2), "an MCP delete in the vault must block");
     assert!(
         stderr.contains(".trash"),
         "block must point at the vault's trash: {stderr}"
     );
 
-    // Control: the same patch with no vault configured passes, so the block
+    // Control: the same call with no vault configured passes, so the block
     // above is the vault check deciding rather than the route erroring.
-    let (code, _) = run_hook(&["obsidian", "trash-guard"], &[], &payload);
+    let (code, _) = run_hook(&["obsidian", "trash-guard"], &[], &mcp);
     assert_eq!(code, Some(0));
+
+    let patch =
+        format!("*** Begin Patch\n*** Delete File: {vault_path}/notes/todo.md\n*** End Patch");
+    let patch = serde_json::json!({
+        "tool_name": "apply_patch",
+        "cwd": &vault_path,
+        "tool_input": patch,
+    })
+    .to_string();
+    let (code, stderr) = run_hook(&["obsidian", "trash-guard"], &env, &patch);
+    assert_eq!(
+        code,
+        Some(0),
+        "a patch delete is not trash-guard's: {stderr}"
+    );
 }
 
 #[test]
@@ -349,6 +358,7 @@ fn a_malformed_patch_body_blocks_and_is_never_echoed() {
         !stderr.contains("SECRET_VALUE"),
         "the patch body must never be echoed: {stderr}"
     );
+    assert_eq!(stderr.matches(BATCH_NOTE).count(), 1, "{stderr}");
 
     // Control: the same unenumerable patch on a NON-security-critical hook
     // still fails open, so the block above is the criticality check deciding
@@ -395,6 +405,7 @@ fn conflicting_patch_bodies_are_rejected_without_echoing_them() {
             stderr.contains("apply_patch payload contains conflicting patch bodies"),
             "the diagnostic must name the conflict: {stderr}"
         );
+        assert_eq!(stderr.matches(BATCH_NOTE).count(), 1, "{stderr}");
         assert!(!stderr.contains("benign.txt"), "{stderr}");
         assert!(!stderr.contains("secret.env"), "{stderr}");
         assert!(!stderr.contains("AKIAIOSFODNN7EXAMPLE"), "{stderr}");

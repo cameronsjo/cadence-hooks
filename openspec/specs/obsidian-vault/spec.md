@@ -84,11 +84,23 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **THEN** the hook exits 0
 
 ### Requirement: Empty writes and harness deletes
-`trash-guard` SHALL block a Write whose content is empty or only Unicode whitespace when the target, read lexically or through a symlinked parent, is an existing vault file. A Write with real content, or to a file that does not exist yet, MUST be allowed. It SHALL block a harness delete that names a vault path (`operation: "delete"`, such as an `apply_patch` `*** Delete File:`), but MUST NOT treat a rename or move as a delete.
+`trash-guard` SHALL block a Write whose content is empty or only Unicode whitespace when the target, read lexically or through a symlinked parent, is an existing vault file. A Write with real content, or to a file that does not exist yet, MUST be allowed. It SHALL block an `mcp__` tool whose name contains `delete` or `remove` when it names a vault path. An `mcp__` `move` or `rename` tool, which the matcher also reaches, and another tool's `operation: "delete"` MUST be allowed.
 
 #### Scenario: Empty Write over a note
 - **WHEN** a Write of `""` targets an existing `/vault/note.md`
 - **THEN** the hook exits 2
+
+#### Scenario: MCP delete of a note
+- **WHEN** an `mcp__obsidian__delete_note` call names `/vault/note.md`
+- **THEN** the hook exits 2
+
+#### Scenario: MCP rename into the trash
+- **WHEN** an `mcp__obsidian__move_note` call moves `/vault/note.md` to `/vault/.trash/note.md`
+- **THEN** the hook exits 0
+
+#### Scenario: Patch delete is not trash-guard's
+- **WHEN** an `apply_patch` `*** Delete File: /vault/note.md` reaches the hook (no trash-guard matcher fires on `apply_patch`)
+- **THEN** the hook exits 0
 
 #### Scenario: Patch rename into the trash
 - **WHEN** an `apply_patch` moves `/vault/note.md` to `/vault/.trash/note.md`
@@ -238,3 +250,33 @@ A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined s
 #### Scenario: Read-only git command and non-git command allowed
 - **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git status` or `ls -la`
 - **THEN** the hook exits 0 with no output
+
+### Requirement: Read-only config, archive and difftool
+`obsidian vault-git-guard` SHALL read `git config get …` and `git config list …` (after any options) as reads, and `git archive` and `git difftool` as read-only verbs. Other `git config` writes MUST still block.
+
+#### Scenario: Read-only git in the vault
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git config get user.name`, `git archive HEAD -o /tmp/x.tar` or `git difftool HEAD~1`
+- **THEN** the hook exits 0
+
+#### Scenario: Config write in the vault
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git config set user.name x`
+- **THEN** the hook exits 2
+
+### Requirement: Git counts only where it runs
+`obsidian vault-git-guard` SHALL judge a `git` word only where it runs. Inside a quoted string it SHALL count only when the command holding the quote runs it as shell code (such as `sh -c`, `bash -c` or `eval`). An absolute `/…/git` SHALL count anywhere outside quotes; a relative `<dir>/git` only in command position. Text in a `#` comment or a terminated heredoc body MUST be allowed; a quote that never closes is judged.
+
+#### Scenario: Git named only in quoted text or as an operand
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `grep -rn "git commit" notes/`, `git log --grep="git reset"` or `ls Tech/git`
+- **THEN** the hook exits 0
+
+#### Scenario: Quoted git run by a shell
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `bash -c "git add ."`
+- **THEN** the hook exits 2
+
+#### Scenario: Git named in a heredoc commit message
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git commit -m "$(cat <<'EOF' ... EOF)" .claude/x.md` whose body mentions `git add notes.md`
+- **THEN** the hook exits 0
+
+#### Scenario: Git between two heredocs with one marker
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call writes a file from a heredoc ending in `EOF`, then runs `git add .`, then `git commit` with a second `EOF` heredoc message
+- **THEN** the hook exits 2 for the `git add .`

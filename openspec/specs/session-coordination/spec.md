@@ -281,7 +281,7 @@ The guard fail-open disclosure SHALL NOT read `failopen.jsonl` when today's `not
 - **THEN** no `degraded` line follows it that day
 
 ### Requirement: Worker stop check
-`session stop-check` SHALL, on Stop, run the repo's `scripts/check.sh` and exit 2 while it fails, with one line saying what failed, then at most its last 80 lines. It MUST exit 0 with no output, before any git or file read of its own, unless `FORGECTL_DRAIN_WORKER` is `1`, `FORGECTL_WORKER` is non-empty, or `CLAUDE_CODE_REMOTE` is `true`. While the payload lists a background task it MUST run nothing and let the worker stop, recording the skip when a check was due. What it relays or records MUST have secret values masked and control and bidirectional characters removed.
+`session stop-check` SHALL, on Stop, run the repo's `scripts/check.sh` and exit 2 while it fails, with one line saying what failed, then at most its last 80 lines. It MUST exit 0 with no output, before any git or file read of its own, unless `FORGECTL_DRAIN_WORKER` is `1`, `FORGECTL_WORKER` is non-empty, or `CLAUDE_CODE_REMOTE` is `true`. What it relays or records MUST have secret values masked and control and bidirectional characters removed.
 
 #### Scenario: Failing check
 - **WHEN** a worker stops in an opted-in repo whose `scripts/check.sh` exits 1
@@ -294,6 +294,9 @@ The guard fail-open disclosure SHALL NOT read `failopen.jsonl` when today's `not
 #### Scenario: Attended session
 - **WHEN** none of the three worker signals is set
 - **THEN** the hook exits 0 with no output and runs nothing
+
+### Requirement: Worker stop check waits for background tasks
+While the payload lists a background task, `session stop-check` SHALL run nothing and exit 0 with no output. When a check was due it SHALL add one `skipped` line to the record file, because a task such as a dev server may never end.
 
 #### Scenario: Background task still running
 - **WHEN** the payload's `background_tasks` holds an entry
@@ -391,3 +394,14 @@ After a check passes, or is given up on, with a clean tree, `session stop-check`
 #### Scenario: Pass with an uncommitted fix
 - **WHEN** the check passed with uncommitted changes that are then dropped
 - **THEN** the next stop runs the check
+
+### Requirement: Backstop skips a clear
+`session backstop-record` MUST NOT write the loose-ends marker when the SessionEnd `reason` is `clear`, since the next session continues the same work. `session backstop-warn` MUST neither nudge nor delete the marker when the SessionStart `source` is `clear` or `compact`, so a later fresh start still sees it.
+
+#### Scenario: Clear continues the work
+- **WHEN** the only live session ends with reason `clear` in a tree with 1 uncommitted file, and the next session starts with source `clear`
+- **THEN** no marker is written and the start is silent
+
+#### Scenario: A clear or compact start leaves an existing marker
+- **WHEN** a marker exists and a session starts with source `clear` or `compact`
+- **THEN** the start is silent and the marker remains for the next fresh start

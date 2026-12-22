@@ -87,7 +87,7 @@ Rules for wiring:
 | `memory-guard` | PreToolUse (Write, Edit) | Enforce MEMORY.md line limits | run |
 | `git-safety` | PreToolUse (Bash) | Block force-push to main, reset --hard, etc. | run |
 | `warn-docs-update` | PreToolUse (Bash) | Nudge to review docs when creating a PR (`gh pr create`) | run |
-| `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes | run |
+| `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes. A repo that tracks a root `changes/README.md` keeps entries as files: a file the branch adds under `changes/` (under `changes/<plugin>/` for a plugin in a monorepo) counts, and the nudge names that folder | run |
 | `warn-overshare` | PreToolUse (Bash, Write, Edit) | Nudge to audit about-to-ship content for personal-context overshare | run |
 | `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/polish` (cadence-forge:polish) before `gh pr create` | run |
 | `guard-held-close` | PreToolUse (Bash) | Block `gh issue close` when a candidate target is on the HELD ledger (`--ledger <file>` of `owner/repo#N` entries; `CADENCE_DRAIN_HELD` overrides). Errs toward blocking: every issue-shaped operand counts, an unreadable repo matches the number anywhere on the ledger. Confirm tier: the same command again in the same session passes once ([confirm tier](configuration.md#confirming-a-blocked-action-the-confirm-tier)) | run |
@@ -217,7 +217,7 @@ review, install the official `security-guidance` plugin
 
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
-| `trash-guard` | PreToolUse (Bash, Edit, Write, destructive `mcp__*` tools) | Block destructive vault operations (`rm`, `git rm` (not `--cached`), `unlink`, `shred`, `truncate`, `find -delete`, `coproc` of any of those, clobber redirects, and an empty or whitespace-only `Write` over an existing vault file); use `.trash/` instead | run |
+| `trash-guard` | PreToolUse (Bash, Write, destructive `mcp__*` tools) | Block destructive vault operations (`rm`, `git rm` (not `--cached`), `unlink`, `shred`, `truncate`, `find -delete`, `coproc` of any of those, clobber redirects, an `mcp__*delete*`/`*remove*` call naming a vault path, and an empty or whitespace-only `Write` over an existing vault file); use `.trash/` instead | run |
 | `trash-guard-liveness` | SessionStart | Nudge when `OBSIDIAN_VAULT` is set but is not a directory, or a trash-guard route no longer judges as contracted | self-disable |
 | `vault-git-guard` | PreToolUse (Bash) | Block git write operations inside `OBSIDIAN_VAULT` unless every target path resolves inside `.claude/`; allows read-only verbs, `git pull --ff-only`, non-destructive `git push`, and leading `CLAUDE_VAULT_GIT_OVERRIDE=1` | run |
 
@@ -302,7 +302,7 @@ cadence-hooks metrics price --transcript path/to/transcript.jsonl --json
 Exit 0 on a readable transcript (a model missing from the price table appears in
 `unpricedModels` and is **not priced**: treat a non-empty list as unknown cost, not `$0`),
 1 with the reason on stderr when the file is missing or unreadable or a named
-price table is unreadable, over 1 MiB, empty or has a negative rate, 2 on a usage error. `CADENCE_BYPASS` and
+price table is unreadable, over 1 MiB, empty or has a negative rate, or on an unknown flag, 2 on any other usage error. `CADENCE_BYPASS` and
 `CADENCE_DISABLE` do not silence it.
 
 `log-commit` and `log-session` both read the price table from the embedded
