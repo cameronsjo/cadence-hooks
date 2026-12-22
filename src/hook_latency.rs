@@ -61,10 +61,25 @@ pub struct HookLatency {
     pub max_ms: u64,
 }
 
+/// Hook namespaces, the first token of a standalone dispatch.
+const NAMESPACES: [&str; 6] = [
+    "cadence",
+    "guardrails",
+    "rules",
+    "obsidian",
+    "metrics",
+    "session",
+];
+
 /// The `run-cadence-hooks.sh <namespace> <subcommand>` marker and how to pull
 /// the `<namespace> <subcommand>` label out of a command string. Returns the
 /// two trailing tokens (e.g. `cadence prevent-secret-leaks`) or `None` when the
 /// command isn't a cadence hook dispatch.
+///
+/// A `group` dispatch (`run-cadence-hooks.sh group cadence/a cadence/b=OPT`)
+/// is one process running every member, so it is tallied as one hook labelled
+/// `group cadence/a cadence/b` (cameronsjo/cadence-hooks#1935). A member's
+/// `=OPT` suffix is dropped, so a path option never reaches doctor output.
 fn cadence_subcommand(command: &str) -> Option<String> {
     let idx = command.find("run-cadence-hooks.sh")?;
     let tail = command[idx + "run-cadence-hooks.sh".len()..].trim();
@@ -72,23 +87,37 @@ fn cadence_subcommand(command: &str) -> Option<String> {
     let tail = tail.strip_prefix('"').unwrap_or(tail).trim_start();
     let mut tokens = tail.split_whitespace();
     let ns = tokens.next()?;
+    if ns == "group" {
+        return group_label(tokens);
+    }
     let sub = tokens.next()?;
     // Both tokens must be a real namespace/subcommand id (kebab-case), so a
     // non-hook `command` that merely contains the marker string can't surface
     // an arbitrary path fragment or option into doctor output. The namespace
     // is checked against the known set; the subcommand against its charset.
-    const NAMESPACES: [&str; 6] = [
-        "cadence",
-        "guardrails",
-        "rules",
-        "obsidian",
-        "metrics",
-        "session",
-    ];
     if !NAMESPACES.contains(&ns) || !is_kebab_id(sub) {
         return None;
     }
     Some(format!("{ns} {sub}"))
+}
+
+/// `group <member> <member>…` from the tokens after `group`: each leading token
+/// that is a `<namespace>/<hook>[=OPT]` member, with `=OPT` dropped. Stops at the
+/// first token that is not one (a `;`, `||`, a redirect). `None` with no member.
+fn group_label<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<String> {
+    let members: Vec<&str> = tokens
+        .map(|token| token.split_once('=').map_or(token, |(path, _)| path))
+        .map(|member| member.trim_end_matches('"'))
+        .take_while(|member| {
+            member
+                .split_once('/')
+                .is_some_and(|(ns, hook)| NAMESPACES.contains(&ns) && is_kebab_id(hook))
+        })
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    Some(format!("group {}", members.join(" ")))
 }
 
 /// A hook subcommand id: lowercase letters/digits with internal dashes, no
@@ -415,6 +444,45 @@ mod tests {
         assert_eq!(got[1].subcommand, "guardrails enforce-worktree");
         assert_eq!(got[1].cancelled, 1);
         assert_eq!(got[1].slow, 0);
+    }
+
+    /// A `group` dispatch is tallied as one hook named by its members, with
+    /// member options dropped (cameronsjo/cadence-hooks#1935).
+    #[test]
+    fn group_dispatch_is_tallied_by_its_members() {
+        let command = r#"exec cadence-hooks group cadence/terminology cadence/platform-drift=/x/b.json || exec "/x/hooks/run-cadence-hooks.sh" group cadence/terminology cadence/platform-drift=/x/b.json"#;
+        assert_eq!(
+            cadence_subcommand(command).as_deref(),
+            Some("group cadence/terminology cadence/platform-drift")
+        );
+        let line = serde_json::json!({
+            "type": "hook_cancelled",
+            "command": command,
+            "durationMs": 10000,
+        })
+        .to_string();
+        let got = scan_lines(std::iter::once(line.as_str()));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].cancelled, 1);
+        assert_eq!(got[0].max_ms, 10000);
+    }
+
+    #[test]
+    fn group_dispatch_rejects_non_member_tokens() {
+        assert_eq!(cadence_subcommand("x/run-cadence-hooks.sh group"), None);
+        assert_eq!(
+            cadence_subcommand("x/run-cadence-hooks.sh group ../../secret"),
+            None
+        );
+        assert_eq!(
+            cadence_subcommand("x/run-cadence-hooks.sh group nope/x cadence/a"),
+            None
+        );
+        assert_eq!(
+            cadence_subcommand("x/run-cadence-hooks.sh group cadence/a || echo cadence/b")
+                .as_deref(),
+            Some("group cadence/a")
+        );
     }
 
     #[test]
