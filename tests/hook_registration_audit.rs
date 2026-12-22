@@ -308,6 +308,8 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
     ),
     // UserPromptSubmit wiring on the cadence plugin follows in a cadence PR.
     ("session nudge-desk-watch", "CAM-2555: cadence wiring PR"),
+    // Stop wiring on the cadence plugin follows in a cadence PR after release.
+    ("session stop-check", "cadence Stop wiring PR"),
     (
         "guardrails warn-shell-gate-traps",
         "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",

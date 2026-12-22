@@ -103,6 +103,12 @@ pub enum HookEvent {
     /// an `ask` is refused exactly like a `deny`** — so a check that means to
     /// confirm, never block, must ask only on an interactive `source`.
     PreModelSwitch,
+    /// Stop — fires when the main agent is about to finish its turn. A
+    /// `Block` (exit 2) sends it back with stderr as the reason; a hook that
+    /// hits its external timeout lets the stop through with no message. A
+    /// message that must not send it back is
+    /// [`CheckResult::system_message`], never a nudge.
+    Stop,
 }
 
 impl HookEvent {
@@ -116,6 +122,7 @@ impl HookEvent {
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
             HookEvent::PostModelSwitch => "PostModelSwitch",
             HookEvent::PreModelSwitch => "PreModelSwitch",
+            HookEvent::Stop => "Stop",
         }
     }
 
@@ -130,6 +137,7 @@ impl HookEvent {
             "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
             "PostModelSwitch" => Some(HookEvent::PostModelSwitch),
             "PreModelSwitch" => Some(HookEvent::PreModelSwitch),
+            "Stop" => Some(HookEvent::Stop),
             _ => None,
         }
     }
@@ -152,6 +160,9 @@ impl HookEvent {
             }
             HookEvent::PreModelSwitch => {
                 r#"{"session_id":"test","hook_event_name":"PreModelSwitch","from_model":"claude-opus-5-5","to_model":"claude-sonnet-5-5","requested_model":"claude-sonnet-5-5","source":"command"}"#
+            }
+            HookEvent::Stop => {
+                r#"{"session_id":"test","hook_event_name":"Stop","stop_hook_active":false}"#
             }
         }
     }
@@ -349,6 +360,11 @@ pub struct HookInput {
     /// every other event. Deserializes to `None` when absent, so existing
     /// PreToolUse/PostToolUse/SessionStart hooks are unaffected.
     pub prompt: Option<String>,
+    /// Present on `Stop`: true when the agent is already continuing because a
+    /// Stop hook sent it back. An unreadable value reads as `true`
+    /// ([`lenient_bool`]), so a retry count carries on instead of restarting.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub stop_hook_active: Option<bool>,
     /// Payload keys whose value was a JSON *object* that still failed its typed
     /// shape, and so degraded to `None` through `lenient_option`, each with the
     /// first field to blame ([`SchemaDrift`]). Derived by
@@ -424,6 +440,7 @@ struct StrictHookInput {
     agent_id: Option<String>,
     tool_use_id: Option<String>,
     prompt: Option<String>,
+    stop_hook_active: Option<bool>,
 }
 
 impl From<StrictHookInput> for HookInput {
@@ -444,6 +461,7 @@ impl From<StrictHookInput> for HookInput {
             agent_id: s.agent_id,
             tool_use_id: s.tool_use_id,
             prompt: s.prompt,
+            stop_hook_active: s.stop_hook_active,
             schema_drift: Vec::new(),
             mistyped_tool_input: Vec::new(),
             mistyped_tool_response: Vec::new(),
@@ -2056,6 +2074,12 @@ pub struct CheckResult {
     /// a wrong shape. `None` everywhere else: an identity rewrite would compete
     /// last-write-wins with a sibling hook's real rewrite.
     pub updated_tool_output: Option<serde_json::Value>,
+    /// Text for the person watching, emitted as a top-level `systemMessage`.
+    /// Only ever set on an `Allow` by [`CheckResult::system_message`], for an
+    /// event such as `Stop` where context for the agent would itself change
+    /// what happens. A `group` does not render it; no hook that sets it can
+    /// join one.
+    pub system_message: Option<String>,
 }
 
 impl CheckResult {
@@ -2066,6 +2090,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2076,6 +2101,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2086,6 +2112,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2099,6 +2126,7 @@ impl CheckResult {
             block_metadata: Some(meta),
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2113,6 +2141,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2127,6 +2156,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: Some(bypass),
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2151,6 +2181,15 @@ impl CheckResult {
     pub fn rewrite_output(output: serde_json::Value) -> Self {
         Self {
             updated_tool_output: Some(output),
+            ..Self::allow()
+        }
+    }
+
+    /// Allow, and show `message` to the person watching the session. Exit 0
+    /// with a `systemMessage` on stdout; the agent is not given it.
+    pub fn system_message(message: impl Into<String>) -> Self {
+        Self {
+            system_message: Some(message.into()),
             ..Self::allow()
         }
     }
@@ -2237,6 +2276,15 @@ fn resolve_feedback_footer(
     } else {
         Some(FEEDBACK_FOOTER.to_string())
     }
+}
+
+/// The footer `result` carries on `event`: hard blocks only, and never on
+/// `Stop`, where a block reports a failing check rather than a guard's
+/// judgment that could have misfired.
+fn footer_for(result: &CheckResult, event: HookEvent) -> Option<String> {
+    (result.outcome == Outcome::Block && event != HookEvent::Stop)
+        .then(feedback_footer)
+        .flatten()
 }
 
 /// Compose the message body emitted for an outcome, appending the feedback
@@ -2470,9 +2518,7 @@ pub fn with_resolved_dir_variables(input: &HookInput) -> std::borrow::Cow<'_, Ho
 /// Behaviourally identical to the tail of the pre-split [`run_check`], so the
 /// `render_output` matrix tests remain the safety net for the output shape.
 pub fn emit_and_exit(result: &CheckResult, event: HookEvent) -> ! {
-    let footer = (result.outcome == Outcome::Block)
-        .then(feedback_footer)
-        .flatten();
+    let footer = footer_for(result, event);
     let (rendered, code) = render_check_result(result, event, footer.as_deref());
     if let Some(out) = rendered.stdout {
         crate::outln!("{out}");
@@ -2490,9 +2536,7 @@ pub fn emit_and_exit(result: &CheckResult, event: HookEvent) -> ! {
 /// and has to merge their outputs into the single response one hook process
 /// may give. Same renderer, same clamp, same footer as [`emit_and_exit`].
 pub fn render_result(result: &CheckResult, event: HookEvent) -> (Option<String>, Option<String>) {
-    let footer = (result.outcome == Outcome::Block)
-        .then(feedback_footer)
-        .flatten();
+    let footer = footer_for(result, event);
     let (rendered, _) = render_check_result(result, event, footer.as_deref());
     (rendered.stdout, rendered.stderr)
 }
@@ -2546,6 +2590,18 @@ fn render_check_result(
         return (
             RenderedOutput {
                 stdout: Some(updated_tool_output_json(event, output, context.as_deref())),
+                stderr: None,
+            },
+            0,
+        );
+    }
+    if let Some(message) = &result.system_message
+        && result.outcome == Outcome::Allow
+    {
+        let message = display::clamp_hook_output(message, display::HOOK_OUTPUT_BUDGET_UTF16, None);
+        return (
+            RenderedOutput {
+                stdout: Some(serde_json::json!({ "systemMessage": message.as_ref() }).to_string()),
                 stderr: None,
             },
             0,
@@ -4664,6 +4720,7 @@ mod tests {
         assert_eq!(HookEvent::UserPromptSubmit.name(), "UserPromptSubmit");
         assert_eq!(HookEvent::PostModelSwitch.name(), "PostModelSwitch");
         assert_eq!(HookEvent::PreModelSwitch.name(), "PreModelSwitch");
+        assert_eq!(HookEvent::Stop.name(), "Stop");
     }
 
     #[test]
@@ -4690,14 +4747,41 @@ mod tests {
 
     /// Every modeled event, so an added variant joins the enumerated tests
     /// instead of quietly skipping them.
-    const EVERY_EVENT: [HookEvent; 6] = [
+    const EVERY_EVENT: [HookEvent; 7] = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::SessionStart,
         HookEvent::UserPromptSubmit,
         HookEvent::PostModelSwitch,
         HookEvent::PreModelSwitch,
+        HookEvent::Stop,
     ];
+
+    #[test]
+    fn stop_hook_active_reads_leniently() {
+        let active = |json: &str| HookInput::from_json(json).unwrap().stop_hook_active;
+        assert_eq!(active(r#"{"stop_hook_active":true}"#), Some(true));
+        assert_eq!(active(r#"{"stop_hook_active":false}"#), Some(false));
+        assert_eq!(active(r#"{"session_id":"s"}"#), None);
+        // Unreadable carries a retry count on rather than restarting it.
+        assert_eq!(active(r#"{"stop_hook_active":[]}"#), Some(true));
+    }
+
+    #[test]
+    fn a_system_message_renders_alone_on_stdout_with_exit_zero() {
+        let result = CheckResult::system_message("heads up");
+        let (out, code) = render_check_result(&result, HookEvent::Stop, None);
+        assert_eq!(code, 0);
+        assert!(out.stderr.is_none());
+        let v: serde_json::Value = serde_json::from_str(&out.stdout.unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"systemMessage": "heads up"}));
+    }
+
+    #[test]
+    fn a_stop_block_carries_no_feedback_footer() {
+        let block = CheckResult::block("the check failed");
+        assert_eq!(footer_for(&block, HookEvent::Stop), None);
+    }
 
     #[test]
     fn sample_payloads_parse_as_hook_input() {

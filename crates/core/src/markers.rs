@@ -1740,6 +1740,32 @@ fn sweep_expired_dedupe_markers(dir: &Path, ttl: Duration) {
 /// Callers that use a marker purely as a presence flag may ignore the returned
 /// error: a failed write degrades to a re-fired nudge, never a block (ADR-0001).
 pub fn write_marker(path: &Path, contents: &str) -> io::Result<()> {
+    write_marker_with(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        path,
+        contents,
+    )
+}
+
+/// [`write_marker`] for a marker readable by its owner only (`0600` on unix),
+/// whatever the umask or the directory's mode.
+pub fn write_private_marker(path: &Path, contents: &str) -> io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    write_marker_with(&options, path, contents)
+}
+
+/// The one write path behind both. `staging` must carry `create_new`.
+fn write_marker_with(
+    staging: &std::fs::OpenOptions,
+    path: &Path,
+    contents: &str,
+) -> io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -1747,20 +1773,13 @@ pub fn write_marker(path: &Path, contents: &str) -> io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "marker".to_string());
     let tmp = dir.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    let mut file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-    {
+    let mut file = match staging.open(&tmp) {
         Ok(f) => f,
         // A stale temp from a crashed same-PID process is the only benign
         // collision — remove and retry once.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             std::fs::remove_file(&tmp)?;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?
+            staging.open(&tmp)?
         }
         Err(e) => return Err(e),
     };

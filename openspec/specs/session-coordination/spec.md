@@ -180,7 +180,7 @@ On SessionEnd, `session backstop-record` SHALL write uncommitted, unpushed, stas
 - **THEN** it exits 1 because only letters, digits, `-`, `_`, and `.` are allowed
 
 ### Requirement: Advisory and fail-open behavior
-Every session-coordination hook MUST exit 0: an unreadable registry, a failed git call, or a missing payload field SHALL degrade to a silent allow. Text from registry files, markers, or git refs MUST have control characters flattened and length capped before it reaches additionalContext. The nudges of `warn-branch-drift`, `warn-branch-intent`, `warn-commit-provenance`, and `backstop-warn` MAY be silenced by the repo's `.claude/cadence.json` `nudges` map.
+Every session-coordination hook except `stop-check` MUST exit 0: an unreadable registry, a failed git call, or a missing payload field SHALL degrade to a silent allow. Text from registry files, markers, or git refs MUST have control characters flattened and length capped before it reaches additionalContext. The nudges of `warn-branch-drift`, `warn-branch-intent`, `warn-commit-provenance`, and `backstop-warn` MAY be silenced by the repo's `.claude/cadence.json` `nudges` map.
 
 #### Scenario: Crafted marker text
 - **WHEN** a `.loose-ends` marker with unpushed commits names a branch containing a newline followed by instruction text
@@ -279,3 +279,73 @@ The guard fail-open disclosure SHALL NOT read `failopen.jsonl` when today's `not
 #### Scenario: Suppressed rows age out the same day
 - **WHEN** the day's marker reads `not-enforcing` and only `deadline` rows remain in the window
 - **THEN** no `degraded` line follows it that day
+
+### Requirement: Worker stop check
+`session stop-check` SHALL, on Stop, run the repo's `scripts/check.sh` and exit 2 while it fails, with one line saying what failed followed by at most the check's last 80 lines. It MUST exit 0 with no output, before any git or file read of its own, unless `FORGECTL_DRAIN_WORKER` is `1`, `FORGECTL_WORKER` is non-empty, or `CLAUDE_CODE_REMOTE` is `true`. What it relays or records MUST have secret values masked and control and bidirectional characters removed.
+
+#### Scenario: Failing check
+- **WHEN** a worker stops in an opted-in repo whose `scripts/check.sh` exits 1
+- **THEN** the hook exits 2 and stderr ends with the check's last lines
+
+#### Scenario: Passing check
+- **WHEN** the check exits 0
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Attended session
+- **WHEN** none of the three worker signals is set
+- **THEN** the hook exits 0 with no output and runs nothing
+
+### Requirement: Worker stop check opt-in
+`session stop-check` SHALL run only when `.claude/settings.json` at the worktree's top level is tracked by git and sets `env.CADENCE_STOP_CHECK` to `1`, which runs `scripts/check.sh`, or `no-test`, which adds `--no-test`. It MUST NOT read the value from the process environment. Any other value MUST run nothing and exit 0 with a message naming the value.
+
+#### Scenario: Opt-in from user settings
+- **WHEN** `CADENCE_STOP_CHECK=1` is in the process environment and the repo's settings file does not set it
+- **THEN** the hook exits 0 with no output and runs nothing
+
+#### Scenario: Unknown value
+- **WHEN** the tracked settings file sets `CADENCE_STOP_CHECK` to `always`
+- **THEN** the hook runs nothing and exits 0 with a `systemMessage` naming `always`
+
+### Requirement: Worker stop check runs only the committed script
+`scripts/check.sh` MUST be tracked by git, inside the worktree, and reached through no symlink before `session stop-check` runs it; otherwise the hook SHALL exit 0 with a `systemMessage`. When the script does not exist the hook SHALL exit 0 with no output.
+
+#### Scenario: No script
+- **WHEN** the repo opted in and has no `scripts/check.sh`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Untracked script
+- **WHEN** the repo opted in and `scripts/check.sh` is not tracked by git
+- **THEN** the hook runs nothing and exits 0 with a `systemMessage` saying so
+
+### Requirement: Worker stop check gives way
+`session stop-check` SHALL let the worker stop, with a `systemMessage`, on the third failure in a row for one session and worktree, and when the check is still running at the hook's own deadline of 540 seconds, after killing the check's process group. A stop with `stop_hook_active` false starts a new count. Any failure of the hook itself, an unusable state file included, MUST exit 0 with a `systemMessage`.
+
+#### Scenario: Third failure
+- **WHEN** the check fails on a third stop in a row
+- **THEN** the hook exits 0, says the check is still red, and the record file gains one line
+
+#### Scenario: Deadline
+- **WHEN** the check has not finished at the deadline
+- **THEN** it and the processes it started in its group are killed, the record file gains one line, and the hook exits 0
+
+#### Scenario: State cannot be written
+- **WHEN** the retry count cannot be written
+- **THEN** the hook exits 0 with a `systemMessage` naming the path
+
+### Requirement: Worker stop check records what it gave up on
+`session stop-check` SHALL append each check it gave up on as one JSON line, with the repo, branch, session id and last lines, to `~/.local/state/cadence/stop-check.jsonl`, readable by its owner only. When `FORGECTL_LEDGER` is set it SHALL also tell the coordinator with `forgectl surface send coordinator`; a failure there only adds to the message.
+
+#### Scenario: Worker with a coordinator
+- **WHEN** a check is given up on and `FORGECTL_LEDGER` is set
+- **THEN** the record file gains one line and the coordinator is sent the failing lines
+
+### Requirement: Worker stop check skips a commit that passed
+After a check passes on a clean tree, `session stop-check` SHALL NOT run it again in that session while HEAD is the same commit and the tree is clean. A pass on a tree with uncommitted or untracked files MUST NOT count for the commit under it.
+
+#### Scenario: Same commit, clean tree
+- **WHEN** a worker stops twice on one commit with a clean tree and the first check passed
+- **THEN** the second stop exits 0 without running the check
+
+#### Scenario: Pass with an uncommitted fix
+- **WHEN** the check passed with uncommitted changes that are then dropped
+- **THEN** the next stop runs the check
