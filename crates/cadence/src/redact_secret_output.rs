@@ -447,13 +447,16 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
     'streams: for (text, spans) in texts.iter().zip(spans) {
         // Detectors emit out of output order (glued keys come last), so the
         // caps take values in the order the output shows them.
-        let mut order: Vec<&Span> = spans.iter().collect();
+        // A span too short to hold an 8-character credential ([`secret_like`])
+        // or longer than the longest value plus blanks, quotes, a scheme and
+        // a comment cannot qualify, so it is dropped before the sort: dense
+        // output holds hundreds of thousands of one-character masks.
+        let mut order: Vec<&Span> = spans
+            .iter()
+            .filter(|s| (8..=MAX_ECHO + 64).contains(&s.end.saturating_sub(s.start)))
+            .collect();
         order.sort_by_key(|s| (s.start, std::cmp::Reverse(s.end)));
         for span in order {
-            // Room for blanks and a pair of quotes around the longest value.
-            if span.end.saturating_sub(span.start) > MAX_ECHO + 64 {
-                continue;
-            }
             let Some(raw) = text.get(span.start..span.end) else {
                 continue;
             };
@@ -464,10 +467,7 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
             };
             // A trailing `;` or `,` ends the value (`Password=x;` in a
             // connection string), so it is not part of what is looked for.
-            let mut v = raw[a..b].trim_end_matches([',', ';']).trim_end();
-            if v.len() >= 2 && v.starts_with(['"', '\'']) && v.ends_with(&v[..1]) {
-                v = &v[1..v.len() - 1];
-            }
+            let v = echo_core(&raw[a..b]);
             if v.is_empty() || v.len() > MAX_ECHO || judged.contains_key(v) {
                 continue;
             }
@@ -492,6 +492,78 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
     values
 }
 
+/// The secret inside a masked value, as [`echo_spans`] looks for it: an
+/// auth scheme before it (`Bearer V`), a trailing ` # comment`, and a
+/// trailing `;` or `,` (`Password=V;` in a connection string) are dropped,
+/// then one pair of matching quotes.
+fn echo_core(raw: &str) -> &str {
+    let mut v = raw.trim();
+    if let Some(k) = v.find(' ')
+        && ["bearer", "basic", "token", "digest"]
+            .iter()
+            .any(|s| v[..k].eq_ignore_ascii_case(s))
+    {
+        v = v[k..].trim_start();
+    }
+    if let Some(k) = v.find(" #") {
+        v = v[..k].trim_end();
+    }
+    v = v.trim_end_matches([',', ';']).trim_end();
+    if v.len() >= 2 && v.starts_with(['"', '\'']) && v.ends_with(&v[..1]) {
+        v = &v[1..v.len() - 1];
+    }
+    v
+}
+
+/// A type or call as source code writes it, which brackets or digits can get
+/// past [`secret_like`]: a leading `*` or `&` (`&'static str`, `*Config`),
+/// a short hex constant (`0xFFFF00`), or balanced `[]`, `{}`, `()` or `<>`
+/// around identifiers and numbers only (`Optional[str]`, `map[string]string`,
+/// `[32]byte`, `interface{}`, `varchar(255)`, `Box<[u8; 32]>`).
+fn type_or_call_shape(v: &str) -> bool {
+    if v.starts_with(['*', '&']) {
+        return true;
+    }
+    if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        return hex.len() <= 16 && hex.chars().all(|c| c.is_ascii_hexdigit());
+    }
+    if !v.contains(['[', '{', '(', '<']) {
+        return false;
+    }
+    let mut stack = Vec::new();
+    for c in v.chars() {
+        match c {
+            '[' | '{' | '(' | '<' => stack.push(c),
+            ']' | '}' | ')' | '>' => {
+                let open = match c {
+                    ']' => '[',
+                    '}' => '{',
+                    ')' => '(',
+                    _ => '<',
+                };
+                if stack.pop() != Some(open) {
+                    return false;
+                }
+            }
+            c if c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '_' | '.' | ',' | ':' | ';' | ' ' | '|' | '?' | '\'' | '&' | '*'
+                ) => {}
+            _ => return false,
+        }
+    }
+    // Every word is an identifier or a number, not a random mix.
+    stack.is_empty()
+        && v.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .all(|w| {
+                w.chars().all(|c| c.is_ascii_digit())
+                    || (w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && w.chars().filter(|c| c.is_ascii_digit()).count() <= 2)
+            })
+}
+
 /// Is this masked value worth looking for elsewhere? Only when it looks
 /// like a credential ([`secret_like`]) and is not a path or a lowercase
 /// resource name: a mask found by its name alone (`secret: web-tls-cert`,
@@ -508,7 +580,7 @@ fn echo_worthy(v: &str) -> bool {
         && v.starts_with(|c: char| c.is_ascii_alphanumeric())
         && v.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'));
-    secret_like(v) && !path && !resource
+    secret_like(v) && !path && !resource && !type_or_call_shape(v)
 }
 
 /// The matcher [`echo_spans`] runs: one literal alternation over every value,
@@ -5346,6 +5418,57 @@ mod tests {
             masked("Server=db;Password=Xy9-abc12345;\nLogin failed using Xy9-abc12345\n"),
             format!("Server=db;Password={m}\nLogin failed using {m}\n"),
         );
+    }
+
+    /// #1908 security review at `33b4746`: type and call shapes with
+    /// brackets or digits (Python, Go, Rust, SQL) are not looked for
+    /// elsewhere; a mask holding a scheme or a trailing comment is looked for
+    /// by the secret inside it.
+    #[test]
+    fn typed_shapes_are_not_and_wrapped_secrets_are_echo_masked() {
+        for (input, tail) in [
+            (
+                "token: Optional[str]\ndef f(x: Optional[str]) -> None:\n",
+                "def f(x: Optional[str]) -> None:\n",
+            ),
+            (
+                "\tSecrets map[string]string\nfunc g(m map[string]string) {}\n",
+                "func g(m map[string]string) {}\n",
+            ),
+            (
+                "\tPrivateKey [32]byte\nvar seed [32]byte\n",
+                "var seed [32]byte\n",
+            ),
+            (
+                "\tPassword interface{}\nfunc h(v interface{}) {}\n",
+                "func h(v interface{}) {}\n",
+            ),
+            (
+                "  password varchar(255),\n  email varchar(255),\n",
+                "  email varchar(255),\n",
+            ),
+            (
+                "secret: Box<[u8; 32]>\nlet k: Box<[u8; 32]> = x;\n",
+                "let k: Box<[u8; 32]> = x;\n",
+            ),
+            (
+                "token: &'static str\nfn f(s: &'static str)\n",
+                "fn f(s: &'static str)\n",
+            ),
+            (
+                "secret_mask: 0xFFFF00\nflags 0xFFFF00\n",
+                "flags 0xFFFF00\n",
+            ),
+        ] {
+            let out = masked(input);
+            assert!(out.ends_with(tail), "{input:?} -> {out:?}");
+        }
+        // A scheme or a trailing comment around the secret.
+        let t = alnum(24);
+        let out = masked(&format!("Authorization: Bearer {t}\ncurl -H x {t}\n"));
+        assert!(!out.contains(&t), "{out}");
+        let out = masked(&format!("password: {t} # rotated\nlogin {t}\n"));
+        assert!(!out.contains(&t), "{out}");
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value

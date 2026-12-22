@@ -6,7 +6,7 @@ Gap 1 of the same issue (a value under an ordinary key name with no secret-named
 
 ## What Changes
 
-- After the detectors run on stdout and stderr, every distinct masked value that itself looks like a credential (`secret_like`: one word of 8+ characters, not a plain word, number, duration or identifier; not a path or lowercase resource name; a trailing `;` or `,` dropped; trimmed, out of one pair of matching quotes, single-line, at most 4096 bytes; at most 512 distinct values and 64 KiB of them, in output order) is looked up across both streams, and every other whole-word occurrence is masked with the same marker. An ordinary-word password is masked only where its name gives it away (maintainer decision on #1908).
+- After the detectors run on stdout and stderr, every distinct masked value that itself looks like a credential (`secret_like`: one word of 8+ characters, not a plain word, number, duration or identifier; not a type or call shape, path or lowercase resource name; an auth scheme, trailing comment, `;` or `,` dropped; trimmed, out of one pair of matching quotes, single-line, at most 4096 bytes; at most 512 distinct values and 64 KiB of them, in output order) is looked up across both streams, and every other whole-word occurrence is masked with the same marker. An ordinary-word password is masked only where its name gives it away (maintainer decision on #1908).
 - ADD "Output masking covers repeated values" to `secret-reads`.
 
 ## Capabilities

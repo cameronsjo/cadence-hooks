@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a credential-shaped value (one word of 8+ characters, not a plain word, number, duration, identifier, path or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy in both streams with the same marker, trimmed, without a trailing `;` or `,`, out of one pair of quotes. It SHALL NOT match a value over 4096 bytes, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
+Once `redact-secret-output` masks a credential-shaped value (one word of 8+ characters, not a plain word, number, duration, identifier, type, path or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy in both streams with the same marker, without an auth scheme, trailing comment, `;` or `,`, or one pair of quotes. It SHALL NOT match a value over 4096 bytes, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
@@ -37,6 +37,14 @@ Once `redact-secret-output` masks a credential-shaped value (one word of 8+ char
 
 #### Scenario: A connection string
 - **WHEN** a Bash command prints `Server=db;Password=<secret>;` and later `Login failed using <secret>`
+- **THEN** the hook masks the later copy
+
+#### Scenario: A typed declaration
+- **WHEN** a Bash command prints `token: Optional[str]`, `PrivateKey [32]byte` or `password varchar(255)` and later the same type
+- **THEN** the hook leaves the later copy readable
+
+#### Scenario: A secret after a scheme or before a comment
+- **WHEN** a Bash command prints `Authorization: Bearer <secret>` or `password: <secret> # rotated` and later `<secret>`
 - **THEN** the hook masks the later copy
 
 #### Scenario: Many distinct values
