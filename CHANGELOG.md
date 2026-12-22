@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`CADENCE_DISABLE` can no longer switch off `redact-secret-output`.** The masking hook joins the protected guards, so a project settings `env` block naming it gets the `refusing to disable protected guard` line and secrets in Bash output stay masked. `CADENCE_BYPASS=1` and `CADENCE_ALLOW_SECRET_OUTPUT` still turn it off. `enforcement-status` reports `CADENCE_BYPASS=1` at SessionStart; it now also names `CADENCE_ALLOW_SECRET_OUTPUT` when that variable is set. (#1760)
 
+## [0.144.1] - 2026-12-21
+
 ### Fixed
 
 - **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
