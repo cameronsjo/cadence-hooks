@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`trash-guard` no longer judges an `apply_patch` or `Edit` delete; its delete branch runs only for an MCP delete tool.** The `operation: "delete"` branch was reached by two shapes: an `mcp__*delete*`/`*remove*` call and a Codex `apply_patch` `*** Delete File:` normalized into an `Edit`. The PreToolUse matcher is `^Bash$|^mcp__…` plus `Write`, with no `Edit` (cameronsjo/cadence#2449), so the patch leg had no caller. The MCP delete route still blocks and is now tested, and `trash-guard-liveness` probes it in place of an `Edit` payload. (cameronsjo/cadence-hooks#1802)
 
+## [0.144.1] - 2026-12-21
+
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
