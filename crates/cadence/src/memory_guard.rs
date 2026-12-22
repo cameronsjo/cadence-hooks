@@ -96,21 +96,30 @@ impl Check for MemoryGuard {
 
         // Measure the *resulting* document, not the edit fragment (#92).
         // effective_content() simulates Edit/MultiEdit against the on-disk file;
-        // for Write it's the content as-is. Fall back to the current on-disk
-        // file when the payload carries no editable text, and fail open (allow)
-        // when neither is available (ADR-0001).
-        let content = match input.effective_content() {
-            Some(c) => c,
-            None => match std::fs::read_to_string(&path) {
-                Ok(c) => c,
-                Err(_) => return CheckResult::allow(),
-            },
+        // for Write it's the content as-is. A call with no new text (an MCP
+        // move, rename or delete) writes nothing to measure, so it is allowed
+        // (#1922), as is a call whose result cannot be read (ADR-0001).
+        let Some(content) = input.effective_content() else {
+            return CheckResult::allow();
         };
 
         let line_count = content.lines().count();
 
         if Self::is_memory_md(&path) {
             if line_count > MEMORY_HARD_LIMIT {
+                // Block only growth: an edit that leaves an over-limit file
+                // no longer than it stands is the remedy, not the problem (#1922).
+                // Read the literal target, the file effective_content() edited.
+                let current = input
+                    .literal_file_path()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map_or(0, |c| c.lines().count());
+                if line_count <= current {
+                    return CheckResult::nudge(format!(
+                        "⚠️  MEMORY.md is {line_count} lines (limit: {MEMORY_HARD_LIMIT}), \
+                         down from {current}. Keep moving details to topic files."
+                    ));
+                }
                 return CheckResult::block(format!(
                     "🚫 MEMORY.md is {line_count} lines (limit: {MEMORY_HARD_LIMIT}).\n\
                      Move details to topic files in the same directory.\n\
@@ -452,6 +461,80 @@ mod tests {
         assert_eq!(
             MemoryGuard.run(&input).outcome,
             cadence_hooks_core::Outcome::Block
+        );
+    }
+
+    // --- #1922: an over-limit MEMORY.md can still be shrunk, moved or renamed ---
+
+    fn edit_removing(path: &str, from: usize, count: usize) -> HookInput {
+        let removed: String = (from..from + count)
+            .map(|i| format!("Line {i}\n"))
+            .collect();
+        HookInput {
+            tool_name: Some("Edit".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(path.into()),
+                old_string: Some(removed),
+                new_string: Some(String::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn edit_shrinking_over_limit_memory_md_is_not_blocked() {
+        let (_dir, path) = on_disk_memory(250);
+        let result = MemoryGuard.run(&edit_removing(&path, 10, 10));
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("240 lines")
+        );
+    }
+
+    #[test]
+    fn edit_growing_over_limit_memory_md_still_blocks() {
+        let (_dir, path) = on_disk_memory(250);
+        let input = HookInput {
+            tool_name: Some("Edit".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(path),
+                old_string: Some("Line 0\n".into()),
+                new_string: Some("Line 0\nMore\n".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            MemoryGuard.run(&input).outcome,
+            cadence_hooks_core::Outcome::Block
+        );
+    }
+
+    #[test]
+    fn move_of_over_limit_memory_md_is_allowed() {
+        let (dir, path) = on_disk_memory(250);
+        let input = HookInput {
+            tool_name: Some("mcp__fs__move_file".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                path: Some(path),
+                destination: Some(
+                    dir.path()
+                        .join(".claude/projects/foo/memory/old.md")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            MemoryGuard.run(&input).outcome,
+            cadence_hooks_core::Outcome::Allow
         );
     }
 }

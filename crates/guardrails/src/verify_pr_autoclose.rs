@@ -418,7 +418,7 @@ pub fn handle_merge(
         "view",
         &pr_num.to_string(),
         "--json",
-        "body,mergeCommit,state,mergedAt",
+        "body,mergeCommit,state,mergedAt,baseRefName",
         "-R",
         slug,
     ])?;
@@ -463,6 +463,18 @@ pub fn handle_merge(
 
     let refs = extract_refs(&body);
     if refs.is_empty() {
+        return None;
+    }
+
+    // GitHub applies closing keywords only on a merge into the default
+    // branch (#1923). A stacked PR merged into another branch leaves its refs
+    // open on purpose, so there is nothing to verify or close. A base or
+    // default branch the flow cannot read closes nothing either.
+    let base = value
+        .get("baseRefName")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if base.is_empty() || default_branch(gh, slug).as_deref() != Some(base) {
         return None;
     }
 
@@ -556,6 +568,21 @@ pub fn handle_merge(
         ));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// The default branch of `slug`, or `None` when `gh` cannot read it.
+fn default_branch(gh: &dyn GhRunner, slug: &str) -> Option<String> {
+    let raw = gh.run(&[
+        "repo",
+        "view",
+        slug,
+        "--json",
+        "defaultBranchRef",
+        "-q",
+        ".defaultBranchRef.name",
+    ])?;
+    let name = raw.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// `#3, #5` for a list of issue numbers.
@@ -1060,6 +1087,10 @@ mod tests {
         pr_state: String,
         /// `mergedAt` for the merge-path `gh pr view`; `None` renders as null
         merged_at: Option<String>,
+        /// `baseRefName` for the merge-path `gh pr view`
+        base_ref: String,
+        /// The repo's default branch; `None` simulates a failed `gh repo view`.
+        default_branch: Option<String>,
         /// Captures `gh issue close` calls: (issue_number, comment)
         close_calls: RefCell<Vec<(u64, String)>>,
         /// Whether `gh issue close` fails.
@@ -1082,6 +1113,8 @@ mod tests {
                 merge_commit_oid: "abc1234def".to_string(),
                 pr_state: "MERGED".to_string(),
                 merged_at: Some("2026-09-25T00:00:00Z".to_string()),
+                base_ref: "main".to_string(),
+                default_branch: Some("main".to_string()),
                 close_calls: RefCell::new(Vec::new()),
                 close_fails: false,
                 body_calls: RefCell::new(Vec::new()),
@@ -1127,6 +1160,13 @@ mod tests {
 
         fn with_merge_commit(mut self, oid: &str) -> Self {
             self.merge_commit_oid = oid.to_string();
+            self
+        }
+
+        /// The PR's base branch and the repo's default branch.
+        fn with_branches(mut self, base: &str, default: Option<&str>) -> Self {
+            self.base_ref = base.to_string();
+            self.default_branch = default.map(str::to_string);
             self
         }
 
@@ -1176,6 +1216,11 @@ mod tests {
                 return Some(serde_json::json!({ "data": { "repository": repo } }).to_string());
             }
 
+            // Match: gh repo view <slug> --json defaultBranchRef -q …
+            if args.len() >= 3 && args[0] == "repo" && args[1] == "view" {
+                return self.default_branch.clone();
+            }
+
             // Match: gh issue close <N> -R <slug> --comment <text>
             if args.len() >= 2
                 && args[0] == "issue"
@@ -1206,13 +1251,14 @@ mod tests {
                                 let json = serde_json::json!({"body": self.pr_body});
                                 return Some(json.to_string());
                             }
-                            Some("body,mergeCommit,state,mergedAt") => {
+                            Some("body,mergeCommit,state,mergedAt,baseRefName") => {
                                 // merge-path fetch (handle_merge)
                                 let json = serde_json::json!({
                                     "body": self.pr_body,
                                     "mergeCommit": {"oid": self.merge_commit_oid},
                                     "state": self.pr_state,
                                     "mergedAt": self.merged_at,
+                                    "baseRefName": self.base_ref,
                                 });
                                 return Some(json.to_string());
                             }
@@ -1496,6 +1542,24 @@ mod tests {
         assert!(gh.close_calls.borrow().is_empty());
         // No issue state calls because refs list is empty
         assert_eq!(*gh.body_calls.borrow(), vec![1u64]);
+    }
+
+    // A stacked PR merged into a non-default branch: GitHub leaves its refs
+    // open on purpose, so nothing is waited on or closed (#1923). A default
+    // branch the flow cannot read closes nothing either.
+    #[test]
+    fn merge_into_a_non_default_base_closes_nothing() {
+        for (base, default) in [("feat/a", Some("main")), ("main", None), ("", Some("main"))] {
+            let gh = FakeGh::new()
+                .with_issue(5, "OPEN")
+                .with_pr_body("Closes #5")
+                .with_branches(base, default);
+            let clock = FakeClock::new();
+            let msg = handle_merge("owner/repo", None, "gh pr merge 8", &gh, &clock, 10, &never);
+            assert_eq!(msg, None, "base={base:?} default={default:?}");
+            assert!(gh.close_calls.borrow().is_empty(), "base={base:?}");
+            assert!(clock.sleep_calls.borrow().is_empty(), "base={base:?}");
+        }
     }
 
     // Case 15: merge #8, body refs #5 OPEN → closes #5 with correct comment

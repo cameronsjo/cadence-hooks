@@ -2779,11 +2779,8 @@ fn build_identity_message(
     // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
     // warn mode or the bypass this call itself runs, so "did not run" is false.
     if mode == identity::Mode::Enforce && !bypassed {
-        out.push_str(
-            "\nThis call did not run. Other tool calls sent in the same message were not \
-             stopped by this block and may already have run; check any that depended on this \
-             one (a deploy, a commit, a push) before you retry.",
-        );
+        out.push('\n');
+        out.push_str(cadence_hooks_core::BATCH_NOTE);
     }
     out
 }
@@ -4983,7 +4980,13 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", dir.path().join(".claude/cadence.json")).unwrap();
         let cmd = "gh pr create --body \"see cadence:attune\"";
         let input = make_bash_with_cwd(cmd, dir.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        // Under the shared env lock with the ambient post env cleared: an
+        // ambient `CADENCE_AUDIENCE=owned-internal` (an operator shell, or a
+        // concurrent test's `with_env` read mid-write) silences the skill-id
+        // nudge and turns this into an Allow. The likely cause of the one
+        // parallel-run failure (CAM-3210).
+        let outcome = with_terms_cleared(|| RedactExternalContent.run(&input).outcome);
+        assert_eq!(outcome, Outcome::Nudge);
     }
 
     // --- Never blocks ---
@@ -8572,13 +8575,9 @@ destinations = ["me/*", "them/exact"]
         }
         let documents = root.path().join("Documents");
         std::fs::create_dir_all(documents.join("tool")).unwrap();
-        let ok = std::process::Command::new("xattr")
-            .args(["-w", "com.apple.file-provider-domain-id", "fixture"])
-            .arg(&documents)
-            .status()
-            .expect("run xattr")
-            .success();
-        assert!(ok, "xattr -w");
+        if !cadence_hooks_core::test_builders::mark_file_provider_root(&documents) {
+            return;
+        }
         with_env(FIXTURE, &[], || {
             let synced = documents.join("tool/config.toml");
             assert_eq!(term_edit(&synced).outcome, Outcome::Block);

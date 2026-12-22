@@ -420,17 +420,23 @@ fn scan_with_marker_state<R: BufRead>(
     mut reader: R,
     initial_offset: u64,
 ) -> std::io::Result<(Option<(ScanResult, u64)>, bool)> {
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut pos = initial_offset;
     loop {
         buf.clear();
         let line_offset = pos;
-        let n = reader.read_line(&mut buf)?;
+        let n = reader.read_until(b'\n', &mut buf)?;
         if n == 0 {
             break;
         }
         pos += n as u64;
-        let line = buf.trim_end_matches(['\r', '\n']);
+        // A line that is not valid UTF-8 cannot be a JSON record, so it is
+        // skipped like any other malformed line. `read_line` would fail the
+        // whole scan on it and drop the row (cameronsjo/cadence-hooks#1758).
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let line = text.trim_end_matches(['\r', '\n']);
         scanner.feed_line_at(line, line_offset);
     }
     let marker_seen = scanner.marker_seen;
@@ -799,6 +805,28 @@ mod tests {
         assert_eq!(result.tokens.input, 1);
         // Absent cache fields default to zero.
         assert_eq!(result.tokens.cache_read, 0);
+    }
+
+    /// A line that is not valid UTF-8 is skipped, and the lines around it
+    /// still count, with offsets that include its bytes (#1758).
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped() {
+        let first = r#"{"message":{"id":"m1","role":"assistant","model":"claude-haiku-4-5","usage":{"input_tokens":1,"output_tokens":1}}}"#;
+        let second = r#"{"message":{"id":"m2","role":"assistant","model":"claude-haiku-4-5","usage":{"input_tokens":2,"output_tokens":2}}}"#;
+        let bad: &[u8] = b"{\"x\":\"\xff\xfe\"}";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(first.as_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(bad);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(second.as_bytes());
+        let (result, offset) = scan_tokens_reader(std::io::Cursor::new(&bytes), None, 0)
+            .expect("a bad line does not fail the scan")
+            .expect("both messages scanned");
+        assert_eq!(result.messages_scanned, 2);
+        assert_eq!(result.tokens.input, 3);
+        assert_eq!(result.last_message_id, "m2");
+        assert_eq!(offset, (first.len() + 1 + bad.len() + 1) as u64);
     }
 
     #[test]
