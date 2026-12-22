@@ -1149,11 +1149,12 @@ pub enum Strength {
     /// ([`first_word`]) is credential-shaped ([`secret_like`]); a quoted value
     /// keeps those rules alone.
     Tally,
-    /// A name whose last segment is `webhook` (`WEBHOOK`, `SLACK_WEBHOOK`):
-    /// a webhook's URL is its credential, so a URL-shaped value (one that
-    /// holds `://`) masks; any other value (`webhook: enabled`, `webhook:
-    /// cert-manager-webhook`) is a setting or a name and stays (#1846). A
-    /// `…WEBHOOK_URL` name is [`Strength::Strong`].
+    /// A name whose last segment is `webhook` (`WEBHOOK`, `SLACK_WEBHOOK`)
+    /// with no strong word before it: masked as [`Strength::Strong`] is,
+    /// except a lone plain setting word that ends its field (`webhook:
+    /// enabled`, `webhook: cert-manager-webhook`; see [`hook_field_word`],
+    /// #1846). A `…WEBHOOK_URL` or `SECRET_WEBHOOK` name is
+    /// [`Strength::Strong`].
     Hook,
 }
 
@@ -1254,7 +1255,7 @@ pub fn name_strength(name: &str) -> Option<Strength> {
     // `SLACK_WEBHOOK_URL`, `webhookUri`: a webhook's URL is its credential
     // (the secret is in the path), so the `url` suffix does not make it
     // metadata here (#1759). A bare `WEBHOOK`/`SLACK_WEBHOOK` name may hold a
-    // setting or a name instead, so its value must be URL-shaped (#1846).
+    // setting instead, so a lone plain setting word stays readable (#1846).
     // A strong word before it (`SECRET_WEBHOOK`, `GITHUB_TOKEN_WEBHOOK`)
     // keeps the name strong, whatever the value.
     if last == "webhook" {
@@ -1730,7 +1731,9 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     match (strength, colon) {
         (Strength::Meta, _) => maskable(v) && !metadata_value(v),
         // Only an unquoted `name: value` reads a `#` as a comment here.
-        (Strength::Hook, colon) => hook_field_word(v, colon).is_none() && maskable(v),
+        (Strength::Hook, colon) => {
+            hook_field_word(v, colon).is_none() && value_masks(Strength::Strong, v, colon)
+        }
         (Strength::Counter, colon) => !is_count(v) && value_masks(Strength::Strong, v, colon),
         // The tally exemption lives in the plain forms that read it
         // ([`short_tally_len`]); everywhere else a bare `pass` is strong.
@@ -1755,7 +1758,8 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
 /// letters, digits, `_`, `.` and `-` (at most [`MAX_HOOK_WORD`] bytes), is not
 /// credential-shaped ([`hook_word_is_credential`]), and is followed only by
 /// blanks, or, when `comment` (an unquoted value), by blanks and a `#`
-/// comment: `enabled`, `cert-manager-webhook`, `enabled  # docs: https://…`.
+/// comment that holds no URL: `enabled`, `cert-manager-webhook`,
+/// `enabled  # set by helm`.
 /// A quoted value reaches here without its quotes and must be the word alone
 /// (`{"webhook": "enabled"}`): inside quotes a `#` is text, so
 /// `"enabled # https://…"` masks (#1910 review).
@@ -1779,7 +1783,14 @@ fn hook_field_word(value: &str, comment: bool) -> Option<usize> {
     }
     let rest = &value[i + n..];
     let after = rest.trim_start();
-    let alone = after.is_empty() || (comment && after.starts_with('#') && after.len() < rest.len());
+    // A comment is read only up to [`MAX_HOOK_COMMENT`] bytes and must hold no
+    // URL, so a URL left in it (`disabled # was https://…/<id>`) masks.
+    let note = comment
+        && after.starts_with('#')
+        && after.len() < rest.len()
+        && after.len() <= MAX_HOOK_COMMENT
+        && !after.contains("://");
+    let alone = after.is_empty() || note;
     (alone && !hook_word_is_credential(&value[i..i + n])).then_some(i + n)
 }
 
@@ -1789,17 +1800,27 @@ const MAX_HOOK_LEAD: usize = 16;
 /// The longest plain setting word [`hook_field_word`] accepts.
 const MAX_HOOK_WORD: usize = 64;
 
-/// A plain word that still reads as a credential: it mixes letters and
-/// digits and is either mixed-case (`Zq9vKhunter7Xw`) or has a segment of
-/// 16+ bytes between `-`/`_`/`.` (a hex token). `enabled`, `v2`,
-/// `cert-manager-webhook` and `deploy-2024` are not.
+/// The longest `#` comment [`hook_field_word`] reads after a setting word.
+const MAX_HOOK_COMMENT: usize = 256;
+
+/// A plain word that still reads as a credential, so a bare `webhook` name
+/// masks it (#1910 review): it is mixed-case with a digit (`Zq9vKhunter7Xw`),
+/// has a `-`/`_`/`.` group of 16+ bytes (a hex or letters-only token), a run
+/// of 8+ digits (an id), or two or more groups that mix letters and digits (a
+/// UUID). `enabled`, `v2`, `cert-manager-webhook` and `deploy-2024` are not.
 fn hook_word_is_credential(word: &str) -> bool {
     let b = word.as_bytes();
     let digit = b.iter().any(u8::is_ascii_digit);
-    let alpha = b.iter().any(u8::is_ascii_alphabetic);
     let mixed = b.iter().any(u8::is_ascii_uppercase) && b.iter().any(u8::is_ascii_lowercase);
-    let long = word.split(['-', '_', '.']).any(|seg| seg.len() >= 16);
-    digit && alpha && (mixed || long)
+    let groups = || word.split(['-', '_', '.']);
+    let long = groups().any(|g| g.len() >= 16);
+    let digit_run = b.split(|c| !c.is_ascii_digit()).any(|run| run.len() >= 8);
+    let mixed_groups = groups()
+        .filter(|g| {
+            g.bytes().any(|c| c.is_ascii_digit()) && g.bytes().any(|c| c.is_ascii_alphabetic())
+        })
+        .count();
+    (digit && mixed) || long || digit_run || mixed_groups >= 2
 }
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
@@ -6008,7 +6029,7 @@ mod tests {
     /// (`webhook: enabled`, `webhook: cert-manager-webhook`). `*WEBHOOK_URL`
     /// and `SECRET_WEBHOOK` names mask any value, as before.
     #[test]
-    fn bare_webhook_name_needs_a_url_value() {
+    fn bare_webhook_name_leaves_only_a_lone_setting_readable() {
         let v = pw();
         let m = NAMED_MARK;
         for (input, want) in [
@@ -6082,6 +6103,14 @@ mod tests {
             format!("SLACK_WEBHOOK=123456789/{v}"),
             format!("AUTH_WEBHOOK={v}"),
             format!("x webhook: {v}"),
+            // #1910 review: id- and token-shaped words are credentials, and a
+            // URL left in a `#` comment masks.
+            "webhook: 3f2b8c1e-9a4d-4c7e-b2a1-5d6e7f8a9b0c".to_string(),
+            "WEBHOOK=3f2b8c1e-9a4d-4c7e-b2a1-5d6e7f8a9b0c".to_string(),
+            "{\"webhook\": \"3f2b8c1e-9a4d-4c7e-b2a1-5d6e7f8a9b0c\"}".to_string(),
+            "webhook: 123456789012".to_string(),
+            "webhook: abcdefghijklmnopqrstuvwx".to_string(),
+            format!("WEBHOOK=disabled # was https://example.com/h/{v}"),
             format!("- webhook: - https://example.com/h/{v}"),
         ] {
             let out = masked(&input);
@@ -6096,9 +6125,18 @@ mod tests {
             "{\"webhook\": \"cert-manager-webhook\"}",
             "--webhook=enabled",
             "WEBHOOK  enabled",
-            "env WEBHOOK=enabled # see https://example.com/docs",
-            "webhook: enabled  # docs: https://example.com",
-            "WEBHOOK=enabled # see https://example.com/docs",
+            "env WEBHOOK=enabled # set by helm",
+            "webhook: enabled  # set by helm",
+            "WEBHOOK=enabled # see the runbook",
+            // #1910 review: code-typed and literal values keep main's
+            // exemptions once they are not a lone setting.
+            "  \"webhook\": true,",
+            "  \"webhook\": false,",
+            "  \"webhook\": null,",
+            "    webhook: Option<String>,",
+            "    webhook: String,",
+            "  webhook: string;",
+            "        webhook: config.webhook,",
             "webhook: deploy-2024",
             "{\"webhook\": \"enabled\"}",
             "webhook: \"enabled\"",
