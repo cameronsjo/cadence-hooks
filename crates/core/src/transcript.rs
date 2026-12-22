@@ -253,16 +253,25 @@ impl<R: std::io::BufRead> std::io::BufRead for CappedLines<R> {
 /// Read a transcript's whole lines up to `max_bytes`, and whether it was cut.
 ///
 /// For callers that need the text in memory (`log-subagent` scans it twice).
-/// `None` when the path is not a regular file ([`open_transcript`]), on an IO
-/// error, or on non-UTF-8 content. Over the cap the text holds every whole
-/// line that fits and the flag is `true`.
+/// `None` when the path is not a regular file ([`open_transcript`]) or on an
+/// IO error. A line that is not UTF-8 is left out and the rest are kept, so
+/// one bad line does not drop the whole transcript. Over the cap the text
+/// holds every whole line that fits and the flag is `true`.
 pub fn read_transcript_capped(path: &Path, max_bytes: u64) -> Option<(String, bool)> {
     use std::io::Read as _;
 
     let file = open_transcript(path)?;
     let mut reader = CappedLines::new(std::io::BufReader::new(file), max_bytes);
-    let mut text = String::new();
-    reader.read_to_string(&mut text).ok()?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).ok()?;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => err
+            .into_bytes()
+            .split_inclusive(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .collect(),
+    };
     Some((text, reader.truncated()))
 }
 
@@ -1015,6 +1024,18 @@ mod tests {
         assert_eq!(
             read_transcript_capped(&path, text.len() as u64),
             Some((text.to_string(), false))
+        );
+    }
+
+    #[test]
+    fn read_transcript_capped_skips_a_line_that_is_not_utf8() {
+        let mut bytes = b"{\"a\":1}\n".to_vec();
+        bytes.extend_from_slice(b"\xff\xfe bad\n");
+        bytes.extend_from_slice(b"{\"b\":2}\n");
+        let (_dir, path) = transcript_file(&bytes);
+        assert_eq!(
+            read_transcript_capped(&path, TRANSCRIPT_SCAN_MAX_BYTES),
+            Some(("{\"a\":1}\n{\"b\":2}\n".to_string(), false))
         );
     }
 

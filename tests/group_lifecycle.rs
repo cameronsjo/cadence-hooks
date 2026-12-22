@@ -72,14 +72,28 @@ fn run(w: &World, args: &[&str], event: &str) -> Ran {
 }
 
 fn run_env(w: &World, args: &[&str], event: &str, env: &[(&str, &str)]) -> Ran {
+    run_payload(w, args, event, env, &[])
+}
+
+/// `run_env` with extra top-level payload fields, which override the defaults.
+fn run_payload(
+    w: &World,
+    args: &[&str],
+    event: &str,
+    env: &[(&str, &str)],
+    fields: &[(&str, &str)],
+) -> Ran {
     // Built with serde so a Windows path's backslashes are escaped.
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "session_id": SESSION,
         "hook_event_name": event,
         "source": "startup",
         "cwd": w.repo.to_str().expect("UTF-8 temp path"),
-    })
-    .to_string();
+    });
+    for (key, value) in fields {
+        payload[*key] = serde_json::Value::from(*value);
+    }
+    let payload = payload.to_string();
     let mut child = cadence_hooks()
         .args(args)
         .current_dir(&w.repo)
@@ -92,12 +106,13 @@ fn run_env(w: &World, args: &[&str], event: &str, env: &[(&str, &str)]) -> Ran {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn cadence-hooks");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.as_bytes())
-        .unwrap();
+    // A member set the group rejects exits before reading stdin, so the
+    // pipe can close mid-write. That BrokenPipe is expected (#59).
+    match child.stdin.take().unwrap().write_all(payload.as_bytes()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("failed to write to child stdin: {e}"),
+    }
     let out = child.wait_with_output().unwrap();
     Ran {
         code: out.status.code(),
@@ -217,6 +232,33 @@ fn session_end_group_deregisters_the_session() {
     );
 }
 
+/// `/clear` ends the session id but not the work: the grouped backstop-record
+/// sees the SessionEnd `reason` and leaves no loose-ends marker, while a real
+/// exit in the same dirty tree still leaves one (#1928).
+#[test]
+fn backstop_record_in_a_group_skips_a_clear() {
+    let w = world();
+    std::fs::write(w.repo.join("dirty.txt"), "x").unwrap();
+    let marker = w.repo.join(".claude").join("sessions").join(".loose-ends");
+    let end = ["group", "session/end", "session/backstop-record"];
+
+    run(&w, &["session", "start"], "SessionStart");
+    let ran = run_payload(&w, &end, "SessionEnd", &[], &[("reason", "clear")]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(!marker.exists(), "a clear must not record loose ends");
+
+    run(&w, &["session", "start"], "SessionStart");
+    let ran = run_payload(
+        &w,
+        &end,
+        "SessionEnd",
+        &[],
+        &[("reason", "prompt_input_exit")],
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(marker.is_file(), "a real exit records loose ends");
+}
+
 /// A logger outside the lifecycle set is skipped with a notice, and the rest of
 /// the group still runs.
 #[test]
@@ -297,4 +339,44 @@ fn a_bypass_exempt_member_is_rejected_and_named_under_bypass() {
         plain.stderr
     );
     assert!(registry_file(&w).is_file(), "session/start still ran");
+}
+
+/// A member this binary does not know (a plugin newer than the binary) gets
+/// its notice once a day. The group runs on every matching tool call, and a
+/// notice alone exits 1, which Claude Code shows as "hook failed" each time
+/// (#1848). Later calls that day pass silently.
+#[test]
+fn an_unknown_member_is_named_once_a_day() {
+    let w = world();
+    let args = ["group", "cadence/no-such-hook"];
+    let first = run(&w, &args, "SessionStart");
+    assert_eq!(first.code, Some(1), "{}", first.stderr);
+    assert!(
+        first.stderr.contains("cadence/no-such-hook"),
+        "{}",
+        first.stderr
+    );
+    assert!(
+        first.stderr.contains("cadence-hooks doctor"),
+        "{}",
+        first.stderr
+    );
+    for _ in 0..2 {
+        let again = run(&w, &args, "SessionStart");
+        assert_eq!(again.code, Some(0), "{}", again.stderr);
+        assert!(
+            again.stderr.is_empty(),
+            "a repeat is silent: {}",
+            again.stderr
+        );
+        assert!(again.stdout.is_empty(), "{}", again.stdout);
+    }
+    // Another unknown member still gets its own notice the same day.
+    let other = run(&w, &["group", "cadence/other-hook"], "SessionStart");
+    assert_eq!(other.code, Some(1), "{}", other.stderr);
+    assert!(
+        other.stderr.contains("cadence/other-hook"),
+        "{}",
+        other.stderr
+    );
 }

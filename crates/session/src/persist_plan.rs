@@ -2019,7 +2019,10 @@ fn heading_text(line: &str) -> Option<&str> {
 /// character (including any `..`/`/` traversal attempt or non-ASCII unicode)
 /// collapses to a single dash — never passed through — so the result is
 /// always a single sanitized path component. `None`/empty heading → the
-/// [`DEFAULT_SLUG`].
+/// [`DEFAULT_SLUG`]. A heading with no ASCII letter or digit (`# 計画`) gets
+/// the default slug plus the first 8 hex digits of the heading's SHA-256, so
+/// differently titled plans do not all share one name and its short ladder
+/// (#1929).
 fn slugify(body: &str) -> String {
     let Some(heading) = body.lines().find_map(heading_text) else {
         return DEFAULT_SLUG.to_string();
@@ -2043,10 +2046,12 @@ fn slugify(body: &str) -> String {
     while slug.ends_with('-') {
         slug.pop();
     }
-    if slug.is_empty() {
+    if !slug.is_empty() {
+        slug
+    } else if heading.is_empty() {
         DEFAULT_SLUG.to_string()
     } else {
-        slug
+        format!("{DEFAULT_SLUG}-{}", &sha256_hex(heading.as_bytes())[..8])
     }
 }
 
@@ -2839,6 +2844,19 @@ fn repo_relative(path: &Path, repo_root: &Path) -> String {
     )
 }
 
+/// The nudge when [`claim_target`] gives up: every name on the ladder holds
+/// another plan, or a write failed. The plan is lost unless someone saves it,
+/// so this is never silent (#1929). The dir is sanitized like every other
+/// path this hook renders (#1254).
+fn give_up_nudge(plans_dir: &Path) -> CheckResult {
+    CheckResult::nudge(format!(
+        "persist-plan-approval: the approved plan was NOT persisted: every file name for \
+         it under {} already holds another plan, or the write failed. If the operator \
+         wants it kept, save it there by hand.",
+        identity::sanitize_field(&plans_dir.display().to_string(), MAX_NUDGE_PATH_DISPLAY)
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn persist_and_nudge(
     plans_dir: &Path,
@@ -2864,7 +2882,7 @@ fn persist_and_nudge(
             recognizer.holds_this_plan(candidate)
         }) {
             Claim::Wrote(path) | Claim::AlreadyPersisted(path) => path,
-            Claim::GiveUp => return CheckResult::allow(),
+            Claim::GiveUp => return give_up_nudge(plans_dir),
         },
     };
 
@@ -3282,6 +3300,29 @@ mod tests {
     #[test]
     fn slug_from_heading() {
         assert_eq!(slugify("# Fix the Bug in Widget"), "fix-the-bug-in-widget");
+    }
+
+    #[test]
+    fn slug_of_a_non_ascii_heading_is_distinct_per_title() {
+        // #1929: every title with no ASCII letter or digit used to share
+        // `approved-plan`, and so one 10-name ladder per day.
+        let a = slugify("# 計画の第一版");
+        let b = slugify("# 計画の第二版");
+        assert_ne!(a, b);
+        assert!(
+            a.starts_with("approved-plan-") && a.len() == DEFAULT_SLUG.len() + 9,
+            "{a}"
+        );
+        assert!(
+            a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "{a}"
+        );
+        assert_eq!(a, slugify("# 計画の第一版"), "stable for one title");
+        assert_eq!(
+            slugify("# "),
+            DEFAULT_SLUG,
+            "an empty heading keeps the default"
+        );
     }
 
     #[test]
@@ -4424,6 +4465,52 @@ mod tests {
             !d.contains("about to execute inline"),
             "the compare is not gated on inline execution: {d}"
         );
+    }
+
+    #[test]
+    fn a_full_ladder_nudges_that_the_plan_was_not_persisted() {
+        // #1929: a give-up used to return a bare allow, so the plan was lost
+        // with nobody told.
+        let tmp = TempDir::new().unwrap();
+        let plans_dir = tmp.path().join("docs/plans");
+        fs::create_dir_all(&plans_dir).unwrap();
+        let stem = "2026-08-16-x";
+        for path in numbered_candidates(&plans_dir, stem) {
+            fs::write(path, doc_with_hash("someone-else")).unwrap();
+        }
+        fs::write(
+            fallback_path(&plans_dir, stem, "session-id"),
+            doc_with_hash("someone-else"),
+        )
+        .unwrap();
+        let body = "## Goal\n\nDo the thing.";
+        let r = with_scratch_metrics_dir(|| {
+            persist_and_nudge(
+                &plans_dir,
+                stem,
+                "session-id",
+                &Recognizer::with_ledger(
+                    body,
+                    tmp.path(),
+                    &Disposition::Repo,
+                    PlanLedger::default(),
+                ),
+                "document text",
+                None,
+                "2026-08-16T00:00:00Z",
+                None,
+                "session-id",
+                "digest",
+                "unknown",
+                body,
+                None,
+                &Disposition::Repo,
+            )
+        });
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("NOT persisted"), "{msg}");
+        assert!(msg.contains("docs/plans"), "names where to save it: {msg}");
     }
 
     #[test]
