@@ -14,6 +14,9 @@
 # in HEAD's CHANGELOG.md. A hunk that also deletes lines edits an existing
 # entry, and is left alone. Exit 0 when every new bullet is in place, 1 when
 # one is not, 2 on a git error.
+#
+# New entries belong in changes/ (changes/README.md). A direct bullet still
+# ships, so it draws a warning, not a failure.
 set -euo pipefail
 
 BASE="${1:-origin/main}"
@@ -39,6 +42,7 @@ if [[ -z "$lines" ]]; then
   exit 0
 fi
 
+echo "::warning file=CHANGELOG.md::This PR adds a bullet to CHANGELOG.md, which conflicts with other open PRs. Move it to a new file in changes/ (see changes/README.md)."
 git show "HEAD:CHANGELOG.md" | awk -v want="$lines" '
   BEGIN {n = split(want, w, ","); for (i = 1; i <= n; i++) if (w[i] != "") need[w[i]] = 1}
   /^## / {heading = $0}

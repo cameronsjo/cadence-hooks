@@ -31,6 +31,12 @@ jobs:
       - name: Test the check
         run: bash scripts/test-check-changelog-sections.sh
 
+      - name: Test the release script
+        run: bash scripts/test-prepare-release.sh
+
+      - name: Entries in changes/ are well formed
+        run: python3 scripts/fold-changes.py --check
+
       - name: New bullets sit under [Unreleased]
         run: bash scripts/check-changelog-sections.sh HEAD^1
 
