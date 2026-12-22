@@ -1791,14 +1791,20 @@ const MAX_SCHEME: usize = 32;
 /// The most wrapper bytes [`url_first_word`] passes over at once.
 const MAX_WRAP: usize = 16;
 
-/// `v` past an opening wrapper of at most [`MAX_WRAP`] bytes: `[`, `(`, `{`,
-/// `<`, a backtick, `$`, a quote, `*` and blanks between them (`[ "…`, Node's
-/// array print; `**…`), and a call prefix (`Some(`, Rust's Debug print).
+/// `v` past an opening wrapper of at most [`MAX_WRAP`] bytes: blanks and any
+/// ASCII punctuation but `!` and `&` (`[ "…`, Node's array print; `**…`;
+/// `-> …`; `$'…`), and a call prefix (`Some(`, Rust's Debug print).
 fn skip_wrap(v: &[u8]) -> &[u8] {
     let mut i = 0;
     while i < MAX_WRAP {
         match v.get(i) {
-            Some(b'[' | b'(' | b'{' | b'<' | b'`' | b'$' | b'"' | b'\'' | b'*' | b' ' | b'\t') => {
+            // Any punctuation run (`[ "`, `**`, `-> `, `$'`) but `!` and `&`,
+            // which start a YAML tag or anchor.
+            Some(&b)
+                if (b.is_ascii_punctuation() && !matches!(b, b'!' | b'&'))
+                    || b == b' '
+                    || b == b'\t' =>
+            {
                 i += 1;
             }
             Some(b) if b.is_ascii_alphabetic() => {
@@ -2477,6 +2483,13 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     let len = tally.unwrap_or_else(|| {
                         if to_eol {
                             eol - start
+                        } else if strength == Strength::Hook {
+                            // A rejected bare-webhook value also ends at a
+                            // list separator, so the next field is read
+                            // (`--set webhook=enabled,adminPassword=V`, #1910).
+                            text[start..eol]
+                                .find(|c: char| stop(c) || matches!(c, ',' | ';' | '|'))
+                                .unwrap_or(eol - start)
                         } else if !to_end && !matches!(lead, Some('"' | '\'' | '?' | '&')) {
                             // The plain stop set: cached across matches.
                             if !(stop_cache.0 <= start && start <= stop_cache.1) {
@@ -2598,7 +2611,16 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // secret-named field later on the line is still read
                     // (`INFO webhook: enabled password: <secret>`, #1910).
                     if strength == Strength::Hook && !url_first_word(rest) {
-                        done = start + first_word(rest).map_or(rest.len(), |(_, end)| end);
+                        // Within that word, stop at a list separator too
+                        // (`webhook:enabled,password:<secret>`), and read a
+                        // field glued on after `;` or `|`.
+                        if let Some((word, end)) = first_word(rest) {
+                            hook_tail_field(word, start + end - word.len(), names, spans);
+                        }
+                        done = start
+                            + first_word(rest).map_or(rest.len(), |(word, end)| {
+                                end - word.len() + word.find([',', ';', '|']).unwrap_or(word.len())
+                            });
                         continue;
                     }
                     let mut from = 0;
@@ -2665,6 +2687,29 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 spans.push(named(value.start(), value.end()));
             }
         }
+    }
+}
+
+/// The one `name:value` or `name=value` field glued to a rejected bare-webhook
+/// value after `;` or `|` (`webhook:enabled;password:<secret>`), which the
+/// colon reader does not start a name after: masked when the name is a secret
+/// name and the value passes its test (#1910 review). `word` is one
+/// blank-free word starting at `at`; the read is bounded by it.
+fn hook_tail_field(word: &str, at: usize, names: &mut Names, spans: &mut Vec<Span>) {
+    let Some(sep) = word.find([';', '|']) else {
+        return;
+    };
+    let tail = &word[sep + 1..];
+    let Some(k) = tail.find([':', '=']) else {
+        return;
+    };
+    let value = &tail[k + 1..];
+    if let Some(strength) = names.get(&tail[..k])
+        && !value.is_empty()
+        && value_masks(strength, value, false)
+    {
+        let vs = at + sep + 1 + k + 1;
+        spans.push(named(vs, vs + value.len()));
     }
 }
 
@@ -3265,6 +3310,10 @@ fn line_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         let code = spaced && !quoted && is_code_expression(&line[vs..end]);
         if !code && value_masks(strength, &line[vs..end], colon_unquoted) {
             spans.push(named(start + vs, start + end));
+        } else if strength == Strength::Hook
+            && let Some((word, wend)) = self::first_word(&line[vs..end])
+        {
+            hook_tail_field(word, start + vs + wend - word.len(), names, spans);
         }
     }
     if let Some((s, e)) = body {
@@ -5971,8 +6020,26 @@ mod tests {
             assert_eq!(redact(plain), None, "{plain:?}");
         }
         // A rejected bare-webhook value does not hide a later field on its
-        // line (#1910 review).
+        // line, also with no blank between them (#1910 review).
         let v = pw();
+        for sep in [",", ";", "|"] {
+            for (input, want) in [
+                (
+                    format!("helm --set webhook=enabled{sep}adminPassword={v}"),
+                    format!("helm --set webhook=enabled{sep}adminPassword={NAMED_MARK}"),
+                ),
+                (
+                    format!("x webhook:enabled{sep}password:{v}"),
+                    format!("x webhook:enabled{sep}password:{NAMED_MARK}"),
+                ),
+                (
+                    format!("webhook:enabled{sep}password:{v}"),
+                    format!("webhook:enabled{sep}password:{NAMED_MARK}"),
+                ),
+            ] {
+                assert_eq!(masked(&input), want, "{input:?}");
+            }
+        }
         for (input, want) in [
             (
                 format!("INFO webhook: enabled password: {v}"),
@@ -6057,6 +6124,8 @@ mod tests {
             format!("webhook: **Some(\"https://example.com/h/{v}\")**"),
             format!("**webhook**: https://example.com/h/{v}"),
             format!("x webhook=[ \"https://example.com/h/{v}\" ]"),
+            format!("webhook: -> https://example.com/h/{v}"),
+            format!("- webhook: - https://example.com/h/{v}"),
         ] {
             let out = masked(&input);
             assert!(!out.contains(&v) && out.contains(m), "{input:?} -> {out:?}");
