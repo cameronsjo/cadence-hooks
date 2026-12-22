@@ -19,8 +19,9 @@ use cadence_hooks_core::{Check, CheckResult, HookInput};
 const NUDGE: &str = "warn-plugin-cache-delete: running sessions load their hooks and skills from \
 this folder. After the delete, hooks fail in this session, and in any other session using that \
 plugin, until someone runs `/reload-plugins` there. You cannot run it yourself, so tell the \
-operator to run it right after. To move a plugin to its latest version, use `CLAUDECODE= claude \
-plugin update <plugin>@<marketplace>` instead: it adds a folder and leaves the one in use.";
+operator to run it right after. To move a plugin to its latest version, run `claude plugin \
+marketplace update <marketplace>` and then `claude plugin update <plugin>@<marketplace>` instead: \
+that adds a folder and leaves the one in use.";
 
 /// Nudges on a recursive `rm` under the plugin cache.
 pub struct WarnPluginCacheDelete;
