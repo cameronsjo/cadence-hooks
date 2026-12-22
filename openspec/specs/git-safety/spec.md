@@ -24,7 +24,7 @@ Guards on Bash commands that run git: `cadence-hooks cadence git-safety` blocks 
 - **THEN** the hook exits 2
 
 ### Requirement: Protected branches
-`git-safety` SHALL treat `main` and `master` as protected and block: a force push naming a protected destination; a `+` refspec to a protected branch; a force push of bare `HEAD` while on a protected branch or when git cannot name the branch; deleting a protected branch by `git push --delete`, a `:main` refspec, `git branch -d`/`-D` or `git update-ref -d`; and repointing a protected ref with `git update-ref`. A `git rebase` naming a protected branch MUST NOT block.
+`git-safety` SHALL treat `main` and `master` as protected and block: a force push naming a protected destination; a `+` refspec to a protected branch; a force push of bare `HEAD` while on a protected branch; deleting a protected branch by `git push --delete`, a `:main` refspec, `git branch -d`/`-D` or `git update-ref -d`; and repointing a protected ref with `git update-ref`. A `git rebase` naming a protected branch MUST NOT block.
 
 #### Scenario: Force push to main
 - **WHEN** a Bash command is `git push --force origin main`
@@ -37,6 +37,10 @@ Guards on Bash commands that run git: `cadence-hooks cadence git-safety` blocks 
 #### Scenario: Force push of the rebased branch
 - **WHEN** a Bash command is `git rebase main && git push --force origin main`
 - **THEN** the hook exits 2 naming a force push to a protected branch
+
+#### Scenario: Force push of HEAD where git cannot name the branch
+- **WHEN** a Bash command is `git push --force origin HEAD` and git cannot name the current branch (not a repository, a detached `HEAD`, or past the 16-directory lookup cap)
+- **THEN** the command is not blocked
 
 ### Requirement: Force push of other branches nudges
 A force push (a force flag or a `+` refspec) to a branch other than `main` or `master` MUST NOT block; `git-safety` SHALL nudge instead.
@@ -137,12 +141,42 @@ When a segment runs `git rebase`, the history nudge SHALL add a line telling the
 - **THEN** the hook exits 0 with the history nudge and no `git reflog` line
 
 ### Requirement: Commands the guard cannot read are allowed silently
-When a command runs text `git-safety` cannot read (a script file, a sourced script, an `eval` of text built at run time, or a command named by a substitution) and no segment it does read blocks or nudges, the hook SHALL exit 0 with no output. A block or nudge from a segment it reads MUST still apply.
+When a command runs text `git-safety` cannot read (a script file it cannot read under the next requirement, an `eval` of text built at run time, or a command named by a substitution) and no segment it does read blocks or nudges, the hook SHALL exit 0 with no output. A block or nudge from a segment it reads MUST still apply.
 
 #### Scenario: Script run
-- **WHEN** a Bash command is `bash x.sh` or `eval "$CMD"`
+- **WHEN** a Bash command is `bash missing.sh` (no such file) or `eval "$CMD"`
 - **THEN** the hook exits 0 with no output
 
 #### Scenario: Script beside a destructive git command
 - **WHEN** a Bash command is `bash x.sh && git reset --hard`
 - **THEN** the hook blocks
+
+### Requirement: Forced branch switch nudges
+`git-safety` SHALL nudge with the history nudge when no segment blocks and some segment runs `git checkout` with `-f`, `--force` or a short flag cluster carrying `f`, or `git switch` with `-f`, `--force` or `--discard-changes`. Only flags before `--` count. To keep the edits, the nudge MUST name a wip commit first and `git stash` second.
+
+#### Scenario: Forced branch switch
+- **WHEN** a Bash command is `git switch --discard-changes feature`
+- **THEN** the hook exits 0 with the history nudge, and the nudge names a wip commit, then `git stash`
+
+#### Scenario: Force flag after the separator
+- **WHEN** a Bash command is `git checkout -- -f`
+- **THEN** the nudge does not mention `git stash`
+
+### Requirement: Script files a command runs
+When a Bash segment runs a script file by a literal name (`bash F`, `source F`, `. F`, or a `*.sh`/`*.bash` path), `git-safety` SHALL read it from the segment's directory and, when it holds a git operation that would block or nudge if typed, nudge naming the script, that operation, and an action that keeps what the operation destroys. It MUST NOT block on or echo script text, MUST skip a file that is not regular UTF-8 of at most 64 KiB, and MUST NOT follow a script run from the script.
+
+#### Scenario: History rewrite in a script
+- **WHEN** a Bash command is `bash rewrite.sh` and `rewrite.sh` holds `git filter-branch -f --msg-filter cat HEAD~2..HEAD`
+- **THEN** the hook exits 0 with a nudge naming script `rewrite.sh`, `git filter-branch` and a `git clone --mirror` backup
+
+#### Scenario: Script that deletes untracked files
+- **WHEN** a Bash command is `bash tidy.sh` and `tidy.sh` holds `git clean -fd`
+- **THEN** the nudge says to run `git add -A && git commit -m wip` first
+
+#### Scenario: Script that clears the stash
+- **WHEN** a Bash command is `bash tidy.sh` and `tidy.sh` holds `git stash clear`
+- **THEN** the nudge says to put a branch on each stash to keep, and does not advise `git stash`
+
+#### Scenario: Script that cannot be read
+- **WHEN** a Bash command is `bash missing.sh` and no such file exists
+- **THEN** the hook judges only the typed text and allows it
