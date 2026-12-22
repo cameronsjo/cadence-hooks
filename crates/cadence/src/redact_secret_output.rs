@@ -437,7 +437,9 @@ const MAX_ECHO_BYTES: usize = 64 * 1024;
 /// The distinct values masked across `texts`, each with its first span's
 /// label: the masked bytes trimmed and taken out of one pair of matching
 /// quotes, single-line, free of escape and control bytes, [`MIN_ECHO`] to
-/// [`MAX_ECHO`] bytes, and still [`maskable`]; capped by [`MAX_ECHO_VALUES`]
+/// [`MAX_ECHO`] bytes, still [`maskable`], and not a type or expression in
+/// source code ([`is_code_value`]: the `string` of a Go `Token string` field
+/// would mask every `string` in the file); capped by [`MAX_ECHO_VALUES`]
 /// and [`MAX_ECHO_BYTES`]. Sorted longest first, so of two values where one
 /// holds the other, the longer is matched whole.
 fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
@@ -468,6 +470,7 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
             }
             let ok = !v.chars().any(|c| c.is_control() || c == '\\')
                 && maskable(v)
+                && !is_code_value(v)
                 && bytes + v.len() <= MAX_ECHO_BYTES;
             judged.insert(v, ok.then_some(span.label));
             if ok {
@@ -5243,6 +5246,27 @@ mod tests {
         let total: usize = kept.iter().map(|(v, _)| v.len()).sum();
         assert!(total <= MAX_ECHO_BYTES, "{total}");
         assert_eq!(total, MAX_ECHO_BYTES, "values that fit exactly are kept");
+    }
+
+    /// A Go field's type is not a value to look for elsewhere: `Token string`
+    /// must not mask every other `string` in the file (#1908 review).
+    #[test]
+    fn a_source_type_is_not_echo_masked() {
+        let m = NAMED_MARK;
+        let rest =
+            "\tName     string\n}\n\nfunc open(path string, tags []string) (string, error) {\n";
+        let src = format!("type ask struct {{\n\tToken    string\n{rest}");
+        let out = decide(&response(&src, "want string, got int\n"), false).updated_tool_output;
+        let (stdout, stderr) = match &out {
+            Some(o) => (o["stdout"].as_str().unwrap(), o["stderr"].as_str().unwrap()),
+            None => (src.as_str(), "want string, got int\n"),
+        };
+        assert!(stdout.ends_with(rest), "{stdout}");
+        assert_eq!(stderr, "want string, got int\n");
+        // A weak password that is an ordinary word still masks its copies.
+        let r = decide(&response("DB_PASSWORD=stringy\n", "psql stringy\n"), false);
+        let o = r.updated_tool_output.expect("rewrite");
+        assert_eq!(o["stderr"], format!("psql {m}\n"));
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value

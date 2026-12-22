@@ -563,7 +563,7 @@ When `redact-secret-output` reads several secret-named values on one line, a pla
 - **THEN** the hook masks the token
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value under 6 or over 4096 bytes, one spanning a line break or holding a control byte or backslash, a non-value (placeholder, boolean, null, variable reference), or one past the first 512 distinct values or 64 KiB of them.
+Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value under 6 or over 4096 bytes, one spanning a line break or holding a control byte or backslash, a non-value (placeholder, boolean, null, variable reference, source-code type), or one past the first 512 distinct values or 64 KiB of them.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
