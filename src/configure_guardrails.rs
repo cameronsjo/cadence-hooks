@@ -299,32 +299,38 @@ fn render_list(entries: &[String]) -> String {
 /// A plain `fs::write` truncates in place, so an interrupt, a crash, or a full
 /// disk mid-write leaves a half-written settings.json — every unrelated setting
 /// in it gone. `load_settings` already refuses to clobber a file it could not
-/// parse; this is the same promise kept on the write side. The temp file must
-/// live in the same directory because `rename` is only atomic within a
-/// filesystem.
+/// parse; this is the same promise kept on the write side.
+///
+/// The write goes through the shared atomic writer, which keeps an existing
+/// file's mode: a `0600` settings.json holding tokens in `env` stays `0600`.
+/// A symlinked settings.json (a dotfiles deploy) is written **through**: the
+/// link is resolved and the file it points at is replaced, so the link and the
+/// tracked file both survive. Renaming over the link itself would have left an
+/// unmanaged copy and the tracked file unchanged (cameronsjo/cadence-hooks#1926).
+/// A dangling link is refused.
 pub fn save(path: &Path, root: &Map<String, Value>) -> Result<(), String> {
-    let parent = path
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if is_link {
+        fs::canonicalize(path).map_err(|e| {
+            format!(
+                "{} is a symlink whose target cannot be resolved ({e}); fix or remove the link, then re-run",
+                path.display()
+            )
+        })?
+    } else {
+        path.to_path_buf()
+    };
+    let parent = target
         .parent()
-        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+        .ok_or_else(|| format!("{} has no parent directory", target.display()))?;
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
 
     let output = serde_json::to_string_pretty(&Value::Object(root.clone()))
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
 
-    let temp = parent.join(format!(
-        ".{}.cadence-hooks-{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("settings"),
-        std::process::id()
-    ));
-    fs::write(&temp, output + "\n")
-        .map_err(|e| format!("Failed to write {}: {e}", temp.display()))?;
-    fs::rename(&temp, path).map_err(|e| {
-        let _ = fs::remove_file(&temp);
-        format!("Failed to replace {}: {e}", path.display())
-    })
+    crate::migrate::write_atomically(&target, (output + "\n").as_bytes())
+        .map_err(|e| format!("Failed to replace {}: {e}", target.display()))
 }
 
 /// Re-read the settings file and confirm nobody changed the allowlist while the
@@ -926,6 +932,84 @@ mod tests {
             .collect();
         assert!(strays.is_empty(), "temp files left behind: {strays:?}");
         assert!(load_settings(&path).unwrap().contains_key("env"));
+    }
+
+    /// A symlinked settings.json (a dotfiles deploy) keeps its link, the file
+    /// it points at gets the new content, and that file keeps its `0600` mode
+    /// (cameronsjo/cadence-hooks#1926).
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlink_and_keeps_the_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        fs::create_dir(&dotfiles).unwrap();
+        let tracked = dotfiles.join("settings.json");
+        fs::write(&tracked, "{\"env\":{\"TOKEN\":\"x\"}}\n").unwrap();
+        fs::set_permissions(&tracked, fs::Permissions::from_mode(0o600)).unwrap();
+        let claude = dir.path().join("claude");
+        fs::create_dir(&claude).unwrap();
+        let link = claude.join("settings.json");
+        std::os::unix::fs::symlink(&tracked, &link).unwrap();
+
+        let mut root = load_settings(&link).unwrap();
+        apply(&mut root, &owners(&["cameronsjo"]), &[]).unwrap();
+        save(&link, &root).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must stay a link"
+        );
+        let written = fs::read_to_string(&tracked).unwrap();
+        assert!(
+            written.contains("cameronsjo"),
+            "tracked file updated: {written}"
+        );
+        assert!(written.contains("TOKEN"), "unrelated keys kept: {written}");
+        let mode = fs::metadata(&tracked).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode must not widen");
+        let strays: Vec<_> = fs::read_dir(&claude)
+            .unwrap()
+            .chain(fs::read_dir(&dotfiles).unwrap())
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "settings.json")
+            .collect();
+        assert!(strays.is_empty(), "temp files left behind: {strays:?}");
+    }
+
+    /// A plain `0600` settings.json stays `0600` after a save.
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_an_existing_files_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, path) = settings("{}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut root = Map::new();
+        apply(&mut root, &owners(&["cameronsjo"]), &[]).unwrap();
+        save(&path, &root).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A dangling link is refused, and nothing is created in its place.
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_a_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(dir.path().join("missing/settings.json"), &link).unwrap();
+        let err = save(&link, &Map::new()).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

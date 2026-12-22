@@ -68,7 +68,7 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 - **THEN** it exits 1 and writes nothing
 
 ### Requirement: Polish record options and exit codes
-`record-polish` SHALL accept `--scope full|code|docs`, repeatable `--arm NAME=STATE`, `--arm-model NAME=FAMILY` and `--arm-report NAME=PATH` (each only beside `--arm` for that name), `--fresh` to replace rather than merge the prior roster, and `--skip <reason>` alone. It MUST exit 0 when a marker was written, 1 when nothing was written, and 2 on a usage error. `CADENCE_DISABLE` MUST NOT affect it; under `CADENCE_BYPASS=1` it SHALL exit 0 writing nothing.
+`record-polish` SHALL accept `--scope full|code|docs`, repeatable `--arm NAME=STATE`, `--arm-model NAME=FAMILY` and `--arm-report NAME=PATH` (each only beside `--arm` for that name), `--fresh` to replace rather than merge the prior roster, and `--skip <reason>` alone. It MUST exit 0 when a marker was written, 1 when nothing was written or on an unknown flag, and 2 on any other usage error. `CADENCE_DISABLE` MUST NOT affect it; under `CADENCE_BYPASS=1` it SHALL exit 0 writing nothing.
 
 #### Scenario: Unknown scope
 - **WHEN** `record-polish --scope everything` runs
@@ -100,6 +100,21 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 - **WHEN** `gh pr ready` runs in a repository that tracks no `CHANGELOG.md` anywhere
 - **THEN** `warn-changelog-entry` exits 0 with no output
 
+### Requirement: Changelog entry kept as a file
+This narrows "Changelog nudge" when the PR's base tracks a root `changes/README.md`. Where the root `CHANGELOG.md` is owed, a file the branch adds under `changes/` SHALL satisfy it; where `plugins/<name>/CHANGELOG.md` is owed, a file added under `changes/<name>/` SHALL satisfy it. When neither is present, the nudge SHALL name that folder. Edits to `changes/README.md` or to an entry already tracked at the base MUST NOT satisfy it.
+
+#### Scenario: Entries kept as files under changes/
+- **WHEN** `gh pr create` runs, the base tracks a root `CHANGELOG.md` and `changes/README.md`, and the branch changed `src/main.rs` and added `changes/print-a-line.md`
+- **THEN** `warn-changelog-entry` exits 0 with no output
+
+#### Scenario: Fragment repository without an entry
+- **WHEN** `gh pr create` runs, the base tracks a root `CHANGELOG.md` and `changes/README.md`, and the branch changed only `src/main.rs`
+- **THEN** `warn-changelog-entry` nudges naming `changes/`
+
+#### Scenario: Monorepo entry kept under changes/<plugin>/
+- **WHEN** `gh pr ready` runs, the base tracks `plugins/a/CHANGELOG.md` and `changes/README.md`, and the branch changed `plugins/a/skills/s/SKILL.md` only
+- **THEN** `warn-changelog-entry` nudges naming `changes/a/`, and adding `changes/a/note.md` to the branch silences it
+
 ### Requirement: Closing keyword reminder
 `warn-pr-issue-link` (PreToolUse, Bash) SHALL nudge on `gh pr create` when neither the command text nor the `--body-file`/`-F` file's contents hold a closing keyword (`close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`, any case) followed by an issue reference. A keyword inside a larger word (`discloses #2`) MUST NOT count. An unreadable body file SHALL be silent. The nudge SHALL say that a PR with no issue can carry on.
 
@@ -112,11 +127,19 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 - **THEN** the hook nudges `PR body has no closing keyword`
 
 ### Requirement: Auto-close verification and straggler close
-`verify-pr-autoclose` (PostToolUse, Bash) SHALL, after `gh pr create`, read the PR at the URL gh printed and nudge when a closing reference names an issue that is CLOSED or unreadable. On `gh pr merge` it SHALL exit 0 without running `git` or `gh`.
+`verify-pr-autoclose` (PostToolUse, Bash) SHALL, after `gh pr create`, read the PR at the URL gh printed and nudge when a closing reference names an issue that is CLOSED or unreadable. On `gh pr merge` it SHALL exit 0 without running `git` or `gh`. A closing reference inside an HTML comment, a fenced code block or an inline code span MUST NOT count, in this hook or in `verify-pr-autoclose-wait`, because GitHub does not read one there.
 
 #### Scenario: Merge on the sync half
 - **WHEN** `gh pr merge 7` runs
 - **THEN** `verify-pr-autoclose` exits 0 with no output and spawns no process
+
+#### Scenario: Closing keyword in a comment or code
+- **WHEN** a merged PR's body is ``<!-- e.g. Closes #123 --> Example: `Closes #12` `` and issues 12 and 123 are OPEN
+- **THEN** neither hook reads a closing reference, and neither issue is closed
+
+#### Scenario: Code between a keyword and a number
+- **WHEN** a merged PR's body says ``Fixes `memory-guard` #12 regression`` and issue 12 is OPEN
+- **THEN** neither hook reads a closing reference, and issue 12 is not closed
 
 ### Requirement: Merge auto-close wait in the background
 `verify-pr-autoclose-wait` (PostToolUse, Bash, wired `asyncRewake`) SHALL act only after `gh pr merge` of a PR GitHub reports MERGED within 10 minutes in `origin`'s repository. It SHALL resolve the PR from the payload's command and cwd once, before any wait, then check the referenced issues every 2 s with one `gh api graphql` call for up to `GH_AUTOCLOSE_WAIT_SECONDS` (default 10, at most 15), and stop silently when all read CLOSED. Its whole flow SHALL stop within 25 s.
@@ -182,3 +205,29 @@ The flip checks (`warn-unreviewed-ready-flip`, `warn-stale-pr-body`) SHALL resol
 #### Scenario: Refreshed body
 - **WHEN** PR 9's body was edited after it was opened
 - **THEN** the hook exits 0 with no output
+
+### Requirement: No straggler close off the default branch
+GitHub applies closing keywords only on a merge into the repository's default branch. `verify-pr-autoclose-wait` SHALL read the merged PR's base branch and the repository's default branch, and when they differ, or either cannot be read, it SHALL wait on nothing, close nothing and exit 0 with no output.
+
+#### Scenario: Stacked PR merged into a feature branch
+- **WHEN** `gh pr merge 7` succeeds, PR 7's base is `feat/a`, the default branch is `main`, its body says `Closes #3`, and issue 3 is OPEN
+- **THEN** `verify-pr-autoclose-wait` closes nothing and exits 0 with no output
+
+### Requirement: Closing keyword reminder reads the PR's own body file
+`warn-pr-issue-link` SHALL read only the `--body-file`/`-F` of the `gh pr create` segment, never a `-F` of another command in the same Bash call. It SHALL resolve a relative body-file path against the payload `cwd` and any `cd` before that segment. A closing keyword typed anywhere in the command SHALL count, except one in a `git commit` segment, which counts only when the body may come from the commit (`--fill`, or a `git log`/`git show` in the command).
+
+#### Scenario: Commit message file before the create
+- **WHEN** the command is `git commit -F msg.txt && gh pr create --title t --body-file body.md`, `msg.txt` has no closing keyword and `body.md` says `Closes #5`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Relative body file after a cd
+- **WHEN** the payload cwd holds `sub/body.md` saying `Closes #6` and the command is `cd sub && gh pr create --title t -F body.md`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Body built earlier in the command
+- **WHEN** the command is `BODY="Closes #5"; gh pr create --title t --body "$BODY"`, or `echo "Closes #5" >> body.md && gh pr create --title t -F body.md`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Keyword only in a commit message
+- **WHEN** the command is `git commit -m "Fixes #3" && gh pr create --title t --body "tidy"`
+- **THEN** the hook nudges that the PR body has no closing keyword

@@ -8,6 +8,7 @@
 
 mod support;
 
+use cadence_hooks_core::BATCH_NOTE;
 use std::io::Write;
 use std::process::Stdio;
 
@@ -220,6 +221,8 @@ fn block_message_names_the_field_not_the_value() {
         "{stderr}"
     );
     assert!(!stderr.contains(secret), "{stderr}");
+    // This exit bypasses the check's own renderer, and still names the batch.
+    assert_eq!(stderr.matches(BATCH_NOTE).count(), 1, "{stderr}");
     // Review N1: the block leaves an `unreadable_input` row naming the field.
     let rows: Vec<serde_json::Value> = ledger
         .lines()
@@ -232,6 +235,15 @@ fn block_message_names_the_field_not_the_value() {
         "{ledger}"
     );
     assert!(!ledger.contains(secret), "{ledger}");
+}
+
+/// On PostToolUse the tool already ran, so the block must not say it did not.
+#[test]
+fn unreadable_post_tool_use_block_does_not_name_the_batch() {
+    let payload = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":["ls",5]},"cwd":"/"}"#;
+    let (code, stderr) = run_hook(&["cadence", "git-safety"], payload);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(!stderr.contains(BATCH_NOTE), "{stderr}");
 }
 
 /// cameronsjo/cadence-hooks#1624: a payload nested past serde_json's recursion
@@ -259,6 +271,7 @@ fn deeply_nested_json_blocks_security_critical_guards_and_allows_non_critical() 
         stderr.contains("nesting depth limit"),
         "stderr must name the depth limit: {stderr}"
     );
+    assert_eq!(stderr.matches(BATCH_NOTE).count(), 1, "{stderr}");
     assert!(!stderr.contains(secret), "{stderr}");
     assert!(!ledger.contains(secret), "{ledger}");
     let rows: Vec<serde_json::Value> = ledger

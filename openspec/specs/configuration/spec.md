@@ -77,7 +77,7 @@ A guard that reads a flag from a repo's own settings (such as `CADENCE_ALLOW_MAI
 - **THEN** `git-safety` does not run and the command is not blocked
 
 ### Requirement: Selective disable
-`CADENCE_DISABLE` SHALL be a comma-separated list of hook names matched exactly and case-sensitively after trimming. A named protected hook MUST still run (disable refused), any other named hook MUST NOT run, and a name matching no hook disables nothing. Each skipped or refused invocation SHALL print one stderr line naming the switch.
+`CADENCE_DISABLE` SHALL be a list of hook names separated by commas or whitespace, matched exactly and case-sensitively. A named protected hook MUST still run (disable refused), any other named hook MUST NOT run, and a name matching no hook disables nothing. Each skipped or refused invocation SHALL print one stderr line naming the switch.
 
 #### Scenario: Disabling a nudge
 - **WHEN** `CADENCE_DISABLE=warn-main-branch` and an Edit on `main` runs
