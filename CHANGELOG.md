@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ci.yml` and `macos.yml` pin the Rust toolchain action to a commit SHA.** They used the moving `@stable` branch, which can change under the same name. The SHA is the one `release.yml` already uses, and CI still installs the latest stable Rust.
+
 ## [0.144.1] - 2026-12-21
 
 ### Fixed
