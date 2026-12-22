@@ -139,8 +139,8 @@
 //! - A masked password that is not shaped like a credential is masked only
 //!   where its name gives it away; its other copies stay readable. That
 //!   includes ordinary words (`postgres`), short values, and lowercase
-//!   hyphenated passwords or passphrases (`correct-horse-battery`), which
-//!   look like resource names ([`echo_worthy`]).
+//!   hyphenated passwords or passphrases (`correct-horse-battery`) and
+//!   lowercase UUIDs, which look like resource names ([`echo_worthy`]).
 //! - Anything the model reconstructs from the command text itself.
 
 use crate::credential_scan::{self, PEM_END_RE, PEM_KIND};
@@ -620,29 +620,37 @@ fn type_name(v: &str) -> bool {
 /// Is this masked value worth looking for elsewhere? Only when it looks
 /// like a credential ([`secret_like`]) and is not a path or a lowercase
 /// resource name: a mask found by its name alone (`secret: web-tls-cert`,
-/// `token_file: /run/secrets/api-token`) would otherwise spread over every
-/// `metadata.name`, pod name or command that names the same thing. A
-/// lowercase UUID counts as a resource name. Bare hex (a SHA, or a hex API
-/// key) is still looked for.
+/// `secret: /run/secrets/api-token`, `secret: keys/deploy.pub`) would
+/// otherwise spread over every `metadata.name`, pod name or command that
+/// names the same thing. A lowercase UUID, and a lowercase hyphenated
+/// password, count as resource names: a known gap. Bare hex (a SHA, or a hex
+/// API key) is still looked for; a type or code shape is not
+/// ([`type_or_call_shape`], [`type_name`]).
 fn echo_worthy(v: &str) -> bool {
-    // A base64 key can start with `/`; one with `+` or `=`, or with a long
-    // segment mixing upper case, lower case and digits, is not a path.
-    let random = v.contains(['+', '=']) || {
-        v.split('/').any(|seg| {
-            seg.len() >= 12
-                && seg.chars().any(|c| c.is_ascii_uppercase())
-                && seg.chars().any(|c| c.is_ascii_lowercase())
-                && seg.chars().any(|c| c.is_ascii_digit())
-        })
-    };
-    let path =
-        !random && (v.starts_with(['/', '~']) || v.starts_with("./") || v.starts_with("../")) || {
+    // A path: slash-separated plain segments (letters, digits, `.`, `_`,
+    // `-`), absolute (`/run/…`), home (`~/`), dot-relative (`./`, `../`),
+    // drive-letter (`C:/`) or plain relative (`keys/deploy.pub`). A base64
+    // key can hold `/` too; its `+` or `=` fails the plain test, and a long
+    // segment mixing upper case, lower case and digits marks it as random.
+    let random_seg = v.split('/').any(|seg| {
+        seg.len() >= 12
+            && seg.chars().any(|c| c.is_ascii_uppercase())
+            && seg.chars().any(|c| c.is_ascii_lowercase())
+            && seg.chars().any(|c| c.is_ascii_digit())
+    });
+    let body = v
+        .strip_prefix("~/")
+        .or_else(|| {
             let b = v.as_bytes();
-            b.len() > 2
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'\\' | b'/')
-        };
+            (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/')
+                .then(|| &v[2..])
+        })
+        .unwrap_or(v);
+    let path = body.contains('/')
+        && !random_seg
+        && body
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
     let resource = v.contains('-')
         && v.starts_with(|c: char| c.is_ascii_alphanumeric())
         && v.chars()
@@ -5469,10 +5477,6 @@ mod tests {
                 "pod/oauth2-proxy-7d9f created\n",
             ),
             (
-                "token_file: /run/secrets/api-token\ncat /run/secrets/api-token\n",
-                "cat /run/secrets/api-token\n",
-            ),
-            (
                 "secret: 3f2a9c1e-8b4d-4e6f-9a0b-1c2d3e4f5a6b\nid 3f2a9c1e-8b4d-4e6f-9a0b-1c2d3e4f5a6b\n",
                 "id 3f2a9c1e-8b4d-4e6f-9a0b-1c2d3e4f5a6b\n",
             ),
@@ -5580,6 +5584,35 @@ mod tests {
         // A random password with two digits is still looked for.
         let out = masked("password: Hunter42xQ\nlogin Hunter42xQ\n");
         assert!(!out.contains("Hunter42xQ"), "{out}");
+    }
+
+    /// #1908 code review at `838d28d`: a path, absolute, home, dot-relative,
+    /// drive-letter or plain relative, masked under a secret name is not
+    /// looked for elsewhere; each row first proves the name did mask it.
+    #[test]
+    fn masked_paths_are_not_echo_masked() {
+        let m = NAMED_MARK;
+        for v in [
+            "/run/secrets/api-token",
+            "~/.ssh/id_ed25519",
+            "./certs/server.key",
+            "../deploy/prod.pem",
+            "C:/keys/prod.pfx",
+            "keys/deploy_ed25519.pub",
+            "prod/db-password",
+        ] {
+            let out = masked(&format!("secret: {v}\ncat {v}\n"));
+            assert_eq!(out, format!("secret: {m}\ncat {v}\n"), "{v}");
+        }
+        // A base64 key with inner slashes and no `+` or `=` is not a path:
+        // its long mixed-case segments are random.
+        let k = format!("{}/{}", alnum(16), alnum(20));
+        let out = masked(&format!("secret: {k}\necho {k}\n"));
+        assert!(!out.contains(&k), "{out}");
+        // A bare `~` start is not a home path.
+        let k = format!("~{}", alnum(20));
+        let out = masked(&format!("secret: {k}\necho {k}\n"));
+        assert!(!out.contains(&k), "{out}");
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value

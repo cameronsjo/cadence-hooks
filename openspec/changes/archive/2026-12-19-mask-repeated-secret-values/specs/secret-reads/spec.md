@@ -32,7 +32,7 @@ Once `redact-secret-output` masks a credential-shaped value (one word of 8+ char
 - **THEN** the hook leaves the later `string`, `[]byte` and `password` readable
 
 #### Scenario: A path or resource name
-- **WHEN** a Bash command prints `secret: web-tls-cert` and later `name: web-tls-cert`, or `token_file: /run/secrets/api-token` and later `cat /run/secrets/api-token`
+- **WHEN** a Bash command prints `secret: web-tls-cert` and later `name: web-tls-cert`, or `secret: /run/secrets/api-token` or `secret: keys/deploy.pub` and later `cat` of the same path
 - **THEN** the hook leaves the later copy readable
 
 #### Scenario: A connection string
@@ -48,7 +48,7 @@ Once `redact-secret-output` masks a credential-shaped value (one word of 8+ char
 - **THEN** the hook masks the later copy
 
 #### Scenario: A lowercase hyphenated password
-- **WHEN** a Bash command prints `password: correct-horse-battery` and later `correct-horse-battery`
+- **WHEN** a Bash command prints `password: correct-horse-battery`, or a lowercase UUID under a secret name, and later the same value
 - **THEN** the hook masks the password and leaves the later copy readable, as it does a resource name
 
 #### Scenario: Many distinct values
