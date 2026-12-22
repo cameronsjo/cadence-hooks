@@ -106,8 +106,8 @@ pub fn assess_branch_drift(current: &str, recorded: &str) -> CheckResult {
 /// Mirrors [`crate::guard::is_branch_switch`]'s parser: split on `&;|`, find
 /// `git`, skip `-C <path>` and git's own flags, then match the subcommand.
 /// Quotes are stripped by the caller, so `echo 'git commit'` does not match.
-/// Like the sibling parser it special-cases only `-C` (the directory flag);
-/// `git -c key=val commit` is a rare shape it misses — acceptable for a nudge.
+/// Both share [`crate::guard::git_subcommand_index`], which skips the values
+/// of `-C <path>` and `-c <key=val>`.
 pub fn is_git_commit(command: &str) -> bool {
     for segment in command.split(&['&', ';', '|'][..]) {
         let tokens: Vec<&str> = segment.split_whitespace().collect();
@@ -115,10 +115,7 @@ pub fn is_git_commit(command: &str) -> bool {
             continue;
         };
         // Skip git's own flags/options (e.g. `git -C /path commit`).
-        let mut idx = git_pos + 1;
-        while idx < tokens.len() && (tokens[idx].starts_with('-') || tokens[idx - 1] == "-C") {
-            idx += 1;
-        }
+        let idx = crate::guard::git_subcommand_index(&tokens, git_pos + 1);
         if tokens.get(idx) == Some(&"commit") {
             return true;
         }
@@ -188,6 +185,9 @@ mod tests {
         assert!(is_git_commit("git commit"));
         assert!(is_git_commit("git commit --amend"));
         assert!(is_git_commit("git -C /some/repo commit -m x"));
+        assert!(is_git_commit("git -c commit.gpgsign=false commit -m x")); // #1930
+        assert!(is_git_commit("git -C /r -c user.name=x commit"));
+        assert!(!is_git_commit("git -c core.pager=cat log"));
         assert!(is_git_commit("cd /repo && git commit -m x"));
         assert!(is_git_commit("git add foo.rs; git commit -m x"));
         assert!(!is_git_commit("git status"));

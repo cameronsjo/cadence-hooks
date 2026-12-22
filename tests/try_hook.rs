@@ -516,3 +516,41 @@ fn piped_stdin_logger_does_not_trigger_interactive_guard() {
         "guard must not fire on piped stdin: {stderr}"
     );
 }
+
+/// An ask envelope reads as ASK, not ALLOW: `try` exists to show what Claude
+/// Code will do with a hook's answer (cameronsjo/cadence-hooks#1927).
+#[test]
+fn try_labels_an_ask_envelope_as_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload_path = dir.path().join("payload.json");
+    std::fs::write(
+        &payload_path,
+        r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"op read op://v/i/token | gh auth login --with-token"},"cwd":"/tmp"}"#,
+    )
+    .unwrap();
+
+    let mut cmd = cadence_hooks();
+    cmd.args([
+        "try",
+        "cadence",
+        "guard-secret-dump",
+        "--payload",
+        payload_path.to_str().unwrap(),
+    ]);
+    let output = cmd.output().expect("failed to execute binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert_eq!(output.status.code(), Some(0), "stdout: {stdout}");
+    assert!(
+        stdout.contains("Outcome:  ASK (permission prompt) (exit 0)"),
+        "ask outcome is named: {stdout}"
+    );
+    assert!(
+        stdout.contains("Permission reason:"),
+        "reason heading present: {stdout}"
+    );
+    assert!(
+        !stdout.contains("hookSpecificOutput"),
+        "protocol envelope is decoded away, not echoed: {stdout}"
+    );
+}

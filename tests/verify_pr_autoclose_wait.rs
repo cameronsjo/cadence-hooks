@@ -12,9 +12,10 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Output, Stdio};
 
-/// A `gh` that answers the three calls the merge flow makes with no wait:
-/// `pr view` (PR 8, merged now, body `Closes #5`), `issue view` (`OPEN`)
-/// and `issue close` (success). Every argv is appended to `log`.
+/// A `gh` that answers the four calls the merge flow makes with no wait:
+/// `pr view` (PR 8, merged into `main` now, body `Closes #5`), `repo view`
+/// (default branch `main`), `issue view` (`OPEN`) and `issue close`
+/// (success). Every argv is appended to `log`.
 fn write_stub_gh(dir: &Path, log: &Path) {
     let path = dir.join("gh");
     let script = format!(
@@ -23,8 +24,9 @@ echo "$*" >> "{log}"
 case "$1 $2" in
   "pr view")
     now=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
-    printf '{{"body":"Closes #5","mergeCommit":{{"oid":"abcdef1234567"}},"state":"MERGED","mergedAt":"%s"}}\n' "$now"
+    printf '{{"body":"Closes #5","mergeCommit":{{"oid":"abcdef1234567"}},"state":"MERGED","mergedAt":"%s","baseRefName":"main"}}\n' "$now"
     ;;
+  "repo view") echo main ;;
   "issue view") echo OPEN ;;
   "issue close") exit 0 ;;
   *) exit 1 ;;
