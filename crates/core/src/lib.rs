@@ -2871,6 +2871,8 @@ mod tests {
         assert_eq!(rename.len(), 2);
         assert_eq!(rename[0].file_path().as_deref(), Some("a"));
         assert_eq!(rename[1].file_path().as_deref(), Some("b"));
+        assert_eq!(rename[0].operation(), Some("rename-source"));
+        assert_eq!(rename[1].operation(), Some("rename-destination"));
     }
 
     /// The `grep`/`search`/`find_file` and `get_file`/`fetch_file`/`load_file`
@@ -2942,6 +2944,18 @@ mod tests {
                 .map(HookInput::normalized_tool_name)
                 .collect::<Vec<_>>(),
             [Some("Write"), Some("Edit"), Some("Write"), Some("Edit")]
+        );
+        // A move's source is tagged `rename-source`, never `delete`: trash-guard's
+        // delete route keys on `operation() == Some("delete")`, and its remedy is
+        // a move (cameronsjo/cadence-hooks#1802).
+        assert_eq!(
+            targets.iter().map(HookInput::operation).collect::<Vec<_>>(),
+            [
+                Some("create"),
+                Some("rename-source"),
+                Some("rename-destination"),
+                Some("delete")
+            ]
         );
     }
 

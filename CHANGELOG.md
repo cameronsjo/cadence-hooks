@@ -40,6 +40,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `persist-plan-approval` no longer drops an approved plan silently. When every file name for the plan is taken, or the write fails, it now says the plan was NOT persisted and where to save it. A plan heading with no ASCII letters or digits (such as `# 計画`) now gets its own name, `approved-plan-<hash>`, instead of every such plan sharing `approved-plan`. (#1929)
 - `enforce-worktree` no longer blocks a commit or edit in a submodule checked out inside a linked worktree; a submodule of a primary checkout still blocks as before (#1937)
 
+### Removed
+
+- **`trash-guard` no longer judges an `apply_patch` or `Edit` delete; its delete branch runs only for an MCP delete tool.** The `operation: "delete"` branch was reached by two shapes: an `mcp__*delete*`/`*remove*` call and a Codex `apply_patch` `*** Delete File:` normalized into an `Edit`. The PreToolUse matcher is `^Bash$|^mcp__…` plus `Write`, with no `Edit` (cameronsjo/cadence#2449), so the patch leg had no caller. The MCP delete route still blocks and is now tested, and `trash-guard-liveness` probes it in place of an `Edit` payload. (cameronsjo/cadence-hooks#1802)
+
 ## [0.144.1] - 2026-12-21
 
 ### Fixed
