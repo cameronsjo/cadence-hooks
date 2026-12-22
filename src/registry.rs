@@ -860,7 +860,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "stop-check",
-        description: "When an unattended worker (FORGECTL_DRAIN_WORKER, FORGECTL_WORKER or CLAUDE_CODE_REMOTE) stops in a repo whose tracked .claude/settings.json sets env.CADENCE_STOP_CHECK to 1 or no-test, run its scripts/check.sh and send the worker back while it fails, three times at most (Stop)",
+        description: "When an unattended worker (FORGECTL_DRAIN_WORKER, FORGECTL_WORKER or CLAUDE_CODE_REMOTE) stops in a repo whose committed .claude/settings.json sets env.CADENCE_STOP_CHECK to 1 or no-test, run its scripts/check.sh and send the worker back while it fails, three times at most (Stop)",
         namespace: "session",
         events: &[HookEvent::Stop],
         // Remote: a cloud session is one of the unattended workers it is for.

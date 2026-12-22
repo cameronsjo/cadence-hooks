@@ -7,11 +7,18 @@
 //! - **Workers only.** `FORGECTL_DRAIN_WORKER=1`, a non-empty
 //!   `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits
 //!   before touching git or a file.
-//! - **Opt-in per repo.** The tracked `.claude/settings.json` sets
-//!   `env.CADENCE_STOP_CHECK` to `1` or `no-test`. The file is read, never the
-//!   process environment, so a user-level value cannot opt in every repo.
-//! - **The script is the committed one.** Tracked, reached through no symlink,
-//!   inside the worktree, and run by argv.
+//! - **Finished workers only.** A stop with a background task still in flight is
+//!   a pause, so it goes through and changes nothing.
+//! - **The session's own repo.** `CLAUDE_PROJECT_DIR` names it. The payload
+//!   `cwd` counts only when it is a worktree of that same repo, so a clone or
+//!   second repo the worker stopped in is never run.
+//! - **Opt-in per repo.** The *committed* `.claude/settings.json` sets
+//!   `env.CADENCE_STOP_CHECK` to `1` or `no-test`. It is read from `HEAD`,
+//!   never from the process environment or the working tree, so neither a
+//!   user-level value nor an uncommitted edit turns the check on or off.
+//! - **A committed script, as it is in the working tree.** `scripts/check.sh`
+//!   must exist in `HEAD`, but the copy that runs is the one on disk, with any
+//!   uncommitted edit: fixing the script can be the worker's job.
 //! - **Three tries.** The third failure in a row is recorded and the stop goes
 //!   through, so a check that cannot pass never traps a worker.
 //! - **Its own deadline.** Claude Code lets a stop through silently when a Stop
@@ -32,7 +39,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -160,6 +167,57 @@ fn parse_opt_in(settings: &str) -> Result<Option<Mode>, String> {
     }
 }
 
+/// Where git keeps what every worktree of the repo at `root` shares.
+fn common_dir(root: &Path) -> Option<PathBuf> {
+    paths::resolve_git_common_dir(root)?.canonicalize().ok()
+}
+
+/// Whether `root` is a worktree of the repo whose common dir is `common`. A
+/// linked worktree must be one git has registered there: a directory whose
+/// `.git` file merely points at the repo is not its worktree.
+fn is_worktree_of(root: &Path, common: &Path) -> bool {
+    if common_dir(root).as_deref() != Some(common) {
+        return false;
+    }
+    let dot_git = root.join(".git");
+    if std::fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_dir()) {
+        return true;
+    }
+    let Ok(dot_git) = dot_git.canonicalize() else {
+        return false;
+    };
+    let admin_dirs = std::fs::read_dir(common.join("worktrees"));
+    admin_dirs.into_iter().flatten().flatten().any(|admin| {
+        paths::read_capped_nofollow(&admin.path().join("gitdir"), MAX_STATE_BYTES)
+            .and_then(|link| admin.path().join(link.trim()).canonicalize().ok())
+            .is_some_and(|link| link == dot_git)
+    })
+}
+
+/// The worktree to check: the one `cwd` is in when it belongs to the project's
+/// own repo (a worktree entered mid-session, which leaves `CLAUDE_PROJECT_DIR`
+/// where it was), else the project's. `Ok(None)` when the project is no repo.
+fn worktree_root(project: Option<PathBuf>, cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let project = project
+        .filter(|dir| dir.is_absolute())
+        .ok_or("CLAUDE_PROJECT_DIR is not an absolute path; the check did not run")?;
+    let resolve = |root: PathBuf| {
+        root.canonicalize()
+            .map_err(|e| format!("cannot resolve the worktree {}: {e}", shown(&root)))
+    };
+    let Some(root) = paths::find_git_root(&project.to_string_lossy()) else {
+        return Ok(None);
+    };
+    let root = resolve(root)?;
+    let Some(entered) = cwd.and_then(paths::find_git_root) else {
+        return Ok(Some(root));
+    };
+    let entered = resolve(entered)?;
+    let same_repo = entered != root
+        && common_dir(&root).is_some_and(|common| is_worktree_of(&entered, &common));
+    Ok(Some(if same_repo { entered } else { root }))
+}
+
 /// Whether `relative` is in the worktree at `root`. `Err` when it is there but
 /// is, or is reached through, a symlink, or is not a file inside `root`.
 fn plain_file_in(root: &Path, relative: &str) -> Result<bool, String> {
@@ -182,6 +240,26 @@ fn plain_file_in(root: &Path, relative: &str) -> Result<bool, String> {
         return Err(format!("{relative} is not a file inside the worktree"));
     }
     Ok(true)
+}
+
+/// The blob ids `HEAD` holds for the settings file and for the script, each only
+/// when it is a regular file there. A repo with no commit holds neither.
+fn committed_files(root: &str) -> Result<(Option<String>, Option<String>), String> {
+    let listed = match git_output_detailed(root, &["ls-tree", "HEAD", "--", SETTINGS, SCRIPT]) {
+        GitOutput::Ok(out) => out,
+        GitOutput::Failed => String::new(),
+        _ => return Err("git could not list the committed files; the check did not run".into()),
+    };
+    // Each line: mode, type and id, separated by spaces, then a tab and the path.
+    let blob = |path: &str| {
+        listed.lines().find_map(|line| {
+            let (entry, name) = line.split_once('\t')?;
+            let mut fields = entry.split(' ');
+            let regular = fields.next()?.starts_with("100") && fields.next()? == "blob";
+            (regular && name == path).then(|| fields.next().map(str::to_string))?
+        })
+    };
+    Ok((blob(SETTINGS), blob(SCRIPT)))
 }
 
 /// What git says about the worktree. Read before the check runs, because the
@@ -218,15 +296,17 @@ fn repo_facts(root: &str) -> RepoFacts {
 struct State {
     /// Failures in a row.
     failures: u32,
-    /// The commit the last check passed on, when it ran on a clean tree. A pass
-    /// on uncommitted changes says nothing about the commit under them.
-    passed_head: Option<String>,
+    /// The commit the last check passed on, or was given up on, when it ran on a
+    /// clean tree. A run with uncommitted changes says nothing about the commit
+    /// under them.
+    settled_head: Option<String>,
 }
 
 fn shown(path: &Path) -> String {
     sanitize_field(&path.to_string_lossy(), MAX_PATH_DISPLAY)
 }
 
+/// A file that cannot be read is removed, so the next stop starts afresh.
 fn read_state(path: &Path) -> Result<State, String> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
@@ -235,7 +315,13 @@ fn read_state(path: &Path) -> Result<State, String> {
     }
     paths::read_capped_nofollow(path, MAX_STATE_BYTES)
         .and_then(|text| serde_json::from_str(&text).ok())
-        .ok_or_else(|| format!("cannot read its state file {}", shown(path)))
+        .ok_or_else(|| {
+            let fate = match std::fs::remove_file(path) {
+                Ok(()) => "removed it".to_string(),
+                Err(e) => format!("could not remove it: {e}"),
+            };
+            format!("cannot read its state file {}; {fate}", shown(path))
+        })
 }
 
 fn write_state(path: &Path, state: &State) -> Result<(), String> {
@@ -243,15 +329,6 @@ fn write_state(path: &Path, state: &State) -> Result<(), String> {
         .map_err(io::Error::from)
         .and_then(|text| markers::write_private_marker(path, &text))
         .map_err(|e| format!("cannot write its state file {}: {e}", shown(path)))
-}
-
-fn clear_state(path: &Path) -> Result<(), String> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            Err(format!("cannot clear its state file {}: {e}", shown(path)))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Remove state files no session has written for [`STATE_MAX_AGE`]. Best-effort.
@@ -296,13 +373,132 @@ fn push_tail(tail: &mut VecDeque<u8>, chunk: &[u8], cap: usize) -> bool {
     excess > 0
 }
 
+/// While one is held, SIGTERM, SIGINT and SIGHUP kill the check's process group
+/// before they end this process. The check has its own group, so a signal sent to
+/// the hook does not reach it, and its deadline would die with the hook.
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
+    const CAUGHT: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    /// The group to kill; 0 while the check is being started.
+    static GROUP: AtomicI32 = AtomicI32::new(0);
+    /// A signal that arrived while [`GROUP`] was 0.
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    /// Kill the group and end the process, with the shell's code for a signal.
+    fn end(group: i32, signal: libc::c_int) -> ! {
+        // SAFETY: kill(2) and _exit(2) take plain integers, touch no memory, and
+        // are async-signal-safe.
+        unsafe {
+            libc::kill(-group, libc::SIGKILL);
+            libc::_exit(128 + signal)
+        }
+    }
+
+    /// Async-signal-safe: two atomics, kill(2) and _exit(2). It stores before it
+    /// loads, and [`Guard::watch`] does too, so one of them sees the other.
+    extern "C" fn on_signal(signal: libc::c_int) {
+        PENDING.store(signal, SeqCst);
+        let group = GROUP.load(SeqCst);
+        if group > 1 {
+            end(group, signal);
+        }
+    }
+
+    pub struct Guard([libc::sighandler_t; 3]);
+
+    impl Guard {
+        pub fn install() -> Self {
+            GROUP.store(0, SeqCst);
+            PENDING.store(0, SeqCst);
+            let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            Self(CAUGHT.map(|signal| {
+                // SAFETY: `on_signal` has the signature signal(2) expects and is
+                // async-signal-safe.
+                let before = unsafe { libc::signal(signal, handler) };
+                if before == libc::SIG_IGN {
+                    // A caller that had it ignored (nohup) still does.
+                    // SAFETY: SIG_IGN is a valid disposition.
+                    unsafe { libc::signal(signal, libc::SIG_IGN) };
+                }
+                before
+            }))
+        }
+
+        /// The check is running as the leader of `group`.
+        pub fn watch(&self, group: u32) {
+            let group = i32::try_from(group).unwrap_or(0);
+            GROUP.store(group, SeqCst);
+            let pending = PENDING.load(SeqCst);
+            if pending != 0 && group > 1 {
+                end(group, pending);
+            }
+        }
+
+        /// Put back what the signals did before.
+        pub fn release(self) {}
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            for (signal, before) in CAUGHT.into_iter().zip(self.0) {
+                if before != libc::SIG_ERR {
+                    // SAFETY: `before` is the disposition signal(2) returned.
+                    unsafe { libc::signal(signal, before) };
+                }
+            }
+            GROUP.store(0, SeqCst);
+        }
+    }
+}
+
+/// Off unix the check has no group to kill.
+#[cfg(not(unix))]
+mod signals {
+    pub struct Guard;
+
+    impl Guard {
+        pub fn install() -> Self {
+            Self
+        }
+
+        pub fn watch(&self, _group: u32) {}
+
+        pub fn release(self) {}
+    }
+}
+
+/// Whether `child` has exited, without reaping it: until it is reaped its id
+/// cannot be reused, so its process group can still be signalled safely.
+#[cfg(unix)]
+fn has_exited(child: &mut Child) -> io::Result<bool> {
+    // SAFETY: siginfo_t is plain data, for which all zeroes is a valid value.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `info` is a live siginfo_t that waitid(2) may write to.
+    let rc = unsafe { libc::waitid(libc::P_PID, child.id(), &raw mut info, flags) };
+    if rc == 0 {
+        // Left zero when the child is still running.
+        return Ok(info.si_signo != 0);
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        e => Err(e),
+    }
+}
+
+#[cfg(not(unix))]
+fn has_exited(child: &mut Child) -> io::Result<bool> {
+    child.try_wait().map(|status| status.is_some())
+}
+
 /// Run the check in its own process group with one pipe for both streams, and
 /// return how it ended and the end of what it printed.
 ///
 /// A thread drains the pipe for as long as anything writes to it, so a chatty
-/// check cannot fill it and stall. A process the check left behind can hold the
-/// pipe open after the check exits; the exit decides, and what is left of the
-/// group is killed.
+/// check cannot fill it and stall. The script's exit decides, and whatever is
+/// left of its group is then killed, whether or not it holds the pipe.
 fn run_check(
     script: &Path,
     args: &[&str],
@@ -323,7 +519,9 @@ fn run_check(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let signals = signals::Guard::install();
     let mut child = cmd.spawn()?;
+    signals.watch(child.id());
     // The command holds this process's copies of the pipe's write end.
     drop(cmd);
 
@@ -346,28 +544,31 @@ fn run_check(
         let _ = closed_tx.send(());
     });
 
-    let ended = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ended::Exited(status),
-            Ok(None) => {}
-            Err(e) => {
-                kill_process_group(&child);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
+    let exited = loop {
+        match has_exited(&mut child) {
+            Ok(false) => {}
+            settled => break settled,
         }
         let left = limit.saturating_sub(started.elapsed());
         if left.is_zero() {
-            kill_process_group(&child);
-            let _ = child.kill();
-            let _ = child.wait();
-            break Ended::TimedOut;
+            break Ok(false);
         }
         std::thread::sleep(POLL.min(left));
     };
-    if closed_rx.recv_timeout(DRAIN).is_err() {
-        kill_process_group(&child);
+    // After a normal exit, a filter such as `tee` may still be passing on the
+    // last lines, so the group gets a moment before it is killed.
+    let closed = matches!(exited, Ok(true)) && closed_rx.recv_timeout(DRAIN).is_ok();
+    kill_process_group(&child);
+    let _ = child.kill();
+    // Before the reap, after which the group's id can belong to another process.
+    signals.release();
+    let status = child.wait()?;
+    let ended = if exited? {
+        Ended::Exited(status)
+    } else {
+        Ended::TimedOut
+    };
+    if !closed {
         let _ = closed_rx.recv_timeout(DRAIN);
     }
 
@@ -404,9 +605,19 @@ fn last_lines(text: &str) -> Vec<String> {
     lines
 }
 
+/// The lines under a sentence that introduces them.
+fn quoted(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return "It printed nothing.".to_string();
+    }
+    format!("Its last {} lines:\n{}", lines.len(), lines.join("\n"))
+}
+
 /// One given-up check, as the coordinator reads it.
 struct Record<'a> {
     outcome: &'static str,
+    /// The outcome in words, for a reader.
+    what: &'a str,
     check: &'static str,
     failures: u32,
     session_id: &'a str,
@@ -445,14 +656,13 @@ impl Record<'_> {
 
     fn to_mail(&self) -> String {
         format!(
-            "stop-check: {} {} on {} branch {} (session {}). The worker was let stop with the \
-             check red. Its last lines:\n{}",
+            "stop-check: {} {} on {} branch {} (session {}). The worker was let stop. {}",
             self.check,
-            self.outcome,
+            self.what,
             self.repo(),
             self.branch(),
             self.session_id,
-            self.lines.join("\n")
+            quoted(&self.lines)
         )
     }
 }
@@ -544,43 +754,36 @@ fn hand_over(record: &Record<'_>) -> String {
 impl StopCheck {
     /// `Err` is a reason the stop goes through without a verdict.
     fn decide(&self, input: &HookInput) -> Result<CheckResult, String> {
-        let cwd = match &input.cwd {
-            Some(cwd) => cwd.clone(),
-            None => std::env::current_dir()
-                .map_err(|e| format!("cannot read the working directory: {e}"))?
-                .to_string_lossy()
-                .into_owned(),
-        };
-        let Some(root) = paths::find_git_root(&cwd) else {
-            return Ok(CheckResult::allow());
-        };
-        let root = root
-            .canonicalize()
-            .map_err(|e| format!("cannot resolve the worktree {}: {e}", shown(&root)))?;
-
-        if !plain_file_in(&root, SETTINGS)? {
+        if input.has_background_task() {
             return Ok(CheckResult::allow());
         }
-        let settings =
-            paths::read_capped_nofollow(&root.join(SETTINGS), paths::MAX_UNTRUSTED_CONFIG_BYTES)
-                .ok_or_else(|| format!("cannot read {SETTINGS}"))?;
+        let project = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
+        let Some(root) = worktree_root(project, input.cwd.as_deref())? else {
+            return Ok(CheckResult::allow());
+        };
+        let git_root = shell::strip_verbatim_prefix(&root.to_string_lossy());
+
+        let (settings, script) = committed_files(&git_root)?;
+        let Some(settings) = settings else {
+            return Ok(CheckResult::allow());
+        };
+        let GitOutput::Ok(settings) =
+            git_output_detailed(&git_root, &["cat-file", "blob", &settings])
+        else {
+            return Err(format!("git could not read the committed {SETTINGS}"));
+        };
         let Some(mode) = parse_opt_in(&settings)? else {
             return Ok(CheckResult::allow());
         };
-        if !plain_file_in(&root, SCRIPT)? {
-            return Ok(CheckResult::allow());
-        }
-
-        let git_root = shell::strip_verbatim_prefix(&root.to_string_lossy());
-        let GitOutput::Ok(tracked) =
-            git_output_detailed(&git_root, &["ls-files", "--", SETTINGS, SCRIPT])
-        else {
-            return Err(format!("git could not list {SETTINGS} and {SCRIPT}"));
-        };
-        for file in [SETTINGS, SCRIPT] {
-            if !tracked.lines().any(|line| line == file) {
+        match (script, plain_file_in(&root, SCRIPT)?) {
+            (Some(_), true) => {}
+            (None, false) => return Ok(CheckResult::allow()),
+            (None, true) => {
+                return Err(format!("{SCRIPT} is not committed; the check did not run"));
+            }
+            (Some(_), false) => {
                 return Err(format!(
-                    "{file} is not tracked by git; the check did not run"
+                    "{SCRIPT} is committed but missing from the working tree; the check did not run"
                 ));
             }
         }
@@ -600,7 +803,7 @@ impl StopCheck {
         let state = read_state(&state_path)?;
 
         let facts = repo_facts(&git_root);
-        if facts.clean && facts.head.is_some() && facts.head == state.passed_head {
+        if facts.clean && facts.head.is_some() && facts.head == state.settled_head {
             return Ok(CheckResult::allow());
         }
 
@@ -613,14 +816,14 @@ impl StopCheck {
             Some(false) => 0,
             _ => state.failures,
         };
+        let settled_head = facts.head.clone().filter(|_| facts.clean);
         let (outcome, failures, what) = match ended {
             Ended::Exited(status) if status.success() => {
-                let passed_head = facts.head.filter(|_| facts.clean);
                 write_state(
                     &state_path,
                     &State {
                         failures: 0,
-                        passed_head,
+                        settled_head,
                     },
                 )?;
                 return Ok(CheckResult::allow());
@@ -632,31 +835,34 @@ impl StopCheck {
                         &state_path,
                         &State {
                             failures,
-                            passed_head: None,
+                            settled_head: None,
                         },
                     )?;
                     let lines = last_lines(&(self.redact)(&output));
                     return Ok(CheckResult::block(format!(
                         "stop-check: {} failed ({status}), attempt {failures} of {MAX_FAILURES}. \
-                         Fix what it reports, then finish again. Its last {} lines:\n{}",
+                         Fix it, then finish again; {} runs it by hand. {}",
                         mode.label(),
-                        lines.len(),
-                        lines.join("\n")
+                        mode.label(),
+                        quoted(&lines)
                     )));
                 }
-                let what = format!("failed {failures} times in a row");
+                let what = format!("failed {failures} times in a row and is still red");
                 ("failed", failures, what)
             }
             Ended::TimedOut => {
-                let what = format!(
-                    "was still running after {}s and was stopped",
-                    limit.as_secs()
-                );
-                ("timed out", earlier.saturating_add(1), what)
+                let what = format!("did not finish in {limit:?}, so its result is unknown");
+                ("timed out", earlier, what)
             }
         };
 
-        let cleared = clear_state(&state_path);
+        let remembered = write_state(
+            &state_path,
+            &State {
+                failures: 0,
+                settled_head,
+            },
+        );
         let relayed = (self.redact)(&output);
         let mut lines: Vec<String> = relayed
             .lines()
@@ -668,6 +874,7 @@ impl StopCheck {
         lines.reverse();
         let notes = hand_over(&Record {
             outcome,
+            what: &what,
             check: mode.label(),
             failures,
             session_id,
@@ -676,10 +883,10 @@ impl StopCheck {
             lines,
         });
         let mut message = format!(
-            "stop-check: {} {what}, so this worker was let stop with the check red. {notes}.",
+            "stop-check: {} {what}. This worker was let stop. {notes}.",
             mode.label()
         );
-        if let Err(why) = cleared {
+        if let Err(why) = remembered {
             message.push_str(&format!(" It also {why}."));
         }
         Ok(CheckResult::system_message(message))

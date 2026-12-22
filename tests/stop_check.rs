@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const WORKER: (&str, &str) = ("FORGECTL_DRAIN_WORKER", "1");
@@ -70,6 +70,7 @@ impl World {
     fn command(&self) -> Command {
         let mut cmd = support::cadence_hooks();
         cmd.args(["session", "stop-check"])
+            .env("CLAUDE_PROJECT_DIR", self.repo())
             .env("CADENCE_MARKER_DIR", self.path("markers"))
             .env("CADENCE_METRICS_DIR", self.path("metrics"))
             .env("HOME", self.path("home"))
@@ -94,6 +95,13 @@ impl World {
     }
 
     fn stop_with(&self, env: &[(&str, &str)], payload: &Value) -> Output {
+        self.start(env, payload)
+            .wait_with_output()
+            .expect("wait for cadence-hooks")
+    }
+
+    /// A stop whose hook is still running.
+    fn start(&self, env: &[(&str, &str)], payload: &Value) -> Child {
         let mut cmd = self.command();
         for (key, value) in env {
             cmd.env(key, value);
@@ -109,7 +117,14 @@ impl World {
             .take()
             .unwrap()
             .write_all(payload.to_string().as_bytes());
-        child.wait_with_output().expect("wait for cadence-hooks")
+        child
+    }
+
+    /// One worker's stop with the payload's `cwd` in `dir`.
+    fn stop_in(&self, dir: &Path) -> Output {
+        let mut payload = self.payload(false);
+        payload["cwd"] = json!(dir);
+        self.stop_with(&[WORKER], &payload)
     }
 
     /// One worker's stop. `active` is `stop_hook_active`.
@@ -272,10 +287,121 @@ fn the_third_failure_in_a_row_is_recorded_and_lets_the_worker_stop() {
     assert_eq!(r["failures"], 3);
     assert_eq!(r["lines"], json!(["FAIL: clippy x"]));
     assert_eq!(mode(&w.record_path()), 0o600);
+}
+
+/// Otherwise every later stop would run it three more times and report again.
+#[test]
+fn a_commit_given_up_on_is_not_checked_again() {
+    let w = World::new("exit 1");
+    sent_back(&w.stop(false));
+    sent_back(&w.stop(true));
+    system_message(&w.stop(true));
+    assert_silent(&w.stop(false));
+    assert_silent(&w.stop(true));
+    assert_eq!((w.runs().len(), w.records().len()), (3, 1));
+
+    std::fs::write(w.repo().join("f.txt"), "a try").unwrap();
+    assert!(sent_back(&w.stop(false)).contains("attempt 1 of 3"));
+    w.commit();
+    assert!(sent_back(&w.stop(false)).contains("attempt 1 of 3"));
+}
+
+/// A stop that waits for its own background work is a pause.
+#[test]
+fn a_running_background_task_lets_the_stop_through_and_keeps_the_count() {
+    let w = World::new("exit 1");
+    sent_back(&w.stop(false));
+    let mut payload = w.payload(true);
+    payload["background_tasks"] = json!([{
+        "id": "task-001",
+        "type": "subagent",
+        "status": "running",
+        "description": "review",
+        "agent_type": "reviewer",
+    }]);
+    assert_silent(&w.stop_with(&[WORKER], &payload));
+    assert_eq!(w.runs().len(), 1);
+
+    payload["background_tasks"] = json!([]);
+    let told = sent_back(&w.stop_with(&[WORKER], &payload));
+    assert!(told.contains("attempt 2 of 3"), "{told}");
+}
+
+#[test]
+fn a_check_that_prints_nothing_says_how_to_run_it() {
+    let told = sent_back(&World::new("exit 1").stop(false));
+    assert!(told.contains("scripts/check.sh runs it by hand"), "{told}");
+    assert!(told.trim_end().ends_with("It printed nothing."), "{told}");
+}
+
+/// A repo of its own at `dir`, opted in, whose check fails.
+fn other_repo(dir: &Path) {
+    for sub in [".claude", "scripts"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    init_repo(dir);
+    let settings = r#"{"env":{"CADENCE_STOP_CHECK":"1"}}"#;
+    std::fs::write(dir.join(".claude/settings.json"), settings).unwrap();
+    let script = dir.join("scripts/check.sh");
+    std::fs::write(&script, "#!/bin/sh\necho other repo\nexit 1\n").unwrap();
+    set_mode(&script, 0o755);
+    git_in(dir, &["add", "-A"]);
+    git_in(dir, &["commit", "-q", "-m", "other"]);
+}
+
+#[test]
+fn a_nested_clone_or_second_repo_cannot_stand_in_for_the_project() {
+    // The project opted in: its own check runs, wherever the worker stopped.
+    let w = World::new("echo project; exit 1");
+    for dir in ["repo/vendor/x", "second"] {
+        other_repo(&w.path(dir));
+        let told = sent_back(&w.stop_in(&w.path(dir)));
+        assert!(told.contains("\nproject\n"), "{dir}: {told}");
+        assert!(!told.contains("other repo"), "{dir}: {told}");
+    }
+
+    // The project did not: nothing runs.
+    let w = World::bare();
+    w.write_check("exit 1");
+    w.commit();
+    for dir in ["repo/vendor/x", "second"] {
+        other_repo(&w.path(dir));
+        assert_silent(&w.stop_in(&w.path(dir)));
+    }
+}
+
+/// Entering a worktree mid-session leaves `CLAUDE_PROJECT_DIR` where it was.
+#[test]
+fn a_linked_worktree_of_the_project_is_the_one_checked() {
+    let w = World::new("pwd -P; exit 1");
+    let linked = w.path("linked");
+    let target = linked.to_str().unwrap();
+    git_in(&w.repo(), &["worktree", "add", "-q", "-b", "side", target]);
+    let linked = linked.canonicalize().unwrap();
+    let told = sent_back(&w.stop_in(&linked.join("scripts")));
     assert!(
-        w.state_files().is_empty(),
-        "the count is cleared at the cap"
+        told.contains(&format!("\n{}\n", linked.display())),
+        "{told}"
     );
+
+    // A directory that only points at the repo is not a worktree of it.
+    let posing = w.path("posing");
+    std::fs::create_dir_all(posing.join("scripts")).unwrap();
+    std::fs::copy(linked.join(".git"), posing.join(".git")).unwrap();
+    let told = sent_back(&w.stop_in(&posing));
+    let root = w.repo().canonicalize().unwrap();
+    assert!(told.contains(&format!("\n{}\n", root.display())), "{told}");
+}
+
+#[test]
+fn without_a_project_dir_nothing_runs() {
+    let w = World::new("exit 1");
+    for project in ["", "repo"] {
+        let env = [WORKER, ("CLAUDE_PROJECT_DIR", project)];
+        let message = system_message(&w.stop_with(&env, &w.payload(false)));
+        assert!(message.contains("CLAUDE_PROJECT_DIR"), "{message}");
+    }
+    assert!(w.runs().is_empty());
 }
 
 #[test]
@@ -308,17 +434,41 @@ fn a_missing_script_is_silent() {
 }
 
 #[test]
-fn an_untracked_script_does_not_run() {
+fn an_uncommitted_script_does_not_run() {
     let w = World::bare();
     w.write_settings(r#"{"env":{"CADENCE_STOP_CHECK":"1"}}"#);
     w.commit();
     w.write_check("exit 1");
+    for add in [&["status"][..], &["add", "-N", "."], &["add", "."]] {
+        git_in(&w.repo(), add);
+        let message = system_message(&w.stop(false));
+        assert!(
+            message.contains("scripts/check.sh is not committed"),
+            "{message}"
+        );
+    }
+    assert!(w.runs().is_empty());
+}
+
+#[test]
+fn a_committed_script_missing_from_disk_is_named() {
+    let w = World::new("exit 1");
+    std::fs::remove_file(w.repo().join("scripts/check.sh")).unwrap();
     let message = system_message(&w.stop(false));
     assert!(
-        message.contains("scripts/check.sh is not tracked"),
+        message.contains("missing from the working tree"),
         "{message}"
     );
-    assert!(w.runs().is_empty());
+}
+
+/// Fixing the script can be the worker's job, so its edit is what runs.
+#[test]
+fn an_uncommitted_edit_to_the_script_is_what_runs() {
+    let w = World::new("exit 1");
+    sent_back(&w.stop(false));
+    w.write_check("exit 0");
+    assert_silent(&w.stop(true));
+    assert_eq!(w.runs().len(), 2);
 }
 
 #[test]
@@ -358,17 +508,41 @@ fn a_repo_that_did_not_opt_in_is_silent() {
 }
 
 #[test]
-fn untracked_settings_do_not_opt_in() {
+fn uncommitted_settings_neither_opt_in_nor_out() {
     let w = World::bare();
     w.write_check("exit 1");
     w.commit();
     w.write_settings(r#"{"env":{"CADENCE_STOP_CHECK":"1"}}"#);
-    let message = system_message(&w.stop(false));
-    assert!(
-        message.contains(".claude/settings.json is not tracked"),
-        "{message}"
-    );
+    assert_silent(&w.stop(false));
+    git_in(&w.repo(), &["add", "."]);
+    assert_silent(&w.stop(false));
     assert!(w.runs().is_empty());
+
+    w.commit();
+    w.write_settings("{}");
+    sent_back(&w.stop(false));
+}
+
+/// `HEAD` holds the link, not the file it reaches, so there is no opt-in.
+#[test]
+fn symlinked_settings_do_not_opt_in() {
+    for linked in [".claude/settings.json", ".claude"] {
+        let w = World::new("exit 1");
+        let target = w.path("elsewhere");
+        std::fs::rename(w.repo().join(linked), &target).unwrap();
+        symlink(&target, w.repo().join(linked)).unwrap();
+        w.commit();
+        assert_silent(&w.stop(false));
+        assert!(w.runs().is_empty(), "{linked}");
+    }
+}
+
+#[test]
+fn a_repo_with_no_commit_is_silent() {
+    let w = World::bare();
+    w.write_settings(r#"{"env":{"CADENCE_STOP_CHECK":"1"}}"#);
+    w.write_check("exit 1");
+    assert_silent(&w.stop(false));
 }
 
 #[test]
@@ -452,11 +626,29 @@ fn an_unreadable_or_symlinked_state_file_lets_the_worker_stop() {
     assert!(system_message(&w.stop(true)).contains("cannot read its state file"));
 
     let target = w.path("target");
-    std::fs::write(&target, r#"{"failures":0,"passed_head":null}"#).unwrap();
-    std::fs::remove_file(&state).unwrap();
+    let held = r#"{"failures":0,"settled_head":null}"#;
+    std::fs::write(&target, held).unwrap();
     symlink(&target, &state).unwrap();
     assert!(system_message(&w.stop(true)).contains("cannot read its state file"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), held);
     assert_eq!(w.runs().len(), 1, "only the first stop ran the check");
+
+    // The bad file is gone, so the check is back on.
+    assert!(sent_back(&w.stop(true)).contains("attempt 1 of 3"));
+}
+
+#[test]
+fn a_symlinked_record_file_is_not_followed() {
+    let w = World::new("exit 1");
+    let target = w.path("target");
+    std::fs::write(&target, "mine").unwrap();
+    std::fs::create_dir_all(w.record_path().parent().unwrap()).unwrap();
+    symlink(&target, w.record_path()).unwrap();
+    sent_back(&w.stop(false));
+    sent_back(&w.stop(true));
+    let message = system_message(&w.stop(true));
+    assert!(message.contains("could not be recorded in"), "{message}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
 }
 
 #[test]
@@ -504,25 +696,58 @@ fn the_deadline_kills_the_check_and_what_it_started() {
     let started = Instant::now();
     let message = system_message(&w.stop_with(&env, &w.payload(false)));
     assert!(started.elapsed() < Duration::from_secs(60));
-    assert!(message.contains("still running after 1s"), "{message}");
+    assert!(message.contains("did not finish in 1.5s"), "{message}");
+    assert!(message.contains("result is unknown"), "{message}");
+    assert!(!message.contains("red"), "{message}");
     let pid = std::fs::read_to_string(w.path("runs.pid")).unwrap();
     assert_dies(pid.trim());
 
     let records = w.records();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["outcome"], "timed out");
+    assert_eq!(records[0]["failures"], 0);
     assert_eq!(records[0]["lines"], json!(["started"]));
 }
 
-/// The exit decides, not the pipe a leftover process still holds.
+/// The exit decides, whether or not a leftover process still holds the pipe.
 #[test]
-fn a_process_the_check_leaves_behind_does_not_hold_up_the_verdict() {
-    let w = World::new("sleep 120 & echo $! > \"$STOP_CHECK_RUNS.pid\"; exit 0");
-    let started = Instant::now();
-    assert_silent(&w.stop(false));
-    assert!(started.elapsed() < Duration::from_secs(60));
-    let pid = std::fs::read_to_string(w.path("runs.pid")).unwrap();
-    assert_dies(pid.trim());
+fn a_process_the_check_leaves_behind_is_killed_and_does_not_hold_up_the_verdict() {
+    for output in ["", ">/dev/null 2>&1"] {
+        let w = World::new(&format!(
+            "sleep 120 {output} & echo $! > \"$STOP_CHECK_RUNS.pid\"; exit 0"
+        ));
+        let started = Instant::now();
+        assert_silent(&w.stop(false));
+        assert!(started.elapsed() < Duration::from_secs(60));
+        let pid = std::fs::read_to_string(w.path("runs.pid")).unwrap();
+        assert_dies(pid.trim());
+    }
+}
+
+/// Killing the hook must not leave its check running with no deadline.
+#[test]
+fn a_signal_that_ends_the_hook_ends_the_check() {
+    for (signal, code) in [("TERM", 143), ("INT", 130), ("HUP", 129)] {
+        let w = World::new(
+            "sleep 120 & echo $! > \"$STOP_CHECK_RUNS.tmp\"; \
+             mv \"$STOP_CHECK_RUNS.tmp\" \"$STOP_CHECK_RUNS.pid\"; wait",
+        );
+        let mut hook = w.start(&[WORKER], &w.payload(false));
+        let until = Instant::now() + Duration::from_secs(60);
+        while !w.path("runs.pid").exists() {
+            assert!(Instant::now() < until, "the check never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = std::fs::read_to_string(w.path("runs.pid")).unwrap();
+        assert!(is_alive(pid.trim()));
+        let sent = Command::new("kill")
+            .args([format!("-{signal}"), hook.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        assert_eq!(hook.wait().unwrap().code(), Some(code), "{signal}");
+        assert_dies(pid.trim());
+    }
 }
 
 #[test]

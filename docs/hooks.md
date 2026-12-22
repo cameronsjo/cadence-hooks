@@ -362,21 +362,25 @@ deregistration ceremony. Stale entries are swept on the next `session start`.
 
 ### Worker stop check
 
-`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file.
+`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file. A stop with a background task still in flight is a pause, so it goes through and changes nothing.
 
-A repo opts in through its tracked `.claude/settings.json`:
+The repo it checks is the session's own, named by `CLAUDE_PROJECT_DIR`. When the worker stopped in a worktree of that same repo, that worktree is checked. A clone or a second repo it stopped in is ignored. Without an absolute `CLAUDE_PROJECT_DIR` nothing runs, and a message says so.
+
+A repo opts in through its committed `.claude/settings.json`:
 
 ```json
 { "env": { "CADENCE_STOP_CHECK": "1" } }
 ```
 
-`"1"` runs `scripts/check.sh`; `"no-test"` runs `scripts/check.sh --no-test`. The file is read, not the process environment, so a value in user settings opts in nothing. The script must be tracked, executable, and reached through no symlink. A repo without the script is left alone.
+`"1"` runs `scripts/check.sh`; `"no-test"` runs `scripts/check.sh --no-test`. The value is read from `HEAD`, so neither user settings nor an uncommitted edit turns the check on or off. The script must exist in `HEAD`, be executable, and be reached through no symlink. **The copy that runs is the one in the working tree**, uncommitted edits included, because fixing the script can be the worker's job. A repo without the script is left alone.
 
 - **Retries.** The third failure in a row lets the worker stop. A stop with `stop_hook_active: false` starts a new count.
-- **Skipped runs.** A commit that passed on a clean tree is not checked again while the tree stays clean.
-- **Deadline.** The check gets 540 s, under the 600 s `timeout` its hooks.json entry needs, because Claude Code lets a stop through silently when a Stop hook times out. At the deadline the hook kills the check's process group and lets the worker stop. A process that left the group (`setsid`) is not killed.
+- **Skipped runs.** A commit that passed, or was given up on, with a clean tree is not checked again while the tree stays clean.
+- **Deadline.** The check gets 540 s, under the 600 s `timeout` its hooks.json entry needs, because Claude Code lets a stop through silently when a Stop hook times out. At the deadline the hook lets the worker stop and reports the result as unknown.
+- **Leftover processes.** When the check ends, reaches its deadline, or the hook gets SIGTERM, SIGINT or SIGHUP, the hook kills the check's process group. SIGKILL gives it no chance to, and a process that left the group (`setsid`) is not killed.
 - **Record.** A check given up on, by count or by deadline, is one JSON line in `~/.local/state/cadence/stop-check.jsonl`. When `FORGECTL_LEDGER` is set, the coordinator is also told with `forgectl surface send coordinator`.
-- **Failures of the hook itself** let the worker stop, with a `systemMessage` that says why.
+- **Failures of the hook itself** let the worker stop, with a `systemMessage` that says why. A retry-count file it cannot read is removed, so the next stop starts a new count.
+- **Windows** cannot start a `.sh` file directly, so there an opted-in repo gets a message on every worker stop and no check.
 
 The hook sets `CADENCE_STOP_CHECK_RUNNING=1` for the check, and does nothing when it finds that set, so a check that runs the hook does not start itself again.
 

@@ -8,7 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- **An unattended worker is sent back while its repo's own checks fail.** The new Stop hook `session stop-check` runs `scripts/check.sh` in repos that set `CADENCE_STOP_CHECK` in their tracked `.claude/settings.json`, and gives way after three failures or 540 s, recording what failed. See `docs/hooks.md`. It does nothing until the cadence plugin wires it.
+- **An unattended worker is sent back while its repo's own checks fail.** The new Stop hook `session stop-check` runs `scripts/check.sh` in repos that set `CADENCE_STOP_CHECK` in their committed `.claude/settings.json`, and gives way after three failures or 540 s, recording what failed. See `docs/hooks.md`. It does nothing until the cadence plugin wires it.
 
 ## [0.144.1] - 2026-12-21
 

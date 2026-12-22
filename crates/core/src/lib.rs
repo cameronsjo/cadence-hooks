@@ -365,6 +365,10 @@ pub struct HookInput {
     /// ([`lenient_bool`]), so a retry count carries on instead of restarting.
     #[serde(default, deserialize_with = "lenient_bool")]
     pub stop_hook_active: Option<bool>,
+    /// Present on `Stop` and `SubagentStop`: the session's in-flight background
+    /// tasks, empty when there are none. Untyped, because a hook only needs to
+    /// know whether there is one ([`Self::has_background_task`]).
+    pub background_tasks: Option<serde_json::Value>,
     /// Payload keys whose value was a JSON *object* that still failed its typed
     /// shape, and so degraded to `None` through `lenient_option`, each with the
     /// first field to blame ([`SchemaDrift`]). Derived by
@@ -441,6 +445,7 @@ struct StrictHookInput {
     tool_use_id: Option<String>,
     prompt: Option<String>,
     stop_hook_active: Option<bool>,
+    background_tasks: Option<serde_json::Value>,
 }
 
 impl From<StrictHookInput> for HookInput {
@@ -462,6 +467,7 @@ impl From<StrictHookInput> for HookInput {
             tool_use_id: s.tool_use_id,
             prompt: s.prompt,
             stop_hook_active: s.stop_hook_active,
+            background_tasks: s.background_tasks,
             schema_drift: Vec::new(),
             mistyped_tool_input: Vec::new(),
             mistyped_tool_response: Vec::new(),
@@ -1736,6 +1742,15 @@ impl HookInput {
     /// The Claude Code session id, if present (SessionStart and some payloads).
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    /// Whether a `Stop` payload lists a background task still in flight, so the
+    /// session is pausing rather than finished.
+    pub fn has_background_task(&self) -> bool {
+        self.background_tasks
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|tasks| !tasks.is_empty())
     }
 
     /// The absolute path to the session transcript (`.jsonl`), if present.
@@ -4765,6 +4780,23 @@ mod tests {
         assert_eq!(active(r#"{"session_id":"s"}"#), None);
         // Unreadable carries a retry count on rather than restarting it.
         assert_eq!(active(r#"{"stop_hook_active":[]}"#), Some(true));
+    }
+
+    #[test]
+    fn a_listed_background_task_is_one_in_flight() {
+        let pausing = |tasks: &str| {
+            let json = format!(r#"{{"session_id":"s","background_tasks":{tasks}}}"#);
+            let input = HookInput::from_json(&json).unwrap();
+            assert_eq!(input.session_id(), Some("s"), "{tasks}");
+            input.has_background_task()
+        };
+        assert!(pausing(
+            r#"[{"id":"task-001","type":"shell","status":"running"}]"#
+        ));
+        for none in ["[]", "null", r#""x""#, "{}"] {
+            assert!(!pausing(none), "{none}");
+        }
+        assert!(!HookInput::from_json("{}").unwrap().has_background_task());
     }
 
     #[test]
