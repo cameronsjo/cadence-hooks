@@ -1729,7 +1729,8 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     let v = value.trim();
     match (strength, colon) {
         (Strength::Meta, _) => maskable(v) && !metadata_value(v),
-        (Strength::Hook, _) => hook_field_word(v).is_none() && maskable(v),
+        // Only an unquoted `name: value` reads a `#` as a comment here.
+        (Strength::Hook, colon) => hook_field_word(v, colon).is_none() && maskable(v),
         (Strength::Counter, colon) => !is_count(v) && value_masks(Strength::Strong, v, colon),
         // The tally exemption lives in the plain forms that read it
         // ([`short_tally_len`]); everywhere else a bare `pass` is strong.
@@ -1753,10 +1754,12 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
 /// [`MAX_HOOK_LEAD`] blanks, that starts with a letter or digit, holds only
 /// letters, digits, `_`, `.` and `-` (at most [`MAX_HOOK_WORD`] bytes), is not
 /// credential-shaped ([`hook_word_is_credential`]), and is followed only by
-/// blanks, or by blanks and a `#` comment: `enabled`, `cert-manager-webhook`,
-/// `enabled  # docs: https://…`. A quoted value reaches here without its
-/// quotes (`{"webhook": "enabled"}`).
-fn hook_field_word(value: &str) -> Option<usize> {
+/// blanks, or, when `comment` (an unquoted value), by blanks and a `#`
+/// comment: `enabled`, `cert-manager-webhook`, `enabled  # docs: https://…`.
+/// A quoted value reaches here without its quotes and must be the word alone
+/// (`{"webhook": "enabled"}`): inside quotes a `#` is text, so
+/// `"enabled # https://…"` masks (#1910 review).
+fn hook_field_word(value: &str, comment: bool) -> Option<usize> {
     let b = value.as_bytes();
     let i = b
         .iter()
@@ -1776,7 +1779,7 @@ fn hook_field_word(value: &str) -> Option<usize> {
     }
     let rest = &value[i + n..];
     let after = rest.trim_start();
-    let alone = after.is_empty() || (after.starts_with('#') && after.len() < rest.len());
+    let alone = after.is_empty() || (comment && after.starts_with('#') && after.len() < rest.len());
     (alone && !hook_word_is_credential(&value[i..i + n])).then_some(i + n)
 }
 
@@ -2472,7 +2475,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             // A bare `webhook` setting that ends its field (`webhook=enabled`)
             // masks nothing; spend only its word (#1846).
             if strength == Strength::Hook
-                && let Some(end) = hook_field_word(&text[vs..ve])
+                && let Some(end) = hook_field_word(&text[vs..ve], vs == start)
             {
                 done = vs + end;
                 continue;
@@ -2602,7 +2605,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 }
             };
             if strength == Strength::Hook
-                && let Some(end) = hook_field_word(&rest[vs..ve])
+                && let Some(end) = hook_field_word(&rest[vs..ve], !quoted)
             {
                 done = start + vs + end;
                 continue;
@@ -3247,6 +3250,12 @@ fn line_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             }
         }
         let code = spaced && !quoted && is_code_expression(&line[vs..end]);
+        // An unquoted bare-webhook setting may carry a `#` comment
+        // (`WEBHOOK=enabled # note`); a quoted one may not.
+        if strength == Strength::Hook && !quoted && hook_field_word(&line[vs..end], true).is_some()
+        {
+            continue;
+        }
         if !code && value_masks(strength, &line[vs..end], colon_unquoted) {
             spans.push(named(start + vs, start + end));
         }
@@ -3321,7 +3330,7 @@ fn row_span(line: &str, start: usize, table: bool, names: &mut Names, spans: &mu
             strength,
             Some(Strength::Strong | Strength::Counter | Strength::Tally | Strength::Hook)
         )
-        && !(strength == Some(Strength::Hook) && hook_field_word(value.as_str()).is_some())
+        && !(strength == Some(Strength::Hook) && hook_field_word(value.as_str(), true).is_some())
         && !(strength == Some(Strength::Counter) && is_count(value.as_str()))
         && !(strength == Some(Strength::Tally) && short_tally_len(value.as_str()).is_some())
         && maskable(value.as_str())
@@ -5980,6 +5989,11 @@ mod tests {
             format!("INFO webhook: enabled password: {v}"),
             format!("INFO webhook: cert-manager-webhook token: {v}"),
             format!("webhook: enabled (see {v})"),
+            // #1910 review: inside quotes a `#` is text, not a comment.
+            format!("{{\"webhook\":\"enabled # https://example.com/h/{v}\"}}"),
+            format!("webhook: \"enabled # https://example.com/h/{v}\""),
+            format!("x webhook='enabled # https://example.com/h/{v}'"),
+            format!("WEBHOOK=\"enabled # https://example.com/h/{v}\""),
         ] {
             let out = masked(&input);
             assert!(!out.contains(&v), "{input:?} -> {out:?}");
