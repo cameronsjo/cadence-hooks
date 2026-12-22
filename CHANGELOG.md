@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **Every PreToolUse block now says the rest of its batch still ran.** A block stops only the call it judged; other tool calls in the same message still run. Each block's message now carries, before the feedback footer (in a group, once at the end), the line `redact-external-content`'s identity block already used: this call did not run, and others sent in the same message may already have run. A group with several blockers says it once; a PostToolUse block does not say it. A block on input no guard could read says it too. (#1792)
 
+## [0.144.1] - 2026-12-21
+
 ### Fixed
 
 - **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
