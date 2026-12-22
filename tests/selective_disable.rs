@@ -269,6 +269,30 @@ fn protected_guard_cannot_be_disabled_via_cadence_disable() {
 }
 
 #[test]
+fn secret_output_masking_cannot_be_disabled_via_cadence_disable() {
+    // redact-secret-output is protected (#1760): naming it in CADENCE_DISABLE
+    // must not let a token printed by a command reach the transcript. Assert
+    // the token is masked in the output, which only the running hook can do.
+    let token = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5";
+    let mut cmd = cadence_hooks();
+    cmd.args(["cadence", "redact-secret-output"]);
+    cmd.env("CADENCE_DISABLE", "redact-secret-output");
+    cmd.env_remove("CADENCE_ALLOW_SECRET_OUTPUT");
+    let payload = format!(
+        r#"{{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{{"command":"cat log"}},"tool_response":{{"stdout":"token {token}","stderr":"","interrupted":false,"isImage":false}}}}"#
+    );
+    let output = run_with_stdin(cmd, &payload);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("updatedToolOutput") && !stdout.contains(token),
+        "protected redact-secret-output must still mask despite CADENCE_DISABLE.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stderr.contains("refusing to disable protected guard"));
+    assert!(stderr.contains("redact-secret-output"));
+}
+
+#[test]
 fn rules_hook_can_be_disabled() {
     let mut cmd = cadence_hooks();
     cmd.args(["rules", "validate-frontmatter"]);
