@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A Workflow call's object `args` no longer writes a `schema_drift` row.** `tool_input.args` is typed as the Skill tool's argument string, and the Workflow tool's `args` is any JSON value, so every Workflow call logged a false `schema_drift` fail-open row (named under whichever hook ran, such as `persist-plan-approval`) and `doctor` warned about it. The parser now expects a string `args` only on Skill calls and drops another tool's non-string `args` from the typed input before the check, and never logs it; an MCP call's value stays in the raw snapshot the external-posting guard scans. A Skill call with a non-string `args` is still drift. (cadence-hooks#1895)
 
+## [0.144.1] - 2026-12-21
+
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
