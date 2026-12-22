@@ -2496,7 +2496,10 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             // A bare `webhook` setting that ends its field (`webhook=enabled`)
             // masks nothing; spend only its word (#1846).
             if strength == Strength::Hook
-                && let Some(end) = hook_field_word(&text[vs..ve], vs == start)
+                // A quote before the value or before the name
+                // (`x 'webhook=enabled # …'`) makes `#` text, not a comment.
+                && let Some(end) =
+                    hook_field_word(&text[vs..ve], vs == start && !matches!(lead, Some('"' | '\'')))
             {
                 done = vs + end;
                 continue;
@@ -6015,6 +6018,9 @@ mod tests {
             format!("webhook: \"enabled # https://example.com/h/{v}\""),
             format!("x webhook='enabled # https://example.com/h/{v}'"),
             format!("WEBHOOK=\"enabled # https://example.com/h/{v}\""),
+            format!("x 'webhook=enabled # https://example.com/h/{v}'"),
+            format!("x 'webhook=enabled # {v}'"),
+            format!("{{\"webhook\":\"enabled # {v}\"}}"),
         ] {
             let out = masked(&input);
             assert!(!out.contains(&v), "{input:?} -> {out:?}");
@@ -6128,6 +6134,7 @@ mod tests {
             "env WEBHOOK=enabled # set by helm",
             "webhook: enabled  # set by helm",
             "WEBHOOK=enabled # see the runbook",
+            "x 'webhook=enabled'",
             // #1910 review: code-typed and literal values keep main's
             // exemptions once they are not a lone setting.
             "  \"webhook\": true,",
