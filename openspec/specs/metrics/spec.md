@@ -799,11 +799,11 @@ When a check returns `Allow`, the dispatch seam SHALL increment a private (`0700
 - **THEN** yesterday's counts are appended to `rollups/hook-calls-daily.jsonl`, yesterday's state directory is removed, and today's live state directory stays in place
 
 ### Requirement: Version-mismatch rows are limited to one per version pair per day
-`failopen.jsonl` SHALL gain at most one `version_mismatch` row per (binary version, namespace, subcommand) per UTC day. A repeat the same day MUST write no row and MUST NOT change the exit code or the stderr notice. A marker under `state/` records each pair, and a marker that cannot be written MUST NOT suppress the row. Other `reason` values are not limited.
+`failopen.jsonl` SHALL gain at most one `version_mismatch` row per (binary version, namespace, subcommand) per UTC day. A repeat the same day MUST write no row. The row limit MUST NOT change the exit code or the stderr notice, which follow their own once-a-day rule (hook-protocol, Version-mismatch notice once a day). A marker under `state/` records each pair, and a marker that cannot be written MUST NOT suppress the row. Other `reason` values are not limited.
 
 #### Scenario: Same unknown subcommand called repeatedly
-- **WHEN** `cadence-hooks future-plugin some-hook` runs three times in one UTC day
-- **THEN** `failopen.jsonl` holds one `version_mismatch` row for it, and each run exits 1 with the same stderr notice
+- **WHEN** `cadence-hooks future-plugin some-hook` runs three times in one UTC day with a hook payload on stdin
+- **THEN** `failopen.jsonl` holds one `version_mismatch` row for it, the first run exits 1 with the stderr notice, and the other two exit 0 silently
 
 #### Scenario: A second pair
 - **WHEN** `cadence-hooks future-plugin other-hook` runs the same day
@@ -853,3 +853,10 @@ The metrics loggers SHALL open a transcript only when its path resolves to a reg
 #### Scenario: Unrelated state files
 - **WHEN** `state/` holds old files named `failopen-version-mismatch`, `failopen-version-mismatch-short`, an uppercase-hex marker name, and a marker-named directory or symlink
 - **THEN** `metrics rotate` leaves every one of them, and the symlink's target, in place
+
+### Requirement: A transcript line that is not UTF-8 is skipped
+The `log-commit`, `log-session` and `log-subagent` transcript scans SHALL skip a line that is not valid UTF-8, as they skip any other malformed line, and keep scanning. Such a line MUST NOT fail the scan or drop the row. Byte offsets the scan reports SHALL still count the skipped line's bytes. The `metrics grade` and `metrics price` CLI actions still refuse such a file with an error.
+
+#### Scenario: One bad line in a transcript
+- **WHEN** a transcript holds two assistant messages with a line of invalid UTF-8 between them
+- **THEN** the scan counts both messages and the row is written

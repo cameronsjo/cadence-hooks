@@ -131,7 +131,6 @@ pub(crate) fn run(specs: &[String]) -> ! {
                 // The notice rides the group's merged output (stderr on a
                 // block or when nothing else is said, context otherwise), so
                 // it is not also printed here.
-                let notice = rejection_notice(spec, &why);
                 if why == Rejected::Unknown {
                     // The row a standalone run of an unknown hook writes.
                     let (namespace, hook) = spec.split_once('/').unwrap_or((spec, ""));
@@ -143,8 +142,18 @@ pub(crate) fn run(specs: &[String]) -> ! {
                         Some("group member"),
                         None,
                     );
+                    // The group runs on every matching tool call; a notice
+                    // alone exits 1, which Claude Code shows as "hook
+                    // failed". Say it once a day per member (#1848).
+                    if !cadence_hooks_metrics::claim_version_mismatch_notice(
+                        env!("CARGO_PKG_VERSION"),
+                        Some(namespace),
+                        Some(hook),
+                    ) {
+                        continue;
+                    }
                 }
-                notices.push(notice);
+                notices.push(rejection_notice(spec, &why));
                 continue;
             }
         };
@@ -181,9 +190,10 @@ fn rejection_notice(spec: &str, why: &Rejected) -> String {
     let installed = env!("CARGO_PKG_VERSION");
     match why {
         Rejected::Unknown => format!(
-            "cadence-hooks v{installed}: group member '{spec}' is not a known hook \
-             (expected <namespace>/<hook>). A plugin may expect a newer cadence-hooks; \
-             the other members still ran."
+            "cadence-hooks v{installed}: group member '{spec}' is not a known hook, so \
+             it did not run; the other members did. A plugin may expect a newer \
+             cadence-hooks: `cadence-hooks doctor` names the update command. Shown once \
+             a day for this member."
         ),
         Rejected::NotAToolCheck => format!(
             "cadence-hooks: group member '{spec}' is not a tool-event or SessionStart \

@@ -25,14 +25,14 @@ A hook subcommand SHALL read one JSON payload on stdin and answer with one verdi
 - **THEN** it exits 0 with no stdout and no stderr
 
 ### Requirement: Not run by hand
-A hook subcommand whose stdin is an interactive terminal SHALL print guidance naming `cadence-hooks try <ns> <hook>` and a sample payload, and MUST exit 1 without waiting for input. A bare `cadence-hooks`, or a namespace with no hook, MUST exit 1 saying hooks are invoked by Claude Code plugins. An unknown subcommand or flag MUST exit 1, never 2, saying a plugin likely expects a newer cadence-hooks, and SHALL record a `version_mismatch` row in `failopen.jsonl`.
+A hook subcommand whose stdin is a terminal SHALL print a `cadence-hooks try <ns> <hook>` hint with a sample payload and MUST exit 1 without waiting. A bare `cadence-hooks`, or a namespace with no hook, MUST exit 1 saying hooks are invoked by Claude Code plugins. An unknown subcommand or flag MUST exit 1, never 2, saying a plugin likely expects a newer cadence-hooks, and SHALL record a `version_mismatch` row in `failopen.jsonl`; a hook's same-day repeat of an unknown subcommand exits 0 silently.
 
 #### Scenario: Bare run in a terminal
 - **WHEN** an operator runs `cadence-hooks cadence git-safety` at a terminal with nothing piped
 - **THEN** it prints the `cadence-hooks try` hint to stderr and exits 1
 
 #### Scenario: Plugin newer than the binary
-- **WHEN** a plugin runs `cadence-hooks future-ns hook`
+- **WHEN** a plugin runs `cadence-hooks future-ns hook` for the first time that day
 - **THEN** the exit status is 1, stderr says `unrecognized subcommand or arguments`, and the tool call proceeds
 
 ### Requirement: Fail open on the binary's own failure
@@ -133,7 +133,7 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 - **THEN** it is bypassed, because `try` is not in the subcommand position
 
 ### Requirement: Selective disable
-`CADENCE_DISABLE` SHALL be read per invocation as a comma-separated list of exact hook names. A named hook that is not protected MUST exit 0 before reading stdin, print `'<hook>' disabled via CADENCE_DISABLE` to stderr, and append a `global_disable` row to `bypasses.jsonl`. A named protected guard MUST still run and SHALL print `refusing to disable protected guard '<hook>'` to stderr.
+`CADENCE_DISABLE` SHALL be read per invocation as a list of exact hook names separated by commas or whitespace. A named hook that is not protected MUST exit 0 before reading stdin, print `'<hook>' disabled via CADENCE_DISABLE` to stderr, and append a `global_disable` row to `bypasses.jsonl`. A named protected guard MUST still run and SHALL print `refusing to disable protected guard '<hook>'` to stderr.
 
 #### Scenario: Protected guard keeps running
 - **WHEN** `CADENCE_DISABLE=git-safety` and `cadence git-safety` receives `git reset --hard`
@@ -150,6 +150,10 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 #### Scenario: Masking survives a disable
 - **WHEN** `CADENCE_DISABLE=redact-secret-output`, neither `CADENCE_ALLOW_SECRET_OUTPUT` nor `CADENCE_BYPASS=1` is set, and a Bash result prints a credential token
 - **THEN** `cadence redact-secret-output` still returns the output with the token masked
+
+#### Scenario: Space-separated list
+- **WHEN** `CADENCE_DISABLE="warn-main-branch enforce-worktree"` and `guardrails warn-main-branch` runs
+- **THEN** it exits 0 without reading stdin, as with the comma-separated form
 
 ### Requirement: Session-start enforcement report
 `cadence-hooks guardrails enforcement-status` SHALL run at SessionStart, MUST NOT block, and neither switch can silence it. It SHALL nudge with a report prefixed `[cadence-hooks enforcement-status]` when `CADENCE_BYPASS=1` is set, when `CADENCE_DISABLE` names a protected guard, or when an armed allow-switch is non-empty, and SHALL stay silent otherwise. It MUST print the `CADENCE_DISABLE` value only when it is a plain hook-name list of at most 120 characters, else `(value withheld)`.
@@ -343,3 +347,59 @@ When a payload's `tool_response` is an object and one of its modeled fields has 
 #### Scenario: Mistyped response field
 - **WHEN** an `ExitPlanMode` `tool_response` carries `isAgent: false`, a plan, and a `filePath` that is a JSON object
 - **THEN** the parsed response keeps `isAgent` and the plan, drops `filePath`, and a `schema_drift` row naming `filePath` is still written
+
+### Requirement: Version-mismatch notice once a day
+The notice for an unknown subcommand run with a hook payload on stdin, and for an unknown `group` member, SHALL show once per UTC day for each binary version, namespace and hook. A repeat that day MUST NOT print it: a standalone run exits 0 with no stderr, and a group drops the notice. The `version_mismatch` row is unchanged. A group's notice SHALL say the member did not run and name `cadence-hooks doctor` for the update command. An unreadable or unwritable marker MUST show the notice again.
+
+#### Scenario: The same unknown hook again that day
+- **WHEN** a plugin runs `cadence-hooks future-ns hook` a second time the same day
+- **THEN** the exit status is 0 and stderr is empty
+
+#### Scenario: Unknown member again that day
+- **WHEN** a group that lists only `cadence/nope` runs a second time the same day
+- **THEN** it exits 0 with no stderr
+
+#### Scenario: Another unknown hook the same day
+- **WHEN** `cadence-hooks future-ns other` runs after `future-ns hook` was named today
+- **THEN** it exits 1 with its own notice
+
+### Requirement: A hand-run typo fails every time
+An unknown flag, or an unknown subcommand run without a hook payload on stdin (JSON with a non-empty `hook_event_name`), MUST exit 1 with the version-mismatch notice every time. It MUST NOT be silenced by the daily limit, so a caller that reads exit 0 with empty stderr as success never mistakes a run that did not happen for a clean one.
+
+#### Scenario: A CLI typo run twice
+- **WHEN** someone runs `cadence-hooks cadence redact-scan --no-such-flag` twice the same day
+- **THEN** both runs exit 1 with the notice
+
+### Requirement: Argument parse errors fail open
+On a hook invocation, every argument parse error MUST exit 1, never 2, except `--help`, `--version` and a same-day repeat of an unknown subcommand. This covers a missing or invalid option value, a non-UTF-8 or missing argument, and an unknown subcommand or flag. Stderr SHALL then name the error, and `failopen.jsonl` SHALL gain a `version_mismatch` row naming its kind. A CLI action (not a hook, such as `cadence redact-scan`) exits 1 on an unknown subcommand or flag and 2 on any other usage error.
+
+#### Scenario: Option value missing
+- **WHEN** a plugin runs `cadence-hooks cadence platform-drift --baseline` with no value
+- **THEN** the exit status is 1, stderr says the hook will not block, and `failopen.jsonl` gains a `version_mismatch` row with error `InvalidValue`
+
+#### Scenario: Group with no members
+- **WHEN** a plugin runs `cadence-hooks group` with no member
+- **THEN** the exit status is 1 and `failopen.jsonl` gains a `version_mismatch` row with error `MissingRequiredArgument`
+
+### Requirement: A PreToolUse block names the rest of its batch
+Every PreToolUse block (exit 2) SHALL say once in its stderr that this call did not run and that other tool calls sent in the same message were not stopped and may already have run. A standalone block puts the line before the feedback footer. A `group` puts it last, reserving only the line's own length from the members' output budget. A PostToolUse block, a nudge and an ask MUST NOT carry it.
+
+#### Scenario: Any guard blocks a call
+- **WHEN** a guard blocks a PreToolUse call
+- **THEN** stderr says other tool calls sent in the same message were not stopped by this block
+
+#### Scenario: Two blockers in one group
+- **WHEN** two members of a group block the same PreToolUse call
+- **THEN** stderr carries that line once
+
+#### Scenario: Payload no guard could read
+- **WHEN** a security-critical guard blocks a PreToolUse payload it could not judge (unreadable patch targets, JSON nested too deep, a mistyped operation field)
+- **THEN** stderr carries that line once
+
+#### Scenario: One long block in a group
+- **WHEN** one member of a group blocks a PreToolUse call with 8,000 UTF-16 units of text
+- **THEN** stderr carries the whole text and that line
+
+#### Scenario: PostToolUse block
+- **WHEN** a hook blocks on PostToolUse
+- **THEN** stderr carries no line about other tool calls
