@@ -2530,6 +2530,8 @@ fn main_rs_event_types() -> BTreeMap<String, String> {
             "PreToolUse"
         } else if window.contains(", prompt") || window.contains("prompt)") {
             "UserPromptSubmit"
+        } else if window.contains(", stop") || window.contains("stop)") {
+            "Stop"
         } else {
             continue;
         };

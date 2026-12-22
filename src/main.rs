@@ -1015,6 +1015,7 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
     let post = HookEvent::PostToolUse;
     let session = HookEvent::SessionStart;
     let prompt = HookEvent::UserPromptSubmit;
+    let stop = HookEvent::Stop;
     let pre_model_switch = HookEvent::PreModelSwitch;
     Some(match cmd {
         Commands::Cadence(cmd) => match cmd {
@@ -1326,7 +1327,7 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_session::stop_check::StopCheck::new(
                     cadence_hooks_cadence::redact_secret_output::redact_for_relay,
                 )),
-                HookEvent::Stop,
+                stop,
             ),
             SessionCommands::PlanDriver => CheckPlan::new(
                 Box::new(cadence_hooks_session::plan_driver::PlanDriver),
