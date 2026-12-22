@@ -349,6 +349,10 @@ pub struct HookInput {
     /// every other event. Deserializes to `None` when absent, so existing
     /// PreToolUse/PostToolUse/SessionStart hooks are unaffected.
     pub prompt: Option<String>,
+    /// SessionEnd exit reason (`clear`, `prompt_input_exit`, `other`, ...),
+    /// absent on every other event. Mirrors [`MetricsInput::reason`], so a
+    /// logger run as a `group` member sees it too (#1928).
+    pub reason: Option<String>,
     /// Payload keys whose value was a JSON *object* that still failed its typed
     /// shape, and so degraded to `None` through `lenient_option`, each with the
     /// first field to blame ([`SchemaDrift`]). Derived by
@@ -381,7 +385,8 @@ pub struct HookInput {
     pub mistyped_top_level: Vec<&'static str>,
     /// An MCP call's `tool_input` exactly as the payload sent it, captured by
     /// [`Self::from_json`] before the per-field salvage drops anything that
-    /// fails [`ToolInput`]'s typed shape (Linear CAM-714, cameronsjo/cadence-hooks#1623). A
+    /// fails [`ToolInput`]'s typed shape (Linear CAM-714, cameronsjo/cadence-hooks#1623)
+    /// and before [`drop_foreign_args`] removes a non-string `args`. A
     /// third-party server's `content` can be an array of blocks or its
     /// `description` an object, and the salvage would remove either from the
     /// typed view; a guard that must read every string the call publishes
@@ -424,6 +429,7 @@ struct StrictHookInput {
     agent_id: Option<String>,
     tool_use_id: Option<String>,
     prompt: Option<String>,
+    reason: Option<String>,
 }
 
 impl From<StrictHookInput> for HookInput {
@@ -444,6 +450,7 @@ impl From<StrictHookInput> for HookInput {
             agent_id: s.agent_id,
             tool_use_id: s.tool_use_id,
             prompt: s.prompt,
+            reason: s.reason,
             schema_drift: Vec::new(),
             mistyped_tool_input: Vec::new(),
             mistyped_tool_response: Vec::new(),
@@ -545,7 +552,10 @@ pub struct ToolInput {
     /// Skill tool: the invoked skill id (e.g. `cadence:attune`).
     pub skill: Option<String>,
     /// Skill tool: the skill's argument string. NEVER logged raw — only a
-    /// non-reversible hash of it is recorded (see `log_skill`).
+    /// non-reversible hash of it is recorded (see `log_skill`). Typed for
+    /// Skill only: another tool's non-string `args` (Workflow's is any JSON
+    /// value) is removed before parsing by [`drop_foreign_args`], so it is
+    /// neither drift nor a mistyped field (cadence-hooks#1895).
     pub args: Option<String>,
     /// ExitPlanMode tool: the plan's markdown body as carried on the CALL
     /// side. The current harness fills this at call time (live-verified
@@ -677,6 +687,31 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Remove a non-string `tool_input.args` from any tool but `Skill`
+/// (cadence-hooks#1895).
+///
+/// [`ToolInput::args`] is the Skill tool's argument string, but other tools
+/// name an input `args` too: Workflow's is any JSON value, usually an object.
+/// Left in place, that object failed the `String` type, so every Workflow call
+/// wrote a `schema_drift` row and named `args` as a mistyped field, though the
+/// payload was valid and nothing reads another tool's `args`. The value is
+/// dropped, not moved into [`ToolInput::extra`], so raw args still reach no
+/// row. A Skill payload is untouched, so a non-string Skill `args` is still
+/// drift. Runs before [`schema_drift`] and the salvage on both parse paths,
+/// and after [`HookInput::mcp_tool_input`] is captured, so an MCP call's
+/// object `args` still reaches the guards that scan that snapshot.
+fn drop_foreign_args(value: &mut serde_json::Value) {
+    let is_skill = value.get("tool_name").and_then(serde_json::Value::as_str) == Some("Skill");
+    if is_skill {
+        return;
+    }
+    if let Some(serde_json::Value::Object(map)) = value.get_mut("tool_input")
+        && map.get("args").is_some_and(|v| !v.is_string())
+    {
+        map.remove("args");
+    }
 }
 
 /// Payload keys whose value is a JSON object that fails its typed shape, each
@@ -931,6 +966,7 @@ const HOOK_INPUT_KEYS: &[&str] = &[
     "to_model",
     "agent_id",
     "prompt",
+    "reason",
 ];
 
 /// Top-level keys whose loss leaves the operation unjudgeable: without a
@@ -1214,16 +1250,19 @@ impl HookInput {
                 value["tool_input"] = serde_json::json!({"patch": patch});
             }
         }
-        let drift = schema_drift(&value);
-        let tool_input_non_object = value
-            .get("tool_input")
-            .is_some_and(|v| !v.is_null() && !v.is_object());
-        // Before the salvage below can drop a mistyped field from it.
+        // Before `drop_foreign_args` and the salvage below can drop a field
+        // from it: an MCP call's object `args` still reaches the guards that
+        // read every string the call publishes.
         let mcp_tool_input = tool_name
             .starts_with("mcp__")
             .then(|| value.get("tool_input").cloned())
             .flatten()
             .filter(|v| !v.is_null());
+        drop_foreign_args(&mut value);
+        let drift = schema_drift(&value);
+        let tool_input_non_object = value
+            .get("tool_input")
+            .is_some_and(|v| !v.is_null() && !v.is_object());
         let mistyped = salvage_tool_input(&mut value);
         let mistyped_response = salvage_tool_response(&mut value);
         let mistyped_top_level = salvage_top_level::<HookInput>(&mut value);
@@ -1876,6 +1915,7 @@ impl MetricsInput {
     pub fn from_json(s: &str) -> Result<Self, String> {
         let mut value: serde_json::Value =
             serde_json::from_str(s).map_err(|e| json_parse_failure(&e, s, || None))?;
+        drop_foreign_args(&mut value);
         let drift = schema_drift(&value);
         // Same per-field salvage as `HookInput` (cadence-hooks#1087), so one
         // mistyped field does not cost a logger the whole `tool_input`.
@@ -2201,6 +2241,17 @@ fn should_skip_for_effort(skip_levels: &[&str], current: Option<&str>) -> bool {
     skip_levels.contains(&effective)
 }
 
+/// The line a PreToolUse block carries about the rest of its batch. A block
+/// stops only the call it judged; other tool calls in the same assistant
+/// message still run (measured locally across session transcripts, not
+/// recorded in this repo: of 73 sibling calls after a blocked one, 61 ran and
+/// none was cancelled; cameronsjo/cadence-hooks#1792).
+/// Without it, "blocked" reads as "nothing happened". [`render_output`] adds
+/// it once per block unless the message already carries it.
+pub const BATCH_NOTE: &str = "This call did not run. Other tool calls sent in the same message \
+were not stopped by this block and may already have run; check any that depended on this one \
+(a deploy, a commit, a push) before you retry.";
+
 /// The feedback-channel footer appended to hard blocks. Points the user at the
 /// `cadence:feedback` skill so a false-positive block becomes one structured
 /// issue on the meta-repo instead of silent friction.
@@ -2376,7 +2427,15 @@ fn render_output(
                         display::take_utf16(&meta.fix, display::MAX_BLOCK_FIX_UTF16)
                     )
                 });
+            // A PreToolUse block says the rest of its batch still ran
+            // ([`BATCH_NOTE`]); a PostToolUse block's tool already ran, so it
+            // has nothing to say about siblings. Its length is reserved
+            // either way, and whether to append it is decided on the clamped
+            // body, as for the `Fix:` line: a message carrying it mid-body can
+            // lose it to the clamp.
+            let batch_suffix = (event == HookEvent::PreToolUse).then(|| format!("\n{BATCH_NOTE}"));
             let reserved = fix_suffix.as_deref().map_or(0, display::utf16_len)
+                + batch_suffix.as_deref().map_or(0, display::utf16_len)
                 + footer.map_or(0, display::utf16_len)
                 + 1; // the trailing newline added below
             let body_budget = display::HOOK_OUTPUT_BUDGET_UTF16.saturating_sub(reserved);
@@ -2386,6 +2445,11 @@ fn render_output(
                 if !has_fix_line {
                     body.push_str(&fix);
                 }
+            }
+            if let Some(batch) = batch_suffix
+                && !body.contains(BATCH_NOTE)
+            {
+                body.push_str(&batch);
             }
             let mut full = apply_feedback_footer(Outcome::Block, &body, footer);
             if !full.ends_with('\n') {
@@ -2661,6 +2725,72 @@ pub trait Logger {
 
 #[cfg(test)]
 mod tests {
+    /// A PreToolUse block says the rest of its batch still ran, once, before
+    /// the footer; a PostToolUse block and a non-block do not (#1792).
+    #[test]
+    fn a_pre_tool_use_block_names_the_batch_once() {
+        let footer = Some("\n\nFOOTER");
+        let pre = render_output(
+            Outcome::Block,
+            Some("nope"),
+            None,
+            HookEvent::PreToolUse,
+            footer,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(pre.matches(BATCH_NOTE).count(), 1, "{pre}");
+        assert!(pre.find(BATCH_NOTE) < pre.find("FOOTER"), "{pre}");
+        let carried = format!("nope\n{BATCH_NOTE}");
+        let again = render_output(
+            Outcome::Block,
+            Some(&carried),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(again.matches(BATCH_NOTE).count(), 1, "{again}");
+        let post = render_output(
+            Outcome::Block,
+            Some("nope"),
+            None,
+            HookEvent::PostToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert!(!post.contains(BATCH_NOTE), "{post}");
+        let nudge = render_output(
+            Outcome::Nudge,
+            Some("hm"),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        );
+        assert!(!nudge.stdout.unwrap().contains(BATCH_NOTE));
+    }
+
+    /// A message carrying the batch line mid-body that the clamp cuts still
+    /// ships the line: the check runs on the clamped body (#1792 review).
+    #[test]
+    fn a_clamped_block_still_names_the_batch() {
+        let long = "y\n".repeat(display::HOOK_OUTPUT_BUDGET_UTF16);
+        let msg = format!("head\n{long}{BATCH_NOTE}\n{long}tail");
+        let out = render_output(
+            Outcome::Block,
+            Some(&msg),
+            None,
+            HookEvent::PreToolUse,
+            None,
+        )
+        .stderr
+        .unwrap();
+        assert_eq!(out.matches(BATCH_NOTE).count(), 1);
+        assert!(display::utf16_len(&out) <= display::HOOK_OUTPUT_BUDGET_UTF16);
+    }
+
     #[test]
     fn feedback_footer_env_or_config_suppresses() {
         let rows: &[(bool, Option<bool>, bool)] = &[
@@ -2741,6 +2871,8 @@ mod tests {
         assert_eq!(rename.len(), 2);
         assert_eq!(rename[0].file_path().as_deref(), Some("a"));
         assert_eq!(rename[1].file_path().as_deref(), Some("b"));
+        assert_eq!(rename[0].operation(), Some("rename-source"));
+        assert_eq!(rename[1].operation(), Some("rename-destination"));
     }
 
     /// The `grep`/`search`/`find_file` and `get_file`/`fetch_file`/`load_file`
@@ -2812,6 +2944,18 @@ mod tests {
                 .map(HookInput::normalized_tool_name)
                 .collect::<Vec<_>>(),
             [Some("Write"), Some("Edit"), Some("Write"), Some("Edit")]
+        );
+        // A move's source is tagged `rename-source`, never `delete`: trash-guard's
+        // delete route keys on `operation() == Some("delete")`, and its remedy is
+        // a move (cameronsjo/cadence-hooks#1802).
+        assert_eq!(
+            targets.iter().map(HookInput::operation).collect::<Vec<_>>(),
+            [
+                Some("create"),
+                Some("rename-source"),
+                Some("rename-destination"),
+                Some("delete")
+            ]
         );
     }
 
@@ -4370,6 +4514,57 @@ mod tests {
         .unwrap();
         assert!(input.mistyped_tool_response.is_empty());
         assert!(input.schema_drift.is_empty());
+    }
+
+    #[test]
+    fn non_skill_object_args_is_not_drift_and_is_dropped() {
+        // cadence-hooks#1895: Workflow's `args` is any JSON value. It is not
+        // drift, not a mistyped field, and its value is kept nowhere.
+        let json = r#"{"tool_name":"Workflow","tool_input":{"args":{"q":"never-keep-this"},"description":"d"}}"#;
+        let hook = HookInput::from_json(json).unwrap();
+        assert!(hook.schema_drift.is_empty(), "{:?}", hook.schema_drift);
+        assert!(hook.mistyped_tool_input.is_empty());
+        let ti = hook
+            .tool_input
+            .as_ref()
+            .expect("the rest of the input reads");
+        assert_eq!(ti.description.as_deref(), Some("d"));
+        assert!(ti.args.is_none());
+        assert!(!format!("{ti:?}").contains("never-keep-this"));
+        let metrics = MetricsInput::from_json(json).unwrap();
+        assert!(
+            metrics.schema_drift.is_empty(),
+            "{:?}",
+            metrics.schema_drift
+        );
+    }
+
+    #[test]
+    fn mcp_object_args_stays_in_the_raw_snapshot() {
+        // PR #1901 review: the args drop must not hide an MCP call's nested
+        // strings from the guards that scan `mcp_tool_input`.
+        let json = r#"{"tool_name":"mcp__github__create_issue","tool_input":{"title":"t","args":{"body":"nested-term"}}}"#;
+        let hook = HookInput::from_json(json).unwrap();
+        let raw = hook.mcp_tool_input.as_ref().expect("an MCP snapshot");
+        assert_eq!(raw["args"]["body"], "nested-term");
+        assert!(hook.tool_input.as_ref().unwrap().args.is_none());
+        assert!(hook.schema_drift.is_empty());
+    }
+
+    #[test]
+    fn skill_non_string_args_is_still_drift() {
+        for args in [r#"{"q":1}"#, "[1]", "7"] {
+            let json =
+                format!(r#"{{"tool_name":"Skill","tool_input":{{"skill":"s","args":{args}}}}}"#);
+            let hook = HookInput::from_json(&json).unwrap();
+            let drifted: Vec<_> = hook.schema_drift.iter().map(|d| (d.key, d.field)).collect();
+            assert_eq!(drifted, [("tool_input", "args")], "{json}");
+            assert_eq!(hook.mistyped_tool_input, ["args"], "{json}");
+            let metrics = MetricsInput::from_json(&json).unwrap();
+            assert_eq!(metrics.schema_drift.len(), 1, "{json}");
+        }
+        let ok = r#"{"tool_name":"Skill","tool_input":{"skill":"s","args":"x"}}"#;
+        assert!(HookInput::from_json(ok).unwrap().schema_drift.is_empty());
     }
 
     #[test]

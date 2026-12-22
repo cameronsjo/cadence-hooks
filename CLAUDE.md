@@ -2,6 +2,8 @@
 
 Rust workspace (8 crates) compiling to a single `cadence-hooks` binary. Dispatches Claude Code hook checks via clap subcommands, organized by namespace (cadence, guardrails, rules, obsidian, metrics, session).
 
+Threat model: cooperative (cadence-ecosystem ADR-0046) — see THREAT_MODEL.md
+
 Guard authoring (anatomy, test scaffolding, negative testing, core utilities) is the `developing-guards` repo skill in `.claude/skills/developing-guards/`; it loads only in sessions working in this checkout.
 
 ## Build & Test
@@ -26,11 +28,11 @@ cadence-hooks plans work with [OpenSpec](https://github.com/Fission-AI/OpenSpec)
 
 ## Release (automated; never tag or edit the tap formula by hand)
 
-- Each PR adds its CHANGELOG bullet under `## [Unreleased]`, and CI rejects one under a version heading. After merging main into a branch, check that your bullet is still under `[Unreleased]`: a release stamp moves it under the new version with no conflict. Two PRs that both add a bullet do conflict; keep both.
+- Each PR adds its changelog entry as a new file in `changes/` (format: `changes/README.md`), never as a bullet in `CHANGELOG.md`. An older PR that has a bullet there still ships with a CI warning; if it conflicts, move the bullet to a `changes/` file and take main's `CHANGELOG.md`.
 - `ship.yml` merges the release PR each night once its gate passes. Ship now with `gh workflow run ship.yml -R cameronsjo/cadence-hooks`; the gate still applies.
 - Never hand-bump a version, push to `prepare-release/main`, or edit the vendored gate.
 - A red `CI` on main blocks releases.
-- After a release or a Claude Code platform-adoption sweep, or to section the changelog, use the `releasing` repo skill. It covers the baseline bump in `cameronsjo/cadence`.
+- After a release or a Claude Code platform-adoption sweep, use the `releasing` repo skill. It covers the baseline bump in `cameronsjo/cadence`.
 
 ## Gotchas
 

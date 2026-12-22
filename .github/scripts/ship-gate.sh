@@ -136,6 +136,7 @@ validate_inputs() {
   while IFS= read -r line; do
     [[ -z "$line" || "$line" =~ ^[A-Za-z0-9\ ._/()-]+$ ]] || fail "bad REQUIRED_CHECKS entry"
   done <<< "${REQUIRED_CHECKS:-}"
+  [[ "${FRAGMENT_DIR:-}" =~ ^([a-z0-9-]+)?$ ]] || fail "bad FRAGMENT_DIR"
 }
 
 # api_obj <endpoint>: one JSON object, or fail.
@@ -170,6 +171,20 @@ version_at() {
   jq -rn --rawfile t "$WORK/v" --arg f "$1" --arg m "$MANIFEST" "$JQ_LIB"'
     (if $f == $m then ($t | obj | .["."]?) else ($t | cargo_version) end)
     | if semver == null then error("no X.Y.Z") else . end' || fail "no X.Y.Z version in $1 at $2"
+}
+
+# folded <fragment> <changelog>: "" when the fragment's body (after its
+# frontmatter, outer blank lines trimmed) is in the changelog as whole
+# consecutive lines, else the problem.
+folded() {
+  jq -rn --rawfile f "$1" --rawfile c "$2" '
+    ($f | split("\n")) as $l
+    | (if $l[0] == "---" then ($l[1:] | index("---")) else null end) as $end
+    | if $end == null then "has no frontmatter"
+      else ($l[$end + 2:] | join("\n") | gsub("^\\s*\\n|\\s+$"; "")) as $body
+      | if $body == "" then "has no body"
+        elif "\n\($c)\n" | contains("\n\($body)\n") then ""
+        else "is deleted but its text is not in CHANGELOG.md" end end'
 }
 
 validate_inputs
@@ -280,11 +295,16 @@ problem="$(jq -r --arg bot "$BOT_LOGIN" --argjson n "$(jq '.commits' <<< "$pr")"
 [[ -z "$problem" ]] || decide not-verified 1 "PR #${PR}: ${problem}"
 
 # (5) Content: paths inside the allowlist, then each file bound to a
-# version-only diff by its filename's rule. No rule means no merge.
-problem="$(jq -r --arg allow "$ALLOWLIST" --argjson n "$(jq '.changed_files' <<< "$pr")" '
+# version-only diff by its filename's rule. No rule means no merge. With
+# FRAGMENT_DIR set, the PR may also delete changelog fragments directly in that
+# directory; `folded` then proves each one's text reached CHANGELOG.md.
+frag_re='^$'
+[[ -z "${FRAGMENT_DIR:-}" ]] || frag_re="^${FRAGMENT_DIR}/[a-z0-9][a-z0-9-]*[.]md\$"
+problem="$(jq -r --arg allow "$ALLOWLIST" --arg frag "$frag_re" --argjson n "$(jq '.changed_files' <<< "$pr")" '
   ($allow | split("\n") | map(select(length > 0))) as $ok
   | if length != $n then "file list has \(length) of \($n)"
-    else ([.[] | .filename, (.previous_filename // empty)]
+    else ([.[] | select((.status == "removed" and (.filename | test($frag))) | not)
+           | .filename, (.previous_filename // empty)]
           | map(select(IN($ok[]) | not))
           | if length > 0 then "file not in allowlist: \(.[0])" else "" end)
     end' <<< "$files")" || fail "bad files shape"
@@ -294,6 +314,13 @@ rows="$(jq -r '.[] | [.filename, (.status | tostring),
   (.deletions | if type == "number" then tostring else error("deletions") end)] | @tsv' \
   <<< "$files")" || fail "bad files shape"
 while IFS=$'\t' read -r f st dels; do
+  if [[ "$st" == removed && "$f" =~ $frag_re ]]; then
+    fetch "$f" "$base_sha" "$WORK/f"
+    [[ -f "$WORK/changelog" ]] || fetch CHANGELOG.md "$HEAD_SHA" "$WORK/changelog"
+    problem="$(folded "$WORK/f" "$WORK/changelog")" || fail "fragment check failed for ${f}"
+    [[ -z "$problem" ]] || decide not-verified 1 "PR #${PR}: ${f} ${problem}"
+    continue
+  fi
   [[ "$st" == modified ]] || decide not-verified 1 "PR #${PR}: ${f} is ${st}, not modified"
   name="${f##*/}"
   case "$name" in

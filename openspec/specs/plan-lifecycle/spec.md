@@ -16,6 +16,10 @@ On PostToolUse for `ExitPlanMode`, `session persist-plan-approval` SHALL write t
 - **WHEN** the `ExitPlanMode` payload carries an `agent_id`
 - **THEN** no plan file is written and the hook exits 0 with no output
 
+#### Scenario: Heading with no ASCII letters or digits
+- **WHEN** a plan is headed `# 計画の第一版`
+- **THEN** it is written to `<local-date>-approved-plan-<8 hex digits>.md`, the digits taken from the heading's SHA-256, so plans with other such headings get other names
+
 ### Requirement: Persist an approve-and-clear pickup
 For an approve-and-clear, the hook SHALL persist from the child session's PostToolUse events when its first user message is the injected `Implement the following plan:` prompt, setting `approved_session_id` to the parent. It MUST persist only when the prompt's pointer names a parent transcript under `<config_dir>/projects` holding an `ExitPlanMode` call with this exact plan, or a Code Mode approval of it (next requirement). It MUST reach a verdict at most once per session.
 
@@ -58,7 +62,7 @@ The persisted file SHALL carry one leading frontmatter block. The hook MUST writ
 - **THEN** the persisted file's `session_id` is this session's id only
 
 ### Requirement: Idempotent writes that never overwrite
-The persist MUST NOT overwrite a file. When the target name holds a different plan it SHALL try suffixes `-2` through `-9`, then the session's short id, and give up silently when all are taken. A re-fire of a body this session already persisted MUST write no copy. When the earlier copy is known only from the `plan-links.jsonl` ledger (moved, deleted, or under another date), it SHALL nudge that it was already persisted and whether that copy is still there.
+The persist MUST NOT overwrite a file. When the target name holds a different plan it SHALL try `-2` through `-9`, then the session's short id; when all are taken or a write fails it SHALL nudge that the plan was NOT persisted. A re-fire of a body this session already persisted MUST write no copy. When the earlier copy is known only from the `plan-links.jsonl` ledger (moved, deleted, or under another date), it SHALL nudge that it was already persisted and whether that copy is still there.
 
 #### Scenario: Same approval fires twice
 - **WHEN** the same session's identical approval fires a second time and the first copy is still at its name
@@ -71,6 +75,10 @@ The persist MUST NOT overwrite a file. When the target name holds a different pl
 #### Scenario: Different plan, same slug and date
 - **WHEN** `2026-10-20-add-retry-budget.md` already holds a different plan
 - **THEN** the new plan is written to `2026-10-20-add-retry-budget-2.md`
+
+#### Scenario: Every name is taken
+- **WHEN** the base name, `-2` through `-9` and the short-id name all hold other plans
+- **THEN** no file is written and the hook exits 0 with a nudge saying the plan was NOT persisted
 
 ### Requirement: Plan destination
 The repo SHALL be decided by the session root (`CLAUDE_PROJECT_DIR`, else the payload `cwd`), narrowed to a linked worktree of it when `cwd` is in one. The plans directory SHALL be the repo settings' `CADENCE_PLANS_DIR` (relative, inside the checkout) or `docs/plans`. A plan with no provable repo home (no repo, any remote outside `CADENCE_ALLOWED_OWNERS` and `CADENCE_ALLOWED_REPOS`, or an escaping directory) MUST go to `<config_dir>/cadence/plans`.
