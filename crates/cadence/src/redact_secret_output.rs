@@ -433,7 +433,8 @@ const MAX_ECHO_BYTES: usize = 64 * 1024;
 /// The distinct values masked across `texts`, each with its first span's
 /// label: the masked bytes trimmed and taken out of one pair of matching
 /// quotes, single-line, free of escape and control bytes, at most
-/// [`MAX_ECHO`] bytes, and shaped like a credential ([`secret_like`]): an
+/// [`MAX_ECHO`] bytes, with a trailing `;` or `,` dropped, and shaped like a
+/// credential that is not a path or resource name ([`echo_worthy`]): an
 /// ordinary word, number or identifier recurs as ordinary text (the `string`
 /// of a Go `Token string` field would mask every `string` in the file), so
 /// its other copies are left readable. Capped by [`MAX_ECHO_VALUES`]
@@ -461,12 +462,17 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
             else {
                 continue;
             };
-            let v = &raw[a..b];
-            if v.len() > MAX_ECHO || judged.contains_key(v) {
+            // A trailing `;` or `,` ends the value (`Password=x;` in a
+            // connection string), so it is not part of what is looked for.
+            let mut v = raw[a..b].trim_end_matches([',', ';']).trim_end();
+            if v.len() >= 2 && v.starts_with(['"', '\'']) && v.ends_with(&v[..1]) {
+                v = &v[1..v.len() - 1];
+            }
+            if v.is_empty() || v.len() > MAX_ECHO || judged.contains_key(v) {
                 continue;
             }
             let ok = !v.chars().any(|c| c.is_control() || c == '\\')
-                && secret_like(v)
+                && echo_worthy(v)
                 && bytes + v.len() <= MAX_ECHO_BYTES;
             judged.insert(v, ok.then_some(span.label));
             if ok {
@@ -484,6 +490,25 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
         .collect();
     values.sort_unstable_by(|x, y| y.0.len().cmp(&x.0.len()).then_with(|| x.0.cmp(&y.0)));
     values
+}
+
+/// Is this masked value worth looking for elsewhere? Only when it looks
+/// like a credential ([`secret_like`]) and is not a path or a lowercase
+/// resource name: a mask found by its name alone (`secret: web-tls-cert`,
+/// `token_file: /run/secrets/api-token`) would otherwise spread over every
+/// `metadata.name`, pod name or command that names the same thing. A
+/// lowercase UUID counts as a resource name. Bare hex (a SHA, or a hex API
+/// key) is still looked for.
+fn echo_worthy(v: &str) -> bool {
+    let path = v.starts_with(['/', '~']) || v.starts_with("./") || v.starts_with("../") || {
+        let b = v.as_bytes();
+        b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+    };
+    let resource = v.contains('-')
+        && v.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && v.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'));
+    secret_like(v) && !path && !resource
 }
 
 /// The matcher [`echo_spans`] runs: one literal alternation over every value,
@@ -5209,10 +5234,10 @@ mod tests {
             format!("password: {m}\ntoken: {m}\nlabel: {m}-production\n"),
         );
         // A whole-word copy can start inside a longer match that failed the
-        // check: `alpha-beta` fails in `alpha-beta12345`, `beta12345` passes.
+        // check: `Alpha-beta` fails in `Alpha-beta12345`, `beta12345` passes.
         assert_eq!(
-            masked("password: alpha-beta\ntoken: beta12345\nlabel: alpha-beta12345\n"),
-            format!("password: {m}\ntoken: {m}\nlabel: alpha-{m}\n"),
+            masked("password: Alpha-beta\ntoken: beta12345\nlabel: Alpha-beta12345\n"),
+            format!("password: {m}\ntoken: {m}\nlabel: Alpha-{m}\n"),
         );
         // A glued key's value comes first in the output, so it is within the
         // cap even though its detector runs last.
@@ -5287,6 +5312,40 @@ mod tests {
         let o = r.updated_tool_output.expect("rewrite");
         assert_eq!(o["stdout"], format!("token: {m}\nnote: {m}\n"));
         assert_eq!(o["stderr"], format!("retry {m}\n"));
+    }
+
+    /// #1908 review at `33b4746`: a path or a lowercase resource name masked
+    /// under a secret-shaped key is not looked for elsewhere, and a value's
+    /// trailing `;` or `,` is not part of what is looked for.
+    #[test]
+    fn paths_and_resource_names_are_not_echo_masked() {
+        let m = NAMED_MARK;
+        for (input, tail) in [
+            (
+                "secret: web-tls-cert\nmetadata:\n  name: web-tls-cert\n",
+                "  name: web-tls-cert\n",
+            ),
+            (
+                "{\"auth\": \"oauth2-proxy\"}\npod/oauth2-proxy-7d9f created\n",
+                "pod/oauth2-proxy-7d9f created\n",
+            ),
+            (
+                "token_file: /run/secrets/api-token\ncat /run/secrets/api-token\n",
+                "cat /run/secrets/api-token\n",
+            ),
+            (
+                "secret: 3f2a9c1e-8b4d-4e6f-9a0b-1c2d3e4f5a6b\nid 3f2a9c1e-8b4d-4e6f-9a0b-1c2d3e4f5a6b\n",
+                "id 3f2a9c1e-8b4d-4e6f-9a0b-1c2d3e4f5a6b\n",
+            ),
+        ] {
+            let out = masked(input);
+            assert!(out.ends_with(tail), "{input:?} -> {out:?}");
+        }
+        // A connection string's `;` ends the value, not part of it.
+        assert_eq!(
+            masked("Server=db;Password=Xy9-abc12345;\nLogin failed using Xy9-abc12345\n"),
+            format!("Server=db;Password={m}\nLogin failed using {m}\n"),
+        );
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value
@@ -5798,13 +5857,13 @@ mod tests {
             format!("password: {}", "x".repeat(5 * MB)),
             format!("password={p}\n{p} ").repeat(5 * MB / 40),
             // #1908: every rejected match resumes at a word start inside it.
-            format!("password: a-aa-aa-aa-a\n{}", "aa-".repeat(5 * MB / 3)),
+            format!("password: A-AA-AA-AA-A\n{}", "AA-".repeat(5 * MB / 3)),
             // A value near the length cap, found at every third byte and
             // rejected each time, with its rescans inside each match.
             format!(
-                "password: a-{}a\n{}",
-                "aa-".repeat(1360),
-                "aa-".repeat(5 * MB / 3)
+                "password: A-{}A\n{}",
+                "AA-".repeat(1360),
+                "AA-".repeat(5 * MB / 3)
             ),
         ]);
         for input in inputs {

@@ -563,7 +563,7 @@ When `redact-secret-output` reads several secret-named values on one line, a pla
 - **THEN** the hook masks the token
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a value that looks like a credential (one word of 8+ characters, not a plain word, number, duration or identifier) in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value over 4096 bytes, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
+Once `redact-secret-output` masks a credential-shaped value (one word of 8+ characters, not a plain word, number, duration, identifier, path or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy in both streams with the same marker, trimmed, without a trailing `;` or `,`, out of one pair of quotes. It SHALL NOT match a value over 4096 bytes, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
@@ -592,6 +592,14 @@ Once `redact-secret-output` masks a value that looks like a credential (one word
 #### Scenario: Source code
 - **WHEN** a Bash command prints a Go struct with `Token string` or `Secret []byte` and later uses `string` or `[]byte`, or an object literal ending `password: password` and later `function login(password)`
 - **THEN** the hook leaves the later `string`, `[]byte` and `password` readable
+
+#### Scenario: A path or resource name
+- **WHEN** a Bash command prints `secret: web-tls-cert` and later `name: web-tls-cert`, or `token_file: /run/secrets/api-token` and later `cat /run/secrets/api-token`
+- **THEN** the hook leaves the later copy readable
+
+#### Scenario: A connection string
+- **WHEN** a Bash command prints `Server=db;Password=<secret>;` and later `Login failed using <secret>`
+- **THEN** the hook masks the later copy
 
 #### Scenario: Many distinct values
 - **WHEN** a Bash command prints more than 512 distinct secret-named values
