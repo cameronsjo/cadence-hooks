@@ -208,6 +208,8 @@ pub mod guard_gh_merge;
 pub mod guard_gh_write;
 /// Nudge to scaffold project standards after `git init`.
 pub mod guard_git_init;
+/// Block setting `CLAUDE_CODE_OAUTH_TOKEN` on macOS, which can delete the Keychain login.
+pub mod guard_oauth_token;
 /// Block uninvited 1Password vault enumeration (`op item list`).
 pub mod guard_op_vault_scan;
 /// Nudge when git push targets a non-owned remote.
