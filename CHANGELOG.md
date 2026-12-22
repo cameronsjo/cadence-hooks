@@ -10,6 +10,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`redact-secret-output` leaves a bare `webhook` setting readable, and reads XML held in a CDATA body.** A name whose last segment is `webhook` (`webhook:`, `SLACK_WEBHOOK=`) now masks only a value that starts with a URL scheme and `://`, so `webhook: enabled`, `webhook: cert-manager-webhook` and `webhook: enabled  # docs: https://…` pass through; a strong word before it (`SECRET_WEBHOOK`) or a `*WEBHOOK_URL` name masks any value as before. XML inside an unmasked CDATA body (`<config><![CDATA[<password>V</password>]]></config>`, a NuGet `ClearTextPassword` in a JUnit `<system-out>`) is now scanned by the same rules. The secret-reads spec also names the `<string>` child a secret-named attribute masks. (#1846)
 
+## [0.144.1] - 2026-12-21
+
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
+
 ## [0.144.0] - 2026-12-18
 
 ### Added
