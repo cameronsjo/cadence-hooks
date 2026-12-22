@@ -16,9 +16,9 @@
 //!   work-identifiable terms from `~/.config/cadence/redaction.toml`, outside
 //!   every repo, and is config-blind by signature — no per-repo file can
 //!   soften it. `mode = "warn"` downgrades it to advisory, and it is inert
-//!   when the term source is absent, malformed or empty (fail-open per
-//!   ADR-0001). A term source that exists but cannot be read blocks posts and
-//!   commit messages instead (#1617).
+//!   when the term source is absent or empty (fail-open per ADR-0001). A term
+//!   source that exists but cannot be read or parsed blocks posts and commit
+//!   messages instead (#1617).
 //!
 //! Both tiers run on every body, deliberately without a short-circuit, and
 //! [`combine`] folds them: only the identity tier can produce a block.
@@ -1710,10 +1710,11 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
         if is_local_code_or_config(file_path) {
             return CheckResult::allow();
         }
-        // The term source, loaded once. Every failure yields an empty
-        // list (fail-open on the guard's own failure); doctor and the
-        // SessionStart probe, not this call, keep an absent file from
-        // being a silent disarm (#1067).
+        // The term source, loaded once. Every failure yields an empty list,
+        // so a file write is allowed even when the source is broken: the
+        // write stays local, and the next post or commit message blocks and
+        // says to scan what was written meanwhile. `doctor` reports the
+        // state (#1067).
         let (identity_list, _status) = identity::load();
         return run_edit(input, &identity_list);
     };
@@ -1742,20 +1743,20 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
         }
     }
     let (identity_list, status) = identity::load();
-    // A term source that is there but cannot be read: the machine expects
+    // A term source that is there but cannot be used: the machine expects
     // the tier, and nothing can be checked against it, so the post stops
     // (cameronsjo/cadence-hooks#1617). An absent file stays inert.
     if status.blocks_posts() && !bodies.is_empty() {
-        let mut message = unreadable_source_message("this post or commit message");
+        let mut message = broken_source_message(&status, "this post or commit message");
         if !cred_hits.is_empty() {
             message = format!("{}\n{message}", credential_scan::render(&cred_hits));
         }
         return CheckResult::block(message);
     }
     // A text the identity scan could not read is said once on stderr, and
-    // only where the tier is armed — a machine with no term source has
+    // only where the machine has the tier: one with no term source has
     // nothing the scan failed to do. The verdict is unchanged: fail open.
-    if identity_list.is_armed() {
+    if identity_list.is_armed() || status.blocks_posts() {
         for note in &notes {
             eprintln!("{note}");
         }
@@ -1880,20 +1881,45 @@ fn with_mcp_verdict(mcp: CheckResult, shell: CheckResult) -> CheckResult {
     merged
 }
 
-/// The block for a term source that exists but cannot be read (#1617).
-fn unreadable_source_message(subject: &str) -> String {
+/// The block for a term source that exists but cannot be used: not readable
+/// (#1617), or read and not parseable. It gives the line of a parse error and
+/// not the parser's text, which can quote a value from the file.
+fn broken_source_message(status: &identity::Status, subject: &str) -> String {
     let path = identity::terms_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<unresolvable: no account home>".to_string());
+    let (problem, found, fix, check) = match status {
+        identity::Status::Malformed { line, .. } => (
+            "parsed",
+            line.map(|n| format!("a syntax or type error on line {n}"))
+                .unwrap_or_else(|| "a syntax or type error".to_string()),
+            format!(
+                "the operator corrects it in their own terminal (`$EDITOR '{path}'`; an agent \
+                 edit to this file is blocked), then retry. Do not move or delete the file to \
+                 get past this: it holds the term list."
+            ),
+            "--validate-config (names the error)",
+        ),
+        _ => (
+            "read",
+            "permissions on it or its directory, a dangling link, not a regular file, or over \
+             the size cap"
+                .to_string(),
+            format!(
+                "make it a readable regular file (`chmod 600 '{path}'`), then retry. To run \
+                 this machine without the identity tier on purpose, remove the file instead."
+            ),
+            "--status",
+        ),
+    };
     format!(
         "⛔  redact-external-content: BLOCKED — the identity term source exists but could not be \
-         read, so {subject} cannot be checked for work-identifiable terms.\n\
-         Found: {path} (permissions on it or its directory, a dangling link, not a regular \
-         file, or over the size cap)\n\
-         Fix: make it a readable regular file (`chmod 600 '{path}'`), then retry. To run this \
-         machine without the identity tier on purpose, remove the file instead. \
-         `CADENCE_ALLOW_SENSITIVE_TERMS` does not release this block.\n\
-         Check: cadence-hooks cadence redact-scan --status"
+         {problem}, so {subject} cannot be checked for work-identifiable terms.\n\
+         Found: {path} ({found})\n\
+         Fix: {fix} `CADENCE_ALLOW_SENSITIVE_TERMS` does not release this block.\n\
+         Then: files written while it was broken were not checked either. Run `cadence-hooks \
+         cadence redact-scan --file <path>` on each before you push it.\n\
+         Check: cadence-hooks cadence redact-scan {check}"
     )
 }
 
@@ -2467,7 +2493,7 @@ fn mcp_object_texts<'a>(
 /// - **The identity tier** runs unless `identity` is `None`, which `run`
 ///   passes for a tool on the local-tool table
 ///   ([`is_identity_exempt_mcp_tool`]).
-/// - **An unreadable term source** (#1617) blocks a call that carries any
+/// - **A term source that is there but unusable** (#1617) blocks a call that carries any
 ///   string the identity tier would read, object keys included, as it blocks
 ///   a Bash post: the machine expects the tier and nothing can be checked
 ///   against it. An MCP call's text goes to its server, reads included
@@ -2574,8 +2600,8 @@ fn run_mcp(
     // a key goes to the server and is scanned when the source is readable.
     // Only a call with nothing to read (`{}`) goes through.
     if status.blocks_posts() && unique.iter().any(|(text, _)| !text.is_empty()) {
-        let unreadable = CheckResult::block(unreadable_source_message("this MCP call"));
-        return with_credential_block(&cred_hits, unreadable);
+        let broken = CheckResult::block(broken_source_message(status, "this MCP call"));
+        return with_credential_block(&cred_hits, broken);
     }
     let folded = if identity_list.is_armed() {
         let identity_hits = introduced_identity_hits(unique, identity_list, None, None);
@@ -3254,16 +3280,18 @@ pub fn status_report() -> (String, bool) {
         identity::Status::Unreadable => format!(
             "⚠️  redaction identity tier: NOT ARMED — term source at {path} exists but \
              could not be read (permissions, a dangling link, or not a regular file).\n\
-             Nothing is being caught, so posts and commit messages are BLOCKED until the \
-             file is readable. Fix its permissions, or remove it to run without the tier."
+             Nothing is being caught, so posts, commit messages and MCP calls are BLOCKED \
+             until the file is readable. Fix its permissions, or remove it to run without the tier."
         ),
         identity::Status::ZeroTerms => format!(
             "⚠️  redaction identity tier: NOT ARMED — term source at {path} parsed but \
              carries zero terms."
         ),
-        identity::Status::Malformed(e) => format!(
+        identity::Status::Malformed { line, error } => format!(
             "⚠️  redaction identity tier: NOT ARMED — term source at {path} failed to \
-             parse: {e}\nFix the file to re-arm; nothing is being caught until then."
+             parse: {}\nNothing is being caught, so posts, commit messages and MCP calls are \
+             BLOCKED until the file parses.",
+            located(*line, error)
         ),
     };
     if let Some(note) = list.too_new_note() {
@@ -3272,6 +3300,11 @@ pub fn status_report() -> (String, bool) {
     // One source of truth for "is this a state the operator must be told
     // about" — the flag derives from it rather than restating it per arm.
     (report, status.needs_notice())
+}
+
+/// A parse error with its line in front, when the parser gave one.
+fn located(line: Option<usize>, error: &str) -> String {
+    line.map_or_else(|| error.to_string(), |n| format!("line {n}: {error}"))
 }
 
 /// Entry for `redact-scan --validate-config`: parse the term source and check
@@ -3294,9 +3327,12 @@ pub fn run_validate_config() -> u8 {
             "term source at {path} exists but could not be read (permissions, not a regular \
              file, or over the size cap)"
         )),
-        identity::Status::Malformed(e) => {
-            errors.push(format!("term source at {path} failed to parse: {e}"))
-        }
+        // The path goes last: each line is cut at a fixed width, and the
+        // error is what the block message sends the operator here for.
+        identity::Status::Malformed { line, error } => errors.push(format!(
+            "failed to parse: {} [{path}]",
+            located(*line, error)
+        )),
         identity::Status::ZeroTerms => errors.push(format!(
             "term source at {path} parses but carries zero terms — the tier would be inert"
         )),
@@ -3473,13 +3509,13 @@ pub fn run_scan_to(
     // early), which is the fail-open posture ADR-0001 requires and matches the
     // hook, equally inert in that state.
     let (identity_list, status) = identity::load();
-    // A term source that is there but cannot be read blocks, as the hook's
+    // A term source that is there but cannot be used blocks, as the hook's
     // Bash arm does (#1617): exit 1 with the hook's own message, so a caller
     // that gates a post on this exit code stops where the hook would. The
     // shaped scan still runs below, as it does after an identity hit.
-    let source_unreadable = status.blocks_posts();
-    if source_unreadable {
-        eprintln!("{}", unreadable_source_message("this text"));
+    let source_broken = status.blocks_posts();
+    if source_broken {
+        eprintln!("{}", broken_source_message(&status, "this text"));
     } else if status.needs_notice() {
         // An unarmed tier is otherwise indistinguishable from a clean scan:
         // exit 0, no output. One stderr line says the identity check did not
@@ -3498,7 +3534,7 @@ pub fn run_scan_to(
     let identity_hits =
         identity::scan_identity(&input, &identity_list, None, destination.as_deref());
     let bypass = sensitive_terms_bypass();
-    // The EXIT MAPPING mirrors the hook arm for arm: an unreadable source
+    // The EXIT MAPPING mirrors the hook arm for arm: an unusable source
     // blocks (above); otherwise only Enforce blocks, and only with no bypass
     // armed. Warn mode and a bypassed block both fall through to the shaped
     // result.
@@ -3549,7 +3585,7 @@ pub fn run_scan_to(
     {
         eprintln!("redact-scan: {}", foreign_destination_note(dest));
     }
-    if source_unreadable || !cred_hits.is_empty() || identity_blocks || any {
+    if source_broken || !cred_hits.is_empty() || identity_blocks || any {
         1
     } else {
         0
@@ -5725,6 +5761,24 @@ term = "acmecorp"
     }
 
     #[test]
+    fn a_malformed_source_blocks_an_mcp_call_that_carries_text() {
+        with_terms("this is not [valid toml", || {
+            let r = run_mcp_call(
+                "mcp__github__create_issue",
+                serde_json::json!({"body": "plain text"}),
+            );
+            assert_eq!(r.outcome, Outcome::Block, "{:?}", r.message);
+            assert!(
+                r.message
+                    .unwrap_or_default()
+                    .contains("could not be parsed")
+            );
+            let empty = run_mcp_call("mcp__github__get_me", serde_json::json!({}));
+            assert_eq!(empty.outcome, Outcome::Allow, "{:?}", empty.message);
+        });
+    }
+
+    #[test]
     fn an_unreadable_source_blocks_beside_a_local_path() {
         // No path exempts the call from the #1617 block: the content and a
         // `title` beside a local path both go to the server.
@@ -6642,14 +6696,42 @@ term = "acmecorp"
     }
 
     #[test]
-    fn malformed_terms_file_is_inert_not_a_hard_failure() {
-        with_terms("this is not [valid toml", || {
-            assert_eq!(
-                run("git commit -m \"fix the acmecorp integration\"").outcome,
-                Outcome::Allow,
-                "a broken term source must not brick every commit"
-            );
+    fn a_malformed_terms_file_blocks_posts_and_says_where() {
+        // The file is there, so the machine expects the tier; letting the post
+        // through would be the same silent disarm an unreadable file was.
+        with_terms("version = 1\nterms = \"acmecorp\"\n", || {
+            for post in [
+                "git commit -m \"fix the parser\"",
+                "gh issue comment 1 -R them/x --body hello",
+            ] {
+                let r = run(post);
+                assert_eq!(r.outcome, Outcome::Block, "{post}: {:?}", r.message);
+                let msg = r.message.unwrap_or_default();
+                assert!(msg.contains("could not be parsed"), "{msg}");
+                assert!(msg.contains("on line 2"), "{msg}");
+                assert!(msg.contains("Fix:"), "{msg}");
+                assert!(msg.contains("--validate-config"), "{msg}");
+                assert!(msg.contains("redact-scan --file"), "{msg}");
+                // The parser's own text quotes the value; the block does not.
+                assert!(!msg.contains("acmecorp"), "{msg}");
+            }
+            // A command that posts nothing is untouched.
+            assert_eq!(run("ls -la").outcome, Outcome::Allow);
         });
+    }
+
+    #[test]
+    fn a_term_source_with_no_terms_is_inert() {
+        // It parses and lists nothing, so there is nothing to scan for.
+        for text in ["", "version = 1\n"] {
+            with_terms(text, || {
+                assert_eq!(
+                    run("git commit -m \"fix the parser\"").outcome,
+                    Outcome::Allow,
+                    "{text:?}"
+                );
+            });
+        }
     }
 
     // --- #665: `redact-scan` runs the identity tier too ---
@@ -8822,7 +8904,7 @@ destinations = ["me/*", "them/exact"]
     }
 
     #[test]
-    fn redact_scan_exits_nonzero_on_an_unreadable_term_source() {
+    fn redact_scan_exits_nonzero_on_a_broken_term_source() {
         // The CLI is the only gate for surfaces the hook's command shape does
         // not cover, so it must refuse where the hook refuses (#1617).
         let body_dir = tempfile::tempdir().unwrap();
@@ -8839,6 +8921,10 @@ destinations = ["me/*", "them/exact"]
         let unreadable = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(unreadable.path().join(".config/cadence/redaction.toml")).unwrap();
         assert_eq!(with_account_home(unreadable.path(), scan), 1, "unreadable");
+
+        // Same body, a source that does not parse.
+        let malformed = account_with_terms("this is not [valid toml");
+        assert_eq!(with_account_home(malformed.path(), scan), 1, "malformed");
 
         // Same body, no term source: inert, exit 0.
         let absent = tempfile::tempdir().unwrap();
