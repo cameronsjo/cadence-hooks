@@ -8,10 +8,12 @@
 //!   `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits
 //!   before touching git or a file.
 //! - **Finished workers only.** A stop with a background task still in flight is
-//!   a pause, so it goes through and changes nothing.
+//!   a pause, so it goes through unchecked. It is recorded, because the payload
+//!   does not say whether the task (a dev server, say) will ever finish.
 //! - **The session's own repo.** `CLAUDE_PROJECT_DIR` names it. The payload
-//!   `cwd` counts only when it is a worktree of that same repo, so a clone or
-//!   second repo the worker stopped in is never run.
+//!   `cwd` counts only when the project is the primary checkout and `cwd` is in
+//!   a linked worktree of it, so neither a clone nor another worker's worktree
+//!   is checked in the project's place.
 //! - **Opt-in per repo.** The *committed* `.claude/settings.json` sets
 //!   `env.CADENCE_STOP_CHECK` to `1` or `no-test`. It is read from `HEAD`,
 //!   never from the process environment or the working tree, so neither a
@@ -29,8 +31,10 @@
 
 use crate::identity;
 use cadence_hooks_core::display::{MAX_PATH_DISPLAY, sanitize_field, utf16_len};
+#[cfg(unix)]
+use cadence_hooks_core::shell::kill_process_group;
 use cadence_hooks_core::shell::{
-    self, GitOutput, GitSpawn, git_output_detailed, kill_process_group, run_bounded_capped,
+    self, GitOutput, GitSpawn, git_output_detailed, run_bounded_capped,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, deadline, markers, paths, remote};
 use cadence_hooks_metrics::common::utc_timestamp;
@@ -74,6 +78,12 @@ const MAX_RECORD_LINE_CHARS: usize = 300;
 
 /// How often a running check is polled for its exit.
 const POLL: Duration = Duration::from_millis(50);
+/// One group kill can miss a process being forked as it is sent; the child keeps
+/// the group, so a later one reaches it.
+#[cfg(unix)]
+const KILL_ROUNDS: u32 = 5;
+#[cfg(unix)]
+const KILL_GAP: Duration = Duration::from_millis(10);
 /// How long to wait for the last output once the check is over.
 const DRAIN: Duration = Duration::from_millis(500);
 const MAIL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -172,16 +182,16 @@ fn common_dir(root: &Path) -> Option<PathBuf> {
     paths::resolve_git_common_dir(root)?.canonicalize().ok()
 }
 
-/// Whether `root` is a worktree of the repo whose common dir is `common`. A
-/// linked worktree must be one git has registered there: a directory whose
-/// `.git` file merely points at the repo is not its worktree.
-fn is_worktree_of(root: &Path, common: &Path) -> bool {
+/// Whether `root` is a linked worktree git has registered with the repo whose
+/// common dir is `common`. A directory whose `.git` merely points at the repo is
+/// not, and a symlinked `.git` is refused: resolved, it looks registered.
+fn is_linked_worktree_of(root: &Path, common: &Path) -> bool {
     if common_dir(root).as_deref() != Some(common) {
         return false;
     }
     let dot_git = root.join(".git");
-    if std::fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_dir()) {
-        return true;
+    if !std::fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.is_file()) {
+        return false;
     }
     let Ok(dot_git) = dot_git.canonicalize() else {
         return false;
@@ -194,9 +204,11 @@ fn is_worktree_of(root: &Path, common: &Path) -> bool {
     })
 }
 
-/// The worktree to check: the one `cwd` is in when it belongs to the project's
-/// own repo (a worktree entered mid-session, which leaves `CLAUDE_PROJECT_DIR`
-/// where it was), else the project's. `Ok(None)` when the project is no repo.
+/// The worktree to check: the linked one `cwd` is in when the project is that
+/// repo's primary checkout (a worktree entered mid-session, which leaves
+/// `CLAUDE_PROJECT_DIR` where it was), else the project's. A project that is
+/// itself a linked worktree is always the one checked. `Ok(None)` when the
+/// project is no repo.
 fn worktree_root(project: Option<PathBuf>, cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
     let project = project
         .filter(|dir| dir.is_absolute())
@@ -213,9 +225,11 @@ fn worktree_root(project: Option<PathBuf>, cwd: Option<&str>) -> Result<Option<P
         return Ok(Some(root));
     };
     let entered = resolve(entered)?;
-    let same_repo = entered != root
-        && common_dir(&root).is_some_and(|common| is_worktree_of(&entered, &common));
-    Ok(Some(if same_repo { entered } else { root }))
+    let primary = std::fs::symlink_metadata(root.join(".git")).is_ok_and(|meta| meta.is_dir());
+    let follow = primary
+        && entered != root
+        && common_dir(&root).is_some_and(|common| is_linked_worktree_of(&entered, &common));
+    Ok(Some(if follow { entered } else { root }))
 }
 
 /// Whether `relative` is in the worktree at `root`. `Err` when it is there but
@@ -242,12 +256,23 @@ fn plain_file_in(root: &Path, relative: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Whether `HEAD` names a branch that has no commit yet.
+fn is_unborn(root: &str) -> bool {
+    matches!(
+        git_output_detailed(root, &["symbolic-ref", "-q", "HEAD"]),
+        GitOutput::Ok(_)
+    ) && matches!(
+        git_output_detailed(root, &["rev-parse", "--verify", "-q", "HEAD"]),
+        GitOutput::Failed
+    )
+}
+
 /// The blob ids `HEAD` holds for the settings file and for the script, each only
 /// when it is a regular file there. A repo with no commit holds neither.
 fn committed_files(root: &str) -> Result<(Option<String>, Option<String>), String> {
     let listed = match git_output_detailed(root, &["ls-tree", "HEAD", "--", SETTINGS, SCRIPT]) {
         GitOutput::Ok(out) => out,
-        GitOutput::Failed => String::new(),
+        GitOutput::Failed if is_unborn(root) => String::new(),
         _ => return Err("git could not list the committed files; the check did not run".into()),
     };
     // Each line: mode, type and id, separated by spaces, then a tab and the path.
@@ -281,12 +306,16 @@ fn git_line(root: &str, args: &[&str]) -> Option<String> {
 }
 
 fn repo_facts(root: &str) -> RepoFacts {
+    let head = git_line(root, &["rev-parse", "--verify", "HEAD"]);
+    let branch = git_line(root, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    let slug =
+        git_line(root, &["remote", "get-url", "origin"]).and_then(|url| shell::repo_from_url(&url));
+    // Last: on a large tree it can use up the time these reads share.
     let status = git_output_detailed(root, &["status", "--porcelain", "--untracked-files=normal"]);
     RepoFacts {
-        head: git_line(root, &["rev-parse", "--verify", "HEAD"]),
-        branch: git_line(root, &["symbolic-ref", "--short", "-q", "HEAD"]),
-        slug: git_line(root, &["remote", "get-url", "origin"])
-            .and_then(|url| shell::repo_from_url(&url)),
+        head,
+        branch,
+        slug,
         clean: matches!(status, GitOutput::Ok(out) if out.is_empty()),
     }
 }
@@ -388,15 +417,23 @@ mod signals {
 
     /// Kill the group and end the process, with the shell's code for a signal.
     fn end(group: i32, signal: libc::c_int) -> ! {
-        // SAFETY: kill(2) and _exit(2) take plain integers, touch no memory, and
-        // are async-signal-safe.
+        let gap = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: super::KILL_GAP.subsec_nanos().into(),
+        };
+        // SAFETY: kill(2), nanosleep(2) and _exit(2) are async-signal-safe.
+        // `gap` outlives the calls that read it, and the remaining time is not
+        // asked for.
         unsafe {
-            libc::kill(-group, libc::SIGKILL);
+            for _ in 0..super::KILL_ROUNDS {
+                libc::kill(-group, libc::SIGKILL);
+                libc::nanosleep(&raw const gap, std::ptr::null_mut());
+            }
             libc::_exit(128 + signal)
         }
     }
 
-    /// Async-signal-safe: two atomics, kill(2) and _exit(2). It stores before it
+    /// Async-signal-safe: two atomics and [`end`]. It stores before it
     /// loads, and [`Guard::watch`] does too, so one of them sees the other.
     extern "C" fn on_signal(signal: libc::c_int) {
         PENDING.store(signal, SeqCst);
@@ -493,6 +530,18 @@ fn has_exited(child: &mut Child) -> io::Result<bool> {
     child.try_wait().map(|status| status.is_some())
 }
 
+/// Kill whatever is left of the check's group. Call before `child` is reaped.
+#[cfg(unix)]
+fn end_group(child: &Child) {
+    for _ in 0..KILL_ROUNDS {
+        kill_process_group(child);
+        std::thread::sleep(KILL_GAP);
+    }
+}
+
+#[cfg(not(unix))]
+fn end_group(_child: &Child) {}
+
 /// Run the check in its own process group with one pipe for both streams, and
 /// return how it ended and the end of what it printed.
 ///
@@ -558,7 +607,7 @@ fn run_check(
     // After a normal exit, a filter such as `tee` may still be passing on the
     // last lines, so the group gets a moment before it is killed.
     let closed = matches!(exited, Ok(true)) && closed_rx.recv_timeout(DRAIN).is_ok();
-    kill_process_group(&child);
+    end_group(&child);
     let _ = child.kill();
     // Before the reap, after which the group's id can belong to another process.
     signals.release();
@@ -613,7 +662,7 @@ fn quoted(lines: &[String]) -> String {
     format!("Its last {} lines:\n{}", lines.len(), lines.join("\n"))
 }
 
-/// One given-up check, as the coordinator reads it.
+/// One check the worker was let stop without passing.
 struct Record<'a> {
     outcome: &'static str,
     /// The outcome in words, for a reader.
@@ -667,7 +716,7 @@ impl Record<'_> {
     }
 }
 
-/// Where given-up checks are recorded.
+/// Where given-up and skipped checks are recorded.
 fn record_path() -> Option<PathBuf> {
     paths::user_home().map(|home| home.join(".local/state/cadence/stop-check.jsonl"))
 }
@@ -754,9 +803,6 @@ fn hand_over(record: &Record<'_>) -> String {
 impl StopCheck {
     /// `Err` is a reason the stop goes through without a verdict.
     fn decide(&self, input: &HookInput) -> Result<CheckResult, String> {
-        if input.has_background_task() {
-            return Ok(CheckResult::allow());
-        }
         let project = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
         let Some(root) = worktree_root(project, input.cwd.as_deref())? else {
             return Ok(CheckResult::allow());
@@ -807,6 +853,27 @@ impl StopCheck {
             return Ok(CheckResult::allow());
         }
 
+        if input.has_background_task() {
+            let path = record_path().ok_or("no home directory to record a skipped check in")?;
+            let record = Record {
+                outcome: "skipped",
+                what: "was skipped",
+                check: mode.label(),
+                failures: state.failures,
+                session_id,
+                root: &root,
+                facts: &facts,
+                lines: vec!["a background task was still running".to_string()],
+            };
+            append_record(&path, &record.to_json()).map_err(|e| {
+                format!(
+                    "a skipped check could not be recorded in {}: {e}",
+                    shown(&path)
+                )
+            })?;
+            return Ok(CheckResult::allow());
+        }
+
         let limit = deadline_from(std::env::var(DEADLINE_VAR).ok().as_deref());
         let (ended, output) = run_check(&root.join(SCRIPT), mode.args(), &root, limit)
             .map_err(|e| format!("could not run {SCRIPT}: {e}"))?;
@@ -840,9 +907,10 @@ impl StopCheck {
                     )?;
                     let lines = last_lines(&(self.redact)(&output));
                     return Ok(CheckResult::block(format!(
-                        "stop-check: {} failed ({status}), attempt {failures} of {MAX_FAILURES}. \
-                         Fix it, then finish again; {} runs it by hand. {}",
+                        "stop-check: {} failed ({status}) in {}, attempt {failures} of \
+                         {MAX_FAILURES}. Fix it, then finish again; {} runs it by hand. {}",
                         mode.label(),
+                        shown(&root),
                         mode.label(),
                         quoted(&lines)
                     )));
@@ -883,8 +951,9 @@ impl StopCheck {
             lines,
         });
         let mut message = format!(
-            "stop-check: {} {what}. This worker was let stop. {notes}.",
-            mode.label()
+            "stop-check: {} in {} {what}. This worker was let stop. {notes}.",
+            mode.label(),
+            shown(&root)
         );
         if let Err(why) = remembered {
             message.push_str(&format!(" It also {why}."));

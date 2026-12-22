@@ -10,6 +10,7 @@ use cadence_hooks_core::git_fixtures::{git_in, init_repo};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -105,6 +106,17 @@ impl World {
         let mut cmd = self.command();
         for (key, value) in env {
             cmd.env(key, value);
+        }
+        // A suite run under nohup, or from a background job, has some of these
+        // ignored, and the hook keeps an ignored signal ignored.
+        // SAFETY: signal(2) is async-signal-safe and SIG_DFL is a valid disposition.
+        unsafe {
+            cmd.pre_exec(|| {
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
         }
         let mut child = cmd
             .stdin(Stdio::piped())
@@ -311,6 +323,7 @@ fn a_commit_given_up_on_is_not_checked_again() {
 fn a_running_background_task_lets_the_stop_through_and_keeps_the_count() {
     let w = World::new("exit 1");
     sent_back(&w.stop(false));
+    assert!(w.records().is_empty());
     let mut payload = w.payload(true);
     payload["background_tasks"] = json!([{
         "id": "task-001",
@@ -321,10 +334,30 @@ fn a_running_background_task_lets_the_stop_through_and_keeps_the_count() {
     }]);
     assert_silent(&w.stop_with(&[WORKER], &payload));
     assert_eq!(w.runs().len(), 1);
+    let records = w.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["outcome"], "skipped");
+    assert_eq!(records[0]["failures"], 1);
 
     payload["background_tasks"] = json!([]);
     let told = sent_back(&w.stop_with(&[WORKER], &payload));
     assert!(told.contains("attempt 2 of 3"), "{told}");
+}
+
+/// Nothing was skipped when the commit already passed, or the repo is not in.
+#[test]
+fn a_background_task_is_recorded_only_when_a_check_was_due() {
+    let passed = World::new("exit 0");
+    assert_silent(&passed.stop(false));
+    let not_in = World::bare();
+    not_in.write_check("exit 1");
+    not_in.commit();
+    for w in [passed, not_in] {
+        let mut payload = w.payload(false);
+        payload["background_tasks"] = json!([{"id": "task-001", "type": "shell"}]);
+        assert_silent(&w.stop_with(&[WORKER], &payload));
+        assert!(w.records().is_empty());
+    }
 }
 
 #[test]
@@ -391,6 +424,34 @@ fn a_linked_worktree_of_the_project_is_the_one_checked() {
     let told = sent_back(&w.stop_in(&posing));
     let root = w.repo().canonicalize().unwrap();
     assert!(told.contains(&format!("\n{}\n", root.display())), "{told}");
+
+    // Nor is one whose `.git` is a symlink to a real worktree's.
+    std::fs::remove_file(posing.join(".git")).unwrap();
+    symlink(linked.join(".git"), posing.join(".git")).unwrap();
+    let told = sent_back(&w.stop_in(&posing));
+    assert!(told.contains(&format!("\n{}\n", root.display())), "{told}");
+}
+
+/// Else a worker is graded on the primary checkout, or on a peer's branch.
+#[test]
+fn a_project_that_is_a_linked_worktree_is_always_the_one_checked() {
+    let w = World::new("pwd -P; exit 1");
+    let add = |name: &str| {
+        let dir = w.path(name);
+        let target = dir.to_str().unwrap();
+        git_in(&w.repo(), &["worktree", "add", "-q", "-b", name, target]);
+        dir.canonicalize().unwrap()
+    };
+    let (own, peer) = (add("own"), add("peer"));
+    let project = [WORKER, ("CLAUDE_PROJECT_DIR", own.to_str().unwrap())];
+    for elsewhere in [w.repo(), peer] {
+        let mut payload = w.payload(false);
+        payload["cwd"] = json!(elsewhere);
+        let told = sent_back(&w.stop_with(&project, &payload));
+        assert!(told.contains(&format!("\n{}\n", own.display())), "{told}");
+        let headline = told.lines().next().unwrap();
+        assert!(headline.contains("/own, attempt"), "{headline}");
+    }
 }
 
 #[test]
@@ -543,6 +604,16 @@ fn a_repo_with_no_commit_is_silent() {
     w.write_settings(r#"{"env":{"CADENCE_STOP_CHECK":"1"}}"#);
     w.write_check("exit 1");
     assert_silent(&w.stop(false));
+}
+
+#[test]
+fn a_head_git_cannot_read_is_reported() {
+    let w = World::new("exit 1");
+    let head = w.repo().join(".git/HEAD");
+    std::fs::write(head, format!("{}\n", "1".repeat(40))).unwrap();
+    let message = system_message(&w.stop(false));
+    assert!(message.contains("could not list"), "{message}");
+    assert!(w.runs().is_empty());
 }
 
 #[test]

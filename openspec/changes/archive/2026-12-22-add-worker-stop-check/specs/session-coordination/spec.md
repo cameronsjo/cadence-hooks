@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Worker stop check
-`session stop-check` SHALL, on Stop, run the repo's `scripts/check.sh` and exit 2 while it fails, with one line saying what failed, then at most its last 80 lines. It MUST exit 0 with no output, before any git or file read of its own, while the payload lists a background task, and unless `FORGECTL_DRAIN_WORKER` is `1`, `FORGECTL_WORKER` is non-empty, or `CLAUDE_CODE_REMOTE` is `true`. What it relays or records MUST have secret values masked and control and bidirectional characters removed.
+`session stop-check` SHALL, on Stop, run the repo's `scripts/check.sh` and exit 2 while it fails, with one line saying what failed, then at most its last 80 lines. It MUST exit 0 with no output, before any git or file read of its own, unless `FORGECTL_DRAIN_WORKER` is `1`, `FORGECTL_WORKER` is non-empty, or `CLAUDE_CODE_REMOTE` is `true`. While the payload lists a background task it MUST run nothing and let the worker stop, recording the skip when a check was due. What it relays or records MUST have secret values masked and control and bidirectional characters removed.
 
 #### Scenario: Failing check
 - **WHEN** a worker stops in an opted-in repo whose `scripts/check.sh` exits 1
@@ -17,10 +17,10 @@
 
 #### Scenario: Background task still running
 - **WHEN** the payload's `background_tasks` holds an entry
-- **THEN** the hook exits 0 with no output, runs nothing, and leaves the retry count as it was
+- **THEN** the hook exits 0 with no output, runs nothing, leaves the retry count as it was, and adds one `skipped` line to the record file when a check was due
 
 ### Requirement: Worker stop check checks the session's repo
-`session stop-check` SHALL check the repo `CLAUDE_PROJECT_DIR` is in. It SHALL use the worktree holding the payload `cwd` only when git has registered that worktree with the same repo; any other `cwd` MUST be ignored. When `CLAUDE_PROJECT_DIR` is not an absolute path it MUST run nothing and exit 0 with a `systemMessage`.
+`session stop-check` SHALL check the repo `CLAUDE_PROJECT_DIR` is in. It SHALL use the worktree holding the payload `cwd` only when the project is the repo's primary checkout and git has registered that linked worktree with it; any other `cwd` MUST be ignored. A send-back MUST name the worktree checked. When `CLAUDE_PROJECT_DIR` is not an absolute path it MUST run nothing and exit 0 with a `systemMessage`.
 
 #### Scenario: Stop inside a nested clone
 - **WHEN** a worker stops in a clone inside its project, and only the clone opted in
@@ -29,6 +29,10 @@
 #### Scenario: Worktree entered mid-session
 - **WHEN** `CLAUDE_PROJECT_DIR` is the primary checkout and `cwd` is in a linked worktree of it
 - **THEN** the check runs at the linked worktree's top level
+
+#### Scenario: Project is a linked worktree
+- **WHEN** `CLAUDE_PROJECT_DIR` is a linked worktree and `cwd` is in the primary checkout or another worktree
+- **THEN** the check runs at the project's top level
 
 ### Requirement: Worker stop check opt-in
 `session stop-check` SHALL run only when `.claude/settings.json` in the worktree's `HEAD` sets `env.CADENCE_STOP_CHECK` to `1`, which runs `scripts/check.sh`, or `no-test`, which adds `--no-test`. It MUST NOT read the value from the process environment or the working tree. Any other value MUST run nothing and exit 0 with a message naming the value.

@@ -362,9 +362,9 @@ deregistration ceremony. Stale entries are swept on the next `session start`.
 
 ### Worker stop check
 
-`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file. A stop with a background task still in flight is a pause, so it goes through and changes nothing.
+`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file. A stop with a background task still in flight is a pause, so it goes through without a check. When a check was due, the record file gains a `skipped` line, because a dev server or watcher left running would otherwise hide a red branch.
 
-The repo it checks is the session's own, named by `CLAUDE_PROJECT_DIR`. When the worker stopped in a worktree of that same repo, that worktree is checked. A clone or a second repo it stopped in is ignored. Without an absolute `CLAUDE_PROJECT_DIR` nothing runs, and a message says so.
+The repo it checks is the session's own, named by `CLAUDE_PROJECT_DIR`. When that is the primary checkout and the worker stopped in a linked worktree of it, that worktree is checked. A project that is itself a linked worktree is always the one checked, and a clone or a second repo the worker stopped in is ignored. The message to the worker names the directory. Without an absolute `CLAUDE_PROJECT_DIR` nothing runs, and a message says so.
 
 A repo opts in through its committed `.claude/settings.json`:
 
