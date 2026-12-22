@@ -244,6 +244,8 @@ pub mod warn_gh_merge_preflight;
 pub mod warn_issue_tracker;
 /// Warn when editing files directly on main/master branch.
 pub mod warn_main_branch;
+/// Nudge when `rm -r` deletes from the plugin cache that running sessions load hooks from.
+pub mod warn_plugin_cache_delete;
 /// Remind on `gh pr create` when the PR body has no closing keyword linking to an issue.
 pub mod warn_pr_issue_link;
 /// Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS.

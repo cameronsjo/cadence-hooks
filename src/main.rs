@@ -447,6 +447,8 @@ enum GuardrailsCommands {
     GuardOpVaultScan,
     /// Ask before docker rm removes a container (confirm tier: an identical retry passes once)
     GuardContainerRm,
+    /// Nudge when rm -r deletes from the plugin cache that running sessions load hooks from
+    WarnPluginCacheDelete,
     /// Block a sops decrypt whose plaintext is not consumed by an allowed tool
     GuardSopsDecrypt,
     /// Block an unscrubbed Write/Edit (or any Bash write) into $CADENCE_RUNBOOKS_DIR
@@ -736,6 +738,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "verify-pr-autoclose-wait" => GuardrailsCommands::VerifyPrAutocloseWait,
             "guard-op-vault-scan" => GuardrailsCommands::GuardOpVaultScan,
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
+            "warn-plugin-cache-delete" => GuardrailsCommands::WarnPluginCacheDelete,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
             "warn-gh-merge-preflight" => GuardrailsCommands::WarnGhMergePreflight,
@@ -888,6 +891,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::VerifyPrAutocloseWait => "verify-pr-autoclose-wait",
             GuardrailsCommands::GuardOpVaultScan => "guard-op-vault-scan",
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
+            GuardrailsCommands::WarnPluginCacheDelete => "warn-plugin-cache-delete",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
             GuardrailsCommands::WarnGhMergePreflight => "warn-gh-merge-preflight",
@@ -1169,6 +1173,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::GuardContainerRm => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::guard_container_rm::ContainerRmGuard),
+                pre,
+            ),
+            GuardrailsCommands::WarnPluginCacheDelete => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_plugin_cache_delete::WarnPluginCacheDelete),
                 pre,
             ),
             GuardrailsCommands::GuardSopsDecrypt => CheckPlan::new(

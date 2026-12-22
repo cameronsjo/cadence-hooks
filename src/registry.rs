@@ -492,6 +492,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
+        name: "warn-plugin-cache-delete",
+        description: "Nudge when rm -r deletes from the plugin cache that running sessions load hooks from",
+        namespace: "guardrails",
+        events: &[HookEvent::PreToolUse],
+        // Remote: judges command text only.
+        remote: RemotePolicy::Run,
+        suppressible: true,
+    },
+    HookEntry {
         name: "warn-gh-merge-preflight",
         description: "Pre-flight checklist nudge before gh pr merge (draft, worktree, verify)",
         namespace: "guardrails",
