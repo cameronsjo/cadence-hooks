@@ -437,9 +437,10 @@ const MAX_ECHO_BYTES: usize = 64 * 1024;
 /// The distinct values masked across `texts`, each with its first span's
 /// label: the masked bytes trimmed and taken out of one pair of matching
 /// quotes, single-line, free of escape and control bytes, [`MIN_ECHO`] to
-/// [`MAX_ECHO`] bytes, still [`maskable`], and not a type or expression in
-/// source code ([`is_code_value`]: the `string` of a Go `Token string` field
-/// would mask every `string` in the file); capped by [`MAX_ECHO_VALUES`]
+/// [`MAX_ECHO`] bytes, and still [`maskable`]; an unquoted value not after
+/// `=` must also not be source code ([`is_source_value`]: the `string` of a
+/// Go `Token string` field would mask every `string` in the file). A quoted
+/// or `=` value is looked for whatever its shape. Capped by [`MAX_ECHO_VALUES`]
 /// and [`MAX_ECHO_BYTES`]. Sorted longest first, so of two values where one
 /// holds the other, the longer is matched whole.
 fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
@@ -468,9 +469,19 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
             if v.len() < MIN_ECHO || v.len() > MAX_ECHO || judged.contains_key(v) {
                 continue;
             }
+            // Quoted (`"v"`, `'v'`) or assigned (`NAME=v`, `--flag=v`): data,
+            // never a type or identifier in source code.
+            let literal = matches!(
+                text[..span.start + a].chars().next_back(),
+                Some('"' | '\'' | '`' | '=')
+            );
+            // Skipped without a verdict, so a later quoted or `=` copy of the
+            // same value is still judged.
+            if !literal && is_source_value(v) {
+                continue;
+            }
             let ok = !v.chars().any(|c| c.is_control() || c == '\\')
                 && maskable(v)
-                && !is_code_value(v)
                 && bytes + v.len() <= MAX_ECHO_BYTES;
             judged.insert(v, ok.then_some(span.label));
             if ok {
@@ -488,6 +499,150 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
         .collect();
     values.sort_unstable_by(|x, y| y.0.len().cmp(&x.0.len()).then_with(|| x.0.cmp(&y.0)));
     values
+}
+
+/// Is this unquoted value source code rather than a secret? True for
+/// [`is_code_value`] (typed bindings, expressions, `String,`), for a type
+/// ([`is_type_shape`]), and for an identifier that is itself secret-named
+/// (`password: password`, `token: accessToken`): a reference to a variable,
+/// which would otherwise mask every `password` key in the output.
+fn is_source_value(v: &str) -> bool {
+    let body = v.trim().trim_end_matches([',', ';']).trim_end();
+    is_code_value(v)
+        || is_type_shape(body)
+        || (body.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && is_secret_name(body))
+}
+
+/// A type as source code writes it: a pointer, slice, reference or optional
+/// (`*string`, `[]byte`, `&str`, `string[]`, `string?`), a Go `map[…]…`,
+/// `chan …`, `func(…)` or `interface{}`/`struct{}`, a generic
+/// (`Vec<u8>`, `Promise<string>`), a union of types (`string | null`), a
+/// qualified type (`time.Duration`, `std::string::String`), or a built-in
+/// or common library type by name. A password shaped like these is rare
+/// enough that leaving its second copy is the better trade.
+fn is_type_shape(t: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "string",
+        "String",
+        "str",
+        "number",
+        "Number",
+        "boolean",
+        "Boolean",
+        "bool",
+        "byte",
+        "bytes",
+        "rune",
+        "char",
+        "int",
+        "uint",
+        "uintptr",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "float",
+        "float32",
+        "float64",
+        "double",
+        "long",
+        "short",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "usize",
+        "f32",
+        "f64",
+        "any",
+        "unknown",
+        "object",
+        "Object",
+        "void",
+        "never",
+        "null",
+        "undefined",
+        "error",
+        "Error",
+        "Buffer",
+        "Uint8Array",
+        "ArrayBuffer",
+        "Date",
+        "Duration",
+        "Secret",
+        "SecretString",
+        "SecretStr",
+        "secretstr",
+        "SecretBytes",
+        "Password",
+        "Option",
+        "Optional",
+        "Vec",
+        "List",
+        "Map",
+        "Set",
+        "dict",
+        "Dict",
+        "list",
+        "tuple",
+        "bytearray",
+        "datetime",
+        "None",
+        "Any",
+    ];
+    let t = t.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.contains(" | ") {
+        return t.split('|').all(|part| is_type_shape(part.trim()));
+    }
+    if let Some(rest) = t
+        .strip_prefix('*')
+        .or_else(|| t.strip_prefix('&'))
+        .or_else(|| t.strip_prefix("[]"))
+        .or_else(|| t.strip_prefix("chan "))
+    {
+        return is_type_shape(
+            rest.trim_start_matches("mut ")
+                .trim_start_matches("'static "),
+        );
+    }
+    if let Some(rest) = t.strip_suffix("[]").or_else(|| t.strip_suffix('?')) {
+        return is_type_shape(rest);
+    }
+    if t.starts_with("map[") || t.starts_with("func(") || t == "interface{}" || t == "struct{}" {
+        return true;
+    }
+    let ident = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    // `Vec<u8>`, `Promise<string>`, `Option<&'a str>`.
+    if let Some((head, rest)) = t.split_once('<') {
+        return rest.ends_with('>') && (ident(head) || is_type_shape(head));
+    }
+    // `time.Duration`, `http.Header`, `std::string::String`: a qualified
+    // path whose last segment is a capitalized type name.
+    let segs: Vec<&str> = t.split("::").flat_map(|s| s.split('.')).collect();
+    if segs.len() > 1 {
+        return segs.iter().all(|s| ident(s))
+            && segs
+                .last()
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_uppercase()));
+    }
+    NAMES.contains(&t)
 }
 
 /// The matcher [`echo_spans`] runs: one literal alternation over every value,
@@ -5267,6 +5422,64 @@ mod tests {
         let r = decide(&response("DB_PASSWORD=stringy\n", "psql stringy\n"), false);
         let o = r.updated_tool_output.expect("rewrite");
         assert_eq!(o["stderr"], format!("psql {m}\n"));
+    }
+
+    /// #1908 review at `21837d3`: an unquoted source-code value (a type, or
+    /// an identifier that is itself secret-named) is not looked for
+    /// elsewhere, whatever its shape; a quoted or `=` value always is.
+    #[test]
+    fn source_types_and_identifiers_are_not_echo_masked() {
+        let m = NAMED_MARK;
+        let kept = |src: &str, tail: &str| {
+            let out = masked(src);
+            assert!(out.ends_with(tail), "{src:?} -> {out:?}");
+        };
+        // Go and TypeScript field types, each used again later in the file.
+        for ty in [
+            "[]byte",
+            "*string",
+            "[]string",
+            "map[string]string",
+            "time.Duration",
+            "interface{}",
+        ] {
+            let tail = format!("}}\nfunc open(a {ty}) ({ty}, error) {{\n");
+            kept(&format!("type c struct {{\n\tSecret {ty}\n{tail}"), &tail);
+        }
+        let tail = "}\nconst b: Buffer = Buffer.from(x);\n";
+        kept(&format!("interface C {{\n  secret: Buffer;\n{tail}"), tail);
+        // The last property of an object literal (no trailing comma): an
+        // identifier that is itself secret-named is a reference, not a value.
+        let tail = "};\nfunction login(password) { return password; }\n";
+        kept(
+            &format!("const o = {{\n  user: u,\n  password: password\n{tail}"),
+            tail,
+        );
+        let tail = "};\nconst accessToken = await fetchToken();\n";
+        kept(&format!("const o = {{\n  token: accessToken\n{tail}"), tail);
+        // Quoted and `=` values are looked for whatever their shape.
+        for v in ["Salt&Pepper", "correct::horse", "number", "secretstr"] {
+            let r = decide(
+                &response(&format!("DB_PASSWORD={v}\n"), &format!("retry {v}\n")),
+                false,
+            );
+            let o = r.updated_tool_output.expect("rewrite");
+            assert_eq!(o["stderr"], format!("retry {m}\n"), "{v}");
+            let r = decide(
+                &response(
+                    &format!("{{\"password\": \"{v}\"}}\n"),
+                    &format!("retry {v}\n"),
+                ),
+                false,
+            );
+            let o = r.updated_tool_output.expect("rewrite");
+            assert_eq!(o["stderr"], format!("retry {m}\n"), "{v}");
+        }
+        // A real password in unquoted YAML is still looked for.
+        assert_eq!(
+            masked("password: Zq9vKhunter7Xw\nnote: Zq9vKhunter7Xw\n"),
+            format!("password: {m}\nnote: {m}\n"),
+        );
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value

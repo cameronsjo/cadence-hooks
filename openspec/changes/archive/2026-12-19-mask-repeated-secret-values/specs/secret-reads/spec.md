@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value under 6 or over 4096 bytes, one spanning a line break or holding a control byte or backslash, a non-value (placeholder, boolean, null, variable reference, source-code type), or one past the first 512 distinct values or 64 KiB of them.
+Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL mask every other whole-word occurrence of that value in both streams with the same marker, matched trimmed and out of one pair of quotes. It SHALL NOT match elsewhere a value under 6 or over 4096 bytes, spanning lines, holding a control byte or backslash, a non-value, unquoted source code (a type or a secret-named identifier), or past the first 512 distinct values or 64 KiB.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
@@ -22,6 +22,14 @@ Once `redact-secret-output` masks a value anywhere in stdout or stderr, it SHALL
 #### Scenario: A value inside a longer word
 - **WHEN** a Bash command prints `DB_PASSWORD=postgres`, `psql postgres` and `postgresql://h/db`
 - **THEN** the hook masks `postgres` in the first two and leaves `postgresql://h/db` readable
+
+#### Scenario: Source code
+- **WHEN** a Bash command prints a Go struct with `Secret []byte` and later `func open(a []byte)`, or an object literal ending `password: password` and later `function login(password)`
+- **THEN** the hook leaves the later `[]byte` and `password` readable
+
+#### Scenario: A quoted or assigned value shaped like code
+- **WHEN** a Bash command prints `DB_PASSWORD=Salt&Pepper` or `{"password": "number"}` on stdout and the same value on stderr
+- **THEN** the hook masks the stderr copy
 
 #### Scenario: Many distinct values
 - **WHEN** a Bash command prints more than 512 distinct secret-named values
