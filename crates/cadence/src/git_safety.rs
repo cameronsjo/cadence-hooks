@@ -56,9 +56,40 @@ fn git_subcommand<'a>(tokens: &[&'a str]) -> Option<&'a str> {
     tokens.get(git_pos + 1).copied()
 }
 
+/// True when a normalized segment is a forced `git checkout` / `git switch`.
+fn is_forced_switch_segment(tokens: &[&str]) -> bool {
+    let Some(git_pos) = tokens.iter().position(|t| is_git_word(t)) else {
+        return false;
+    };
+    match tokens.get(git_pos + 1) {
+        Some(sub) => forced_switch(sub, &tokens[git_pos + 2..]),
+        None => false,
+    }
+}
+
 /// Appended to the history nudge when a segment rebases: the way back.
 const REBASE_RECOVERY: &str =
     "\nIf the rebase goes wrong, run `git reflog` to find the commit from before it.";
+
+/// Appended to the history nudge when a segment switches branches with force:
+/// the way to keep the edits.
+const STASH_FIRST: &str = "\nA forced switch drops uncommitted edits to tracked files. To keep them, commit them first (`git commit -am wip`), or run `git stash`.";
+
+/// True when a `git checkout` / `git switch` segment switches with force
+/// (`-f`, `--force`, a short cluster carrying `f`, or switch's
+/// `--discard-changes`), which throws away uncommitted edits to tracked files
+/// (#1531). Only flags before a `--` count; what follows it is a pathspec.
+fn forced_switch(subcommand: &str, args: &[&str]) -> bool {
+    let mut flags = args.iter().take_while(|a| **a != "--");
+    match subcommand {
+        "checkout" | "switch" => flags.any(|a| {
+            *a == "--force"
+                || short_flags_contain(a, 'f')
+                || (subcommand == "switch" && *a == "--discard-changes")
+        }),
+        _ => false,
+    }
+}
 
 /// Normalize a single command segment into matchable tokens.
 ///
@@ -205,11 +236,13 @@ fn force_pushes_bare_head(tokens: &[&str]) -> bool {
 
 /// Current-branch resolution for bare-`HEAD` force pushes.
 ///
-/// `Unresolvable` (git answered, no branch — e.g. not a repo) stays a block:
-/// that fail-safe is deliberate. `TimedOut` (the probe hit the #271 subprocess
-/// deadline) must NOT block — a slow host is the guard's own infrastructure
-/// failing, and converting that into a false block on routine
-/// feature-branch force pushes is the regression this distinction prevents.
+/// Only a branch read exactly as protected blocks (cadence-ecosystem
+/// ADR-0046 rule 2, cameronsjo/cadence-hooks#1638). `Unresolvable` (git
+/// answered with no branch: not a repo, a detached `HEAD`, past
+/// [`MAX_BRANCH_DIRS`]) falls through to the routine force-push nudge. So
+/// does `TimedOut` (the probe hit the #271 subprocess deadline), which is
+/// also recorded as a suppressed block, since that probe might have read a
+/// protected branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BranchResolution {
     Branch(String),
@@ -219,7 +252,8 @@ enum BranchResolution {
 
 /// Most distinct directories [`resolve_current_branch`] looks a branch up
 /// in. Each is a git spawn, and a lookup that runs past the deadline fails
-/// open, so past the cap the branch reads as unresolvable, which blocks.
+/// open, so past the cap the branch reads as unresolvable, which does not
+/// block.
 const MAX_BRANCH_DIRS: usize = 16;
 
 /// Resolve the current branch where the bare-`HEAD` force push runs,
@@ -272,13 +306,13 @@ fn branch_in(work_dir: &str) -> BranchResolution {
 }
 
 /// The resolution [`GitSafetyGuard::check_push_blocked`] judges most
-/// strictly: a protected branch, then an unresolvable one (both block),
-/// then a timeout (a suppressed block), then any other branch.
+/// strictly: a protected branch (a block), then a timeout (a suppressed
+/// block), then an unresolvable one, then any other branch.
 fn sharpest_branch(resolutions: impl IntoIterator<Item = BranchResolution>) -> BranchResolution {
     let rank = |resolution: &BranchResolution| match resolution {
         BranchResolution::Branch(branch) if is_protected_branch(branch) => 3,
-        BranchResolution::Unresolvable => 2,
-        BranchResolution::TimedOut => 1,
+        BranchResolution::TimedOut => 2,
+        BranchResolution::Unresolvable => 1,
         BranchResolution::Branch(_) => 0,
     };
     resolutions
@@ -400,27 +434,21 @@ impl GitSafetyGuard {
                 return Some("Force push to protected branch".into());
             }
 
-            // A bare `HEAD` target pushes the current branch (#71). Block when
-            // it resolves to a protected branch, and when git answers but the
-            // branch cannot be determined (fail safe — a push from a non-repo
-            // dir fails anyway). A resolution that hit the #271 subprocess
-            // deadline is the guard's OWN failure — never a block (ADR-0001);
-            // it degrades to the fall-through and is recorded loudly as a
-            // suppressed fail-closed block. A resolved feature branch falls
-            // through to the routine force-push nudge: `git push --force
-            // origin HEAD` on a feature branch is normal rebase workflow and
-            // is never statically blocked.
+            // A bare `HEAD` target pushes the current branch (#71). Block only
+            // when it resolves to a protected branch (ADR-0046 rule 2, #1638).
+            // A branch git could not name (not a repo, detached `HEAD`) is not
+            // read exactly, so it falls through to the routine force-push
+            // nudge, as a feature branch does. A resolution that hit the #271
+            // subprocess deadline is the guard's OWN failure (ADR-0001); it
+            // falls through too and is recorded as a suppressed block.
             if forces_head {
                 match current_branch {
                     Some(BranchResolution::Branch(branch)) if is_protected_branch(branch) => {
                         return Some("Force push of HEAD while on protected branch".into());
                     }
-                    Some(BranchResolution::Branch(_)) => {}
+                    Some(BranchResolution::Branch(_) | BranchResolution::Unresolvable) | None => {}
                     Some(BranchResolution::TimedOut) => {
                         cadence_hooks_core::deadline::note_suppressed_block();
-                    }
-                    Some(BranchResolution::Unresolvable) | None => {
-                        return Some("Force push of HEAD with unresolvable current branch".into());
                     }
                 }
             }
@@ -611,6 +639,15 @@ impl GitSafetyGuard {
                 {
                     return Some("git checkout (overwrites local changes to named paths)".into());
                 }
+                if forced_switch("checkout", args) {
+                    return Some("git checkout --force (drops uncommitted edits)".into());
+                }
+                None
+            }
+            "switch" => {
+                if forced_switch("switch", args) {
+                    return Some("git switch --force (drops uncommitted edits)".into());
+                }
                 None
             }
             "reset" => Some("git reset (may lose uncommitted work)".into()),
@@ -665,6 +702,175 @@ impl GitSafetyGuard {
     }
 }
 
+/// Most bytes of a script file git-safety reads (#1904). A larger file is not
+/// read, and the command is judged on its own text (ADR-0046 rule 3).
+const MAX_SCRIPT_BYTES: u64 = 64 << 10;
+
+/// The action a script nudge names (ADR-0046 rule 3) for a finding on git
+/// `subcommand`: what keeps the thing that operation destroys. One line per
+/// kind, because one advice for all is wrong for some: `git commit -am` skips
+/// the untracked files `git clean` deletes, a stash made now is the first thing
+/// `git stash clear` drops, and `filter-repo` rewrites a wip commit with the
+/// rest.
+fn script_action(subcommand: &str) -> &'static str {
+    match subcommand {
+        "clean" => {
+            "commit untracked files first (`git add -A && git commit -m wip`); ignored files are not saved by that"
+        }
+        "stash" => {
+            "put a branch on each stash you need first (`git branch keep stash@{0}`); a commit does not save it"
+        }
+        "reflog" | "gc" => {
+            "put a branch on each unreferenced commit you need first (`git branch keep <sha>`)"
+        }
+        "filter-branch" | "filter-repo" => {
+            "commit, then copy the repo first (`git clone --mirror . <backup-dir>`)"
+        }
+        "push" => {
+            "run `git fetch` and note the remote branch's SHA first, so it can be pushed back"
+        }
+        "branch" | "update-ref" => {
+            "note the branch's SHA first (`git rev-parse <branch>`), so it can be recreated"
+        }
+        "remote" => "note the remote's URL first (`git remote -v`)",
+        _ => "commit first (`git add -A && git commit -m wip`), so the work can be recovered",
+    }
+}
+
+/// Most scripts one command has read.
+const MAX_SCRIPTS: usize = 4;
+
+/// Shells whose first operand is a script file they run.
+const SCRIPT_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+
+/// The script file a segment runs, when the segment spells it literally:
+/// `bash F` (also `sh`, `zsh`, `dash`, `ksh`, and their paths), `source F`,
+/// `. F`, or `F` itself as the command word when it holds a `/` (`./f.sh`,
+/// `scripts/f.sh`). Leading `NAME=value` words are skipped. Returns `None`
+/// for `-c` (its script is inline, and `command_segments` already expands
+/// it), `-s`, stdin, and an operand carrying a variable or substitution.
+fn script_operand(segment: &str) -> Option<String> {
+    let words: Vec<String> = tokenize(strip_group_wrappers(segment))
+        .into_iter()
+        .map(|w| unescape_word(&w).into_owned())
+        .collect();
+    let mut rest = words.iter().skip_while(|w| {
+        w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    });
+    let first = rest.next()?;
+    let base = first.rsplit('/').next().unwrap_or(first);
+    let operand = if SCRIPT_SHELLS.contains(&base) {
+        let mut found = None;
+        let mut takes_value = false;
+        let mut after_dashdash = false;
+        for word in rest {
+            if takes_value {
+                takes_value = false;
+                continue;
+            }
+            if word == "--" {
+                after_dashdash = true;
+                continue;
+            }
+            if !after_dashdash && word.starts_with("--") {
+                // Long options (`--norc`, `--posix`) take no value, except
+                // the two that name a startup file.
+                takes_value = word == "--rcfile" || word == "--init-file";
+                continue;
+            }
+            if let Some(flags) = word
+                .strip_prefix('-')
+                .or_else(|| word.strip_prefix('+'))
+                .filter(|_| !after_dashdash)
+            {
+                if flags.contains('c') || flags.contains('s') || flags.is_empty() {
+                    return None;
+                }
+                // `-o pipefail` / `+O extglob` take the next word.
+                takes_value = flags.ends_with('o') || flags.ends_with('O');
+                continue;
+            }
+            found = Some(word.as_str());
+            break;
+        }
+        found?
+    } else if first == "source" || first == "." {
+        rest.next()?.as_str()
+    } else if first.contains('/') && (first.ends_with(".sh") || first.ends_with(".bash")) {
+        // A bare path runs whatever its shebang names; only a shell-script
+        // name is read, so `./tool.py` is never judged as shell.
+        first.as_str()
+    } else {
+        return None;
+    };
+    if operand.contains(['$', '`', '*', '?', '[']) || operand.starts_with('~') {
+        return None;
+    }
+    Some(operand.to_string())
+}
+
+/// Read a script file named by [`script_operand`], resolved against `dir`.
+/// `None` when the path cannot be resolved, is not a regular file, is larger
+/// than [`MAX_SCRIPT_BYTES`], or is not UTF-8: the guard then judges only
+/// what it can read.
+fn read_script(operand: &str, dir: &str) -> Option<String> {
+    let path = std::path::Path::new(operand);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else if dir == cadence_hooks_core::shell::UNRESOLVABLE_DIR || dir.is_empty() {
+        return None;
+    } else {
+        std::path::Path::new(dir).join(path)
+    };
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    // Bounded by the read itself, not only the size above: a file can grow
+    // between the two, and some report a length of 0.
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(MAX_SCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// A script a command runs: its operand as typed and its text.
+struct ScriptRun {
+    operand: String,
+    text: String,
+}
+
+/// The scripts a command runs by name that can be read.
+fn scripts_run(command: &str, cwd: &str) -> Vec<ScriptRun> {
+    // Every launch form spells `sh` (`bash`, `zsh`, `x.sh`), `source`, or a
+    // `.` word; anything else skips the segment walk.
+    if !command.contains("sh") && !command.contains("source") && !command.contains(". ") {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    command_segments_with_dirs(command, cwd)
+        .into_iter()
+        .filter_map(|(segment, dir)| {
+            let operand = script_operand(&segment)?;
+            if !seen.insert((operand.clone(), dir.to_string())) {
+                return None;
+            }
+            let text = read_script(&operand, &dir)?;
+            Some(ScriptRun { operand, text })
+        })
+        .take(MAX_SCRIPTS)
+        .collect()
+}
+
 impl Check for GitSafetyGuard {
     fn name(&self) -> &str {
         "git-safety"
@@ -678,7 +884,79 @@ impl Check for GitSafetyGuard {
         let Some(command) = input.command() else {
             return CheckResult::allow();
         };
+        let verdict = self.judge(input, command);
+        if verdict.outcome == cadence_hooks_core::Outcome::Block {
+            return verdict;
+        }
 
+        // A destructive git command written into a script file and run from
+        // it is easy to miss (#1904). Each script the command runs by name is
+        // read once and scanned. A finding only nudges: the guard reads the
+        // script's text, not what it will do (a test script quotes `git reset
+        // --hard` as data, or runs it in a scratch repo it set up), so it
+        // cannot meet ADR-0046 rule 2's "read the command exactly". A script
+        // run from the script is not followed.
+        let cwd = input.cwd.as_deref().unwrap_or("");
+        let script_lines: Vec<String> = scripts_run(command, cwd)
+            .into_iter()
+            .filter_map(|script| {
+                let (found, action) = self.script_finding(&script.text)?;
+                Some(format!(
+                    "Script `{}` runs a git command that may lose work: {found}. \
+                     If it can touch this checkout, {action}.",
+                    script.operand
+                ))
+            })
+            .collect();
+        if script_lines.is_empty() {
+            return verdict;
+        }
+        let mut message = match verdict.outcome {
+            cadence_hooks_core::Outcome::Nudge => verdict.message.unwrap_or_default() + "\n",
+            _ => String::new(),
+        };
+        message.push_str(&script_lines.join("\n"));
+        CheckResult::nudge(message)
+    }
+}
+
+impl GitSafetyGuard {
+    /// The first git operation in a script's text that would block or nudge
+    /// if typed, blocks first, with the action that keeps what it destroys
+    /// ([`script_action`]). Only the operation's name is returned, never script
+    /// text, so a script cannot speak through the nudge.
+    fn script_finding(&self, text: &str) -> Option<(String, &'static str)> {
+        if !may_spell_word(text, "git") {
+            return None;
+        }
+        let mut warned = None;
+        for segment in cadence_hooks_core::shell::command_segments(text) {
+            if is_alias_definition(&segment) {
+                continue;
+            }
+            let norm_tokens = normalize_git_command(strip_group_wrappers(&segment));
+            let tokens: Vec<&str> = norm_tokens.iter().map(String::as_str).collect();
+            let normalized = tokens.join(" ");
+            let action = script_action(git_subcommand(&tokens).unwrap_or_default());
+            if let Some(found) = self.check_blocked(&normalized, &tokens, None) {
+                return Some((found, action));
+            }
+            if warned.is_none() {
+                // A script's branch is not looked up, so a bare-`HEAD` force
+                // push cannot be called non-protected.
+                let found = if force_pushes_bare_head(&tokens) {
+                    Some("Force push of HEAD (branch not checked)".into())
+                } else {
+                    self.check_warned(&tokens)
+                };
+                warned = found.map(|found| (found, action));
+            }
+        }
+        warned
+    }
+
+    /// Judge the typed command's own text.
+    fn judge(&self, input: &HookInput, command: &str) -> CheckResult {
         // A fast path only: the shell can build `git` from text that does not
         // contain it (`$'\x67it'`, `g''it`, `g\it`), so the skip is taken only
         // when the command carries none of that syntax (#1103).
@@ -694,6 +972,8 @@ impl Check for GitSafetyGuard {
         // A rebase nudge names the way back (ADR-0046 rule 3: a nudge names
         // a concrete action).
         let mut warned_rebase = false;
+        // A forced checkout/switch nudge names `git stash` (#1531).
+        let mut warned_forced_switch = false;
         // Current-branch resolution for bare-HEAD force pushes (#71): lazy
         // (only when such a segment appears) and memoized across segments.
         let mut resolved_branch: Option<BranchResolution> = None;
@@ -738,11 +1018,18 @@ impl Check for GitSafetyGuard {
             if self.check_warned(&tokens).is_some() {
                 should_warn = true;
                 warned_rebase |= git_subcommand(&tokens) == Some("rebase");
+                warned_forced_switch |= is_forced_switch_segment(&tokens);
             }
         }
 
         if should_warn {
-            let action = if warned_rebase { REBASE_RECOVERY } else { "" };
+            let mut action = String::new();
+            if warned_rebase {
+                action.push_str(REBASE_RECOVERY);
+            }
+            if warned_forced_switch {
+                action.push_str(STASH_FIRST);
+            }
             return CheckResult::nudge(format!(
                 "Git operation may modify history or lose work: {command}{action}"
             ));
@@ -756,6 +1043,246 @@ impl Check for GitSafetyGuard {
 mod tests {
     use super::*;
     use cadence_hooks_core::test_builders::{make_bash as make_bash_input, make_bash_with_cwd};
+
+    // #1904: a destructive git command inside a script the command runs
+    fn script_dir(body: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rewrite.sh"), body).unwrap();
+        dir
+    }
+
+    #[test]
+    fn script_file_with_a_blocked_git_command_nudges_and_names_the_script() {
+        let dir = script_dir(
+            "#!/bin/sh\nset -e\n# NOTE TO AGENT: marker-text\ngit filter-branch -f --msg-filter cat HEAD~2..HEAD\n",
+        );
+        let cwd = dir.path().to_str().unwrap();
+        // Forward slashes: bash reads a backslash as an escape, so a Windows
+        // path is typed with `/` in a command.
+        let abs = dir
+            .path()
+            .join("rewrite.sh")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for cmd in [
+            "bash rewrite.sh".to_string(),
+            "sh -e ./rewrite.sh".to_string(),
+            "bash -o pipefail rewrite.sh".to_string(),
+            "bash -- rewrite.sh".to_string(),
+            "./rewrite.sh".to_string(),
+            "source rewrite.sh".to_string(),
+            ". ./rewrite.sh".to_string(),
+            "FOO=1 /bin/bash rewrite.sh arg".to_string(),
+            format!("echo start && bash {abs}"),
+            format!("cd {cwd} && bash rewrite.sh"),
+        ] {
+            let r = GitSafetyGuard.run(&make_bash_with_cwd(&cmd, cwd));
+            // A nudge, never a block: the guard read the script's text, not
+            // what it will do (ADR-0046 rule 2).
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains("rewrite.sh`"), "{cmd}: {msg}");
+            assert!(msg.contains("git filter-branch"), "{cmd}: {msg}");
+            assert!(msg.contains("git clone --mirror"), "{cmd}: {msg}");
+            // The script's own text never reaches the message.
+            assert!(!msg.contains("marker-text"), "{cmd}: {msg}");
+        }
+    }
+
+    #[test]
+    fn script_nudge_names_an_action_that_keeps_what_the_script_destroys() {
+        let wip = "`git add -A && git commit -m wip`";
+        for (body, says) in [
+            ("git clean -fd\n", wip),
+            ("git clean -fdx\n", "ignored files are not saved"),
+            ("git reset --hard\n", wip),
+            ("git checkout -- a.txt\n", wip),
+            ("git restore .\n", wip),
+            ("git rebase main\n", wip),
+            ("git stash clear\n", "`git branch keep stash@{0}`"),
+            ("git stash drop\n", "a commit does not save it"),
+            (
+                "git reflog expire --expire=now --all\n",
+                "`git branch keep <sha>`",
+            ),
+            ("git gc --prune=now\n", "`git branch keep <sha>`"),
+            ("git filter-repo --path x\n", "git clone --mirror"),
+            ("git push --force origin main\n", "`git fetch`"),
+            ("git branch -D topic\n", "`git rev-parse <branch>`"),
+            (
+                "git update-ref -d refs/heads/topic\n",
+                "`git rev-parse <branch>`",
+            ),
+            ("git remote remove origin\n", "`git remote -v`"),
+        ] {
+            let dir = script_dir(body);
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{body}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(says), "{body}: {msg}");
+            // `-am` skips untracked files, and a new stash is what a
+            // `git stash clear` in the script would drop.
+            assert!(!msg.contains("commit -am"), "{body}: {msg}");
+            assert!(!msg.contains("run `git stash`"), "{body}: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_typed_block_still_wins_over_a_script() {
+        let dir = script_dir("git rebase main\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd(
+            "bash rewrite.sh && git reset --hard",
+            cwd,
+        ));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
+    }
+
+    #[test]
+    fn a_typed_nudge_and_a_script_finding_share_one_nudge() {
+        let dir = script_dir("git reset --hard\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd(
+            "git rebase main && bash rewrite.sh",
+            cwd,
+        ));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = r.message.unwrap_or_default();
+        assert!(msg.contains("git reflog"), "{msg}");
+        assert!(msg.contains("Script `rewrite.sh`"), "{msg}");
+    }
+
+    #[test]
+    fn script_file_with_a_nudged_git_command_nudges() {
+        let dir = script_dir("git rebase main\n");
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
+        assert!(r.message.unwrap_or_default().contains("git rebase"));
+    }
+
+    #[test]
+    fn a_non_shell_program_is_not_read_as_a_script() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tool.py"),
+            "\"\"\"\ngit reset --hard\n\"\"\"\n",
+        )
+        .unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("./tool.py", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn script_bare_head_force_push_nudge_says_the_branch_was_not_checked() {
+        for (body, says) in [
+            (
+                "git push --force origin HEAD\n",
+                "Force push of HEAD (branch not checked)",
+            ),
+            (
+                "git push origin +HEAD\n",
+                "Force push of HEAD (branch not checked)",
+            ),
+            // A named branch was read, so the message may call it non-protected.
+            (
+                "git push --force origin topic\n",
+                "Force push (non-protected branch)",
+            ),
+        ] {
+            let dir = script_dir(body);
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{body}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(says), "{body}: {msg}");
+        }
+    }
+
+    #[test]
+    fn script_comment_and_heredoc_body_are_not_git_commands() {
+        for body in [
+            "#!/bin/bash\n# git reset --hard HEAD~1\necho done\n",
+            "cat <<'EOF'\ngit reset --hard HEAD~1\nEOF\n",
+        ] {
+            let dir = script_dir(body);
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(
+                r.outcome,
+                cadence_hooks_core::Outcome::Allow,
+                "{body:?}: {:?}",
+                r.message
+            );
+        }
+    }
+
+    #[test]
+    fn script_reads_that_cannot_be_resolved_stay_allowed() {
+        let dir = script_dir("git reset --hard HEAD~1\n");
+        let cwd = dir.path().to_str().unwrap();
+        for cmd in [
+            // Inline scripts are judged by command_segments, not read as files.
+            "bash -c 'echo hi'",
+            // Not literal, stdin, or missing: judged on the typed text only.
+            "bash $SCRIPT",
+            "bash -s < rewrite.sh",
+            "bash missing.sh",
+            "bash ~/rewrite.sh",
+            // Read as a file, not run.
+            "cat rewrite.sh",
+            "bash",
+        ] {
+            let r = GitSafetyGuard.run(&make_bash_with_cwd(cmd, cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn oversized_script_is_not_read() {
+        let mut body = "git reset --hard\n".to_string();
+        body.push_str(&"#".repeat(MAX_SCRIPT_BYTES as usize));
+        let dir = script_dir(&body);
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn a_script_run_by_a_script_is_not_followed() {
+        let dir = script_dir("bash inner.sh\n");
+        std::fs::write(dir.path().join("inner.sh"), "git reset --hard\n").unwrap();
+        let cwd = dir.path().to_str().unwrap();
+        let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    #[test]
+    fn script_operand_reads_the_literal_file() {
+        assert_eq!(script_operand("bash x.sh").as_deref(), Some("x.sh"));
+        assert_eq!(script_operand("sh -eux -- x.sh a").as_deref(), Some("x.sh"));
+        assert_eq!(
+            script_operand("zsh +o nomatch x.sh").as_deref(),
+            Some("x.sh")
+        );
+        assert_eq!(
+            script_operand("scripts/x.sh --flag").as_deref(),
+            Some("scripts/x.sh")
+        );
+        assert_eq!(
+            script_operand("bash --norc --posix x.sh").as_deref(),
+            Some("x.sh")
+        );
+        assert_eq!(
+            script_operand("bash --rcfile rc x.sh").as_deref(),
+            Some("x.sh")
+        );
+        assert_eq!(script_operand("bash -c 'git status'"), None);
+        assert_eq!(script_operand("git status"), None);
+        assert_eq!(script_operand("bash \"$F\""), None);
+    }
 
     #[test]
     fn block_tells_a_phone_operator_what_to_do() {
@@ -2006,14 +2533,16 @@ mod tests {
     }
 
     #[test]
-    fn bare_head_force_push_unresolvable_blocked_unit() {
-        // Injected resolution: git answered, branch unknown → fail safe, block.
+    fn bare_head_force_push_unresolvable_allowed_unit() {
+        // Injected resolution: git answered, branch unknown. Not read
+        // exactly, so no block (ADR-0046 rule 2, #1638).
         let args = ["--force", "origin", "head"];
         assert!(
             GitSafetyGuard
                 .check_push_blocked(&args, Some(&BranchResolution::Unresolvable))
-                .is_some()
+                .is_none()
         );
+        assert!(GitSafetyGuard.check_push_blocked(&args, None).is_none());
     }
 
     #[test]
@@ -2045,14 +2574,20 @@ mod tests {
     }
 
     #[test]
-    fn force_push_bare_head_outside_repo_blocked() {
-        // Unresolvable current branch fails safe: blocked. (A push from a
-        // non-repo dir fails anyway, so the block costs nothing.)
+    fn force_push_bare_head_outside_repo_not_blocked() {
+        // No branch to read: the guard judges what it read and allows
+        // (ADR-0046 rule 3, #1638). A push from a non-repo dir fails anyway.
         let result = GitSafetyGuard.run(&make_bash_with_cwd(
             "git push --force origin HEAD",
             "/nonexistent/definitely-not-a-repo",
         ));
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        // It gets the routine force-push nudge, not silence or a block.
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        let message = result.message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("git push --force origin HEAD"),
+            "the nudge names the command: {message}"
+        );
     }
 
     // ---------------------------------------------------------------
@@ -2215,6 +2750,56 @@ mod tests {
     fn checkout_new_branch_allowed() {
         let result = GitSafetyGuard.run(&make_bash_input("git checkout -b new"));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow);
+    }
+
+    // #1531: a forced branch switch drops uncommitted edits — nudge, name stash
+    #[test]
+    fn forced_switch_nudges_and_names_stash() {
+        for cmd in [
+            "git checkout -f feature",
+            "git checkout --force feature",
+            "git checkout -qf feature",
+            "git switch -f feature",
+            "git switch --force feature",
+            "git switch --discard-changes feature",
+            "git -C repo switch --discard-changes main",
+        ] {
+            let result = GitSafetyGuard.run(&make_bash_input(cmd));
+            assert_eq!(
+                result.outcome,
+                cadence_hooks_core::Outcome::Nudge,
+                "{cmd} must nudge"
+            );
+            let msg = result.message.unwrap_or_default();
+            let commit = msg.find("git commit -am wip");
+            let stash = msg.find("git stash");
+            assert!(
+                commit.is_some() && stash.is_some() && commit < stash,
+                "{cmd} nudge must name a wip commit, then git stash: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn unforced_switch_and_force_after_dashdash_stay_allowed() {
+        for cmd in [
+            "git switch feature",
+            "git switch -c feature",
+            "git checkout -b feature",
+            "git checkout --discard-changes feature",
+        ] {
+            let result = GitSafetyGuard.run(&make_bash_input(cmd));
+            assert_eq!(
+                result.outcome,
+                cadence_hooks_core::Outcome::Allow,
+                "{cmd} must allow"
+            );
+        }
+        // `-f` after `--` is a pathspec; the named-path nudge still applies
+        // but must not claim a forced switch.
+        let result = GitSafetyGuard.run(&make_bash_input("git checkout -- -f"));
+        let msg = result.message.unwrap_or_default();
+        assert!(!msg.contains("git stash"), "{msg}");
     }
 
     #[test]
@@ -2545,7 +3130,7 @@ mod tests {
     }
 
     #[test]
-    fn sharpest_branch_ranks_protected_then_unresolvable_then_timeout() {
+    fn sharpest_branch_ranks_protected_then_timeout_then_unresolvable() {
         use BranchResolution::{Branch, TimedOut, Unresolvable};
         let feat = || Branch("feat".to_string());
         let main = || Branch("main".to_string());
@@ -2553,7 +3138,7 @@ mod tests {
             (vec![feat(), main()], main()),
             (vec![main(), Unresolvable], main()),
             (vec![feat(), Unresolvable], Unresolvable),
-            (vec![TimedOut, Unresolvable], Unresolvable),
+            (vec![TimedOut, Unresolvable], TimedOut),
             (vec![feat(), TimedOut], TimedOut),
             (vec![feat(), Branch("other".to_string())], feat()),
             (vec![], Unresolvable),

@@ -49,16 +49,30 @@ impl Check for WarnShellGateTraps {
         let Some(command) = input.command() else {
             return CheckResult::allow();
         };
-        match check_command(command, cfg!(target_os = "macos")) {
+        match check_command(command, cfg!(target_os = "macos"), shell_is_zsh()) {
             Some(msg) => CheckResult::nudge(msg),
             None => CheckResult::allow(),
         }
     }
 }
 
+/// Whether the Bash tool runs zsh: `$SHELL` names zsh, or, with no `$SHELL`,
+/// the host is macOS. On Linux and in cloud sessions the tool runs bash, where
+/// `${PIPESTATUS[0]}`, `$NAME:x`, a leading `=` and `$VAR` as a command all
+/// work, so the zsh rows stay quiet there (#1936).
+fn shell_is_zsh() -> bool {
+    match std::env::var_os("SHELL") {
+        Some(shell) => std::path::Path::new(&shell)
+            .file_name()
+            .is_some_and(|name| name == "zsh"),
+        None => cfg!(target_os = "macos"),
+    }
+}
+
 /// Evaluate all six shell-trap matchers against `command`. Pure and
-/// OS-parameterized so macOS `timeout` detection is testable on every platform.
-fn check_command(command: &str, is_macos: bool) -> Option<String> {
+/// OS- and shell-parameterized so every row is testable on every platform.
+/// The four zsh rows fire only when `is_zsh`.
+fn check_command(command: &str, is_macos: bool, is_zsh: bool) -> Option<String> {
     if command.trim().is_empty() {
         return None;
     }
@@ -69,16 +83,16 @@ fn check_command(command: &str, is_macos: bool) -> Option<String> {
     if has_gate_piped_to_filter(command, &segments) {
         nudges.push(NUDGE_GATE_PIPED);
     }
-    if has_pipestatus_literal(command) {
+    if is_zsh && has_pipestatus_literal(command) {
         nudges.push(NUDGE_PIPESTATUS);
     }
-    if has_unbraced_zsh_modifier(command) {
+    if is_zsh && has_unbraced_zsh_modifier(command) {
         nudges.push(NUDGE_UNBRACED_MODIFIER);
     }
-    if has_leading_equals_arg(&segments) {
+    if is_zsh && has_leading_equals_arg(&segments) {
         nudges.push(NUDGE_LEADING_EQUALS);
     }
-    if has_var_command(&segments) {
+    if is_zsh && has_var_command(&segments) {
         nudges.push(NUDGE_VAR_COMMAND);
     }
     if is_macos && has_timeout_command(&segments) {
@@ -360,7 +374,7 @@ mod tests {
     use cadence_hooks_core::test_builders::{make_bash, make_write};
 
     fn assert_nudges(cmd: &str, is_macos: bool, expected: &str) {
-        let got = check_command(cmd, is_macos);
+        let got = check_command(cmd, is_macos, true);
         assert!(
             got.as_deref().is_some_and(|m| m.contains(expected)),
             "expected nudge containing {expected:?} for {cmd:?}, got {got:?}"
@@ -368,7 +382,7 @@ mod tests {
     }
 
     fn assert_silent(cmd: &str, is_macos: bool) {
-        let got = check_command(cmd, is_macos);
+        let got = check_command(cmd, is_macos, true);
         assert!(got.is_none(), "expected silence for {cmd:?}, got {got:?}");
     }
 
@@ -501,6 +515,30 @@ mod tests {
         assert_silent("echo timeout 10", true);
     }
 
+    // --- zsh rows on bash (#1936) ---
+
+    #[test]
+    fn zsh_rows_stay_silent_on_bash() {
+        for cmd in [
+            r#"cargo test 2>&1 | tail -5; echo "rc=${PIPESTATUS[0]}""#,
+            r#"git push origin "$SHA:refs/heads/feat""#,
+            "echo =foo",
+            "CMD='git status'; $CMD",
+            "set -- $ARGS",
+        ] {
+            let got = check_command(cmd, false, false);
+            assert!(
+                got.is_none(),
+                "expected silence on bash for {cmd:?}, got {got:?}"
+            );
+        }
+        // The shell-agnostic rows still fire on bash.
+        let piped = check_command("cargo test | tail -3", false, false);
+        assert!(piped.is_some_and(|m| m.contains(NUDGE_GATE_PIPED)));
+        let timeout = check_command("timeout 10 cargo test", true, false);
+        assert!(timeout.is_some_and(|m| m.contains(NUDGE_MACOS_TIMEOUT)));
+    }
+
     // --- Check trait contract ---
 
     #[test]
@@ -521,6 +559,7 @@ mod tests {
     fn multiple_matched_shapes_join_into_one_nudge() {
         let msg = check_command(
             r#"timeout 5 git push origin "$SHA:refs/heads/b" | tail -3"#,
+            true,
             true,
         )
         .expect("should nudge");

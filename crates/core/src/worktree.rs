@@ -126,9 +126,34 @@ pub(crate) fn git_dir_is_common_dir(git_dir: &Path, repo_root: &Path) -> bool {
         std::fs::canonicalize(git_dir),
         std::fs::canonicalize(&common_dir),
     ) {
-        (Ok(g), Ok(c)) => g == c,
+        (Ok(g), Ok(c)) => g == c && !is_linked_worktree_submodule(&g),
         _ => false,
     }
+}
+
+/// True when a canonical git-dir is a submodule's, stored under a linked
+/// worktree's admin dir: `<common>/worktrees/<wt>/modules/<name>` (nested
+/// submodules add more `modules/<name>` levels).
+///
+/// A submodule's git-dir has no `commondir`, so it reads as its own common dir
+/// and would otherwise classify as a primary checkout. Inside a linked worktree
+/// it is part of that worktree, so it is not primary (cadence-hooks#1937). A
+/// submodule of a primary checkout (`<common>/modules/<name>`) is left alone.
+///
+/// The admin dir must hold both `commondir` and `gitdir` files, the layout
+/// `git worktree add` writes.
+pub(crate) fn is_linked_worktree_submodule(git_dir: &Path) -> bool {
+    git_dir.ancestors().skip(1).any(|dir| {
+        dir.file_name().is_some_and(|n| n == "modules")
+            && dir.parent().is_some_and(|admin| {
+                admin
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == "worktrees")
+                    && admin.join("commondir").is_file()
+                    && admin.join("gitdir").is_file()
+            })
+    })
 }
 
 /// Does `path` live under a temp root? `tmpdir` is the `$TMPDIR` value, when
@@ -566,6 +591,69 @@ mod tests {
     }
 
     // --- is_primary_checkout ---
+
+    /// A superproject `super` with submodule `sub` (checked out in the primary)
+    /// and a linked worktree `wt` with the submodule initialized there too.
+    /// Returns `(primary_sub, linked_sub)`.
+    fn superproject_with_submodule(tmp: &Path) -> (PathBuf, PathBuf) {
+        use crate::git_fixtures::{git_in, init_repo};
+        let upstream = tmp.join("upstream");
+        let primary = tmp.join("super");
+        std::fs::create_dir_all(&upstream).unwrap();
+        std::fs::create_dir_all(&primary).unwrap();
+        init_repo(&upstream);
+        init_repo(&primary);
+        let up = upstream.to_string_lossy();
+        git_in(
+            &primary,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                &up,
+                "sub",
+            ],
+        );
+        git_in(&primary, &["commit", "-q", "-m", "add sub"]);
+        let wt = tmp.join("wt");
+        let wt_s = wt.to_string_lossy();
+        git_in(&primary, &["worktree", "add", "-q", &wt_s, "-b", "feat/x"]);
+        git_in(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "-q",
+                "--init",
+            ],
+        );
+        (primary.join("sub"), wt.join("sub"))
+    }
+
+    #[test]
+    fn submodule_in_a_linked_worktree_is_not_primary() {
+        // cadence-hooks#1937: the submodule's git-dir sits under
+        // `.git/worktrees/wt/modules/sub` and has no `commondir`.
+        let tmp = tempfile::tempdir().unwrap();
+        let (primary_sub, linked_sub) = superproject_with_submodule(tmp.path());
+        assert!(
+            !is_primary_checkout(linked_sub.to_str().unwrap()),
+            "a submodule inside a linked worktree is part of that worktree"
+        );
+        let state = crate::gitstate::GitState::resolve(&linked_sub).unwrap();
+        assert!(!state.is_primary());
+        // Control: a submodule of the primary checkout still reads as primary.
+        assert!(is_primary_checkout(primary_sub.to_str().unwrap()));
+        assert!(
+            crate::gitstate::GitState::resolve(&primary_sub)
+                .unwrap()
+                .is_primary()
+        );
+    }
 
     #[test]
     fn primary_checkout_when_git_is_dir() {

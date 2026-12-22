@@ -96,29 +96,82 @@ fn unknown_subcommand_writes_version_mismatch_row() {
 #[test]
 fn repeated_unknown_subcommand_writes_one_version_mismatch_row_per_pair() {
     let tmp = tempfile::tempdir().unwrap();
-    let run = |ns: &str, sub: &str| {
-        let out = cadence_hooks()
-            .args([ns, sub])
-            .env("CADENCE_METRICS_DIR", tmp.path())
-            .output()
-            .expect("failed to execute binary");
-        // Dropping the row never changes the exit code or the stderr notice.
-        assert_eq!(out.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&out.stderr).contains("unrecognized subcommand"));
+    // The first call of a pair today shows the notice and exits 1; a repeat
+    // exits 0 with nothing on stderr, so Claude Code stops showing "hook
+    // failed" on every matching call (#1848).
+    let run = |ns: &str, sub: &str, first: bool| {
+        let out = run_with_stdin(
+            &[ns, sub],
+            tmp.path(),
+            br#"{"hook_event_name":"PreToolUse","session_id":"s"}"#,
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if first {
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{stderr}");
+            assert!(stderr.is_empty(), "a repeat is silent: {stderr}");
+        }
     };
-    for _ in 0..3 {
-        run("future-plugin", "some-hook");
+    for call in 0..3 {
+        run("future-plugin", "some-hook", call == 0);
     }
     assert_eq!(failopen_rows(tmp.path()).len(), 1, "same pair: one row");
-    // The marker lives beside the ledger it rate-limits, not in the config dir.
+    // The markers live beside the ledger they rate-limit, not in the config
+    // dir: one for the row, one for the notice.
     let markers = std::fs::read_dir(tmp.path().join("state"))
         .expect("the claim writes under <metrics_dir>/state")
         .count();
-    assert_eq!(markers, 1, "one marker for the one pair");
-    run("future-plugin", "other-hook");
+    assert_eq!(
+        markers, 2,
+        "a row marker and a notice marker for the one pair"
+    );
+    run("future-plugin", "other-hook", true);
     let rows = failopen_rows(tmp.path());
     assert_eq!(rows.len(), 2, "a second pair gets its own row: {rows:?}");
     assert_eq!(rows[1]["subcommand"], "other-hook");
+}
+
+/// Run the binary with `stdin` piped in, against `metrics_dir`.
+fn run_with_stdin(args: &[&str], metrics_dir: &std::path::Path, stdin: &[u8]) -> Output {
+    let mut child = cadence_hooks()
+        .args(args)
+        .env("CADENCE_METRICS_DIR", metrics_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn binary");
+    if let Some(mut pipe) = child.stdin.take() {
+        match pipe.write_all(stdin) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            Err(e) => panic!("failed to write child stdin: {e}"),
+        }
+    }
+    child.wait_with_output().expect("failed to wait on binary")
+}
+
+/// A hand run that clap rejects fails every time: an unknown flag on a known
+/// command (`redact-scan --bad-flag`) and an unknown subcommand with no hook
+/// payload on stdin. A silent exit 0 there reads as a clean run (#1917 review).
+#[test]
+fn a_cli_typo_fails_every_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["cadence", "redact-scan", "--no-such-flag"][..],
+        &["cadence", "redact-scan", "--other-bad-flag"][..],
+        &["future-plugin", "some-hook"][..],
+    ] {
+        for _ in 0..2 {
+            let out = run_with_stdin(args, tmp.path(), b"some text to scan");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("unrecognized"), "{args:?}: {stderr}");
+            assert!(!stderr.contains("once a day"), "{args:?}: {stderr}");
+        }
+    }
 }
 
 #[test]
