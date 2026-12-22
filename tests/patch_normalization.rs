@@ -17,7 +17,7 @@
 
 mod support;
 
-use cadence_hooks_core::{HookInput, MetricsInput};
+use cadence_hooks_core::{BATCH_NOTE, HookInput, MetricsInput};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -349,6 +349,7 @@ fn a_malformed_patch_body_blocks_and_is_never_echoed() {
         !stderr.contains("SECRET_VALUE"),
         "the patch body must never be echoed: {stderr}"
     );
+    assert_eq!(stderr.matches(BATCH_NOTE).count(), 1, "{stderr}");
 
     // Control: the same unenumerable patch on a NON-security-critical hook
     // still fails open, so the block above is the criticality check deciding
@@ -395,6 +396,7 @@ fn conflicting_patch_bodies_are_rejected_without_echoing_them() {
             stderr.contains("apply_patch payload contains conflicting patch bodies"),
             "the diagnostic must name the conflict: {stderr}"
         );
+        assert_eq!(stderr.matches(BATCH_NOTE).count(), 1, "{stderr}");
         assert!(!stderr.contains("benign.txt"), "{stderr}");
         assert!(!stderr.contains("secret.env"), "{stderr}");
         assert!(!stderr.contains("AKIAIOSFODNN7EXAMPLE"), "{stderr}");

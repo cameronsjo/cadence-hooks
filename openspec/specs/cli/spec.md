@@ -50,7 +50,7 @@ The report MUST show a `CADENCE_DISABLE` entry that matches no hook only through
 - **THEN** the `enforce-worktree` entry reads `"remote":"self-disable"`
 
 ### Requirement: Try runs a hook on a sample
-`cadence-hooks try <namespace> <hook>` SHALL run the named hook as a child of the same binary with a sample payload on its stdin, print `Hook:`, `Event:`, `Payload:` and `Outcome:` lines and then the hook's decoded stdout and its stderr, and SHALL exit with the hook's own code. The outcome label MUST be `ALLOW`, `NUDGE`, `LOOP-BLOCK (re-prompt)`, `BLOCK` or `ERROR (non-blocking)`. The child SHALL write metrics to a scratch directory, never the operator's.
+`cadence-hooks try <namespace> <hook>` SHALL run the named hook as a child of the same binary with a sample payload on its stdin, print `Hook:`, `Event:`, `Payload:` and `Outcome:` lines and then the hook's decoded stdout and its stderr, and SHALL exit with the hook's own code. The outcome label SHALL follow "Try outcome labels". The child SHALL write metrics to a scratch directory, never the operator's.
 
 #### Scenario: Default sample
 - **WHEN** `cadence-hooks try cadence git-safety` runs
@@ -146,7 +146,7 @@ When `CLAUDECODE` is non-empty, `configure` without `--list` and `configure guar
 - **THEN** it prints `Detected GitHub identity via` and the login before writing
 
 ### Requirement: Migrate-config command surface
-`cadence-hooks migrate-config` SHALL resolve the git root from the current directory and exit 1 with `not inside a git repository` when there is none. It SHALL print a line per section written and per legacy file renamed, a `skipped` line for a section needing attention, then a summary or `nothing to migrate`, and SHALL exit 0. A rename failure after a successful write MUST still print what succeeded and exit 1.
+`cadence-hooks migrate-config` SHALL resolve the git root from the current directory and exit 1 with `not inside a git repository` when there is none. It SHALL print a line per section written and per legacy file renamed, a `skipped` line for a section needing attention, then a summary per "Migrate-config summary names skipped files", and SHALL exit 0 unless that requirement says exit 1. A rename failure after a successful write MUST still print what succeeded and exit 1.
 
 #### Scenario: Outside a repository
 - **WHEN** `cadence-hooks migrate-config` runs in a directory with no git root above it
@@ -162,3 +162,36 @@ When `CLAUDECODE` is non-empty, `configure` without `--list` and `configure guar
 #### Scenario: Version
 - **WHEN** `cadence-hooks --version` runs
 - **THEN** it prints `cadence-hooks ` followed by the package version and exits 0
+
+### Requirement: Allowlist write keeps the settings file
+`configure guardrails` SHALL replace the settings file atomically and MUST keep an existing file's permissions. When the settings path is a symlink it SHALL write the file the link resolves to and MUST leave the link in place. It MUST refuse to write through a link that does not resolve.
+
+#### Scenario: Settings file symlinked into dotfiles
+- **WHEN** `settings.json` is a link to a `0600` file in a dotfiles repo and `configure guardrails --yes --owners me` runs
+- **THEN** the link is still a link, the dotfiles file holds the new allowlist, and its mode is still `0600`
+
+#### Scenario: Dangling link
+- **WHEN** `settings.json` is a link to a missing file
+- **THEN** it reports the link and writes nothing
+
+### Requirement: Try outcome labels
+The `try` outcome label MUST be `ALLOW`, `NUDGE`, `LOOP-BLOCK (re-prompt)`, `ASK (permission prompt)`, `DENY`, `ALLOW (permission granted)`, `REWRITE (tool output replaced)`, `BLOCK` or `ERROR (non-blocking)`. A `permissionDecision` or an `updatedToolOutput` in the hook's stdout MUST set the label ahead of any context beside it, and its reason or replacement output SHALL be printed as text.
+
+#### Scenario: Ask shown as ASK
+- **WHEN** `try cadence guard-secret-dump` runs on a Bash `op read op://v/i/token | gh auth login --with-token` payload
+- **THEN** the outcome is `ASK (permission prompt) (exit 0)` and the permission reason is printed as text, not as the JSON envelope
+
+#### Scenario: Rewrite shown as REWRITE
+- **WHEN** a hook's stdout carries `hookSpecificOutput.updatedToolOutput` and `additionalContext`
+- **THEN** the outcome is `REWRITE (tool output replaced)` and the replacement output is printed
+
+### Requirement: Migrate-config summary names skipped files
+`migrate-config` MUST print `nothing to migrate` only when no legacy file exists. Otherwise its summary SHALL count sections written, files renamed, and legacy files skipped and left in place. A legacy file that is present but unreadable (not a regular file, over 1 MiB, or not UTF-8) or invalid JSON MUST count as skipped and MUST make it exit 1, on every run until it is fixed or removed; a section already present in `cadence.json` alone MUST NOT.
+
+#### Scenario: Legacy files skipped
+- **WHEN** `.claude/cadence.json` already has a `terminology` section beside `.claude/terminology.json`, and `.claude/redaction.json` is not valid JSON
+- **THEN** it prints a `skipped` line for each, a summary counting `2 legacy file(s) skipped and left in place` and no `nothing to migrate`, and exits 1
+
+#### Scenario: No legacy file
+- **WHEN** `.claude/` holds neither legacy file
+- **THEN** it prints `nothing to migrate` and exits 0

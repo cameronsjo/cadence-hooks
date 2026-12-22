@@ -223,6 +223,11 @@ impl Logger for BackstopRecord {
         if input.hook_event_name.as_deref() != Some("SessionEnd") {
             return;
         }
+        // `/clear` ends the session but not the work (#1928): same gate as in
+        // `run_record`, ahead of the git work for the same reason.
+        if ends_for_clear(input.reason.as_deref()) {
+            return;
+        }
         let Some(cwd) = input.cwd.as_deref() else {
             return;
         };
@@ -256,7 +261,13 @@ impl Logger for BackstopRecord {
         }
         marker.ended = identity::utc_timestamp();
 
-        run_record(input.hook_event_name.as_deref(), &dir, &marker, last_out);
+        run_record(
+            input.hook_event_name.as_deref(),
+            input.reason.as_deref(),
+            &dir,
+            &marker,
+            last_out,
+        );
     }
 }
 
@@ -284,14 +295,20 @@ fn repo_has_live_peer(cwd: &str, own_dir: PathBuf, own_session_id: &str, stale_s
 /// in the same registry-read window, trading it for not crying wolf, the right
 /// bias for a best-effort nudge). The signal gate keeps a clean session (outro
 /// ran, or nothing was left) from writing a marker at all — which is what makes
-/// the next start silent automatically.
+/// the next start silent automatically. The `reason` gate skips a SessionEnd
+/// fired by `/clear`: the session that follows continues the same work, so
+/// its tree is not loose (#1928).
 pub fn run_record(
     hook_event_name: Option<&str>,
+    reason: Option<&str>,
     dir: &Path,
     marker: &LooseEndMarker,
     last_out: bool,
 ) {
     if hook_event_name != Some("SessionEnd") {
+        return;
+    }
+    if ends_for_clear(reason) {
         return;
     }
     if !last_out {
@@ -301,6 +318,20 @@ pub fn run_record(
         return;
     }
     let _ = write_marker(dir, marker);
+}
+
+/// True when a SessionEnd `reason` is `clear`: `/clear` (and plan mode's
+/// approve-and-clear) ends the session id, but the next session carries on
+/// with the same work in the same tree.
+fn ends_for_clear(reason: Option<&str>) -> bool {
+    reason == Some("clear")
+}
+
+/// True when a SessionStart `source` continues the previous session's work
+/// (`clear`, `compact`) rather than starting fresh. Such a start neither
+/// shows nor consumes the marker: a fresh start later still gets it.
+fn continues_the_work(source: Option<&str>) -> bool {
+    matches!(source, Some("clear" | "compact"))
 }
 
 /// SessionStart check: surface (and consume) a marker left by the last session.
@@ -332,7 +363,7 @@ impl Check for BackstopWarn {
         let Some(dir) = registry::sessions_dir(cwd) else {
             return CheckResult::allow();
         };
-        run_warn(&dir)
+        run_warn(input.source.as_deref(), &dir)
     }
 }
 
@@ -342,7 +373,12 @@ impl Check for BackstopWarn {
 /// the registry before returning its nudge — the marker is consumed on read, so
 /// a second start in the same repo is silent (idempotent). A present-but-signless
 /// marker (degenerate; the writer never produces one) is consumed silently.
-pub fn run_warn(dir: &Path) -> CheckResult {
+/// A start whose `source` continues the work (`clear`, `compact`) leaves the
+/// marker alone and stays silent (#1928).
+pub fn run_warn(source: Option<&str>, dir: &Path) -> CheckResult {
+    if continues_the_work(source) {
+        return CheckResult::allow();
+    }
     let Some(marker) = read_marker(dir) else {
         return CheckResult::allow();
     };
@@ -482,7 +518,13 @@ mod tests {
         // And the record is then skipped end to end.
         let out = TempDir::new().unwrap();
         let last_out = !repo_has_live_peer(&repo_cwd, own, "self", 600);
-        run_record(Some("SessionEnd"), out.path(), &marker(2, 1, 0), last_out);
+        run_record(
+            Some("SessionEnd"),
+            None,
+            out.path(),
+            &marker(2, 1, 0),
+            last_out,
+        );
         assert!(read_marker(out.path()).is_none());
     }
 
@@ -522,7 +564,7 @@ mod tests {
     #[test]
     fn run_record_on_session_end_with_signals_writes_marker() {
         let tmp = TempDir::new().unwrap();
-        run_record(Some("SessionEnd"), tmp.path(), &marker(2, 1, 0), true);
+        run_record(Some("SessionEnd"), None, tmp.path(), &marker(2, 1, 0), true);
         let back = read_marker(tmp.path()).expect("marker written");
         assert_eq!(back.uncommitted, 2);
         assert_eq!(back.unpushed, 1);
@@ -535,7 +577,13 @@ mod tests {
         // (here PostToolUse) must NOT write a marker — else a marker would land
         // mid-session on the first tool call.
         let tmp = TempDir::new().unwrap();
-        run_record(Some("PostToolUse"), tmp.path(), &marker(2, 1, 0), true);
+        run_record(
+            Some("PostToolUse"),
+            None,
+            tmp.path(),
+            &marker(2, 1, 0),
+            true,
+        );
         assert!(
             read_marker(tmp.path()).is_none(),
             "a non-SessionEnd event must not write a marker"
@@ -545,8 +593,47 @@ mod tests {
     #[test]
     fn run_record_ignores_missing_event() {
         let tmp = TempDir::new().unwrap();
-        run_record(None, tmp.path(), &marker(2, 1, 0), true);
+        run_record(None, None, tmp.path(), &marker(2, 1, 0), true);
         assert!(read_marker(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn run_record_skips_a_session_end_from_clear() {
+        // `/clear` ends the session id, not the work: the next session carries
+        // on in the same tree, so nothing is loose (#1928).
+        let tmp = TempDir::new().unwrap();
+        run_record(
+            Some("SessionEnd"),
+            Some("clear"),
+            tmp.path(),
+            &marker(2, 1, 0),
+            true,
+        );
+        assert!(read_marker(tmp.path()).is_none(), "clear must not record");
+        run_record(
+            Some("SessionEnd"),
+            Some("prompt_input_exit"),
+            tmp.path(),
+            &marker(2, 1, 0),
+            true,
+        );
+        assert!(read_marker(tmp.path()).is_some(), "a real exit records");
+    }
+
+    #[test]
+    fn run_warn_keeps_the_marker_on_a_clear_or_compact_start() {
+        let tmp = TempDir::new().unwrap();
+        write_marker(tmp.path(), &marker(2, 0, 0)).unwrap();
+        for source in ["clear", "compact"] {
+            let r = run_warn(Some(source), tmp.path());
+            assert_eq!(r.outcome, Outcome::Allow, "{source}");
+            assert!(read_marker(tmp.path()).is_some(), "{source} kept it");
+        }
+        assert_eq!(
+            run_warn(Some("startup"), tmp.path()).outcome,
+            Outcome::Nudge
+        );
+        assert!(read_marker(tmp.path()).is_none(), "startup consumed it");
     }
 
     // --- run_record: signal gate ---
@@ -556,7 +643,7 @@ mod tests {
         // The clean-repo path: outro ran (or nothing was left) → git clean →
         // zero counts → no marker → next start is silent.
         let tmp = TempDir::new().unwrap();
-        run_record(Some("SessionEnd"), tmp.path(), &marker(0, 0, 0), true);
+        run_record(Some("SessionEnd"), None, tmp.path(), &marker(0, 0, 0), true);
         assert!(
             read_marker(tmp.path()).is_none(),
             "no signals → no marker (the silent-by-default guarantee)"
@@ -572,13 +659,19 @@ mod tests {
         // SessionEnd with real signals. The last session out (last_out = true)
         // is the only one that records.
         let tmp = TempDir::new().unwrap();
-        run_record(Some("SessionEnd"), tmp.path(), &marker(2, 1, 0), false);
+        run_record(
+            Some("SessionEnd"),
+            None,
+            tmp.path(),
+            &marker(2, 1, 0),
+            false,
+        );
         assert!(
             read_marker(tmp.path()).is_none(),
             "live peer present → no marker (don't cry wolf about live work)"
         );
         // And the last one out, same signals, does record.
-        run_record(Some("SessionEnd"), tmp.path(), &marker(2, 1, 0), true);
+        run_record(Some("SessionEnd"), None, tmp.path(), &marker(2, 1, 0), true);
         assert!(
             read_marker(tmp.path()).is_some(),
             "last session out records the loose ends"
@@ -590,7 +683,7 @@ mod tests {
     #[test]
     fn run_warn_no_marker_allows_silently() {
         let tmp = TempDir::new().unwrap();
-        let r = run_warn(tmp.path());
+        let r = run_warn(None, tmp.path());
         assert_eq!(r.outcome, Outcome::Allow);
         assert!(r.message.is_none());
     }
@@ -599,7 +692,7 @@ mod tests {
     fn run_warn_with_marker_nudges_and_deletes() {
         let tmp = TempDir::new().unwrap();
         write_marker(tmp.path(), &marker(3, 2, 1)).unwrap();
-        let r = run_warn(tmp.path());
+        let r = run_warn(None, tmp.path());
         assert_eq!(r.outcome, Outcome::Nudge);
         let msg = r.message.unwrap();
         assert!(msg.contains("3 uncommitted"), "count rendered: {msg}");
@@ -619,8 +712,8 @@ mod tests {
         // The one-shot guarantee: a second start in the same repo is silent.
         let tmp = TempDir::new().unwrap();
         write_marker(tmp.path(), &marker(1, 0, 0)).unwrap();
-        assert_eq!(run_warn(tmp.path()).outcome, Outcome::Nudge);
-        assert_eq!(run_warn(tmp.path()).outcome, Outcome::Allow);
+        assert_eq!(run_warn(None, tmp.path()).outcome, Outcome::Nudge);
+        assert_eq!(run_warn(None, tmp.path()).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -629,7 +722,7 @@ mod tests {
         // render an empty "ended with loose ends: ." nudge — consume and allow.
         let tmp = TempDir::new().unwrap();
         write_marker(tmp.path(), &marker(0, 0, 0)).unwrap();
-        let r = run_warn(tmp.path());
+        let r = run_warn(None, tmp.path());
         assert_eq!(r.outcome, Outcome::Allow);
         assert!(read_marker(tmp.path()).is_none(), "still consumed");
     }
@@ -639,8 +732,8 @@ mod tests {
     #[test]
     fn record_then_warn_round_trips_counts() {
         let tmp = TempDir::new().unwrap();
-        run_record(Some("SessionEnd"), tmp.path(), &marker(5, 0, 0), true);
-        let r = run_warn(tmp.path());
+        run_record(Some("SessionEnd"), None, tmp.path(), &marker(5, 0, 0), true);
+        let r = run_warn(None, tmp.path());
         assert_eq!(r.outcome, Outcome::Nudge);
         assert!(r.message.unwrap().contains("5 uncommitted"));
     }
@@ -827,7 +920,7 @@ mod tests {
 
         assert!(read_marker(tmp.path()).is_none());
         // And the warning path stays silent rather than nudging with it.
-        assert_eq!(run_warn(tmp.path()).outcome, Outcome::Allow);
+        assert_eq!(run_warn(None, tmp.path()).outcome, Outcome::Allow);
     }
 
     #[cfg(unix)]
@@ -859,7 +952,7 @@ mod tests {
             elapsed,
             std::time::Duration::from_secs(2),
         );
-        assert_eq!(run_warn(tmp.path()).outcome, Outcome::Allow);
+        assert_eq!(run_warn(None, tmp.path()).outcome, Outcome::Allow);
     }
 
     #[test]

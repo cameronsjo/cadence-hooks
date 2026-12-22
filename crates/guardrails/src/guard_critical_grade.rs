@@ -35,6 +35,34 @@ const RULING_ENV: &str = "CADENCE_ALLOW_CRITICAL_GRADE";
 /// cluster (`-tfoo`) belongs to them, so it is not scanned for `l`.
 const VALUE_SHORTS: &[char] = &['t', 'b', 'F', 'R', 'a', 'm', 'p', 'T', 'B', 'H', 'r', 'e'];
 
+/// Short flags whose value is the next word when the cluster ends on them.
+/// `-e` (`--editor`) is a switch, so it is left out (#1919).
+const SHORTS_TAKING_NEXT: &[char] = &['t', 'b', 'F', 'R', 'a', 'm', 'p', 'T', 'B', 'H', 'r'];
+
+/// Long flags of `gh issue|pr create|edit` that take a value. Their value is
+/// skipped, so body text that starts with `-` is never read as a flag (#1919).
+const VALUE_LONGS: &[&str] = &[
+    "title",
+    "body",
+    "body-file",
+    "repo",
+    "assignee",
+    "milestone",
+    "project",
+    "template",
+    "base",
+    "head",
+    "reviewer",
+    "recover",
+    "remove-label",
+    "add-assignee",
+    "remove-assignee",
+    "add-project",
+    "remove-project",
+    "add-reviewer",
+    "remove-reviewer",
+];
+
 /// Why a segment was refused.
 #[derive(Debug, PartialEq, Eq)]
 struct Finding {
@@ -92,6 +120,8 @@ fn issue_pr_finding(argv: &[String]) -> Option<Finding> {
                         argv.get(i).cloned()
                     }
                 };
+            } else if inline.is_none() && VALUE_LONGS.contains(&name) {
+                i += 1;
             }
         } else if let Some(cluster) = u.strip_prefix('-') {
             for (idx, c) in cluster.char_indices() {
@@ -106,6 +136,9 @@ fn issue_pr_finding(argv: &[String]) -> Option<Finding> {
                     break;
                 }
                 if VALUE_SHORTS.contains(&c) {
+                    if idx + c.len_utf8() == cluster.len() && SHORTS_TAKING_NEXT.contains(&c) {
+                        i += 1;
+                    }
                     break;
                 }
             }
@@ -365,6 +398,9 @@ mod tests {
             "gh issue create --label kind:bug --label likelihood:critical",
             "gh issue create -l impact:critical",
             "gh issue create -limpact:critical",
+            "gh issue create --body '- x' -l impact:critical",
+            "gh issue create -t '-x' --label impact:critical",
+            "gh issue create -e -l impact:critical",
             "gh issue create -wl impact:critical",
             "gh issue new --label impact:critical",
             "gh pr create --label impact:critical --fill",
@@ -418,6 +454,12 @@ mod tests {
             "echo gh issue edit 12 --add-label impact:critical",
             "git commit -m 'gh issue edit --add-label impact:critical'",
             "grep -r impact:critical .",
+            // A flag's value is not a flag, even when it starts with `-` (#1919).
+            "gh pr create --title Tidy --body \"- Only lint \\`src/\\` now\"",
+            "gh pr create --title x --body '- fix link to $HOME docs'",
+            "gh issue create -t x -b '- fix link to $HOME docs'",
+            "gh issue create --title '-l $X' --body y",
+            "gh pr edit 3 --remove-label '-l$X'",
         ] {
             assert!(!blocks(cmd), "must pass: {cmd}");
         }

@@ -54,10 +54,10 @@
 //!   the argv check runs first and exits the process, so a name exempt in this
 //!   list and absent from the argv arms would still never run. `main`'s test
 //!   module holds them together in both directions.
-//! - `CADENCE_DISABLE` is **per hook name**: a comma-separated list matched
-//!   against the canonical registry name, exactly, case-sensitively, after
-//!   trimming surrounding whitespace from each entry. Empty entries are
-//!   ignored, so `a,,b` and `a, b` both name `a` and `b`.
+//! - `CADENCE_DISABLE` is **per hook name**: a list separated by commas or
+//!   whitespace, matched against the canonical registry name, exactly,
+//!   case-sensitively. Empty entries are ignored, so `a,,b`, `a, b` and
+//!   `a b` all name `a` and `b`.
 //!
 //! # Project-scope settings write every `CADENCE_*` variable
 //!
@@ -84,6 +84,8 @@
 //! `CADENCE_ALLOW_SENSITIVE_TERMS` downgrades `redact-external-content`'s
 //! identity-tier block to a nudge, and that guard is in [`PROTECTED_GUARDS`]:
 //! no bypass banner prints, only a provenance row in `bypasses.jsonl`.
+//! `CADENCE_ALLOW_SECRET_OUTPUT` turns off `redact-secret-output`'s masking,
+//! though that hook is in [`PROTECTED_GUARDS`] too.
 //! `CADENCE_METRICS_DIR` relocates that ledger, so one `env` block setting
 //! both leaves no durable record where the operator's tooling reads
 //! (cadence-hooks#963 holds the design call). `CADENCE_ALLOW_MAIN` and
@@ -171,6 +173,10 @@ pub const PROTECTED_GUARDS: &[&str] = &[
     // per-repo allowlist and originAudience, both config edits. Without this
     // line, one environment variable silently disarms the leak protection.
     "redact-external-content",
+    // Masks secret values in Bash output before the transcript keeps them.
+    // A secret that reaches the transcript is the same harm the leak guard
+    // stops, so one CADENCE_DISABLE entry must not turn masking off (#1760).
+    "redact-secret-output",
     "git-safety",
     "guard-gh-dangerous",
     "guard-gh-write",
@@ -296,13 +302,13 @@ pub fn is_protected(hook_name: &str) -> bool {
 
 /// The hook names a raw `CADENCE_DISABLE` value asks to switch off.
 ///
-/// Entries are trimmed and empties dropped, so `" a , , b "` yields `a`, `b`.
-/// Names are returned as written — resolution, not validation: a name matching
+/// Commas and whitespace both separate entries, like
+/// [`crate::config::parse_env_list`], because models write either; empties are
+/// dropped, so `" a , , b c"` yields `a`, `b`, `c`. Names are returned as written — resolution, not validation: a name matching
 /// no registered hook is still an ask, and a caller that wants to report
 /// unknown names needs to see them.
 pub fn disable_list(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split(',')
-        .map(str::trim)
+    raw.split(|c: char| c == ',' || c.is_whitespace())
         .filter(|name| !name.is_empty())
 }
 
@@ -673,6 +679,23 @@ mod tests {
         assert_eq!(disable_list("").count(), 0);
         assert_eq!(disable_list("   ").count(), 0);
         assert_eq!(disable_list(",,,").count(), 0);
+    }
+
+    #[test]
+    fn disable_list_accepts_whitespace_separators() {
+        let parsed: Vec<&str> = disable_list("warn-main-branch enforce-worktree\tx,\ny").collect();
+        assert_eq!(
+            parsed,
+            vec!["warn-main-branch", "enforce-worktree", "x", "y"]
+        );
+        assert_eq!(
+            resolve_from(
+                None,
+                Some("warn-main-branch enforce-worktree"),
+                "enforce-worktree"
+            ),
+            BypassState::Disabled
+        );
     }
 
     #[test]
