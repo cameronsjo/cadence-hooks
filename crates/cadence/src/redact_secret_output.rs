@@ -1789,16 +1789,34 @@ fn url_first_word(value: &str) -> bool {
 const MAX_SCHEME: usize = 32;
 
 /// The most wrapper bytes [`url_first_word`] passes over at once.
-const MAX_WRAP: usize = 4;
+const MAX_WRAP: usize = 16;
 
-/// `v` past at most [`MAX_WRAP`] opening wrapper bytes.
+/// `v` past an opening wrapper of at most [`MAX_WRAP`] bytes: `[`, `(`, `{`,
+/// `<`, a backtick, `$`, a quote, `*` and blanks between them (`[ "…`, Node's
+/// array print; `**…`), and a call prefix (`Some(`, Rust's Debug print).
 fn skip_wrap(v: &[u8]) -> &[u8] {
-    let n = v
-        .iter()
-        .take(MAX_WRAP)
-        .take_while(|b| matches!(b, b'[' | b'(' | b'{' | b'<' | b'`' | b'$' | b'"' | b'\''))
-        .count();
-    &v[n..]
+    let mut i = 0;
+    while i < MAX_WRAP {
+        match v.get(i) {
+            Some(b'[' | b'(' | b'{' | b'<' | b'`' | b'$' | b'"' | b'\'' | b'*' | b' ' | b'\t') => {
+                i += 1;
+            }
+            Some(b) if b.is_ascii_alphabetic() => {
+                let n = v[i..]
+                    .iter()
+                    .take(MAX_WRAP)
+                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+                    .count();
+                if i + n < MAX_WRAP && v.get(i + n) == Some(&b'(') {
+                    i += n + 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    &v[i..]
 }
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
@@ -6030,6 +6048,15 @@ mod tests {
             format!("webhook: !secret https://example.com/h/{v}"),
             format!("webhook: &hook https://example.com/h/{v}"),
             format!("x WEBHOOK=(https://example.com/h/{v})"),
+            // #1910 review: a spaced bracket (Node), `Some(…)` (Rust Debug),
+            // and either inside `**…**`.
+            format!("webhook: [ \"https://example.com/h/{v}\" ]"),
+            format!("webhook: Some(\"https://example.com/h/{v}\")"),
+            format!("Config {{ webhook: Some(\"https://example.com/h/{v}\"), id: 1 }}"),
+            format!("webhook: **[ \"https://example.com/h/{v}\" ]**"),
+            format!("webhook: **Some(\"https://example.com/h/{v}\")**"),
+            format!("**webhook**: https://example.com/h/{v}"),
+            format!("x webhook=[ \"https://example.com/h/{v}\" ]"),
         ] {
             let out = masked(&input);
             assert!(!out.contains(&v) && out.contains(m), "{input:?} -> {out:?}");
@@ -6049,6 +6076,9 @@ mod tests {
             "WEBHOOK=enabled # see https://example.com/docs",
             "Error: webhook: enabled, see https://example.com/docs",
             "WEBHOOK  enabled https://example.com",
+            "webhook: enabled (see https://example.com/docs)",
+            "webhook: f(x) https://example.com/docs",
+            "webhook: [ enabled ]",
             // A stated limit (spec "Scheme-less webhook value"): a webhook
             // secret printed without its URL is not caught, as the price of
             // reading `webhook: <setting>` lines (#1910 review).
