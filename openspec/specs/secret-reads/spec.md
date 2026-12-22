@@ -359,19 +359,23 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers webhook URLs
-`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`…/IncomingWebhook/`, the rest of the path) webhook URL, and the value of a name ending in `webhook`, `webhook_url` or `webhook_uri`. A name ending in `webhook` with no strong word before it SHALL leave a plain setting word readable (`enabled`). Scheme, host and ids SHALL stay readable.
+`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`…/IncomingWebhook/`, the rest of the path) webhook URL, and the value of a name ending in `webhook`, `webhook_url` or `webhook_uri`. A name ending in `webhook` with no strong word before it SHALL leave only a lone plain setting word readable (`enabled`). Scheme, host and ids SHALL stay readable.
 
 #### Scenario: Webhook URLs
 - **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://hooks.slack.com/triggers/T0001/123456/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, a Teams `…/IncomingWebhook/<value>` URL, `WEBHOOK_URL=https://example.com/hook/<value>`, `SLACK_WEBHOOK=https://example.com/x/<value>`, `webhook: [ "https://example.com/x/<value>" ]`, `webhook: Some("https://example.com/x/<value>")`, `SLACK_WEBHOOK=123456/<value>`, `AUTH_WEBHOOK=<value>`, or `SECRET_WEBHOOK=<value>`
 - **THEN** the hook masks `<value>`
 
 #### Scenario: Webhook metadata
-- **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, `webhook: cert-manager-webhook`, or `webhook: enabled  # docs: https://example.com`
+- **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, or `webhook: cert-manager-webhook`
 - **THEN** the hook leaves the output unchanged
 
 #### Scenario: Plain webhook setting
-- **WHEN** a Bash command prints `webhook: cert-manager-webhook`, `{"msg":"webhook: enabled, password: <value>"}` or `--set webhook=enabled,adminPassword=<value>`
-- **THEN** the setting stays readable and the hook masks `<value>`
+- **WHEN** a Bash command prints `webhook: cert-manager-webhook`, `{"webhook": "enabled"}` or `webhook: enabled  # docs: https://example.com`
+- **THEN** the hook leaves the output unchanged
+
+#### Scenario: Webhook value that is not a lone setting
+- **WHEN** a Bash command prints `{"msg":"webhook: enabled, password: <value>"}`, `--set webhook=enabled,adminPassword=<value>` or `webhook: enabled;password: <value>`
+- **THEN** the hook masks from the webhook value to the end of the field, `<value>` included
 
 ### Requirement: Output masking covers XML-shaped secrets
 `redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` or `<string>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
