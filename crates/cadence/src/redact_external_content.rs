@@ -1743,6 +1743,16 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
         }
     }
     let (identity_list, status) = identity::load();
+    // A text the identity scan could not read is said once on stderr, and
+    // only where the machine has the tier: one with no term source has
+    // nothing the scan failed to do. The verdict is unchanged: fail open.
+    // Said before the block below, which can stop on another text of the
+    // same post.
+    if identity_list.is_armed() || status.blocks_posts() {
+        for note in &notes {
+            eprintln!("{note}");
+        }
+    }
     // A term source that is there but cannot be used: the machine expects
     // the tier, and nothing can be checked against it, so the post stops
     // (cameronsjo/cadence-hooks#1617). An absent file stays inert.
@@ -1752,14 +1762,6 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
             message = format!("{}\n{message}", credential_scan::render(&cred_hits));
         }
         return CheckResult::block(message);
-    }
-    // A text the identity scan could not read is said once on stderr, and
-    // only where the machine has the tier: one with no term source has
-    // nothing the scan failed to do. The verdict is unchanged: fail open.
-    if identity_list.is_armed() || status.blocks_posts() {
-        for note in &notes {
-            eprintln!("{note}");
-        }
     }
     if bodies.is_empty() {
         return CheckResult::allow();
@@ -3314,18 +3316,36 @@ fn located(line: Option<usize>, error: &str) -> String {
 /// newer binary than this one exits 2 with the minimum-version line.
 pub fn run_validate_config() -> u8 {
     let (list, status) = identity::load();
+    let problems = term_source_problems(&list, &status);
+    for problem in &problems {
+        eprintln!("redact-scan: invalid term source: {problem}");
+    }
+    if !problems.is_empty() {
+        return 2;
+    }
+    let path = identity::terms_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    cadence_hooks_core::outln!(
+        "redact-scan: term source valid — {} term(s) [{path}]",
+        list.term_count()
+    );
+    0
+}
+
+/// Every problem `--validate-config` names, one line each and none of them
+/// shortened: the operator ran it to see the whole problem in their own file.
+fn term_source_problems(list: &identity::IdentityList, status: &identity::Status) -> Vec<String> {
     let path = identity::terms_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<unresolvable: no account home>".to_string());
     let mut errors: Vec<String> = Vec::new();
-    match &status {
+    match status {
         identity::Status::Absent => errors.push(format!("no term source at {path}")),
         identity::Status::Unreadable => errors.push(format!(
             "term source at {path} exists but could not be read (permissions, not a regular \
              file, or over the size cap)"
         )),
-        // The path goes last: each line is cut at a fixed width, and the
-        // error is what the block message sends the operator here for.
         identity::Status::Malformed { line, error } => errors.push(format!(
             "failed to parse: {} [{path}]",
             located(*line, error)
@@ -3339,22 +3359,16 @@ pub fn run_validate_config() -> u8 {
         status,
         identity::Status::Armed(_) | identity::Status::ZeroTerms
     ) {
-        errors.extend(identity::validate(&list));
+        errors.extend(identity::validate(list));
         if let Some(note) = list.too_new_note() {
             errors.push(note);
         }
     }
-    if errors.is_empty() {
-        cadence_hooks_core::outln!(
-            "redact-scan: term source valid — {} term(s) [{path}]",
-            list.term_count()
-        );
-        return 0;
-    }
-    for e in &errors {
-        eprintln!("redact-scan: invalid term source: {}", stderr_safe(e));
-    }
-    2
+    // Control characters go, so a value in the file can't write to the terminal.
+    errors
+        .iter()
+        .map(|e| e.chars().filter(|c| !c.is_control()).collect())
+        .collect()
 }
 
 /// Entry for the `redact-scan` CLI action. Returns the process exit code.
@@ -8786,6 +8800,33 @@ destinations = ["me/*", "them/exact"]
                 assert_eq!(run_validate_config(), *want, "source: {toml_body}");
             });
         }
+    }
+
+    /// A wrong-type value is echoed by the parser, so its message can be long.
+    /// The line, the whole message and the path all have to survive.
+    #[test]
+    fn validate_config_never_cuts_the_error_or_the_path() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/cadence");
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = "x".repeat(300);
+        std::fs::write(
+            dir.join("redaction.toml"),
+            format!("schema = 1\nterms = \"{long}\"\n"),
+        )
+        .unwrap();
+        with_account_home(home.path(), || {
+            let (list, status) = identity::load();
+            let problems = term_source_problems(&list, &status);
+            assert_eq!(problems.len(), 1, "{problems:?}");
+            let identity::Status::Malformed { error, .. } = &status else {
+                panic!("expected a parse failure, got {status:?}");
+            };
+            assert!(error.len() > 120, "the case needs a long error: {error}");
+            assert!(problems[0].contains(error.trim()), "{problems:?}");
+            assert!(problems[0].contains("redaction.toml"), "{problems:?}");
+            assert!(problems[0].contains("line 2"), "{problems:?}");
+        });
     }
 
     #[test]
