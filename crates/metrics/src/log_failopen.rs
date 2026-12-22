@@ -181,6 +181,41 @@ fn write_version_mismatch_once(
     }
 }
 
+/// True the first time today (UTC) a caller asks to show the notice for this
+/// (binary version, namespace, subcommand) mismatch, and false on every later
+/// call that day (cameronsjo/cadence-hooks#1848). A plugin wired to a hook
+/// this binary lacks fires on every matching tool call; Claude Code shows each
+/// exit-1 notice as "hook failed", so the notice shows once a day and the
+/// later calls pass silently.
+///
+/// The marker is named like the row's own marker, from a digest that also
+/// names it a notice, so `metrics rotate` prunes it with them. Fail-open
+/// (ADR-0001) toward showing: a marker that cannot be read or written shows
+/// the notice again.
+pub fn claim_version_mismatch_notice(
+    binary_version: &str,
+    namespace: Option<&str>,
+    subcommand: Option<&str>,
+) -> bool {
+    claim_version_mismatch_notice_in(
+        &common::metrics_dir(),
+        binary_version,
+        namespace,
+        subcommand,
+    )
+}
+
+fn claim_version_mismatch_notice_in(
+    dir: &Path,
+    binary_version: &str,
+    namespace: Option<&str>,
+    subcommand: Option<&str>,
+) -> bool {
+    let marker =
+        version_mismatch_marker(&format!("notice:{binary_version}"), namespace, subcommand);
+    common::claim_daily_alarm(dir, &marker, "shown")
+}
+
 /// Append one fail-open event to `<metrics_dir>/failopen.jsonl`.
 ///
 /// `reason` names the degradation (`"panic"` | `"parse"` | `"version_mismatch"`),
@@ -787,6 +822,39 @@ mod tests {
             Some("lab"),
             Some("nosuch")
         ));
+    }
+
+    #[test]
+    fn version_mismatch_notice_shows_once_a_day_per_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let claim = |sub: &str| {
+            claim_version_mismatch_notice_in(dir.path(), "1.0.0", Some("ns"), Some(sub))
+        };
+        assert!(claim("a"), "first call today shows the notice");
+        assert!(!claim("a"), "a repeat the same day is silent");
+        assert!(claim("b"), "another hook gets its own notice");
+        // The notice marker is not the row's marker, so claiming one never
+        // drops the other.
+        let row = version_mismatch_marker("1.0.0", Some("ns"), Some("a"));
+        assert!(!common::daily_alarm_seen(dir.path(), &row, "seen"));
+        for entry in std::fs::read_dir(dir.path().join("state")).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(crate::rotate::is_version_mismatch_marker(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn version_mismatch_notice_shows_when_no_marker_can_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state"), "").unwrap();
+        for _ in 0..2 {
+            assert!(claim_version_mismatch_notice_in(
+                dir.path(),
+                "1.0.0",
+                Some("ns"),
+                Some("a")
+            ));
+        }
     }
 
     #[test]
