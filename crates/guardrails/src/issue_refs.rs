@@ -3,7 +3,10 @@
 //! Both `warn_pr_issue_link` (boolean: does the PR body link an issue?) and
 //! `verify_pr_autoclose` (extraction: which issues does it close?) recognize
 //! the same GitHub closing keywords. One regex serves both so the pattern
-//! cannot drift between checks.
+//! cannot drift between checks, and one scanner ([`strip_not_prose`]) decides
+//! which text of a body is prose. Raw command text is the one exception:
+//! there backticks are shell syntax, so [`has_closing_keyword`] reads it as
+//! is, and only body text goes through the scanner.
 
 use cadence_hooks_core::display::sanitize_field;
 use cadence_hooks_core::gh_bodies::extract_bodies;
@@ -28,17 +31,35 @@ static CLOSING_KW_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// True when `text` contains at least one closing-keyword issue reference.
+/// Reads `text` as is: use it on shell command text, where backticks are
+/// command substitution. For a PR body use [`body_has_closing_keyword`].
 pub fn has_closing_keyword(text: &str) -> bool {
     CLOSING_KW_RE.is_match(text)
+}
+
+/// True when the prose of a PR `body` has a closing-keyword reference:
+/// HTML comments and code are skipped, as [`extract_refs`] skips them.
+pub fn body_has_closing_keyword(body: &str) -> bool {
+    CLOSING_KW_RE.is_match(&strip_not_prose(body, true))
+}
+
+/// How many closing-keyword issue references `text` contains.
+pub fn count_closing_keywords(text: &str) -> usize {
+    CLOSING_KW_RE.find_iter(text).count()
 }
 
 /// Extract sorted, deduplicated issue numbers from closing-keyword references.
 ///
 /// Finds all `closes #N`, `fixes #N`, `resolves #N` (and inflected variants),
 /// case-insensitively. Returns issue numbers sorted ascending with duplicates removed.
+///
+/// HTML comments, fenced code and inline code spans are skipped: GitHub
+/// does not read a closing keyword there, so a template comment or a code
+/// example never names an issue to verify or close (#1924).
 pub fn extract_refs(text: &str) -> Vec<u64> {
+    let prose = strip_not_prose(text, true);
     let mut nums: Vec<u64> = CLOSING_KW_RE
-        .captures_iter(text)
+        .captures_iter(&prose)
         // Same-repo only: a cross-repo `owner/repo#N` number would be closed
         // against the PR's own repo, closing the wrong repo's issue.
         .filter(|cap| cap.name("repo").is_none())
@@ -49,10 +70,109 @@ pub fn extract_refs(text: &str) -> Vec<u64> {
     nums
 }
 
-/// Code that is not prose: fenced blocks and inline code spans, where a `#N`
-/// is text, not a reference.
-static CODE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)```.*?```|`[^`\n]*`").expect("pattern should compile"));
+/// Stands in for each skipped region. Neither whitespace nor a word or ref
+/// character, so a keyword before the region and a `#N` after it never join
+/// into one reference ("Fixes `x` #12" names no issue).
+const SKIPPED: char = '\u{FFFC}';
+
+/// The text of `text` that GitHub reads as prose, with each skipped region
+/// replaced by [`SKIPPED`]. Skips fenced code blocks (backtick or tilde, closed
+/// by a fence of the same character at least as long, or running to the end),
+/// inline code spans (closed by a backtick run of the same length; an
+/// unmatched run is literal), and, when `comments` is set, HTML comments (an
+/// unterminated one runs to the end).
+pub(crate) fn strip_not_prose(text: &str, comments: bool) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let run_of = |at: usize, c: u8| bytes[at..].iter().take_while(|&&b| b == c).count();
+    let line_end = |at: usize| text[at..].find('\n').map_or(len, |r| at + r);
+    // A fence opener or closer at `at`: up to three spaces, then a run of
+    // three or more backticks or tildes. Returns (char, run length).
+    let fence_at = |at: usize| -> Option<(u8, usize)> {
+        let indent = bytes[at..]
+            .iter()
+            .take(4)
+            .take_while(|&&b| b == b' ')
+            .count();
+        if indent > 3 {
+            return None;
+        }
+        let c = *bytes.get(at + indent)?;
+        if c != b'`' && c != b'~' {
+            return None;
+        }
+        let n = run_of(at + indent, c);
+        (n >= 3).then_some((c, n))
+    };
+
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if comments && text[i..].starts_with("<!--") {
+            i = text[i + 4..].find("-->").map_or(len, |r| i + 4 + r + 3);
+            out.push(SKIPPED);
+            continue;
+        }
+        if (i == 0 || bytes[i - 1] == b'\n')
+            && let Some((c, n)) = fence_at(i)
+        {
+            let mut end = len;
+            let mut cursor = line_end(i);
+            while cursor < len {
+                let next = cursor + 1;
+                if next < len
+                    && let Some((c2, n2)) = fence_at(next)
+                {
+                    let close_end = line_end(next);
+                    let rest = text[next..close_end].trim_start_matches(' ');
+                    if c2 == c && n2 >= n && rest[n2..].trim().is_empty() {
+                        end = close_end;
+                        break;
+                    }
+                }
+                cursor = line_end(next.min(len));
+                if next >= len {
+                    break;
+                }
+            }
+            out.push(SKIPPED);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let n = run_of(i, b'`');
+            let mut j = i + n;
+            let mut closed = None;
+            while j < len {
+                if bytes[j] == b'`' {
+                    let m = run_of(j, b'`');
+                    if m == n {
+                        closed = Some(j + m);
+                        break;
+                    }
+                    j += m;
+                } else {
+                    j += 1;
+                }
+            }
+            match closed {
+                Some(end) => {
+                    out.push(SKIPPED);
+                    i = end;
+                }
+                None => {
+                    out.push_str(&text[i..i + n]);
+                    i += n;
+                }
+            }
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
 
 /// A bare `#N`: not glued to a word, path, `#`, `&` (an HTML entity), `.` or `-`
 /// before it, so `owner/repo#N` never matches. One to five digits, so a
@@ -64,7 +184,7 @@ static BARE_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// Sorted, deduplicated bare `#N` references in the prose of `body`
 /// (cameronsjo/cadence-hooks#150).
 pub fn bare_refs(body: &str) -> Vec<u64> {
-    let prose = CODE_RE.replace_all(body, " ");
+    let prose = strip_not_prose(body, false);
     let mut nums: Vec<u64> = BARE_REF_RE
         .captures_iter(&prose)
         .filter_map(|cap| cap.name("num")?.as_str().parse().ok())
@@ -192,6 +312,18 @@ mod tests {
     }
 
     #[test]
+    fn extract_refs_skips_code_and_html_comments() {
+        assert!(extract_refs("Example: `Closes #12`").is_empty());
+        assert!(extract_refs("<!-- e.g. Closes #123 -->").is_empty());
+        assert!(extract_refs("<!--\nFixes #4\n-->").is_empty());
+        assert!(extract_refs("```\nFixes #12\n```").is_empty());
+        assert_eq!(
+            extract_refs("<!-- Closes #1 --> Closes #2 `fixes #3`\n```\nfix #4\n```\nresolves #5"),
+            vec![2, 5]
+        );
+    }
+
+    #[test]
     fn has_closing_keyword_matches_cross_repo() {
         assert!(has_closing_keyword("Closes cameronsjo/cadence#308"));
         assert!(has_closing_keyword("Fixes owner/repo#5"));
@@ -202,6 +334,48 @@ mod tests {
     fn extract_refs_skips_cross_repo() {
         assert!(extract_refs("Closes owner/repo#5").is_empty());
         assert_eq!(extract_refs("Closes #3 and closes owner/repo#5"), vec![3]);
+    }
+
+    #[test]
+    fn skipped_regions_never_join_a_keyword_to_a_later_ref() {
+        assert!(extract_refs("Fixes `memory-guard` #12 regression").is_empty());
+        assert!(extract_refs("Fix <!-- note --> #13").is_empty());
+        assert!(!body_has_closing_keyword("Fixes `x` #12"));
+    }
+
+    #[test]
+    fn every_code_form_is_skipped() {
+        for body in [
+            "~~~\nFixes #4\n~~~",
+            "````\n```\nFixes #5\n```\n````",
+            "``a ` Fixes #6``",
+            "<!-- unterminated Fixes #7",
+            "```\nunterminated fence\nFixes #8",
+        ] {
+            assert!(extract_refs(body).is_empty(), "{body}");
+            assert!(!body_has_closing_keyword(body), "{body}");
+        }
+        // An unmatched backtick is literal; prose after it still counts.
+        assert_eq!(extract_refs("a ` b, Closes #9"), vec![9]);
+        assert_eq!(extract_refs("```\ncode\n```\nCloses #10"), vec![10]);
+    }
+
+    #[test]
+    fn extract_refs_and_body_has_closing_keyword_agree() {
+        for body in [
+            "Closes #12 and fixes #3",
+            "related to #4",
+            "<!-- Closes #1 -->",
+            "`Fixes #2`",
+            "```\nfix #4\n```",
+            "Example `x` then Closes #5",
+        ] {
+            assert_eq!(
+                body_has_closing_keyword(body),
+                !extract_refs(body).is_empty(),
+                "{body}"
+            );
+        }
     }
 
     #[test]
