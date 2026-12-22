@@ -10,6 +10,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **`git-safety` nudges a forced branch switch.** `git checkout -f <branch>`, `git switch -f <branch>` and `git switch --discard-changes <branch>` drop uncommitted edits to tracked files, like `git checkout -- .`, but were allowed in silence. They now get the history nudge, which says to keep the edits with a wip commit first, or `git stash`. A nudge, not a block. (#1531)
 
+## [0.144.1] - 2026-12-21
+
 ### Fixed
 
 - **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
