@@ -17,6 +17,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The session nudges also skip the value of `git --git-dir <path>`, `--work-tree <path>` and `--namespace <name>`, so `git --git-dir .git checkout main` is seen as a branch switch. (#1930 review)
+- `configure guardrails` says to edit the file at its source when `settings.json` links into a read-only location (a nix or home-manager store), instead of a bare `Failed to replace`. (#1926 review)
+- `cadence-hooks try` labels an unknown `permissionDecision` by its own text (`DECISION: defer`) instead of `ALLOW`. (#1927 review)
+- `doctor`'s hook latency no longer tallies a `group` with an unknown member under only its leading members. (#1935 review)
+- The confirm gate treats a whitespace-only `session_id` as missing, like the nudge markers. (#1934 review)
+- A submodule checked out inside a linked worktree can still declare `CADENCE_ALLOW_MAIN` in its own settings for `warn-main-branch`, and `warn-entry-posture` now checks it like the rest of that worktree. (#1937 review)
 - **`warn-changelog-entry` accepts an entry kept as a file under `changes/`.** A repository that keeps one file per change under a root `changes/` folder, and tells contributors not to edit `CHANGELOG.md`, got the nudge on pull requests that already had their file, asking for a `CHANGELOG.md` edit. When the base tracks a root `changes/README.md`, a file the branch adds under `changes/` now counts as the entry (a root `CHANGELOG.md` edit still counts too), and a branch with neither is nudged toward `changes/`. In a monorepo with per-plugin changelogs, a file added under `changes/<plugin>/` pays that plugin, and the nudge names `changes/<plugin>/`. Editing the folder's README or an entry already on the base does not count. The nudge's first line now says "changelog entry" rather than naming `CHANGELOG.md`. (Linear CAM-3082)
 - A hook given a bad option value, a non-UTF-8 argument or a missing required argument now fails open with exit 1 and a `version_mismatch` row. It used to exit 2, which blocks a PreToolUse tool call. (#1925)
 - **A transcript line that is not valid UTF-8 no longer drops a commit, session or subagent row.** The token scan, the session grader and the subagent transcript read each the file as text, and one undecodable line failed the whole scan. They now skip that line like any other malformed line and keep going; byte offsets still count it. The `metrics grade` and `metrics price` CLI actions still exit with an error on such a file. (#1758)
