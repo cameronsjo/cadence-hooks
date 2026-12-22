@@ -17,7 +17,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
 - **`warn-changelog-entry` accepts an entry kept as a file under `changes/`.** A repository that keeps one file per change under a root `changes/` folder, and tells contributors not to edit `CHANGELOG.md`, got the nudge on pull requests that already had their file, asking for a `CHANGELOG.md` edit. When the base tracks a root `changes/README.md`, a file the branch adds under `changes/` now counts as the entry (a root `CHANGELOG.md` edit still counts too), and a branch with neither is nudged toward `changes/`. In a monorepo with per-plugin changelogs, a file added under `changes/<plugin>/` pays that plugin, and the nudge names `changes/<plugin>/`. Editing the folder's README or an entry already on the base does not count. The nudge's first line now says "changelog entry" rather than naming `CHANGELOG.md`. (Linear CAM-3082)
 - A hook given a bad option value, a non-UTF-8 argument or a missing required argument now fails open with exit 1 and a `version_mismatch` row. It used to exit 2, which blocks a PreToolUse tool call. (#1925)
 - **A transcript line that is not valid UTF-8 no longer drops a commit, session or subagent row.** The token scan, the session grader and the subagent transcript read each the file as text, and one undecodable line failed the whole scan. They now skip that line like any other malformed line and keep going; byte offsets still count it. The `metrics grade` and `metrics price` CLI actions still exit with an error on such a file. (#1758)
@@ -39,6 +38,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A payload with an empty `session_id` no longer shares one set of once-per-session markers with every other such session (#1933)
 - `persist-plan-approval` no longer drops an approved plan silently. When every file name for the plan is taken, or the write fails, it now says the plan was NOT persisted and where to save it. A plan heading with no ASCII letters or digits (such as `# 計画`) now gets its own name, `approved-plan-<hash>`, instead of every such plan sharing `approved-plan`. (#1929)
 - `enforce-worktree` no longer blocks a commit or edit in a submodule checked out inside a linked worktree; a submodule of a primary checkout still blocks as before (#1937)
+
+## [0.144.1] - 2026-12-21
+
+### Fixed
+
+- **`obsidian trash-guard` blocks `runuser -u USER find . -execdir rm {} +` from a vault cwd.** Without a `--` after runuser's options, the core shell reader kept looking for runuser's `-c` past the command word and read the `c` in `find`'s `-execdir` (or `-exec`) as one, so it listed `dir` (or `rm`) and never the `find`. With `-u`, `-g` or `-G` among its leading options, runuser's command is now every word after those options, with or without `--`, and under `-u` a `-c` past the command word is the command's own. With `-g`/`-G` and no `-u` (su mode), a `-c` after the user is still read, beside the operands read as a command. (CAM-171)
 
 ## [0.144.0] - 2026-12-18
 
