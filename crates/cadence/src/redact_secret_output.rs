@@ -136,6 +136,11 @@
 //!   length; past it the scan resumes after each rejected match, so in output
 //!   with that many dense rejections (crafted periodic text) such an overlapping
 //!   copy can stay in the clear. The budget keeps the pass linear.
+//! - A masked password that is not shaped like a credential is masked only
+//!   where its name gives it away; its other copies stay readable. That
+//!   includes ordinary words (`postgres`), short values, and lowercase
+//!   hyphenated passwords or passphrases (`correct-horse-battery`), which
+//!   look like resource names ([`echo_worthy`]).
 //! - Anything the model reconstructs from the command text itself.
 
 use crate::credential_scan::{self, PEM_END_RE, PEM_KIND};
@@ -493,9 +498,10 @@ fn masked_values(texts: &[&str], spans: &[Vec<Span>]) -> Vec<(String, Label)> {
 }
 
 /// The secret inside a masked value, as [`echo_spans`] looks for it: an
-/// auth scheme before it (`Bearer V`), a trailing ` # comment`, and a
-/// trailing `;` or `,` (`Password=V;` in a connection string) are dropped,
-/// then one pair of matching quotes.
+/// auth scheme before it (`Bearer V`), a trailing ` # comment`, a trailing
+/// `;` or `,` (`Password=V;` in a connection string) and a closing `}` or
+/// `]` with no opener (`{password: V}`) are dropped, then one pair of
+/// matching quotes.
 fn echo_core(raw: &str) -> &str {
     let mut v = raw.trim();
     if let Some(k) = v.find(' ')
@@ -509,6 +515,12 @@ fn echo_core(raw: &str) -> &str {
         v = v[..k].trim_end();
     }
     v = v.trim_end_matches([',', ';']).trim_end();
+    // `{password: V}`: a closer with no opener in the value ends it.
+    for (open, close) in [('{', '}'), ('[', ']')] {
+        if v.ends_with(close) && !v.contains(open) {
+            v = v[..v.len() - 1].trim_end();
+        }
+    }
     if v.len() >= 2 && v.starts_with(['"', '\'']) && v.ends_with(&v[..1]) {
         v = &v[1..v.len() - 1];
     }
@@ -564,6 +576,47 @@ fn type_or_call_shape(v: &str) -> bool {
             })
 }
 
+/// A type name as source code spells it: a dotted path of identifiers
+/// (`analysis.Pass`, `crypto.PrivateKey`) or a CamelCase name built from
+/// capitalized words, all-caps runs and at most two digits (`Uint8Array`,
+/// `Float64Array`, `Int32`). Each of those passes [`secret_like`] once a
+/// trailing `,` or `;` is trimmed. A password with a stray lowercase letter
+/// or more digits (`Hunter42xQ`) is not one.
+fn type_name(v: &str) -> bool {
+    let ident = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if v.chars().filter(char::is_ascii_digit).count() > 2 {
+        return false;
+    }
+    if v.contains('.') {
+        return v.split('.').all(ident);
+    }
+    if !ident(v) || !v.starts_with(|c: char| c.is_ascii_uppercase()) {
+        return false;
+    }
+    // Every lowercase run follows an uppercase letter and is at least two
+    // letters long: `Uint8Array` is `U|int|8|A|rray`, `Hunter42xQ` ends in a
+    // lone `x` after a digit.
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_lowercase() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            if start == 0 || !b[start - 1].is_ascii_uppercase() || i - start < 2 {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 /// Is this masked value worth looking for elsewhere? Only when it looks
 /// like a credential ([`secret_like`]) and is not a path or a lowercase
 /// resource name: a mask found by its name alone (`secret: web-tls-cert`,
@@ -572,15 +625,29 @@ fn type_or_call_shape(v: &str) -> bool {
 /// lowercase UUID counts as a resource name. Bare hex (a SHA, or a hex API
 /// key) is still looked for.
 fn echo_worthy(v: &str) -> bool {
-    let path = v.starts_with(['/', '~']) || v.starts_with("./") || v.starts_with("../") || {
-        let b = v.as_bytes();
-        b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+    // A base64 key can start with `/`; one with `+` or `=`, or with a long
+    // segment mixing upper case, lower case and digits, is not a path.
+    let random = v.contains(['+', '=']) || {
+        v.split('/').any(|seg| {
+            seg.len() >= 12
+                && seg.chars().any(|c| c.is_ascii_uppercase())
+                && seg.chars().any(|c| c.is_ascii_lowercase())
+                && seg.chars().any(|c| c.is_ascii_digit())
+        })
     };
+    let path =
+        !random && (v.starts_with(['/', '~']) || v.starts_with("./") || v.starts_with("../")) || {
+            let b = v.as_bytes();
+            b.len() > 2
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/')
+        };
     let resource = v.contains('-')
         && v.starts_with(|c: char| c.is_ascii_alphanumeric())
         && v.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'));
-    secret_like(v) && !path && !resource && !type_or_call_shape(v)
+    secret_like(v) && !path && !resource && !type_or_call_shape(v) && !type_name(v)
 }
 
 /// The matcher [`echo_spans`] runs: one literal alternation over every value,
@@ -5469,6 +5536,50 @@ mod tests {
         assert!(!out.contains(&t), "{out}");
         let out = masked(&format!("password: {t} # rotated\nlogin {t}\n"));
         assert!(!out.contains(&t), "{out}");
+    }
+
+    /// #1908 security review at `838d28d`: CamelCase and dotted type names
+    /// (with the trailing `,`/`;` now trimmed) are not looked for elsewhere;
+    /// a base64 key that starts with `/` is, and so is a secret closed by an
+    /// unbalanced `}` or `]`.
+    #[test]
+    fn camel_types_are_not_and_slash_keys_are_echo_masked() {
+        for (input, tail) in [
+            (
+                "  secret: Uint8Array;\nconst b: Uint8Array = x;\n",
+                "const b: Uint8Array = x;\n",
+            ),
+            (
+                "\tpass *analysis.Pass,\nfunc run(pass *analysis.Pass) {}\n",
+                "func run(pass *analysis.Pass) {}\n",
+            ),
+            (
+                "  password VARCHAR(255),\n  email VARCHAR(255),\n",
+                "  email VARCHAR(255),\n",
+            ),
+            (
+                "  token: Float64Array,\nlet f: Float64Array;\n",
+                "let f: Float64Array;\n",
+            ),
+            (
+                "secret: crypto.PrivateKey\nfunc s(k crypto.PrivateKey)\n",
+                "func s(k crypto.PrivateKey)\n",
+            ),
+        ] {
+            let out = masked(input);
+            assert!(out.ends_with(tail), "{input:?} -> {out:?}");
+        }
+        // A base64 key that happens to start with `/` is not a path.
+        let k = format!("/{}+x=", alnum(30));
+        let out = masked(&format!("aws_secret_access_key: {k}\necho {k}\n"));
+        assert!(!out.contains(&k), "{out}");
+        // `{password: V}`: the closing brace is not part of the secret.
+        let t = alnum(20);
+        let out = masked(&format!("{{password: {t}}}\nlogin {t}\n"));
+        assert!(!out.contains(&t), "{out}");
+        // A random password with two digits is still looked for.
+        let out = masked("password: Hunter42xQ\nlogin Hunter42xQ\n");
+        assert!(!out.contains("Hunter42xQ"), "{out}");
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value

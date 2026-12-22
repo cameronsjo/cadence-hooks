@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a credential-shaped value (one word of 8+ characters, not a plain word, number, duration, identifier, type, path or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy in both streams with the same marker, without an auth scheme, trailing comment, `;` or `,`, or one pair of quotes. It SHALL NOT match a value over 4096 bytes, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
+Once `redact-secret-output` masks a credential-shaped value (one word of 8+ characters, not a plain word, number, duration, identifier, type, path or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy in both streams with the same marker, stripped of an auth scheme, trailing comment, `;`, `,`, unmatched closer and one pair of quotes. It SHALL NOT match a value over 4096 bytes, spanning lines, or past the first 512 distinct values or 64 KiB.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
@@ -40,12 +40,16 @@ Once `redact-secret-output` masks a credential-shaped value (one word of 8+ char
 - **THEN** the hook masks the later copy
 
 #### Scenario: A typed declaration
-- **WHEN** a Bash command prints `token: Optional[str]`, `PrivateKey [32]byte` or `password varchar(255)` and later the same type
+- **WHEN** a Bash command prints `token: Optional[str]`, `PrivateKey [32]byte`, `password varchar(255)` or `secret: Uint8Array;` and later the same type
 - **THEN** the hook leaves the later copy readable
 
 #### Scenario: A secret after a scheme or before a comment
 - **WHEN** a Bash command prints `Authorization: Bearer <secret>` or `password: <secret> # rotated` and later `<secret>`
 - **THEN** the hook masks the later copy
+
+#### Scenario: A lowercase hyphenated password
+- **WHEN** a Bash command prints `password: correct-horse-battery` and later `correct-horse-battery`
+- **THEN** the hook masks the password and leaves the later copy readable, as it does a resource name
 
 #### Scenario: Many distinct values
 - **WHEN** a Bash command prints more than 512 distinct secret-named values
