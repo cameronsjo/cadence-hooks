@@ -1729,7 +1729,7 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     let v = value.trim();
     match (strength, colon) {
         (Strength::Meta, _) => maskable(v) && !metadata_value(v),
-        (Strength::Hook, _) => url_first_word(v) && maskable(v),
+        (Strength::Hook, _) => hook_setting_len(v).is_none() && maskable(v),
         (Strength::Counter, colon) => !is_count(v) && value_masks(Strength::Strong, v, colon),
         // The tally exemption lives in the plain forms that read it
         // ([`short_tally_len`]); everywhere else a bare `pass` is strong.
@@ -1745,84 +1745,71 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
     }
 }
 
-/// Does `value`, past leading blanks, start with a URL scheme and `://`
-/// (`https://…`)? The value test for a bare `webhook` name
-/// ([`Strength::Hook`]): a trailing note (`webhook: enabled  # docs:
-/// https://…`) does not make a setting look like a URL (#1846). It reads at
-/// most [`MAX_SCHEME`] bytes past the blanks, so a long line of short
-/// `webhook=` values stays linear.
-///
-/// A short wrapper before the scheme is passed over first: up to
-/// [`MAX_WRAP`] of `[`, `(`, `{`, `<`, a backtick, `$` or a quote (`["https://…"]`,
-/// `$'https://…'`), and one YAML `!tag` or `&anchor` word and its blanks
-/// (#1910 security review). Every skip is bounded, so the test stays O(1).
-fn url_first_word(value: &str) -> bool {
-    let mut v = value.trim_start_matches([' ', '\t']).as_bytes();
-    v = skip_wrap(v);
-    if let Some(&(b'!' | b'&')) = v.first() {
-        let word = v
-            .iter()
-            .take(MAX_SCHEME + 1)
-            .take_while(|b| !matches!(b, b' ' | b'\t'))
-            .count();
-        let blanks = v[word..]
-            .iter()
-            .take(MAX_WRAP + 1)
-            .take_while(|b| matches!(b, b' ' | b'\t'))
-            .count();
-        if word > MAX_SCHEME || blanks == 0 || blanks > MAX_WRAP {
-            return false;
-        }
-        v = skip_wrap(&v[word + blanks..]);
-    }
-    let scheme = v
+/// The length of a bare `webhook` name's value up to the end of its first
+/// word, when that word is a plain setting rather than a credential: what a
+/// [`Strength::Hook`] name leaves readable (#1846). The word sits after at
+/// most [`MAX_HOOK_LEAD`] blanks and one optional quote, starts with a letter or
+/// digit and holds only letters, digits, `_`, `.` and `-` (at most
+/// [`MAX_HOOK_WORD`] bytes), ends the value
+/// or is followed by a blank, the quote that opened it, `,` `;` `|` `&` or a
+/// closing bracket,
+/// and is not credential-shaped ([`hook_word_is_credential`]): `enabled`,
+/// `cert-manager-webhook`, `true`. Anything else (a URL, a wrapper, a path, a
+/// token) is `None` and masks as a strong name's value does, so every printed
+/// shape of a URL is covered without listing them. Reads at most
+/// [`MAX_HOOK_LEAD`] + 1 + [`MAX_HOOK_WORD`] + 1 bytes.
+fn hook_setting_len(value: &str) -> Option<usize> {
+    let b = value.as_bytes();
+    let mut i = b
         .iter()
-        .take(MAX_SCHEME + 1)
-        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        .take(MAX_HOOK_LEAD + 1)
+        .take_while(|c| matches!(c, b' ' | b'\t'))
         .count();
-    (1..=MAX_SCHEME).contains(&scheme)
-        && v[0].is_ascii_alphabetic()
-        && v[scheme..].starts_with(b"://")
+    if i > MAX_HOOK_LEAD {
+        return None;
+    }
+    let open = b.get(i).copied().filter(|c| matches!(c, b'"' | b'\''));
+    if open.is_some() {
+        i += 1;
+    }
+    let n = b[i..]
+        .iter()
+        .take(MAX_HOOK_WORD + 1)
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+        .count();
+    if n == 0 || n > MAX_HOOK_WORD || !b[i].is_ascii_alphanumeric() {
+        return None;
+    }
+    // A quote ends the word only when it closes the one that opened it, so
+    // a prefix like Python's `b'…'` is not a word.
+    let ends = match b.get(i + n) {
+        None => true,
+        Some(&q @ (b'"' | b'\'')) => open == Some(q),
+        Some(c) => matches!(
+            c,
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'|' | b'&' | b')' | b']' | b'}' | b'<'
+        ),
+    };
+    (ends && !hook_word_is_credential(&value[i..i + n])).then_some(i + n)
 }
 
-/// The longest URL scheme [`url_first_word`] reads.
-const MAX_SCHEME: usize = 32;
+/// The most blanks [`hook_setting_len`] reads before the word.
+const MAX_HOOK_LEAD: usize = 16;
 
-/// The most wrapper bytes [`url_first_word`] passes over at once.
-const MAX_WRAP: usize = 16;
+/// The longest plain setting word [`hook_setting_len`] accepts.
+const MAX_HOOK_WORD: usize = 64;
 
-/// `v` past an opening wrapper of at most [`MAX_WRAP`] bytes: blanks and any
-/// ASCII punctuation but `!` and `&` (`[ "…`, Node's array print; `**…`;
-/// `-> …`; `$'…`), and a call prefix (`Some(`, Rust's Debug print).
-fn skip_wrap(v: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < MAX_WRAP {
-        match v.get(i) {
-            // Any punctuation run (`[ "`, `**`, `-> `, `$'`) but `!` and `&`,
-            // which start a YAML tag or anchor.
-            Some(&b)
-                if (b.is_ascii_punctuation() && !matches!(b, b'!' | b'&'))
-                    || b == b' '
-                    || b == b'\t' =>
-            {
-                i += 1;
-            }
-            Some(b) if b.is_ascii_alphabetic() => {
-                let n = v[i..]
-                    .iter()
-                    .take(MAX_WRAP)
-                    .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
-                    .count();
-                if i + n < MAX_WRAP && v.get(i + n) == Some(&b'(') {
-                    i += n + 1;
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-    &v[i..]
+/// A plain word that still reads as a credential: it mixes letters and
+/// digits and is either mixed-case (`Zq9vKhunter7Xw`) or has a segment of
+/// 16+ bytes between `-`/`_`/`.` (a hex token). `enabled`, `v2`,
+/// `cert-manager-webhook` and `deploy-2024` are not.
+fn hook_word_is_credential(word: &str) -> bool {
+    let b = word.as_bytes();
+    let digit = b.iter().any(u8::is_ascii_digit);
+    let alpha = b.iter().any(u8::is_ascii_alphabetic);
+    let mixed = b.iter().any(u8::is_ascii_uppercase) && b.iter().any(u8::is_ascii_lowercase);
+    let long = word.split(['-', '_', '.']).any(|seg| seg.len() >= 16);
+    digit && alpha && (mixed || long)
 }
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
@@ -2411,6 +2398,17 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             };
             let lead = head.chars().next().filter(|c| !is_name_char(*c));
             let eol = line_end(text, start, &mut eol_cache);
+            // A bare `webhook` setting (`webhook=enabled`) masks nothing:
+            // spend only its word, so a field glued on after it is still read
+            // (`--set webhook=enabled,adminPassword=V`). Any other value masks
+            // as a strong name's does (#1846, #1910).
+            if strength == Strength::Hook
+                && let Some(n) = hook_setting_len(&text[start..eol])
+            {
+                done = start + n;
+                hook_tail_field(text, start + n, eol, names, spans);
+                continue;
+            }
             // Inside a call's argument list (`Client(api_key=api_key, …)`), a
             // value closed by `,`/`)` that is the name itself, an attribute path,
             // a call, or a lowercase snake identifier is a variable passed along.
@@ -2450,14 +2448,12 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // A strong name masks to the end of the line (a password
                     // with spaces is still one password); a weak one, or a
                     // value inside a quoted/query context, stops at its delimiter.
-                    // A bare `webhook` name reads as strong once its first word
-                    // is URL-shaped, so a URL with a blank or `&` in it masks
-                    // whole; `WEBHOOK=enabled # see https://…` stays (#1846).
-                    let to_end = match strength {
-                        Strength::Strong | Strength::Counter | Strength::Tally => true,
-                        Strength::Hook => url_first_word(&text[start..eol]),
-                        _ => false,
-                    };
+                    // A bare `webhook` name that got here holds no plain
+                    // setting, so it reads as strong (#1846).
+                    let to_end = matches!(
+                        strength,
+                        Strength::Strong | Strength::Counter | Strength::Tally | Strength::Hook
+                    );
                     let stop = |c: char| match lead {
                         Some(q @ ('"' | '\'')) => c == q,
                         Some('?' | '&') => c == '&' || c.is_whitespace(),
@@ -2483,13 +2479,6 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     let len = tally.unwrap_or_else(|| {
                         if to_eol {
                             eol - start
-                        } else if strength == Strength::Hook {
-                            // A rejected bare-webhook value also ends at a
-                            // list separator, so the next field is read
-                            // (`--set webhook=enabled,adminPassword=V`, #1910).
-                            text[start..eol]
-                                .find(|c: char| stop(c) || matches!(c, ',' | ';' | '|'))
-                                .unwrap_or(eol - start)
                         } else if !to_end && !matches!(lead, Some('"' | '\'' | '?' | '&')) {
                             // The plain stop set: cached across matches.
                             if !(stop_cache.0 <= start && start <= stop_cache.1) {
@@ -2567,6 +2556,16 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             // keeps the rules alone.
             let weak_pass = strength == Strength::Tally && !pass_key_position(text, name_at);
             let eol = line_end(text, start, &mut eol_cache);
+            // A bare `webhook` setting, quoted or not (`webhook: enabled`,
+            // `{"msg":"webhook: enabled, password: V"}`): spend only its word
+            // and read on (#1846, #1910).
+            if strength == Strength::Hook
+                && let Some(n) = hook_setting_len(&text[start..eol])
+            {
+                done = start + n;
+                hook_tail_field(text, start + n, eol, names, spans);
+                continue;
+            }
             let rest = &text[start..eol];
             if rest.starts_with("//") {
                 continue;
@@ -2606,23 +2605,6 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                     // before it is kept, and a line that ends in a tag
                     // (`<p><b>DB pass:</b> <secret></p>`) is not read as a
                     // placeholder from `</b>` to `</p>`.
-                    // A bare `webhook` value that is not URL-shaped masks
-                    // nothing: spend only its first word, as above, so a
-                    // secret-named field later on the line is still read
-                    // (`INFO webhook: enabled password: <secret>`, #1910).
-                    if strength == Strength::Hook && !url_first_word(rest) {
-                        // Within that word, stop at a list separator too
-                        // (`webhook:enabled,password:<secret>`), and read a
-                        // field glued on after `;` or `|`.
-                        if let Some((word, end)) = first_word(rest) {
-                            hook_tail_field(word, start + end - word.len(), names, spans);
-                        }
-                        done = start
-                            + first_word(rest).map_or(rest.len(), |(word, end)| {
-                                end - word.len() + word.find([',', ';', '|']).unwrap_or(word.len())
-                            });
-                        continue;
-                    }
                     let mut from = 0;
                     if weak_pass {
                         match first_word(rest) {
@@ -2690,28 +2672,59 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
     }
 }
 
-/// The one `name:value` or `name=value` field glued to a rejected bare-webhook
-/// value after `;` or `|` (`webhook:enabled;password:<secret>`), which the
-/// colon reader does not start a name after: masked when the name is a secret
-/// name and the value passes its test (#1910 review). `word` is one
-/// blank-free word starting at `at`; the read is bounded by it.
-fn hook_tail_field(word: &str, at: usize, names: &mut Names, spans: &mut Vec<Span>) {
-    let Some(sep) = word.find([';', '|']) else {
-        return;
-    };
-    let tail = &word[sep + 1..];
-    let Some(k) = tail.find([':', '=']) else {
-        return;
-    };
-    let value = &tail[k + 1..];
-    if let Some(strength) = names.get(&tail[..k])
-        && !value.is_empty()
-        && value_masks(strength, value, false)
-    {
-        let vs = at + sep + 1 + k + 1;
-        spans.push(named(vs, vs + value.len()));
+/// Fields glued to a bare `webhook` setting by `;` or `|`
+/// (`webhook:enabled;password:<secret>`, `webhook: enabled; mode: x|token: y`),
+/// which the colon reader does not start a name after: from `at` (right after
+/// the setting word) up to `eol`, each `name:value` or `name=value` field
+/// whose name is a secret name masks when its value passes that name's test
+/// (the colon test after `:`). Reads at most [`MAX_HOOK_FIELDS`] fields, each
+/// ending at a blank, `,`, `;`, `|` or a closing bracket (#1910 review).
+fn hook_tail_field(text: &str, at: usize, eol: usize, names: &mut Names, spans: &mut Vec<Span>) {
+    let b = text.as_bytes();
+    let mut i = at;
+    for _ in 0..MAX_HOOK_FIELDS {
+        if !matches!(b.get(i), Some(b';' | b'|')) || i >= eol {
+            return;
+        }
+        i += 1;
+        let skip = |mut j: usize| {
+            let from = j;
+            while j < eol && j - from < MAX_HOOK_LEAD && matches!(b[j], b' ' | b'\t') {
+                j += 1;
+            }
+            j
+        };
+        i = skip(i);
+        let name_from = i;
+        while i < eol && i - name_from <= MAX_NAME && is_name_char(b[i] as char) {
+            i += 1;
+        }
+        let name = &text[name_from..i];
+        let Some(&sep @ (b':' | b'=')) = b.get(i).filter(|_| i < eol) else {
+            return;
+        };
+        let vs = skip(i + 1);
+        let mut ve = vs;
+        while ve < eol
+            && !matches!(
+                b[ve],
+                b' ' | b'\t' | b',' | b';' | b'|' | b'}' | b')' | b']'
+            )
+        {
+            ve += 1;
+        }
+        if ve > vs
+            && let Some(strength) = names.get(name)
+            && value_masks(strength, &text[vs..ve], sep == b':')
+        {
+            spans.push(named(vs, ve));
+        }
+        i = ve;
     }
 }
+
+/// The most glued fields [`hook_tail_field`] reads after one setting.
+const MAX_HOOK_FIELDS: usize = 8;
 
 /// Is the bare `pass` starting at `name_at` in key position for the mid-line
 /// colon form (#1449)? It is when:
@@ -3311,9 +3324,9 @@ fn line_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         if !code && value_masks(strength, &line[vs..end], colon_unquoted) {
             spans.push(named(start + vs, start + end));
         } else if strength == Strength::Hook
-            && let Some((word, wend)) = self::first_word(&line[vs..end])
+            && let Some(n) = hook_setting_len(&line[vs..end])
         {
-            hook_tail_field(word, start + vs + wend - word.len(), names, spans);
+            hook_tail_field(text, start + vs + n, start + line.len(), names, spans);
         }
     }
     if let Some((s, e)) = body {
@@ -3386,7 +3399,7 @@ fn row_span(line: &str, start: usize, table: bool, names: &mut Names, spans: &mu
             strength,
             Some(Strength::Strong | Strength::Counter | Strength::Tally | Strength::Hook)
         )
-        && !(strength == Some(Strength::Hook) && !url_first_word(value.as_str()))
+        && !(strength == Some(Strength::Hook) && hook_setting_len(value.as_str()).is_some())
         && !(strength == Some(Strength::Counter) && is_count(value.as_str()))
         && !(strength == Some(Strength::Tally) && short_tally_len(value.as_str()).is_some())
         && maskable(value.as_str())
@@ -5573,6 +5586,9 @@ mod tests {
             ),
             format!("{},password=****", ",webhook=a".repeat(5 * MB / 10)),
             format!("{},password=****", ",auth=a".repeat(5 * MB / 7)),
+            "webhook:a,".repeat(5 * MB / 10),
+            format!("{}****", "(webhook=a".repeat(5 * MB / 10)),
+            "x webhook:a;".repeat(5 * MB / 12),
         ]);
         for input in inputs {
             let started = std::time::Instant::now();
@@ -6023,6 +6039,11 @@ mod tests {
         // line, also with no blank between them (#1910 review).
         let v = pw();
         for sep in [",", ";", "|"] {
+            for q in ["\"", "'"] {
+                let input = format!("{{\"msg\":{q}webhook: enabled{sep} password: {v}{q}}}");
+                let out = masked(&input);
+                assert!(!out.contains(&v), "{input:?} -> {out:?}");
+            }
             for (input, want) in [
                 (
                     format!("helm --set webhook=enabled{sep}adminPassword={v}"),
@@ -6035,6 +6056,14 @@ mod tests {
                 (
                     format!("webhook:enabled{sep}password:{v}"),
                     format!("webhook:enabled{sep}password:{NAMED_MARK}"),
+                ),
+                (
+                    format!("webhook: enabled{sep}password: {v}"),
+                    format!("webhook: enabled{sep}password: {NAMED_MARK}"),
+                ),
+                (
+                    format!("x webhook:enabled{sep}mode:fast{sep}password:{v}"),
+                    format!("x webhook:enabled{sep}mode:fast{sep}password:{NAMED_MARK}"),
                 ),
             ] {
                 assert_eq!(masked(&input), want, "{input:?}");
@@ -6125,6 +6154,16 @@ mod tests {
             format!("**webhook**: https://example.com/h/{v}"),
             format!("x webhook=[ \"https://example.com/h/{v}\" ]"),
             format!("webhook: -> https://example.com/h/{v}"),
+            // #1910 security review at 4e48670: more printed wrappers, and a
+            // webhook secret without its URL. Only a plain setting word
+            // stays readable, so all of these mask as on main.
+            format!("webhook: b'https://example.com/h/{v}'"),
+            format!("webhook: Optional[https://example.com/h/{v}]"),
+            format!("webhook: Url::parse(\"https://example.com/h/{v}\")"),
+            format!("webhook: &hook !secret https://example.com/h/{v}"),
+            format!("SLACK_WEBHOOK=123456789/{v}"),
+            format!("AUTH_WEBHOOK={v}"),
+            format!("x webhook: {v}"),
             format!("- webhook: - https://example.com/h/{v}"),
         ] {
             let out = masked(&input);
@@ -6146,13 +6185,9 @@ mod tests {
             "Error: webhook: enabled, see https://example.com/docs",
             "WEBHOOK  enabled https://example.com",
             "webhook: enabled (see https://example.com/docs)",
-            "webhook: f(x) https://example.com/docs",
-            "webhook: [ enabled ]",
-            // A stated limit (spec "Scheme-less webhook value"): a webhook
-            // secret printed without its URL is not caught, as the price of
-            // reading `webhook: <setting>` lines (#1910 review).
-            "SLACK_WEBHOOK=123456789/Zq9vKhunter7Xw",
-            "AUTH_WEBHOOK=Zq9vKhunter7Xw",
+            "x webhook:enabled;token:expired",
+            "{webhook:string;token:string}",
+            "webhook: deploy-2024",
             "name: webhook\nvalue: cert-manager-webhook",
         ] {
             assert_eq!(redact(plain), None, "{plain:?}");
