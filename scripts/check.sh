@@ -14,6 +14,8 @@
 #   metrics-check-test  scripts/test-check-metrics-isolation.sh     [check]
 #   changelog-test  scripts/test-check-changelog-sections.sh        [changelog]
 #   changelog       scripts/check-changelog-sections.sh <base>      [changelog]
+#   changes-test    scripts/test-prepare-release.sh                 [changelog]
+#   changes         scripts/fold-changes.py --check                 [changelog]
 #   openspec        scripts/openspec.sh validate --all --strict     [openspec]
 #                   (the first run does an npm ci of the pinned CLI, so needs network)
 #   rea-generator   python3 -I scripts/test_generate_rea_local_tools.py  [openspec]
@@ -134,6 +136,8 @@ else
 fi
 step metrics-check-test bash scripts/test-check-metrics-isolation.sh
 step changelog-test bash scripts/test-check-changelog-sections.sh
+step changes-test bash scripts/test-prepare-release.sh
+step changes python3 scripts/fold-changes.py --check
 step changelog check_changelog
 step openspec bash scripts/openspec.sh validate --all --strict --no-interactive
 step rea-generator python3 -I scripts/test_generate_rea_local_tools.py
