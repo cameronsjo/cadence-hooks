@@ -5,7 +5,7 @@ A post whose body file is over 1 MiB went out with none of it scanned (cameronsj
 ## What Changes
 
 - `redact-external-content` scans the first 1 MiB of such a file for credentials and identity terms, and blocks on a match there.
-- Size alone never blocks (ADR-0046 rule 3). Stderr names the file and says only its start was read.
+- Size alone never blocks (ADR-0046 rule 3). Stderr names the file and says the rest is not checked.
 
 ## Capabilities
 

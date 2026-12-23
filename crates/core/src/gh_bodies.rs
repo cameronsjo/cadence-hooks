@@ -197,12 +197,16 @@ pub fn read_body_file(path: &str, base_dir: &str) -> Result<String, BodyFileErro
 
 /// The start of a body file [`read_body_file`] refused as
 /// [`BodyFileError::OverCap`], up to the same cap: a leak scanner judges what
-/// it can read of the file instead of none of it (cadence-hooks#1876).
+/// it can read of the file instead of none of it (cadence-hooks#1876). The
+/// word the cut may split is dropped, so half of it is never read as a whole
+/// one.
 pub fn read_body_file_head(path: &str, base_dir: &str) -> Option<String> {
-    crate::paths::read_head(
+    let mut head = crate::paths::read_head(
         &Path::new(base_dir).join(path),
         crate::paths::MAX_UNTRUSTED_CONFIG_BYTES,
-    )
+    )?;
+    head.truncate(head.trim_end_matches(char::is_alphanumeric).len());
+    Some(head)
 }
 
 /// Every value of one flag in ONE segment's tokens, in argument order: the

@@ -359,7 +359,7 @@ type Posted = (String, BodySource);
 #[derive(Default)]
 struct Sink {
     texts: Vec<Posted>,
-    /// One stderr line per text the identity scan could not read
+    /// One stderr line per text the identity scan could not read in full
     /// (cadence-hooks#1171). Never a verdict: the scan still fails open.
     notes: Vec<String>,
     /// Set while collecting one segment: a flag names standard input.
@@ -377,7 +377,7 @@ impl Sink {
     }
 
     /// Fold one body flag's outcome in: text kept, standard input flagged,
-    /// an unread file reported.
+    /// an unread file reported, with the start of an over-long one scanned.
     fn read(&mut self, read: BodyRead, base_dir: &str) {
         match read {
             BodyRead::Text(text, source) => self.texts.push((text, source)),
@@ -390,8 +390,9 @@ impl Sink {
     }
 
     /// The start of a file refused only for its size, scanned as posted text:
-    /// a term in it is certainly in the post, while what lies past the cap is
-    /// the note's to say (cadence-hooks#1876).
+    /// a term in it is in the post, while what lies past the cap is the note's
+    /// to say (cadence-hooks#1876). An over-long `--input` JSON is cut
+    /// mid-document, so it is scanned as raw text with its escapes in place.
     fn head(&mut self, path: &str, why: BodyFileError, base_dir: &str) {
         if why == BodyFileError::OverCap
             && let Some(text) = read_body_file_head(path, base_dir)
@@ -406,10 +407,9 @@ impl Sink {
     }
 }
 
-/// The stderr line for a file the identity scan could not read, or read only
-/// the start of. The path is
-/// the operator's own text, so it goes through [`stderr_safe`] like every
-/// other value this guard prints.
+/// The stderr line for a file the identity scan could not read, or was too
+/// long to read past its start. The path is the operator's own text, so it
+/// goes through [`stderr_safe`] like every other value this guard prints.
 fn unread_note(path: &str, why: BodyFileError) -> String {
     let why = match why {
         BodyFileError::Unreadable => "missing or unreadable".to_string(),
@@ -417,8 +417,8 @@ fn unread_note(path: &str, why: BodyFileError) -> String {
         BodyFileError::NotUtf8 => "not valid UTF-8".to_string(),
         BodyFileError::OverCap => {
             return format!(
-                "redact-external-content: identity scan read only the first {} bytes of {}: \
-                 scan the rest before posting it",
+                "redact-external-content: identity scan covers at most the first {} bytes \
+                 of {}; the rest is not checked",
                 cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES,
                 stderr_safe(path)
             );
@@ -674,6 +674,8 @@ fn literal_path(path: &str) -> Option<String> {
 /// is, never a block: no guard refuses a command for being hard to read
 /// (ADR-0046 rule 3). The notes say which file and why.
 ///
+/// One over the read cap is scanned up to it ([`Sink::head`]).
+///
 /// A file the same command writes before posting it (`cat > F <<EOF … &&
 /// gh … "$(cat F)"`) may not exist yet, or may still hold an older draft,
 /// when the hook runs. So the text that writes it is scanned too: the
@@ -742,8 +744,8 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
         Ok(text) => sink.texts.push((text, BodySource::File)),
         Err(why) => {
             // No note for a file the command writes first, from text in view
-            // above.
-            if !covered {
+            // above. One that is there and too long still gets its note.
+            if !covered || why == BodyFileError::OverCap {
                 sink.notes.push(unread_note(&literal, why));
             }
             sink.head(&literal, why, &reads.dir);
@@ -5596,6 +5598,29 @@ term = "acmecorp"
     }
 
     #[test]
+    fn an_oversized_file_does_not_block_on_a_split_word_or_a_binary() {
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+            // The cap lands inside `acmecorporate`, right after the term.
+            let split = dir.path().join("split.md");
+            let mut text = "- ".repeat(cap / 2);
+            text.truncate(cap - "acmecorp".len());
+            text.push_str("acmecorporate");
+            std::fs::write(&split, text).unwrap();
+            // A binary does not block for its size: a small one is not read.
+            let binary = dir.path().join("big.bin");
+            let mut bytes = b"\xff\xfe acmecorp ".to_vec();
+            bytes.resize(cap + 1, 0xff);
+            std::fs::write(&binary, bytes).unwrap();
+            for path in [split, binary] {
+                let cmd = format!("gh api repos/o/r/issues --input {}", path.display());
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
     fn an_oversized_file_the_scan_cut_short_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.md");
@@ -5605,6 +5630,8 @@ term = "acmecorp"
             "gh pr create --body-file big.md",
             "gh pr create --body \"$(cat big.md)\"",
             "gh api repos/o/r/issues --input big.md",
+            // An append is in view, but the text already there posts too.
+            "printf 'more' >> big.md && gh pr create --body \"$(cat big.md)\"",
         ] {
             let (texts, notes) = gather_posted(cmd, cwd);
             assert!(
@@ -5614,7 +5641,7 @@ term = "acmecorp"
             assert!(
                 notes
                     .iter()
-                    .any(|n| n.contains("big.md") && n.contains("only the first 1048576 bytes")),
+                    .any(|n| n.contains("big.md") && n.contains("at most the first 1048576 bytes")),
                 "the note names the file and the limit: {notes:?}"
             );
         }

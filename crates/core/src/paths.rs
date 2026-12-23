@@ -523,10 +523,10 @@ fn read_opened_capped(file: std::fs::File, max_bytes: u64) -> Result<String, Cap
 
 /// The first `max_bytes` of a regular file, for a scanner that would rather
 /// judge the start of an over-long file than nothing
-/// ([`CappedReadError::OverCap`]). A character the cut splits is dropped, and
-/// a byte that is not valid UTF-8 becomes U+FFFD, so one stray byte does not
-/// hide the text around it. `None` when the file cannot be opened or is not a
-/// regular file.
+/// ([`CappedReadError::OverCap`]). A character the cut splits is dropped.
+/// `None` for a file that cannot be read, is not a regular file, or holds
+/// bytes that are not UTF-8 in that part: a long binary is no more text than
+/// a short one, which [`read_capped_detailed`] refuses.
 pub fn read_head(path: &Path, max_bytes: u64) -> Option<String> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
@@ -542,7 +542,7 @@ pub fn read_head(path: &Path, max_bytes: u64) -> Option<String> {
     {
         buf.truncate(e.valid_up_to());
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
 /// Resolve a checkout's git **common directory** — the shared `.git` that holds
@@ -1159,9 +1159,8 @@ mod tests {
         let head = read_head(&path, 512).expect("reads");
         assert_eq!(head, format!("a{}", "é".repeat(255)));
         assert_eq!(read_head(&path, 4096).map(|h| h.len()), Some(601));
-        // A stray byte costs its own place, not the text around it.
         std::fs::write(&path, b"ab\xffcd").unwrap();
-        assert_eq!(read_head(&path, 512).as_deref(), Some("ab\u{fffd}cd"));
+        assert_eq!(read_head(&path, 512), None, "a binary is not text");
         assert_eq!(read_head(tmp.path(), 512), None);
     }
 
