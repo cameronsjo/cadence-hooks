@@ -2079,7 +2079,8 @@ fn is_local_code_or_config(file_path: Option<&str>) -> bool {
 ///    post is scanned (cameronsjo/cadence#1708, cameronsjo/cadence-hooks#1429).
 ///    Anything the check cannot resolve is scanned
 ///    ([`context::is_provably_local`]). A prose draft is still scanned there
-///    ([`context::is_prose_draft`]).
+///    ([`context::is_prose_draft`]), and a term in it warns instead of
+///    blocking ([`context::is_local_note`]).
 ///
 /// The residual this accepts: content entering a file by some other route (a
 /// `sed -i`, an external editor) is not seen here. Named in ADR-0041; the
@@ -2099,8 +2100,9 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
     // the machine on its own (cameronsjo/cadence#1708). A prose draft keeps the scan even
-    // there: a later post can carry it by a route the post-time scan does not
-    // read (`head F`, `xargs`, a post inside a script file). A file inside a
+    // there, and a hit warns: a later post can carry it by a route the
+    // post-time scan does not read (`head F`, `xargs`, a post inside a script
+    // file). A file inside a
     // work tree keeps the scan, because the post-time scan never sees a
     // commit's file content. MCP calls never reach here: `run_mcp` exempts
     // no path, since the server that receives the call may not be local.
@@ -2120,6 +2122,16 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
         file_path,
         scratch_cwd.as_deref(),
     );
+    // A note proven local warns: writing it sends nothing. Warn mode and the
+    // operator's bypass keep their own message and bypass record, so they go
+    // through `combine`.
+    if !identity_hits.is_empty()
+        && identity_list.mode == identity::Mode::Enforce
+        && sensitive_terms_bypass().is_none()
+        && context::is_local_note(file_path)
+    {
+        return CheckResult::nudge(local_note_message(&identity_hits));
+    }
     combine(&identity_hits, &[], &[], &[], identity_list.mode)
 }
 
@@ -2724,6 +2736,45 @@ fn term_source_edit_message() -> String {
         .to_string()
 }
 
+/// List each matched term once, one per line.
+fn push_identity_terms(out: &mut String, hits: &[identity::IdentityHit]) {
+    // Identity DEDUPS by (id, snippet); the shaped renderer deliberately does
+    // not (a ruled decision: repeated shaped hits are real occurrences worth
+    // seeing). The tiers diverge because the messages do different jobs. A
+    // shaped nudge is a list of places to edit, so repetition is information.
+    // An identity block is a stop sign — the operator needs to know WHICH term
+    // tripped it, and printing one term forty times because a doc discusses it
+    // buries that. Do not "fix" one to match the other.
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for hit in hits {
+        if seen.insert((hit.id.as_str(), hit.snippet.as_str())) {
+            // The block message reaches the transcript: strip control
+            // characters and cap length, as the scan's stderr lines do (#828).
+            out.push_str(&format!(
+                "  [{}] {}\n",
+                stderr_safe(&hit.id),
+                stderr_safe(&hit.snippet)
+            ));
+        }
+    }
+}
+
+/// The warning for a term in a note proven local. It says the write went
+/// through, so the agent does not redo it, and names the posts that no later
+/// scan reads.
+fn local_note_message(hits: &[identity::IdentityHit]) -> String {
+    let mut out = String::from(
+        "⚠️  redact-external-content: work-identifiable terms in a local note. The write was \
+         not blocked:\n",
+    );
+    push_identity_terms(&mut out, hits);
+    out.push_str(
+        "Keep this file on this machine. Before posting any of it, take the term out: a post \
+         made from a script, `head`, `xargs` or a paste is not scanned.",
+    );
+    out
+}
+
 /// Render the identity findings.
 ///
 /// **The term is named verbatim.** Ruled: the threat model is irrevocable
@@ -2749,25 +2800,7 @@ fn build_identity_message(
     };
     let mut out = String::from(header);
     out.push('\n');
-    // Identity DEDUPS by (id, snippet); the shaped renderer deliberately does
-    // not (a ruled decision: repeated shaped hits are real occurrences worth
-    // seeing). The tiers diverge because the messages do different jobs. A
-    // shaped nudge is a list of places to edit, so repetition is information.
-    // An identity block is a stop sign — the operator needs to know WHICH term
-    // tripped it, and printing one term forty times because a doc discusses it
-    // buries that. Do not "fix" one to match the other.
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
-    for hit in hits {
-        if seen.insert((hit.id.as_str(), hit.snippet.as_str())) {
-            // The block message reaches the transcript: strip control
-            // characters and cap length, as the scan's stderr lines do (#828).
-            out.push_str(&format!(
-                "  [{}] {}\n",
-                stderr_safe(&hit.id),
-                stderr_safe(&hit.snippet)
-            ));
-        }
-    }
+    push_identity_terms(&mut out, hits);
     out.push_str(
         "Remove the term. If this context is genuinely benign, ask the operator to add a \
          narrow `pattern` allow entry for it in the term source; do not edit the term source \
@@ -8261,8 +8294,8 @@ destinations = ["me/*", "them/exact"]
     #[test]
     fn provably_local_writes_skip_the_identity_scan() {
         // (tool, path, expected). Outside every work tree, code and config
-        // cannot leave without a post (cadence#1708); a prose draft and
-        // anything inside a work tree keep the scan.
+        // cannot leave without a post (cadence#1708), and a prose draft
+        // warns; anything inside a work tree blocks.
         // A real home dir: macOS mounts `/home` by autofs, which is not a
         // local file system, so a literal `/home/u` is scanned there.
         let home = tempfile::tempdir().unwrap();
@@ -8281,15 +8314,26 @@ destinations = ["me/*", "them/exact"]
                 format!("{home}/.config/tool/config.toml"),
                 Outcome::Allow,
             ),
-            // A prose draft is what `--body "$(cat F)"` posts unscanned.
-            ("Write", "/tmp/notes.md".into(), Outcome::Block),
-            ("Write", "/tmp/draft".into(), Outcome::Block),
-            ("Edit", "/tmp/notes.md".into(), Outcome::Block),
-            ("Write", "/tmp/body.txt".into(), Outcome::Block),
-            ("Write", "/tmp/.pr-body.md".into(), Outcome::Block),
-            ("Write", "/tmp/commit.msg".into(), Outcome::Block),
-            ("Write", "/tmp/notes.md.bak".into(), Outcome::Block),
-            ("Write", "/tmp/fix.patch".into(), Outcome::Block),
+            // A local note warns: writing it sends nothing.
+            ("Write", "/tmp/notes.md".into(), Outcome::Nudge),
+            ("Write", "/tmp/draft".into(), Outcome::Nudge),
+            ("Edit", "/tmp/notes.md".into(), Outcome::Nudge),
+            ("Write", "/tmp/body.txt".into(), Outcome::Nudge),
+            ("Write", "/tmp/.pr-body.md".into(), Outcome::Nudge),
+            ("Write", "/tmp/commit.msg".into(), Outcome::Nudge),
+            ("Write", "/tmp/notes.md.bak".into(), Outcome::Nudge),
+            ("Write", "/tmp/fix.patch".into(), Outcome::Nudge),
+            // A worker's brief may go to another vendor's agent (#1875).
+            (
+                "Write",
+                "/tmp/herdr-worker-a1/brief.md".into(),
+                Outcome::Block,
+            ),
+            (
+                "Write",
+                "/tmp/herdr-worker-a1/in/notes.md".into(),
+                Outcome::Block,
+            ),
             ("Write", in_repo("poll.sh"), Outcome::Block),
             ("Write", in_repo("notes.md"), Outcome::Block),
             ("Edit", in_repo("notes.md"), Outcome::Block),
@@ -8299,7 +8343,7 @@ destinations = ["me/*", "them/exact"]
         ];
         with_env(FIXTURE, &[], || {
             for (tool, path, want) in &table {
-                if *want == Outcome::Allow && !temp_ok {
+                if *want != Outcome::Block && !temp_ok {
                     continue;
                 }
                 let ti = cadence_hooks_core::ToolInput {
@@ -8498,16 +8542,16 @@ destinations = ["me/*", "them/exact"]
         // The operator's ruling on #1431's scope: `~/.ssh/config` is local
         // config; the AWS and Kubernetes configs stay scanned. Its name has no
         // extension, so only the exact-path rule can exempt it: the same name
-        // anywhere else reads as a prose draft and blocks. The fake home sits
-        // in a temp dir, where code-extension lookalikes are exempt by the
-        // temp rule; `context`'s tests pin those with the temp rule off.
+        // anywhere else reads as a prose draft and blocks. The temp rule is
+        // off, or the fake home, itself in a temp dir, would make all of these
+        // local.
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         for dir in [".ssh/config.d", ".aws", ".kube"] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         std::fs::write(home.join(".ssh/config"), "label = \"x\"\n").unwrap();
-        context::test_seam::with_home(&home, || {
+        context::test_seam::with_home_outside_temp(&home, || {
             with_env(FIXTURE, &[], || {
                 assert_eq!(
                     term_edit(&home.join(".ssh/config")).outcome,
@@ -8544,14 +8588,14 @@ destinations = ["me/*", "them/exact"]
         std::fs::write(synced.join("config"), "label = \"x\"\n").unwrap();
         std::os::unix::fs::symlink(&synced, other_home.join(".ssh")).unwrap();
         with_env(FIXTURE, &[], || {
-            context::test_seam::with_home(&home, || {
+            context::test_seam::with_home_outside_temp(&home, || {
                 assert_eq!(
                     term_edit(&home.join(".ssh/config")).outcome,
                     Outcome::Block,
                     "link into a repo"
                 );
             });
-            context::test_seam::with_home(&other_home, || {
+            context::test_seam::with_home_outside_temp(&other_home, || {
                 assert_eq!(
                     term_edit(&other_home.join(".ssh/config")).outcome,
                     Outcome::Block,
@@ -8911,21 +8955,21 @@ destinations = ["me/*", "them/exact"]
                 (Some(at("team/repo/sub")), Outcome::Allow, "a dir below it"),
                 (
                     Some(at("team2")),
-                    Outcome::Block,
+                    Outcome::Nudge,
                     "a sibling sharing the prefix text",
                 ),
-                (Some(at("other")), Outcome::Block, "an unrelated dir"),
+                (Some(at("other")), Outcome::Nudge, "an unrelated dir"),
                 (
                     Some("team/repo".to_string()),
-                    Outcome::Block,
+                    Outcome::Nudge,
                     "a relative cwd",
                 ),
                 (
                     Some(at("team/missing")),
-                    Outcome::Block,
+                    Outcome::Nudge,
                     "a cwd that does not resolve",
                 ),
-                (None, Outcome::Block, "no cwd in the payload"),
+                (None, Outcome::Nudge, "no cwd in the payload"),
             ] {
                 assert_eq!(draft_write(&draft, cwd.as_deref()).outcome, want, "{why}");
             }
@@ -8951,7 +8995,7 @@ destinations = ["me/*", "them/exact"]
         with_env(&toml, &[], || {
             context::test_seam::with_home(&home, || {
                 let r = draft_write(&cache.join("draft.md"), team.to_str());
-                assert_eq!(r.outcome, Outcome::Block, "a draft under ~/.cache");
+                assert_eq!(r.outcome, Outcome::Nudge, "a draft under ~/.cache");
             });
         });
     }
@@ -8975,7 +9019,7 @@ destinations = ["me/*", "them/exact"]
                 assert_eq!(draft_write(&draft, inside.to_str()).outcome, Outcome::Allow);
                 assert_eq!(
                     draft_write(&draft, outside.to_str()).outcome,
-                    Outcome::Block
+                    Outcome::Nudge
                 );
             });
         });
@@ -8999,7 +9043,68 @@ destinations = ["me/*", "them/exact"]
             team.to_str().unwrap()
         );
         with_env(&toml, &[], || {
-            assert_eq!(draft_write(&draft, team.to_str()).outcome, Outcome::Block);
+            assert_eq!(draft_write(&draft, team.to_str()).outcome, Outcome::Nudge);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_note_warning_names_the_term_and_says_the_write_went_through() {
+        let dir = tempfile::tempdir().unwrap();
+        if !context::scratch_counts_as_system_temp(dir.path()) {
+            eprintln!("skipped: TMPDIR is not a system temp dir");
+            return;
+        }
+        let note = dir.path().join("notes.md");
+        with_env(FIXTURE, &[], || {
+            let r = draft_write(&note, None);
+            assert_eq!(r.outcome, Outcome::Nudge);
+            let msg = r.message.unwrap();
+            assert!(msg.contains("[T1] acmecorp"), "{msg}");
+            assert!(msg.contains("was not blocked"), "{msg}");
+            assert!(!msg.contains("BLOCKED"), "{msg}");
+        });
+        // The operator's bypass keeps its own message and record.
+        with_env(FIXTURE, &[("CADENCE_ALLOW_SENSITIVE_TERMS", "1")], || {
+            let r = draft_write(&note, None);
+            assert_eq!(r.outcome, Outcome::Nudge);
+            assert!(r.message.unwrap().contains("CADENCE_ALLOW_SENSITIVE_TERMS"));
+        });
+        // The post that carries the note still blocks.
+        std::fs::write(&note, "notes on acmecorp rollout").unwrap();
+        with_env(FIXTURE, &[], || {
+            for cmd in [
+                format!(
+                    "gh issue create -R o/r --title t --body-file {}",
+                    note.display()
+                ),
+                format!(
+                    "gh issue create -R o/r --title t --body \"$(cat {})\"",
+                    note.display()
+                ),
+            ] {
+                assert_eq!(
+                    RedactExternalContent.run(&make_bash(&cmd)).outcome,
+                    Outcome::Block,
+                    "{cmd}"
+                );
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_worker_dir_still_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = root.path().join("herdr-worker-x");
+        std::fs::create_dir(&worker).unwrap();
+        let link = root.path().join("plain");
+        std::os::unix::fs::symlink(&worker, &link).unwrap();
+        with_env(FIXTURE, &[], || {
+            assert_eq!(
+                draft_write(&link.join("brief.md"), None).outcome,
+                Outcome::Block
+            );
         });
     }
 
