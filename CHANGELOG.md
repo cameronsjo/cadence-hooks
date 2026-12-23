@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added
-
-- **An unattended worker is sent back while its repo's own checks fail.** The new Stop hook `session stop-check` runs `scripts/check.sh` in repos that set `CADENCE_STOP_CHECK` in their committed `.claude/settings.json`, and gives way after three failures or 540 s, recording what failed. See `docs/hooks.md`. It does nothing until the cadence plugin wires it.
-
 ### Changed
 
 - **`CADENCE_DISABLE` can no longer switch off `redact-secret-output`.** The masking hook joins the protected guards, so a project settings `env` block naming it gets the `refusing to disable protected guard` line and secrets in Bash output stay masked. `CADENCE_BYPASS=1` and `CADENCE_ALLOW_SECRET_OUTPUT` still turn it off. `enforcement-status` reports `CADENCE_BYPASS=1` at SessionStart; it now also names `CADENCE_ALLOW_SECRET_OUTPUT` when that variable is set. (#1760)
