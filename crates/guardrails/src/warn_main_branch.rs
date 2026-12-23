@@ -50,14 +50,15 @@ fn is_default_branch(branch: &str) -> bool {
 /// The process-env `CADENCE_ALLOW_MAIN` value is passed in (`env_value`) rather
 /// than read here, so tests need no env mutation (cadence-hooks#486).
 fn is_main_allowed_with(repo_root: &Path, env_value: Option<&str>) -> bool {
-    use cadence_hooks_core::worktree::{is_primary_checkout, is_truthy};
+    use cadence_hooks_core::worktree::{is_truthy, settings_speak_for_repo};
     let env_allowed = is_truthy(env_value);
     if env_allowed {
         return true;
     }
     // Repo-declared: the target repo's own tracked settings, gated on a primary
-    // checkout so a linked worktree's settings can't speak for the repo.
-    is_primary_checkout(&repo_root.to_string_lossy())
+    // checkout so a linked worktree's settings can't speak for the repo. A
+    // submodule inside a linked worktree speaks for its own repo (#1937 review).
+    settings_speak_for_repo(&repo_root.to_string_lossy())
         && is_truthy(
             cadence_hooks_core::config::repo_env_flag(repo_root, "CADENCE_ALLOW_MAIN").as_deref(),
         )
@@ -1010,6 +1011,38 @@ mod tests {
     // `CADENCE_ALLOW_MAIN` (which a Claude session may ambiently set) is never
     // read and the *repo-declared* source is what allows; no env lock is needed
     // (cadence-hooks#486).
+
+    /// A submodule checked out inside a linked worktree is not a primary
+    /// checkout (#1937), but its own settings still speak for its own repo,
+    /// so a by-design-main submodule stays silent (#1937 review).
+    #[test]
+    fn linked_worktree_submodule_honors_its_own_allow_main() {
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            let tmp = tempfile::tempdir().unwrap();
+            let (_primary_sub, linked_sub) =
+                cadence_hooks_core::git_fixtures::superproject_with_linked_submodule(tmp.path());
+            git_in(&linked_sub, &["checkout", "-q", "main"]);
+            let input = edit_input_in(&linked_sub, "warn-allow-linked-submodule");
+            assert_eq!(
+                WarnMainBranch.run_with_env_allow(&input, None).outcome,
+                Outcome::Nudge,
+                "control: on main with no declaration it nudges"
+            );
+            let claude = linked_sub.join(".claude");
+            std::fs::create_dir_all(&claude).unwrap();
+            std::fs::write(
+                claude.join("settings.json"),
+                r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#,
+            )
+            .unwrap();
+            let input = edit_input_in(&linked_sub, "warn-allow-linked-submodule-2");
+            assert_eq!(
+                WarnMainBranch.run_with_env_allow(&input, None).outcome,
+                Outcome::Allow
+            );
+        });
+    }
 
     #[test]
     fn repo_declared_allow_main_suppresses_nudge() {

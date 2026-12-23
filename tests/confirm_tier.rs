@@ -306,6 +306,42 @@ fn a_merge_on_red_checks_confirms_once_through_the_binary() {
     assert_eq!(auto.status.code(), Some(0), "{}", stderr(&auto));
 }
 
+/// The REST call behind `gh pr merge` meets the same gate, and its repo comes
+/// from the endpoint: the checkout here is `o/r`, and so is the snapshot.
+#[cfg(unix)]
+#[test]
+fn a_rest_merge_on_red_checks_confirms_once_through_the_binary() {
+    let root = tempfile::tempdir().unwrap();
+    let (repo, path) = merge_fixture(root.path(), RED_SNAPSHOT);
+    let cmd = "gh api -X PUT repos/o/r/pulls/7/merge -f merge_method=merge";
+
+    let first = run_merge(root.path(), &repo, &path, cmd, "a1");
+    assert_eq!(first.status.code(), Some(2), "{}", stderr(&first));
+    let msg = stderr(&first);
+    assert!(msg.contains("o/r#7"), "{msg}");
+    assert!(msg.contains("checks at the head are FAILURE"), "{msg}");
+
+    let second = run_merge(root.path(), &repo, &path, cmd, "a2");
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+
+    // gh fills its own placeholders from the checkout's origin.
+    let placeholder = "gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge'";
+    let out = run_merge(root.path(), &repo, &path, placeholder, "a3");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+
+    // A stale head is named, whatever the checks say.
+    let moved =
+        "gh api -X PUT repos/o/r/pulls/7/merge -f sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let out = run_merge(root.path(), &repo, &path, moved, "a4");
+    assert!(stderr(&out).contains("the head moved"), "{}", stderr(&out));
+
+    // Reading whether a PR is merged is not a merge.
+    let read = "gh api repos/o/r/pulls/7/merge";
+    let out = run_merge(root.path(), &repo, &path, read, "a5");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "{out:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_stale_snapshot_nudges_and_allows() {

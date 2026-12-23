@@ -56,16 +56,36 @@ impl Check for WarnShellGateTraps {
     }
 }
 
-/// Whether the Bash tool runs zsh: `$SHELL` names zsh, or, with no `$SHELL`,
-/// the host is macOS. On Linux and in cloud sessions the tool runs bash, where
-/// `${PIPESTATUS[0]}`, `$NAME:x`, a leading `=` and `$VAR` as a command all
-/// work, so the zsh rows stay quiet there (#1936).
+/// Whether the Bash tool runs zsh, read from the live environment. See
+/// [`is_zsh_shell`].
 fn shell_is_zsh() -> bool {
-    match std::env::var_os("SHELL") {
-        Some(shell) => std::path::Path::new(&shell)
+    is_zsh_shell(
+        std::env::var_os("CLAUDE_CODE_SHELL").as_deref(),
+        std::env::var_os("SHELL").as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+/// Whether the Bash tool runs zsh. A non-empty `CLAUDE_CODE_SHELL` (the shell
+/// Claude Code is told to use) decides first, then a non-empty `SHELL`; with
+/// neither, the host decides: zsh on macOS, bash elsewhere. On Linux and in
+/// cloud sessions the tool runs bash, where `${PIPESTATUS[0]}`, `$NAME:x`, a
+/// leading `=` and `$VAR` as a command all work, so the zsh rows stay quiet
+/// there (#1936).
+fn is_zsh_shell(
+    claude_code_shell: Option<&std::ffi::OsStr>,
+    shell: Option<&std::ffi::OsStr>,
+    is_macos: bool,
+) -> bool {
+    let named = [claude_code_shell, shell]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.is_empty());
+    match named {
+        Some(value) => std::path::Path::new(value)
             .file_name()
             .is_some_and(|name| name == "zsh"),
-        None => cfg!(target_os = "macos"),
+        None => is_macos,
     }
 }
 
@@ -566,5 +586,26 @@ mod tests {
         assert!(msg.contains(NUDGE_GATE_PIPED), "{msg}");
         assert!(msg.contains(NUDGE_UNBRACED_MODIFIER), "{msg}");
         assert!(msg.contains(NUDGE_MACOS_TIMEOUT), "{msg}");
+    }
+
+    #[test]
+    fn zsh_decision_reads_claude_code_shell_then_shell_then_host() {
+        use std::ffi::OsStr;
+        let zsh = Some(OsStr::new("/bin/zsh"));
+        let bash = Some(OsStr::new("/bin/bash"));
+        let fish = Some(OsStr::new("/opt/homebrew/bin/fish"));
+        let empty = Some(OsStr::new(""));
+        for is_macos in [true, false] {
+            assert!(is_zsh_shell(None, zsh, is_macos), "SHELL=zsh");
+            assert!(!is_zsh_shell(None, bash, is_macos), "SHELL=bash");
+            assert!(!is_zsh_shell(None, fish, is_macos), "SHELL=fish");
+            assert!(is_zsh_shell(zsh, bash, is_macos), "CLAUDE_CODE_SHELL wins");
+            assert!(!is_zsh_shell(bash, zsh, is_macos), "CLAUDE_CODE_SHELL wins");
+            assert!(is_zsh_shell(empty, zsh, is_macos), "empty is unset");
+        }
+        assert!(is_zsh_shell(None, None, true), "unset on macOS");
+        assert!(!is_zsh_shell(None, None, false), "unset on Linux");
+        assert!(is_zsh_shell(empty, empty, true));
+        assert!(!is_zsh_shell(empty, empty, false));
     }
 }
