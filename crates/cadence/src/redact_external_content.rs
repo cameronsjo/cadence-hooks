@@ -1685,6 +1685,12 @@ impl Check for RedactExternalContent {
         // table skips the identity tier only, so the term source is not even
         // loaded for it.
         if input.is_mcp() {
+            // The MCP counterpart of the `Write`/`Edit` refusal in
+            // `run_command_or_edit`: a write that only drops a term or sets
+            // `mode = "warn"` adds nothing the scan below would find (#1778).
+            if mcp_writes_term_source(input) {
+                return CheckResult::block(term_source_edit_message());
+            }
             let identity =
                 (!is_identity_exempt_mcp_tool(input.tool_name.as_deref())).then(identity::load);
             let verdict = run_mcp(input, identity.as_ref());
@@ -2520,6 +2526,107 @@ fn mcp_object_texts<'a>(
     }
 }
 
+/// Words in an MCP tool's own name that say it changes the file it is given.
+const FILE_WRITE_VERBS: &[&str] = &[
+    "append",
+    "create",
+    "delete",
+    "edit",
+    "insert",
+    "modify",
+    "move",
+    "overwrite",
+    "patch",
+    "remove",
+    "rename",
+    "replace",
+    "save",
+    "update",
+    "write",
+];
+
+/// Keys an MCP file tool names the file it changes under.
+const FILE_TARGET_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "filePath",
+    "destination",
+    "destination_path",
+];
+
+/// Keys a move or rename names the file it takes away under.
+const FILE_SOURCE_KEYS: &[&str] = &["source", "source_path", "old_path"];
+
+/// The `command` values that change the file in an editor tool shaped like
+/// Claude's own (`str_replace_based_edit_tool`), whose name covers `view` too.
+const EDITOR_WRITE_COMMANDS: &[&str] = &["create", "str_replace", "insert", "undo_edit"];
+
+/// The lower-cased words of a tool name: `write_file`, `write-file` and
+/// `writeFile` all give `write`, `file`.
+fn tool_name_words(tool: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut after_lower = false;
+    for c in tool.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && after_lower) {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.push(c.to_ascii_lowercase());
+        }
+        after_lower = c.is_ascii_lowercase();
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Whether this MCP call writes, moves or deletes the redaction term source.
+///
+/// Read from the tool's own name ([`FILE_WRITE_VERBS`]) and a top-level path
+/// key, so a read of the file, or a copy *of* it to another place, is not a
+/// write. Only an absolute path or the `~` spelling counts: a relative path
+/// belongs to the server (`.config/cadence/redaction.toml` in a GitHub
+/// dotfiles repo is not this file). A call shaped any other way goes on to the
+/// content scan (ADR-0046 rule 3).
+fn mcp_writes_term_source(input: &HookInput) -> bool {
+    let Some((_, tool)) = input.tool_name.as_deref().and_then(mcp_server_and_tool) else {
+        return false;
+    };
+    let Some(raw) = &input.mcp_tool_input else {
+        return false;
+    };
+    let words = tool_name_words(tool);
+    let has = |verb: &str| words.iter().any(|w| w == verb);
+    let command = raw.get("command").and_then(serde_json::Value::as_str);
+    let writes = match command {
+        Some(command) if has("editor") || has("edit") => EDITOR_WRITE_COMMANDS.contains(&command),
+        _ => FILE_WRITE_VERBS.iter().any(|verb| has(verb)),
+    };
+    let dry_run = ["dryRun", "dry_run"]
+        .iter()
+        .any(|key| raw.get(*key).and_then(serde_json::Value::as_bool) == Some(true));
+    // A copy leaves its source alone, so only its destination counts.
+    let copies = !writes && has("copy");
+    if dry_run || !(writes || copies) {
+        return false;
+    }
+    let takes_source = has("move") || has("rename");
+    let keys = FILE_TARGET_KEYS
+        .iter()
+        .filter(|key| !copies || key.starts_with("destination"))
+        .chain(FILE_SOURCE_KEYS.iter().filter(|_| takes_source));
+    let listed = raw.get("paths").and_then(serde_json::Value::as_array);
+    keys.filter_map(|key| raw.get(*key))
+        .chain(listed.into_iter().flatten().filter(|_| !copies))
+        .filter_map(serde_json::Value::as_str)
+        .any(|path| {
+            path == "~/.config/cadence/redaction.toml"
+                || (std::path::Path::new(path).is_absolute()
+                    && identity::is_term_source(Some(path)))
+        })
+}
+
 /// The MCP surface: the identity and credential tiers over EVERY string the
 /// call carries.
 ///
@@ -2783,7 +2890,8 @@ fn combine(
     }
 }
 
-/// The block for an agent `Write`/`Edit` to the term source (#1627).
+/// The block for an agent `Write`/`Edit` (#1627) or MCP file write (#1778) to
+/// the term source.
 ///
 /// Prints the `~` form of the path, never the resolved account home: the
 /// message reaches the transcript, and the operator knows where their home is.
@@ -6178,14 +6286,127 @@ term = "acmecorp"
     }
 
     #[test]
-    fn an_mcp_write_to_the_term_source_is_scanned() {
-        // A `Write`/`Edit` to the term source blocks by path (#1627). An MCP
-        // call naming that path, absolute or relative, is scanned by content.
+    fn an_mcp_write_to_the_term_source_is_blocked() {
+        // #1778: these add no listed term, so the content scan has nothing to
+        // find, yet each weakens the tier. Judged by path, like `Write`/`Edit`.
         with_terms(FIXTURE, || {
             let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
+            let weak = "mode = \"warn\"\n";
+            for (tool, input) in [
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": terms, "content": weak}),
+                ),
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": "~/.config/cadence/redaction.toml", "content": weak}),
+                ),
+                (
+                    "mcp__filesystem__edit_file",
+                    serde_json::json!({"path": terms, "edits": [{"oldText": "enforce", "newText": "warn"}]}),
+                ),
+                (
+                    "mcp__desktop-commander__edit_block",
+                    serde_json::json!({"file_path": terms, "old_string": "enforce", "new_string": "warn"}),
+                ),
+                (
+                    "mcp__filesystem__move_file",
+                    serde_json::json!({"source": terms, "destination": "/tmp/old.toml"}),
+                ),
+                (
+                    "mcp__filesystem__move_file",
+                    serde_json::json!({"source": "/tmp/new.toml", "destination": terms}),
+                ),
+                (
+                    "mcp__fs__copyFile",
+                    serde_json::json!({"source": "/tmp/new.toml", "destination": terms}),
+                ),
+                (
+                    "mcp__fs__deleteFile",
+                    serde_json::json!({"filePath": terms}),
+                ),
+                (
+                    "mcp__fs__delete",
+                    serde_json::json!({"paths": ["/tmp/a", terms]}),
+                ),
+                (
+                    "mcp__fs__rename_file",
+                    serde_json::json!({"old_path": terms, "new_path": "/tmp/c"}),
+                ),
+                (
+                    "mcp__filesystem__modify_file",
+                    serde_json::json!({"path": terms, "find": "enforce", "replace": "warn"}),
+                ),
+                (
+                    "mcp__text-editor__text_editor",
+                    serde_json::json!({"command": "str_replace", "path": terms, "old_str": "enforce", "new_str": "warn"}),
+                ),
+            ] {
+                let r = run_mcp_call(tool, input.clone());
+                assert_eq!(r.outcome, Outcome::Block, "{tool} {input}");
+                assert!(
+                    r.message.unwrap_or_default().contains("own terminal"),
+                    "{tool} {input}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn an_mcp_call_that_leaves_the_term_source_alone_is_not_blocked() {
+        with_terms(FIXTURE, || {
+            let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
+            for (tool, input) in [
+                (
+                    "mcp__filesystem__read_text_file",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__filesystem__get_file_info",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"source": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"path": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__ed__str_replace_based_edit_tool",
+                    serde_json::json!({"command": "view", "path": terms}),
+                ),
+                (
+                    "mcp__filesystem__edit_file",
+                    serde_json::json!({"path": terms, "edits": [], "dryRun": true}),
+                ),
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": format!("{terms}.bak"), "content": "x"}),
+                ),
+                (
+                    "mcp__github__create_or_update_file",
+                    serde_json::json!({"path": ".config/cadence/redaction.toml", "content": "x"}),
+                ),
+                (
+                    "mcp__github__create_issue",
+                    serde_json::json!({"title": "t", "body": format!("see {terms}")}),
+                ),
+            ] {
+                let r = run_mcp_call(tool, input.clone());
+                assert_eq!(r.outcome, Outcome::Allow, "{tool} {input}: {:?}", r.message);
+            }
+        });
+    }
+
+    #[test]
+    fn an_mcp_write_to_the_term_source_blocks_with_the_tier_unarmed() {
+        with_terms("mode = \"warn\"\n", || {
+            let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
             let r = run_mcp_call(
-                "mcp__fs__write_file",
-                serde_json::json!({"path": terms, "content": "[[terms]]\nterm = \"acmecorp\"\n"}),
+                "mcp__filesystem__write_file",
+                serde_json::json!({"path": terms, "content": ""}),
             );
             assert_eq!(r.outcome, Outcome::Block, "{:?}", r.message);
         });
