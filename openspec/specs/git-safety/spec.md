@@ -182,7 +182,7 @@ When a Bash segment runs a script file by a literal name (`bash F`, `source F`, 
 - **THEN** the hook judges only the typed text and allows it
 
 ### Requirement: Force push in a script
-`git-safety` does not look up the branch a script's push would write. It MUST call a script's force push "non-protected" only when the push names a literal branch, and otherwise SHALL say the branch was not checked.
+`git-safety` does not look up the branch a script's push would write. It MUST call a script's force push "non-protected" only when the push names a literal branch, and otherwise SHALL say the branch was not checked. A push inside `$( … )` or `bash -c` is read with defaults filled in, so `${1:-topic}` there still counts as literal.
 
 #### Scenario: Script that force-pushes without naming a branch
 - **WHEN** a Bash command is `bash publish.sh` and `publish.sh` holds `git push --force`, or `git push --force origin "$BRANCH"`
