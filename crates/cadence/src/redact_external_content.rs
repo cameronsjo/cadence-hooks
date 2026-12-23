@@ -2769,8 +2769,9 @@ fn local_note_message(hits: &[identity::IdentityHit]) -> String {
     );
     push_identity_terms(&mut out, hits);
     out.push_str(
-        "Keep this file on this machine. Before posting any of it, take the term out: a post \
-         made from a script, `head`, `xargs` or a paste is not scanned.",
+        "Keep this file on this machine. Take the term out before you post it, copy it into a \
+         repo or attach it to a release: a copied file, an upload, and a post made from a script, \
+         `head` or `xargs` are not scanned.",
     );
     out
 }
@@ -8322,7 +8323,9 @@ destinations = ["me/*", "them/exact"]
             ("Write", "/tmp/.pr-body.md".into(), Outcome::Nudge),
             ("Write", "/tmp/commit.msg".into(), Outcome::Nudge),
             ("Write", "/tmp/notes.md.bak".into(), Outcome::Nudge),
-            ("Write", "/tmp/fix.patch".into(), Outcome::Nudge),
+            // A patch is made to enter a repo.
+            ("Write", "/tmp/fix.patch".into(), Outcome::Block),
+            ("Write", "/tmp/fix.diff".into(), Outcome::Block),
             // A worker's brief may go to another vendor's agent (#1875).
             (
                 "Write",

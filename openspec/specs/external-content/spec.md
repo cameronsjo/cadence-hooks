@@ -110,7 +110,7 @@ A `scratch_cwd` allow entry SHALL match the session's canonical working director
 - **THEN** the hook exits 0 with a warning, while the same draft written from `/w/team/repo` exits 0 with no message
 
 ### Requirement: Identity tier softening switches
-A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
+A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block, except on a local note, which warns. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
 
 #### Scenario: Bypass switch armed
 - **WHEN** `CADENCE_ALLOW_SENSITIVE_TERMS=1` is in the hook's environment and a post carries an identity term
@@ -491,7 +491,7 @@ Within one session, `warn-overshare` SHALL stay silent on a command when it has 
 - **THEN** each call exits 0 with a nudge
 
 ### Requirement: Local notes warn
-On a term in a prose draft proven local, `redact-external-content` SHALL exit 0 with a warning that names the term and says the write was not blocked. A draft with a `herdr-worker-*` folder in its given or resolved path MUST still block.
+On a term in a prose draft proven local, `redact-external-content` SHALL exit 0 with a warning that names the term and says the write was not blocked. A draft with a `herdr-worker-*` folder in its given or resolved path, and a `.patch`, `.diff` or `.mbox` file, MUST still block.
 
 #### Scenario: Worker brief
 - **WHEN** a Write to `/tmp/herdr-worker-a1/brief.md` introduces an identity term

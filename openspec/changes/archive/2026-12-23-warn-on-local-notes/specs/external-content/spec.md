@@ -28,7 +28,7 @@ A `scratch_cwd` allow SHALL excuse a prose draft on Write or Edit only when the 
 ## ADDED Requirements
 
 ### Requirement: Local notes warn
-On a term in a prose draft proven local, `redact-external-content` SHALL exit 0 with a warning that names the term and says the write was not blocked. A draft with a `herdr-worker-*` folder in its given or resolved path MUST still block.
+On a term in a prose draft proven local, `redact-external-content` SHALL exit 0 with a warning that names the term and says the write was not blocked. A draft with a `herdr-worker-*` folder in its given or resolved path, and a `.patch`, `.diff` or `.mbox` file, MUST still block.
 
 #### Scenario: Worker brief
 - **WHEN** a Write to `/tmp/herdr-worker-a1/brief.md` introduces an identity term

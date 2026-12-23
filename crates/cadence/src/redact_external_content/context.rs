@@ -81,7 +81,8 @@ pub(super) fn is_provably_local(file_path: Option<&str>) -> bool {
 /// warns instead of blocking? True for a draft proven local
 /// ([`is_provably_local`]) with no `herdr-worker-*` folder in its given or
 /// resolved path: a worker's brief can be read by another vendor's agent, and
-/// its folder does not say which (cameronsjo/cadence-hooks#1875).
+/// its folder does not say which (cameronsjo/cadence-hooks#1875). A patch file
+/// blocks too: it exists to enter a repo, where file content is not scanned.
 pub(super) fn is_local_note(file_path: Option<&str>) -> bool {
     let in_worker_dir = |p: &Path| {
         p.components().any(|c| {
@@ -90,7 +91,13 @@ pub(super) fn is_local_note(file_path: Option<&str>) -> bool {
                 .is_none_or(|name| name.starts_with("herdr-worker-"))
         })
     };
+    let is_patch = |p: &Path| {
+        p.extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|e| ["patch", "diff", "mbox"].contains(&e.to_ascii_lowercase().as_str()))
+    };
     is_prose_draft(file_path)
+        && !file_path.map(Path::new).is_some_and(is_patch)
         && is_provably_local(file_path)
         && file_path.map(Path::new).is_some_and(|p| {
             !in_worker_dir(p) && resolve_deepest(p).is_some_and(|r| !in_worker_dir(&r))
