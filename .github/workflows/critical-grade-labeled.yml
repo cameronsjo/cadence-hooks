@@ -17,7 +17,7 @@ name: critical-grade-labeled
 on:
   issues:
     types: [labeled]
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout, no actions, event text only through env
     types: [labeled]
 
 permissions:

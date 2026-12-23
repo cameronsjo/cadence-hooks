@@ -94,7 +94,8 @@ static READ_ONLY_VERBS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "request-pull",
         "column",
         "archive",
-        "difftool",
+        // Not `difftool`: `--dir-diff` can copy edited files back into the
+        // work tree, and `--extcmd` runs any tool.
     ]
     .into_iter()
     .collect()
@@ -1607,7 +1608,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_config_archive_and_difftool_are_allowed() {
+    fn read_only_config_and_archive_are_allowed() {
         // #1921: these read the repository and change nothing in it.
         let dir = std::env::temp_dir().join("vault-git-guard-unit-1921");
         let _ = std::fs::create_dir_all(&dir);
@@ -1621,7 +1622,6 @@ mod tests {
             "git config --get user.name",
             "git archive HEAD -o /tmp/x.tar",
             "git archive --list",
-            "git difftool HEAD~1",
         ] {
             assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
@@ -1630,6 +1630,13 @@ mod tests {
             "git config user.name x",
             "git config unset user.name",
             "git config --unset user.name",
+            "git config --global set user.name x",
+            "git config --global unset user.name",
+            "git config --file .git/config set core.bare true",
+            "git config -f .git/config unset core.bare",
+            "git config -- set user.name x",
+            "git difftool HEAD~1",
+            "git difftool --dir-diff HEAD~1",
         ] {
             assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
