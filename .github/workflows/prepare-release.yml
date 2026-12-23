@@ -1,15 +1,17 @@
 name: Prepare Release
 
 # Keeps one open `chore(main): release X.Y.Z` PR current with main, derived
-# from CHANGELOG.md's [Unreleased] section (cadence-ecosystem ADR-0044). The
+# from changes/ and CHANGELOG.md's [Unreleased] section (cadence-ecosystem ADR-0044). The
 # nightly ship.yml gate merges it; auto-tag.yml then tags the new version.
 #
 # Two jobs, so the App private key never shares a job with the repo's build
 # tooling (security review I-1):
 #
 # - `compute`: no secrets. Runs scripts/prepare-release.sh (`make bump`, the
-#   Cargo.lock version lines, a heading added under [Unreleased]), checks the
-#   diff has the shape the ship gate accepts, and uploads the three files.
+#   Cargo.lock version lines, the changes/ entries and a heading added to
+#   CHANGELOG.md, the moved entries deleted), checks the
+#   diff has the shape the ship gate accepts, and uploads the three files
+#   and the list of deletions.
 # - `publish`: `release` environment. Mints the Forge Bellows token and writes
 #   the files as one commit through the REST API, so GitHub signs it. A
 #   `git push` commit would be unsigned and the gate would refuse it.
@@ -82,14 +84,17 @@ jobs:
 
       # The ship gate's content rules, checked before anything is published:
       # only the three allowlisted files change, Cargo.toml by one line, and
-      # CHANGELOG.md deletes nothing.
+      # CHANGELOG.md deletes nothing. Only changes/ entries are deleted.
       - name: Check the diff shape
         if: steps.prepare.outputs.action == 'open'
         run: |
           set -euo pipefail
-          changed="$(git diff --name-only | LC_ALL=C sort | tr '\n' ' ')"
+          changed="$(git diff --name-only --no-renames --diff-filter=d | LC_ALL=C sort | tr '\n' ' ')"
           [[ "$changed" == "CHANGELOG.md Cargo.lock Cargo.toml " ]] \
             || { echo "::error::unexpected changed files: $changed"; exit 1; }
+          deleted="$(git diff --name-only --no-renames --diff-filter=D)"
+          other="$(grep -vE '^changes/[a-z0-9][a-z0-9-]*[.]md$' <<< "$deleted" | grep -c . || true)"
+          [[ "$other" == 0 ]] || { echo "::error::unexpected deleted files: ${deleted//$'\n'/ }"; exit 1; }
           read -r adds dels _ < <(git diff --numstat -- CHANGELOG.md)
           [[ "$dels" == 0 && "$adds" -gt 0 ]] || { echo "::error::CHANGELOG.md diff is +$adds -$dels"; exit 1; }
           read -r adds dels _ < <(git diff --numstat -- Cargo.toml)
@@ -99,6 +104,7 @@ jobs:
           [[ "$other" == 0 ]] || { echo "::error::Cargo.lock changes ${other} line(s) other than version lines"; exit 1; }
           mkdir -p "$RUNNER_TEMP/release-files"
           cp Cargo.toml Cargo.lock CHANGELOG.md "$RUNNER_TEMP/release-files/"
+          printf '%s\n' "$deleted" > "$RUNNER_TEMP/release-files/deleted.txt"
 
       - name: Upload release files
         if: steps.prepare.outputs.action == 'open'
@@ -178,7 +184,7 @@ jobs:
           if [[ "$ACTION" == close ]]; then
             if [[ -n "$pr" ]]; then
               gh api -X PATCH "repos/${REPO}/pulls/${pr}" -f state=closed > /dev/null
-              echo "Closed #${pr}: [Unreleased] is empty."
+              echo "Closed #${pr}: nothing unreleased."
             fi
             exists="$(gh api "repos/${REPO}/git/matching-refs/heads/${RELEASE_BRANCH}" \
               | jq --arg r "refs/heads/${RELEASE_BRANCH}" 'any(.[]; .ref == $r)')"
@@ -192,12 +198,15 @@ jobs:
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad version"; exit 1; }
           [[ "$BUMP" =~ ^(patch|minor)$ ]] || { echo "::error::bad bump"; exit 1; }
           title="chore(main): release ${VERSION}"
-          result="$(BRANCH="$RELEASE_BRANCH" FILES_DIR="$RUNNER_TEMP/release-files" MESSAGE="$title" \
+          deleted="$(cat "$RUNNER_TEMP/release-files/deleted.txt")"
+          other="$(grep -vE '^changes/[a-z0-9][a-z0-9-]*[.]md$' <<< "$deleted" | grep -c . || true)"
+          [[ "$other" == 0 ]] || { echo "::error::bad deleted.txt"; exit 1; }
+          result="$(DELETE="$deleted" BRANCH="$RELEASE_BRANCH" FILES_DIR="$RUNNER_TEMP/release-files" MESSAGE="$title" \
             bash .github/scripts/commit-via-api.sh Cargo.toml Cargo.lock CHANGELOG.md)"
           echo "$result"
 
           # shellcheck disable=SC2016 # backticks are Markdown, not command substitution
-          body="$(printf 'Release %s (%s bump), prepared from `CHANGELOG.md` `[Unreleased]` at %s by %s.\n\nThe nightly ship gate merges this PR when it verifies (ADR-0044). Do not push to this branch: every push to main rebuilds it, and the gate refuses commits the App did not make.\n' \
+          body="$(printf 'Release %s (%s bump), prepared from `changes/` and `CHANGELOG.md` `[Unreleased]` at %s by %s.\n\nThe nightly ship gate merges this PR when it verifies (ADR-0044). Do not push to this branch: every push to main rebuilds it, and the gate refuses commits the App did not make.\n' \
             "$VERSION" "$BUMP" "$BASE_SHA" "$RUN_URL")"
           if [[ -n "$pr" ]]; then
             gh api -X PATCH "repos/${REPO}/pulls/${pr}" -f title="$title" -f body="$body" > /dev/null
