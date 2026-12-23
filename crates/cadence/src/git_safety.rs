@@ -41,6 +41,25 @@ const GIT_GLOBAL_FLAGS_WITH_ARG: &[&str] = &[
 /// What a force push that is not blocked is called.
 const FORCE_PUSH_READ: &str = "Force push (non-protected branch)";
 
+/// A git operation this guard acts on.
+#[derive(Clone, Copy)]
+struct Finding {
+    /// The rule's name in the denial row (cadence-hooks#1754). Spellings of one
+    /// operation share a name: `push --force origin main` and `push origin
+    /// +main` are both `force-push-protected`.
+    rule: &'static str,
+    /// The operation as the message words it.
+    what: &'static str,
+}
+
+/// A [`Finding`], wrapped for the `check_*` functions that return one or none.
+fn finding(rule: &'static str, what: &'static str) -> Option<Finding> {
+    Some(Finding { rule, what })
+}
+
+/// The rule of a nudge that rests only on a script file's text (#1904).
+const SCRIPT_RULE: &str = "git-in-script";
+
 /// Pathspecs that discard every change in the working tree when handed to
 /// `git checkout` / `git restore` (#73).
 const DISCARD_ALL_PATHSPECS: &[&str] = &[".", "./", ":/"];
@@ -392,7 +411,7 @@ impl GitSafetyGuard {
         normalized: &str,
         tokens: &[&str],
         current_branch: Option<&BranchResolution>,
-    ) -> Option<String> {
+    ) -> Option<Finding> {
         // Find the git subcommand position
         let git_pos = tokens.iter().position(|t| is_git_word(t))?;
         let sub_pos = git_pos + 1;
@@ -411,11 +430,13 @@ impl GitSafetyGuard {
             "reflog" => self.check_reflog_blocked(normalized),
             "gc" => self.check_gc_blocked(normalized),
             "branch" => self.check_branch_blocked(args),
-            sub @ ("filter-branch" | "filter-repo") => {
-                // Mass history rewrite — no benign form; same family as the
-                // reflog-expire / gc --prune blocks (#84).
-                Some(format!("git {sub} (mass history rewrite)"))
-            }
+            // Mass history rewrite — no benign form; same family as the
+            // reflog-expire / gc --prune blocks (#84).
+            "filter-branch" => finding(
+                "rewrite-history",
+                "git filter-branch (mass history rewrite)",
+            ),
+            "filter-repo" => finding("rewrite-history", "git filter-repo (mass history rewrite)"),
             "update-ref" => self.check_update_ref_blocked(args),
             _ => None,
         }
@@ -425,11 +446,14 @@ impl GitSafetyGuard {
         &self,
         args: &[&str],
         current_branch: Option<&BranchResolution>,
-    ) -> Option<String> {
+    ) -> Option<Finding> {
         // `--mirror` overwrites EVERY remote ref and deletes remote refs absent
         // locally — protected branches included, no per-branch targeting (#84).
         if args.contains(&"--mirror") {
-            return Some("Mirror push (overwrites/deletes all remote refs)".into());
+            return finding(
+                "mirror-push",
+                "Mirror push (overwrites/deletes all remote refs)",
+            );
         }
 
         let has_force = args.iter().any(|a| is_force_flag(a));
@@ -442,7 +466,10 @@ impl GitSafetyGuard {
             .filter_map(|a| forced_refspec(a))
             .any(names_protected_destination)
         {
-            return Some("Force push via + refspec to protected branch".into());
+            return finding(
+                "force-push-protected",
+                "Force push via + refspec to protected branch",
+            );
         }
         let forces_head = (has_force && args.contains(&"head")) || args.contains(&"+head");
 
@@ -452,7 +479,7 @@ impl GitSafetyGuard {
             let targets_protected =
                 has_force && args.iter().any(|a| names_protected_destination(a));
             if targets_protected {
-                return Some("Force push to protected branch".into());
+                return finding("force-push-protected", "Force push to protected branch");
             }
 
             // A bare `HEAD` target pushes the current branch (#71). Block only
@@ -465,7 +492,10 @@ impl GitSafetyGuard {
             if forces_head {
                 match current_branch {
                     Some(BranchResolution::Branch(branch)) if is_protected_branch(branch) => {
-                        return Some("Force push of HEAD while on protected branch".into());
+                        return finding(
+                            "force-push-protected",
+                            "Force push of HEAD while on protected branch",
+                        );
                     }
                     Some(BranchResolution::Branch(_) | BranchResolution::Unresolvable) | None => {}
                     Some(BranchResolution::TimedOut) => {
@@ -481,7 +511,10 @@ impl GitSafetyGuard {
                 .iter()
                 .any(|a| is_protected_branch(push_target_branch(a)));
             if targets_protected {
-                return Some("Delete of protected branch via push --delete".into());
+                return finding(
+                    "delete-protected-remote",
+                    "Delete of protected branch via push --delete",
+                );
             }
         }
 
@@ -490,20 +523,26 @@ impl GitSafetyGuard {
             .iter()
             .any(|a| is_delete_refspec_for_protected_branch(a));
         if has_delete_refspec {
-            return Some("Delete of protected branch via colon refspec".into());
+            return finding(
+                "delete-protected-remote",
+                "Delete of protected branch via colon refspec",
+            );
         }
 
         // Check for refspec targeting protected branch (HEAD:main, etc.)
         // even without --force (this is a push that overwrites a protected branch)
         let has_protected_refspec = args.iter().any(|a| is_refspec_to_protected_branch(a));
         if has_protected_refspec && has_force {
-            return Some("Force push via refspec to protected branch".into());
+            return finding(
+                "force-push-protected",
+                "Force push via refspec to protected branch",
+            );
         }
 
         None
     }
 
-    fn check_update_ref_blocked(&self, args: &[&str]) -> Option<String> {
+    fn check_update_ref_blocked(&self, args: &[&str]) -> Option<Finding> {
         // `--stdin` batch mode reads the ref commands from stdin, which the guard
         // cannot see — the block path can't judge it, so check_warned nudges.
         if args.contains(&"--stdin") {
@@ -532,25 +571,31 @@ impl GitSafetyGuard {
             .unwrap_or(false);
 
         if targets_protected {
-            return Some(if has_delete {
-                "Delete of protected branch via update-ref".into()
+            return if has_delete {
+                finding(
+                    "delete-protected-local",
+                    "Delete of protected branch via update-ref",
+                )
             } else {
                 // Repointing a protected ref to an arbitrary commit can silently
                 // drop commits (no merge check) — as destructive as force-push.
-                "Repoint of protected branch via update-ref".into()
-            });
+                finding(
+                    "repoint-protected",
+                    "Repoint of protected branch via update-ref",
+                )
+            };
         }
         None
     }
 
-    fn check_reset_blocked(&self, args: &[&str]) -> Option<String> {
+    fn check_reset_blocked(&self, args: &[&str]) -> Option<Finding> {
         if args.contains(&"--hard") {
-            return Some("git reset --hard".into());
+            return finding("reset-hard", "git reset --hard");
         }
         None
     }
 
-    fn check_checkout_blocked(&self, args: &[&str]) -> Option<String> {
+    fn check_checkout_blocked(&self, args: &[&str]) -> Option<Finding> {
         // `git checkout .` / `./` / `:/` discards every uncommitted change,
         // with or without `--` (#73). Named-pathspec discards after `--`
         // (`git checkout -- src/file.rs`) nudge in check_warned instead of
@@ -558,55 +603,61 @@ impl GitSafetyGuard {
         // scope — checkout's positional grammar makes a named pathspec
         // ambiguous with a branch name.
         if args.iter().any(|a| DISCARD_ALL_PATHSPECS.contains(a)) {
-            return Some("git checkout of all pathspecs (discards all changes)".into());
+            return finding(
+                "checkout-all",
+                "git checkout of all pathspecs (discards all changes)",
+            );
         }
         None
     }
 
-    fn check_restore_blocked(&self, args: &[&str]) -> Option<String> {
+    fn check_restore_blocked(&self, args: &[&str]) -> Option<Finding> {
         // `git restore .` discards every uncommitted worktree change (#73).
         // Staged-only restores (`--staged` with no worktree marker) touch the
         // index, not the worktree, and are never blocked.
         if restore_touches_worktree(args) && args.iter().any(|a| DISCARD_ALL_PATHSPECS.contains(a))
         {
-            return Some("git restore of all pathspecs (discards all changes)".into());
+            return finding(
+                "restore-all",
+                "git restore of all pathspecs (discards all changes)",
+            );
         }
         None
     }
 
-    fn check_clean_blocked(&self, args: &[&str]) -> Option<String> {
+    fn check_clean_blocked(&self, args: &[&str]) -> Option<Finding> {
         // git clean is dangerous when it has -f/--force (required to actually delete)
         let has_force = args
             .iter()
             .any(|a| *a == "--force" || *a == "-f" || short_flags_contain(a, 'f'));
         if has_force {
-            return Some("git clean with force flag".into());
+            return finding("clean-force", "git clean with force flag");
         }
         None
     }
 
-    fn check_reflog_blocked(&self, normalized: &str) -> Option<String> {
+    fn check_reflog_blocked(&self, normalized: &str) -> Option<Finding> {
         if normalized.contains("expire") && normalized.contains("--expire=") {
-            return Some("git reflog expire".into());
+            return finding("reflog-expire", "git reflog expire");
         }
         None
     }
 
-    fn check_gc_blocked(&self, normalized: &str) -> Option<String> {
+    fn check_gc_blocked(&self, normalized: &str) -> Option<Finding> {
         if normalized.contains("--prune=now") {
-            return Some("git gc --prune=now".into());
+            return finding("gc-prune-now", "git gc --prune=now");
         }
         None
     }
 
-    fn check_branch_blocked(&self, args: &[&str]) -> Option<String> {
+    fn check_branch_blocked(&self, args: &[&str]) -> Option<Finding> {
         let has_delete = args
             .iter()
             .any(|a| *a == "-d" || *a == "--delete" || short_flags_contain(a, 'd'));
         if has_delete {
             let targets_protected = args.iter().any(|a| is_protected_branch(a));
             if targets_protected {
-                return Some("Delete protected branch".into());
+                return finding("delete-protected-local", "Delete protected branch");
             }
         }
         None
@@ -614,7 +665,7 @@ impl GitSafetyGuard {
 
     /// Check the normalized tokens for warned operations.
     /// Returns `Some(message)` if warned, `None` if not.
-    fn check_warned(&self, tokens: &[&str]) -> Option<String> {
+    fn check_warned(&self, tokens: &[&str]) -> Option<Finding> {
         let git_pos = tokens.iter().position(|t| is_git_word(t))?;
         let sub_pos = git_pos + 1;
         if sub_pos >= tokens.len() {
@@ -629,7 +680,7 @@ impl GitSafetyGuard {
                     .iter()
                     .any(|a| is_force_flag(a) || forced_refspec(a).is_some());
                 if has_force {
-                    return Some(FORCE_PUSH_READ.into());
+                    return finding("force-push", FORCE_PUSH_READ);
                 }
                 None
             }
@@ -642,7 +693,10 @@ impl GitSafetyGuard {
                         .iter()
                         .any(|a| !a.starts_with('-') && !DISCARD_ALL_PATHSPECS.contains(a))
                 {
-                    return Some("git restore (overwrites local changes to named paths)".into());
+                    return finding(
+                        "restore-paths",
+                        "git restore (overwrites local changes to named paths)",
+                    );
                 }
                 None
             }
@@ -658,30 +712,39 @@ impl GitSafetyGuard {
                         .iter()
                         .any(|a| !DISCARD_ALL_PATHSPECS.contains(a))
                 {
-                    return Some("git checkout (overwrites local changes to named paths)".into());
+                    return finding(
+                        "checkout-paths",
+                        "git checkout (overwrites local changes to named paths)",
+                    );
                 }
                 if forced_switch("checkout", args) {
-                    return Some("git checkout --force (drops uncommitted edits)".into());
+                    return finding(
+                        "forced-switch",
+                        "git checkout --force (drops uncommitted edits)",
+                    );
                 }
                 None
             }
             "switch" => {
                 if forced_switch("switch", args) {
-                    return Some("git switch --force (drops uncommitted edits)".into());
+                    return finding(
+                        "forced-switch",
+                        "git switch --force (drops uncommitted edits)",
+                    );
                 }
                 None
             }
-            "reset" => Some("git reset (may lose uncommitted work)".into()),
-            "rebase" => Some("git rebase (rewrites history)".into()),
+            "reset" => finding("reset", "git reset (may lose uncommitted work)"),
+            "rebase" => finding("rebase", "git rebase (rewrites history)"),
             "commit" => {
                 if args.contains(&"--amend") {
-                    return Some("git commit --amend (rewrites last commit)".into());
+                    return finding("amend", "git commit --amend (rewrites last commit)");
                 }
                 None
             }
             "stash" => {
                 if args.contains(&"drop") || args.contains(&"clear") {
-                    return Some("git stash drop/clear (may lose stashed work)".into());
+                    return finding("stash-drop", "git stash drop/clear (may lose stashed work)");
                 }
                 None
             }
@@ -690,13 +753,13 @@ impl GitSafetyGuard {
                     .iter()
                     .any(|a| *a == "-d" || *a == "--delete" || short_flags_contain(a, 'd'));
                 if has_delete {
-                    return Some("git branch delete".into());
+                    return finding("branch-delete", "git branch delete");
                 }
                 None
             }
             "remote" => {
                 if args.contains(&"remove") || args.contains(&"rm") {
-                    return Some("git remote remove".into());
+                    return finding("remote-remove", "git remote remove");
                 }
                 None
             }
@@ -707,14 +770,18 @@ impl GitSafetyGuard {
                 // before `-d` so the more-informative "refs not verifiable"
                 // message wins when both are present (`update-ref -d --stdin`).
                 if args.contains(&"--stdin") {
-                    return Some(
-                        "git update-ref --stdin (batch ref edits; refs not verifiable here)".into(),
+                    return finding(
+                        "update-ref-stdin",
+                        "git update-ref --stdin (batch ref edits; refs not verifiable here)",
                     );
                 }
                 // A non-protected ref delete (protected deletes already block in
                 // check_update_ref_blocked) has no safety net — nudge (#84).
                 if args.iter().any(|a| *a == "-d" || *a == "--delete") {
-                    return Some("git update-ref -d (deletes a ref with no safety net)".into());
+                    return finding(
+                        "update-ref-delete",
+                        "git update-ref -d (deletes a ref with no safety net)",
+                    );
                 }
                 None
             }
@@ -932,12 +999,14 @@ impl Check for GitSafetyGuard {
         if script_lines.is_empty() {
             return verdict;
         }
+        // What was typed names the rule when it nudged by itself.
+        let rule = verdict.rule.unwrap_or(SCRIPT_RULE);
         let mut message = match verdict.outcome {
             cadence_hooks_core::Outcome::Nudge => verdict.message.unwrap_or_default() + "\n",
             _ => String::new(),
         };
         message.push_str(&script_lines.join("\n"));
-        CheckResult::nudge(message)
+        CheckResult::nudge(message).with_rule(rule)
     }
 }
 
@@ -946,7 +1015,7 @@ impl GitSafetyGuard {
     /// if typed, blocks first, with the action that keeps what it destroys
     /// ([`script_action`]). Only the operation's name is returned, never script
     /// text, so a script cannot speak through the nudge.
-    fn script_finding(&self, text: &str) -> Option<(String, &'static str)> {
+    fn script_finding(&self, text: &str) -> Option<(&'static str, &'static str)> {
         if !may_spell_word(text, "git") {
             return None;
         }
@@ -960,22 +1029,22 @@ impl GitSafetyGuard {
             let normalized = tokens.join(" ");
             let action = script_action(git_subcommand(&tokens).unwrap_or_default());
             if let Some(found) = self.check_blocked(&normalized, &tokens, None) {
-                return Some((found, action));
+                return Some((found.what, action));
             }
             if warned.is_none() {
                 // A script's branch is not looked up, so a force push that
                 // names no literal branch cannot be called non-protected.
                 let found = if force_pushes_bare_head(&tokens) {
-                    Some("Force push of HEAD (branch not checked)".into())
+                    Some("Force push of HEAD (branch not checked)")
                 } else {
                     self.check_warned(&tokens).map(|found| {
-                        if found == FORCE_PUSH_READ
+                        if found.what == FORCE_PUSH_READ
                             && (pushes_an_unread_branch(&segment)
                                 || self.force_pushes_a_variable(text))
                         {
-                            "Force push (branch not checked)".into()
+                            "Force push (branch not checked)"
                         } else {
-                            found
+                            found.what
                         }
                     })
                 };
@@ -995,7 +1064,8 @@ impl GitSafetyGuard {
             .any(|segment| {
                 let tokens = normalize_git_command(strip_group_wrappers(segment));
                 let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
-                self.check_warned(&tokens).as_deref() == Some(FORCE_PUSH_READ)
+                self.check_warned(&tokens)
+                    .is_some_and(|found| found.what == FORCE_PUSH_READ)
                     && pushes_an_unread_branch(segment)
             })
     }
@@ -1013,7 +1083,8 @@ impl GitSafetyGuard {
         // (`git status &&`, `cd x &&`) can't shield a destructive sibling, and
         // a command hidden in `sh -c '…'` is still seen. Block precedence: any
         // segment blocks → block; else any warns → nudge.
-        let mut should_warn = false;
+        // The rule named is the first warned segment's.
+        let mut warned_rule = None;
         // A rebase nudge names the way back (ADR-0046 rule 3: a nudge names
         // a concrete action).
         let mut warned_rebase = false;
@@ -1052,22 +1123,24 @@ impl GitSafetyGuard {
             if let Some(found) = self.check_blocked(&normalized, &tokens, current_branch) {
                 return CheckResult::block(format!(
                     "BLOCKED: git-safety: dangerous git operation\n\
-                     Found: {found} in `{command}`\n\
+                     Found: {} in `{command}`\n\
                      Fix: this can cause data loss or rewrite shared history — \
                      if it is genuinely needed, ask the user to run it manually \
                      outside Claude Code.\n{}",
+                    found.what,
                     cadence_hooks_core::confirm::OPERATOR_HANDOFF
-                ));
+                ))
+                .with_rule(found.rule);
             }
 
-            if self.check_warned(&tokens).is_some() {
-                should_warn = true;
+            if let Some(found) = self.check_warned(&tokens) {
+                warned_rule = warned_rule.or(Some(found.rule));
                 warned_rebase |= git_subcommand(&tokens) == Some("rebase");
                 warned_forced_switch |= is_forced_switch_segment(&tokens);
             }
         }
 
-        if should_warn {
+        if let Some(rule) = warned_rule {
             let mut action = String::new();
             if warned_rebase {
                 action.push_str(REBASE_RECOVERY);
@@ -1077,7 +1150,8 @@ impl GitSafetyGuard {
             }
             return CheckResult::nudge(format!(
                 "Git operation may modify history or lose work: {command}{action}"
-            ));
+            ))
+            .with_rule(rule);
         }
 
         CheckResult::allow()
@@ -1088,6 +1162,100 @@ impl GitSafetyGuard {
 mod tests {
     use super::*;
     use cadence_hooks_core::test_builders::{make_bash as make_bash_input, make_bash_with_cwd};
+
+    /// The rule on the denial row (cadence-hooks#1754). Readers count by these
+    /// names, so a changed one is a broken contract, not a wording fix.
+    #[test]
+    fn each_finding_names_its_rule() {
+        use cadence_hooks_core::Outcome::{Allow, Block, Nudge};
+        for (command, outcome, rule) in [
+            ("git push --mirror", Block, "mirror-push"),
+            (
+                "git push --force origin main",
+                Block,
+                "force-push-protected",
+            ),
+            ("git push origin +main", Block, "force-push-protected"),
+            (
+                "git push -f origin HEAD:main",
+                Block,
+                "force-push-protected",
+            ),
+            (
+                "git push origin --delete main",
+                Block,
+                "delete-protected-remote",
+            ),
+            ("git push origin :main", Block, "delete-protected-remote"),
+            ("git branch -D main", Block, "delete-protected-local"),
+            (
+                "git update-ref -d refs/heads/main",
+                Block,
+                "delete-protected-local",
+            ),
+            (
+                "git update-ref refs/heads/main abc123",
+                Block,
+                "repoint-protected",
+            ),
+            ("git filter-branch HEAD", Block, "rewrite-history"),
+            ("git filter-repo --path x", Block, "rewrite-history"),
+            ("git reset --hard", Block, "reset-hard"),
+            ("git checkout .", Block, "checkout-all"),
+            ("git restore .", Block, "restore-all"),
+            ("git clean -fd", Block, "clean-force"),
+            (
+                "git reflog expire --expire=now --all",
+                Block,
+                "reflog-expire",
+            ),
+            ("git gc --prune=now", Block, "gc-prune-now"),
+            ("git push --force origin topic", Nudge, "force-push"),
+            ("git restore src/a.rs", Nudge, "restore-paths"),
+            ("git checkout -- src/a.rs", Nudge, "checkout-paths"),
+            ("git checkout -f topic", Nudge, "forced-switch"),
+            ("git switch --force topic", Nudge, "forced-switch"),
+            ("git reset HEAD~1", Nudge, "reset"),
+            ("git rebase main", Nudge, "rebase"),
+            ("git commit --amend", Nudge, "amend"),
+            ("git stash drop", Nudge, "stash-drop"),
+            ("git branch -d topic", Nudge, "branch-delete"),
+            ("git remote remove origin", Nudge, "remote-remove"),
+            ("git update-ref --stdin", Nudge, "update-ref-stdin"),
+            (
+                "git update-ref -d refs/heads/topic",
+                Nudge,
+                "update-ref-delete",
+            ),
+            // The first warned segment names the row; a block beats a warning.
+            ("git rebase main && git stash drop", Nudge, "rebase"),
+            ("git rebase main && git reset --hard", Block, "reset-hard"),
+        ] {
+            let r = GitSafetyGuard.run(&make_bash_input(command));
+            assert_eq!(r.outcome, outcome, "{command}");
+            assert_eq!(r.rule, Some(rule), "{command}");
+            assert!(
+                rule.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{rule}"
+            );
+        }
+        let allowed = GitSafetyGuard.run(&make_bash_input("git status"));
+        assert_eq!((allowed.outcome, allowed.rule), (Allow, None));
+    }
+
+    #[test]
+    fn a_script_finding_names_its_own_rule_unless_the_typed_command_nudged() {
+        let dir = script_dir("git reset --hard\n");
+        let cwd = dir.path().to_str().unwrap();
+        for (command, rule) in [
+            ("bash rewrite.sh", SCRIPT_RULE),
+            ("git stash drop && bash rewrite.sh", "stash-drop"),
+        ] {
+            let r = GitSafetyGuard.run(&make_bash_with_cwd(command, cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{command}");
+            assert_eq!(r.rule, Some(rule), "{command}");
+        }
+    }
 
     // #1904: a destructive git command inside a script the command runs
     fn script_dir(body: &str) -> tempfile::TempDir {

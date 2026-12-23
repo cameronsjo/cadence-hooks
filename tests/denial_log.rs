@@ -380,3 +380,51 @@ fn denials_and_metrics_cat_carry_harness_and_machine_id() {
     assert_eq!(digest.len(), 12, "{digest}");
     assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
 }
+
+/// The `rule` field end to end (cadence-hooks#1754): the rule that fired, a
+/// fixed name with nothing from the command in it, and null for a hook that
+/// names none.
+#[test]
+fn a_row_names_the_rule_that_fired() {
+    let metrics = tempfile::tempdir().unwrap();
+    let markers = tempfile::tempdir().unwrap();
+    for (hook, command, code) in [
+        ("git-safety", "git push --force origin main", 2),
+        ("git-safety", "git rebase main", 0),
+        ("warn-overshare", "git push origin topic", 0),
+        ("prevent-secret-leaks", "cat .env", 2),
+    ] {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        });
+        let mut child = cadence_hooks()
+            .args(["cadence", hook])
+            .env("CADENCE_METRICS_DIR", metrics.path())
+            .env("CADENCE_MARKER_DIR", markers.path())
+            .env_remove("CADENCE_SKIP_OVERSHARE_AUDIT")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{hook} {command}: {out:?}");
+    }
+    let rules: Vec<_> = denial_rows(metrics.path())
+        .into_iter()
+        .map(|row| row["rule"].clone())
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            serde_json::json!("force-push-protected"),
+            serde_json::json!("rebase"),
+            serde_json::json!("push"),
+            serde_json::Value::Null,
+        ]
+    );
+}

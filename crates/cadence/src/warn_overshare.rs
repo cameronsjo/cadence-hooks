@@ -151,10 +151,9 @@ fn assess(input: &HookInput, vault: Option<&str>) -> CheckResult {
             let Some(command) = input.command() else {
                 return CheckResult::allow();
             };
-            if is_bash_overshare_trigger(command) {
-                CheckResult::nudge(nudge_text())
-            } else {
-                CheckResult::allow()
+            match bash_overshare_rule(command) {
+                Some(rule) => CheckResult::nudge(nudge_text()).with_rule(rule),
+                None => CheckResult::allow(),
             }
         }
         Some("Write" | "Edit" | "MultiEdit") => {
@@ -165,7 +164,7 @@ fn assess(input: &HookInput, vault: Option<&str>) -> CheckResult {
                 return CheckResult::allow();
             }
             if path.contains(FIELD_REPORTS_MARKER) {
-                CheckResult::nudge(nudge_text())
+                CheckResult::nudge(nudge_text()).with_rule("field-report")
             } else {
                 CheckResult::allow()
             }
@@ -238,25 +237,36 @@ fn is_commit_that_spells_push(command: &str, segments: &[String]) -> bool {
 /// advisory nudge; a false fire costs a line of noise, and the extraction step
 /// that gives the redact hook full mention-immunity has no meaning here (there
 /// is no body to extract; the command shape IS the signal).
-fn is_bash_overshare_trigger(command: &str) -> bool {
+///
+/// Returns the rule name of the first arm that holds, for the denial row
+/// (cadence-hooks#1754): `push` for (2) and (3), `post` for (1),
+/// `commit-naming-push` for (4). A command that both pushes and posts is a
+/// `push`.
+fn bash_overshare_rule(command: &str) -> Option<&'static str> {
     use cadence_hooks_core::shell::command_segments;
 
     if carries_git_push_word_pair(command) {
-        return true;
+        return Some("push");
     }
 
     let segments = command_segments(command);
-    carries_parsed_git_push(&segments)
-        || segments.iter().any(|seg| {
-            crate::redact_external_content::is_external_post_beyond_commit(seg)
-                && !crate::redact_external_content::api_posts_no_prose(seg)
-        })
-        || is_commit_that_spells_push(command, &segments)
+    if carries_parsed_git_push(&segments) {
+        Some("push")
+    } else if segments.iter().any(|seg| {
+        crate::redact_external_content::is_external_post_beyond_commit(seg)
+            && !crate::redact_external_content::api_posts_no_prose(seg)
+    }) {
+        Some("post")
+    } else if is_commit_that_spells_push(command, &segments) {
+        Some("commit-naming-push")
+    } else {
+        None
+    }
 }
 
 /// Does this one segment remind when read by itself?
 pub(crate) fn reminds_alone(segment: &str) -> bool {
-    is_bash_overshare_trigger(segment)
+    bash_overshare_rule(segment).is_some()
 }
 
 /// The parsed arm of the push trigger: the shared push reader finds a `git`
@@ -303,6 +313,36 @@ mod tests {
 
     fn run_with_vault(input: &HookInput, vault: &str) -> CheckResult {
         run_with_env(input, None, Some(vault))
+    }
+
+    /// The rule on the denial row (cadence-hooks#1754). Readers count by these
+    /// names, so a changed one is a broken contract, not a wording fix.
+    #[test]
+    fn each_nudge_names_its_rule() {
+        for (command, want) in [
+            ("git push origin topic", Some("push")),
+            ("git -C repo push", Some("push")),
+            ("ssh host git push", Some("push")),
+            ("gh pr create --title t --body b", Some("post")),
+            ("git push && gh pr create --title t --body b", Some("push")),
+            (
+                "git commit -m 'fix the push path'",
+                Some("commit-naming-push"),
+            ),
+            ("git commit -m wip", None),
+            ("git status", None),
+        ] {
+            let result = run(&make_bash(command));
+            assert_eq!(result.rule, want, "{command}");
+            assert_eq!(
+                result.outcome == Outcome::Nudge,
+                want.is_some(),
+                "{command}"
+            );
+        }
+        let report = run(&make_write("/repo/docs/field-reports/a.md", "x"));
+        assert_eq!(report.rule, Some("field-report"));
+        assert_eq!(run_bypassed(&make_bash("git push origin topic")).rule, None);
     }
 
     #[test]
@@ -1179,7 +1219,7 @@ mod tests {
                 for &(tail, is_post_tail) in tails {
                     let cmd = format!("{prefix}{commit}{tail}");
                     total += 1;
-                    let (old, new) = (main_trigger(&cmd), is_bash_overshare_trigger(&cmd));
+                    let (old, new) = (main_trigger(&cmd), bash_overshare_rule(&cmd).is_some());
                     if is_post_tail {
                         assert!(new, "post-bearing tail must always remind: {cmd}");
                     }
