@@ -1634,7 +1634,7 @@ fn dedupe_session_key(input: &HookInput) -> Option<&str> {
 }
 
 /// `value`, or `None` when it is absent, empty or whitespace only.
-fn non_blank(value: Option<&str>) -> Option<&str> {
+pub(crate) fn non_blank(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.trim().is_empty())
 }
 

@@ -443,6 +443,49 @@ pub fn init_repo(dir: &Path) {
     git_in(dir, &["commit", "-q", "-m", "init"]);
 }
 
+/// A superproject `super` with submodule `sub` (checked out in the primary)
+/// and a linked worktree `wt` with the submodule initialized there too, all
+/// under `tmp`. Returns `(primary_sub, linked_sub)`; `linked_sub` is on a
+/// detached `HEAD`. The submodule's git-dir in the worktree sits under
+/// `super/.git/worktrees/wt/modules/sub` (cadence-hooks#1937).
+pub fn superproject_with_linked_submodule(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let upstream = tmp.join("upstream");
+    let primary = tmp.join("super");
+    std::fs::create_dir_all(&upstream).unwrap();
+    std::fs::create_dir_all(&primary).unwrap();
+    init_repo(&upstream);
+    init_repo(&primary);
+    let up = upstream.to_string_lossy();
+    git_in(
+        &primary,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            &up,
+            "sub",
+        ],
+    );
+    git_in(&primary, &["commit", "-q", "-m", "add sub"]);
+    let wt = tmp.join("wt");
+    let wt_s = wt.to_string_lossy();
+    git_in(&primary, &["worktree", "add", "-q", &wt_s, "-b", "feat/x"]);
+    git_in(
+        &wt,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "-q",
+            "--init",
+        ],
+    );
+    (primary.join("sub"), wt.join("sub"))
+}
+
 // This module's own tests were promoted from three duplicated in-crate copies
 // (`worktree.rs`, `enforce_worktree.rs`, `tests/deadline_failopen.rs`) with no
 // direct coverage of its own — every existing test exercises `Scratch`/`git_in`/

@@ -404,21 +404,39 @@ fn classify_stdout(bytes: &[u8]) -> StdoutKind {
 ///
 /// Exit 0 alone is ambiguous (allow and nudge share it); the decoded stdout
 /// disambiguates.
-fn outcome_label(code: i32, kind: &StdoutKind) -> &'static str {
-    match (code, kind) {
+///
+/// A `permissionDecision` this binary does not know (such as `defer`) is
+/// labelled by its own text, `DECISION: <value>`, never as an allow. A value
+/// longer than 32 characters or holding anything but letters, digits, `-` and
+/// `_` shows as `DECISION: ?`.
+fn outcome_label(code: i32, kind: &StdoutKind) -> std::borrow::Cow<'static, str> {
+    let label = match (code, kind) {
         (0, StdoutKind::Nudge(_)) => "NUDGE",
         (0, StdoutKind::LoopBlock(_)) => "LOOP-BLOCK (re-prompt)",
         (0, StdoutKind::Decision { decision, .. }) => match decision.as_str() {
             "ask" => "ASK (permission prompt)",
             "deny" => "DENY",
             "allow" => "ALLOW (permission granted)",
-            _ => "ALLOW",
+            other => {
+                let shown = if !other.is_empty()
+                    && other.len() <= 32
+                    && other
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    other
+                } else {
+                    "?"
+                };
+                return format!("DECISION: {shown}").into();
+            }
         },
         (0, StdoutKind::Rewrite { .. }) => "REWRITE (tool output replaced)",
         (0, _) => "ALLOW",
         (2, _) => "BLOCK",
         _ => "ERROR (non-blocking)",
-    }
+    };
+    label.into()
 }
 
 /// Print multi-line text indented two spaces.
@@ -721,6 +739,18 @@ mod tests {
             br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no"}}"#,
         );
         assert_eq!(outcome_label(0, &deny), "DENY");
+        let allow = classify_stdout(
+            br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}"#,
+        );
+        assert_eq!(outcome_label(0, &allow), "ALLOW (permission granted)");
+        let defer = classify_stdout(
+            br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"defer"}}"#,
+        );
+        assert_eq!(outcome_label(0, &defer), "DECISION: defer");
+        let odd = classify_stdout(
+            br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"a b\u001b[31m"}}"#,
+        );
+        assert_eq!(outcome_label(0, &odd), "DECISION: ?");
     }
 
     /// A PostToolUse rewrite is named, not shown as ALLOW or NUDGE.
