@@ -6,6 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.146.0] - 2026-12-23
+
+### Changed
+
+- **`redact-external-content` warns on a local note instead of blocking it.** A Write or Edit of a note in a temp or local config folder, outside any repo and synced folder, now goes through with a warning that names the term. Notes in a repo, patch files, files in a `herdr-worker-*` folder and scanned posts still block (related to #1673).
+
+### Fixed
+
+- **`enforce-worktree` warns instead of blocking when a commit reaches the primary only if an earlier step fails.** `git fetch && cd <worktree>; git commit`, and `git worktree add <dir>`, `cd <dir>`, `git commit` on separate lines, were blocked as commits in the primary checkout, though they land in the worktree. They now pass with a warning that says to join the steps with `&&`. A commit that does reach the primary still blocks. The guard also reads `git -C <repo> worktree add <dir>` as making `<dir>`.
+- **`prevent-secret-leaks` lets a tool's own scratch settings file be read.** A `<name>.env` in a temp folder outside any repo can be read when every line is a plain setting, such as a PR number. `.env` itself, a secret-named setting, a login in a URL or a long random value keeps the block (#1849).
+- **`redact-external-content` no longer blocks a search of your own notes with `qmd`.** `qmd` searches an index on this machine, so a redaction term in the query leaks nothing. Its five tools (`query`, `get`, `multi_get`, `metadata`, `status`) skip the term check, like the other local tools. A credential in the query still blocks. If you point `qmd` at a remote embedder or reranker, queries go to that service unchecked. (#1896)
+- **`prevent-secret-leaks` allows listing the setting names in a dotenv file.** `grep -oE '^[A-Za-z0-9_]+=' .env` prints the setting names, so it now passes, and the block message names it. The pattern must start at `^`, hold only name characters and end at `=`. `cut -d= -f1` and `sed 's/=.*//'` still block, because they print the later lines of a multi-line value, such as a private key, in full. The allowed search can still print the last line of such a value when that line is only letters and digits and ends in `=`.
+- **`prevent-secret-leaks` allows a search that prints no line of the file.** `grep` and `rg` with `-l`, `-c` or `-q` (and `grep -L`, and the long forms) print only a file name, a count or a yes/no, so `grep -c '^FOO=' .env` now passes. `grep FOO .env` still blocks, and so does a name search whose result another command may open, such as `grep -l FOO .env | xargs cat`.
+- **`prevent-secret-leaks` allows a print nobody sees.** A plain printer such as `cat` or `grep` whose output goes only to `/dev/null`, or is piped into `wc`, puts no secret in the conversation, so `grep FOO .env >/dev/null && echo yes` and `grep FOO .env | wc -l` now pass. Output that is shown, saved to a file, or passed through `tee`, `sed` or a sender still blocks, and so does `source .env >/dev/null`. So do `rg -f .env` and `sort -c .env`, because their errors can print lines of the file.
+- **`prevent-secret-push` no longer reads a private-key header alone as a key.** A script that searches for `-----BEGIN … PRIVATE KEY-----`, a parser's constant or a doc sample holds no key, but pushing one was blocked. The header now counts only when key material follows it: an unbroken base64 run of 40 characters or more, before the next `BEGIN` or `END` line and within 600 characters. A real key still blocks, encrypted, indented or on one line. The first line of an unencrypted private key now also blocks with no header, so a push that swaps a placeholder for a real key is still caught. An encrypted key swapped in that way is not. A published test key labelled `TESTING KEY` still passes.
+
 ## [0.145.0] - 2026-12-23
 
 ### Added
