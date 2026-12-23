@@ -3366,16 +3366,17 @@ fn writes_an_output_file(verb: &str, argv: &[String]) -> bool {
 
 /// Can `argv` print its input on standard error, wherever standard output
 /// goes? `rg -f` prints the whole pattern file when one line is not a valid
-/// pattern, and `sort -c` prints the first line out of order. Over-reading
-/// keeps a block.
+/// pattern, and `sort -c` prints the first line out of order. A list of file
+/// names or ignore rules is quoted the same way. Over-reading keeps a block.
 fn quotes_input_in_an_error(verb: &str, argv: &[String]) -> bool {
     let (letter, long) = match verb {
-        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" => ('f', "--fi"),
-        "sort" => ('c', "--c"),
+        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" => ('f', ["--fi", "--ignore-fi"]),
+        "sort" => ('c', ["--c", "--fi"]),
         _ => return false,
     };
     argv.iter().skip(1).any(|w| {
-        w.starts_with(long) || (w.starts_with('-') && !w.starts_with("--") && w.contains(letter))
+        long.iter().any(|option| w.starts_with(option))
+            || (w.starts_with('-') && !w.starts_with("--") && w.contains(letter))
     })
 }
 
@@ -7494,6 +7495,8 @@ mod tests {
                 "sort -c .env >/dev/null && echo sorted",
                 "sort -uc .env | wc -l",
                 "sort --check .env >/dev/null",
+                "sort --files0-from .env >/dev/null",
+                "rg --ignore-file .env FOO src >/dev/null",
                 "grep -v '^#' .env | sort -c >/dev/null",
                 "base64 -i .env -o /tmp/copy >/dev/null",
                 // The `wc` or `/dev/null` belongs to the inner command.
