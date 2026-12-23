@@ -7,7 +7,7 @@
 - In outbound content, messages and ref names, a private-key header counts only when key material follows it.
 - Every other token kind is unchanged, and so are `prevent-secret-writes` and the outgoing-post check.
 
-This only removes blocks; no new case blocks.
+- The first line of an unencrypted private key also blocks with no header. This is the one new block. Without it, a push that swaps a placeholder for a real key would pass. A key labelled `TESTING KEY` still passes.
 
 ## Capabilities
 

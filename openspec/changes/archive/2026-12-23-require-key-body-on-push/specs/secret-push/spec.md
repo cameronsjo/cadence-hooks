@@ -18,7 +18,7 @@ The guard SHALL scan every outbound commit's added lines, including the root com
 ## ADDED Requirements
 
 ### Requirement: A private-key header counts only with a body
-The guard SHALL treat a private-key header as a secret only when key material follows it: an unbroken run of at least 40 base64 characters, within 600 characters and before the next `BEGIN` or `END` line. When the scan stopped at its finding cap, a header alone SHALL still block, since the rest was not read. The first line of an unencrypted private key SHALL also count with no header beside it, since a push can add it under a header already there.
+The guard SHALL treat a private-key header as a secret only when key material follows it: an unbroken run of at least 40 base64 characters, within 600 characters and before the next `BEGIN` or `END` line. When the scan stopped at its finding cap, a header alone SHALL still block, since the rest was not read. The first line of an unencrypted private key SHALL also count with no header beside it, since a push can add it under a header already there. A body labelled `TESTING KEY` MUST NOT count.
 
 #### Scenario: Placeholder replaced by a real key
 - **WHEN** a pushed file holds a private-key header with placeholder text, and an outbound commit replaces only that text with a real key body

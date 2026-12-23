@@ -1176,18 +1176,37 @@ fn key_body_follows(text: &str, offset: usize) -> bool {
 }
 
 /// The first line of an unencrypted private key's body: RSA (PKCS#1 and
-/// PKCS#8), EC (SEC 1 and PKCS#8, P-256 and P-384), Ed25519 and OpenSSH. A
-/// certificate, request or public key starts differently. A push can add this
+/// PKCS#8), EC (SEC 1 and PKCS#8, P-256, P-384, P-521 and secp256k1),
+/// Ed25519, Ed448, X25519, X448 and OpenSSH. A certificate, request or public
+/// key starts differently. A push can add this
 /// line alone, when a real key replaces the placeholder under a header that is
 /// already there.
 static KEY_BODY_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?:^|[^A-Za-z0-9+/]|\\n)(?:MII[A-Za-z0-9+/]{3}IBA[AD]|MHcCAQEE|MIGkAgEBBD",
-        r"|MIGHAgEAMBMGByqGSM49|MIG2AgEAMBAGByqGSM49|MC4CAQAwBQYDK2Vw|b3BlbnNzaC1rZXktdjE)",
+        r"(?:^|[^A-Za-z0-9+/]|\\n)(?:MII[A-Za-z0-9+/]{3}IBA[AD]|MH[Qc]CAQEE|MIGkAgEBBD|MIHcAgEBBEI",
+        r"|MIGHAgEAMBMGByqGSM49|MI(?:G2|GE|Hu)AgEAMBAGByqGSM49",
+        r"|M(?:C4|EY|Ec)CAQAwBQYDK2V[uvwx]|b3BlbnNzaC1rZXktdjE)",
         r"[A-Za-z0-9+/\\]{30}"
     ))
     .expect("key body pattern compiles")
 });
+
+/// Does `text` hold the start of a key body ([`KEY_BODY_START`]) that is not a
+/// published test key? Go's tests label theirs `TESTING KEY` so that secret
+/// scanners pass over them.
+fn holds_bare_key_body(text: &str) -> bool {
+    KEY_BODY_START.find_iter(text).any(|m| {
+        !text[..m.end()]
+            .rsplit_once("-----")
+            .is_some_and(|(label, body)| {
+                label.ends_with("TESTING KEY")
+                    && body
+                        .trim_start_matches(['\n', '\r', '\\', 'n', ' ', '\t'])
+                        .len()
+                        < 64
+            })
+    })
+}
 
 /// Scan text with both corpora; the first pattern name, never the value. A
 /// private-key header counts only when a key body follows it, and the start of
@@ -1216,7 +1235,7 @@ fn scan_text(text: &str) -> Option<String> {
                         && key_body_follows(text, offset)
                 })
         })
-        .or_else(|| KEY_BODY_START.is_match(text).then_some(PRIVATE_KEY_VALUE))
+        .or_else(|| holds_bare_key_body(text).then_some(PRIVATE_KEY_VALUE))
         .map(str::to_string)
 }
 
@@ -2668,6 +2687,13 @@ mod tests {
             "MIGHAgEAMBMGByqGSM49",
             "MIG2AgEAMBAGByqGSM49",
             "MC4CAQAwBQYDK2VwBCIE",
+            "MIHcAgEBBEIASpEM",
+            "MIHuAgEAMBAGByqGSM49",
+            "MHQCAQEEIAklIPbc",
+            "MIGEAgEAMBAGByqGSM49",
+            "MC4CAQAwBQYDK2VuBCIE",
+            "MEYCAQAwBQYDK2VvBDoE",
+            "MEcCAQAwBQYDK2VxBDsE",
             "b3BlbnNzaC1rZXktdjEA",
         ] {
             let body = format!("{start}{}", "aB3d".repeat(10));
@@ -2675,6 +2701,11 @@ mod tests {
                 assert!(scan_text(&text).is_some(), "{text}");
             }
         }
+        // Go labels its published test keys so that scanners pass over them.
+        let key = format!("MIIEowIBAAKCAQEA{}", "aB3d".repeat(10));
+        let testing = format!("-----BEGIN RSA TESTING {}-----\n{key}\n", "KEY");
+        assert_eq!(scan_text(&testing), None);
+        assert!(scan_text(&format!("{testing}\nreal = \"{key}\"\n")).is_some());
         for text in [
             "MIIC+TCCAeGgAwIBAgIUJBKT6ItDkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAF4",
             "MIICUTCCATkCAQAwDDEKMAgGA1UEAwwBeDCCASIwDQYJKoZIhvcNAQEBBQADggEP",
