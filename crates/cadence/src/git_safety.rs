@@ -969,7 +969,10 @@ impl GitSafetyGuard {
                     Some("Force push of HEAD (branch not checked)".into())
                 } else {
                     self.check_warned(&tokens).map(|found| {
-                        if found == FORCE_PUSH_READ && pushes_an_unread_branch(&segment) {
+                        if found == FORCE_PUSH_READ
+                            && (pushes_an_unread_branch(&segment)
+                                || self.force_pushes_a_variable(text))
+                        {
                             "Force push (branch not checked)".into()
                         } else {
                             found
@@ -980,6 +983,21 @@ impl GitSafetyGuard {
             }
         }
         warned
+    }
+
+    /// True when a force push in a script's own `text` takes its branch from
+    /// an expansion. `command_segments` writes in a default or an earlier
+    /// assignment (`${1:-topic}` reads as `topic`), and the script may push
+    /// another branch when it runs.
+    fn force_pushes_a_variable(&self, text: &str) -> bool {
+        cadence_hooks_core::shell::split_segments(text)
+            .iter()
+            .any(|segment| {
+                let tokens = normalize_git_command(strip_group_wrappers(segment));
+                let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+                self.check_warned(&tokens).as_deref() == Some(FORCE_PUSH_READ)
+                    && pushes_an_unread_branch(segment)
+            })
     }
 
     /// Judge the typed command's own text.
@@ -1265,7 +1283,21 @@ mod tests {
             ("git push --force origin topic $MORE", unchecked),
             ("git push --force origin @", unchecked),
             ("git push --force origin 'refs/heads/*'", unchecked),
+            ("git push --force origin \"${1:-topic}\"", unchecked),
+            ("git push --force origin HEAD:${B-topic}", unchecked),
+            (
+                "BRANCH=${1:-topic}\ngit push --force origin \"$BRANCH\"",
+                unchecked,
+            ),
+            (
+                "B=topic\nif x; then B=$1; fi\ngit push -f origin \"$B\"",
+                unchecked,
+            ),
             // The branch it writes was read.
+            (
+                "git push origin \"$B\"\ngit push --force origin topic",
+                read,
+            ),
             ("git push --force origin topic", read),
             ("git push origin +topic", read),
             ("git push -f \"$REMOTE\" topic", read),
