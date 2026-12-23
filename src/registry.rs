@@ -591,6 +591,16 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
+        name: "warn-post-provenance",
+        description: "Nudge when a PR or issue body carries its provenance block in the wrong format",
+        namespace: "guardrails",
+        events: &[HookEvent::PreToolUse],
+        // Remote: read-only nudge over the command, its body file and one
+        // GitHub repo setting.
+        remote: RemotePolicy::Run,
+        suppressible: true,
+    },
+    HookEntry {
         name: "guard-browser-device",
         description: "Block the first Claude-in-Chrome action per session until the device is confirmed",
         namespace: "guardrails",
@@ -1048,6 +1058,11 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         ),
         ("guardrails", "warn-stale-pr-body") => Some(
             r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"gh pr ready 5"}}"#,
+        ),
+        // A body with bare provenance lines; the nudge needs the target to be
+        // owned (`CADENCE_ALLOWED_OWNERS`), so `try` allows it otherwise.
+        ("guardrails", "warn-post-provenance") => Some(
+            r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"gh issue create -R example/repo -t t -b 'Goal\n\nSession-Id: test'"}}"#,
         ),
         // guard-critical-grade only engages on a gh call that applies a label;
         // the generic sample would allow without judging anything.

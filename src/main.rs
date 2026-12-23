@@ -478,6 +478,8 @@ enum GuardrailsCommands {
     WarnEntryPosture,
     /// Warn on gh pr ready/merge when the PR body was never edited since the branch gained commits
     WarnStalePrBody,
+    /// Warn when a PR or issue body carries its provenance block in the wrong format
+    WarnPostProvenance,
     /// Block the first Claude-in-Chrome action per session until the device is confirmed
     GuardBrowserDevice,
     /// Re-inject the gh-write allowlist + `-R` rule before an untargeted gh write
@@ -761,6 +763,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-worktree-location" => GuardrailsCommands::WarnWorktreeLocation,
             "warn-entry-posture" => GuardrailsCommands::WarnEntryPosture,
             "warn-stale-pr-body" => GuardrailsCommands::WarnStalePrBody,
+            "warn-post-provenance" => GuardrailsCommands::WarnPostProvenance,
             "guard-browser-device" => GuardrailsCommands::GuardBrowserDevice,
             "inject-gh-write-context" => GuardrailsCommands::InjectGhWriteContext,
             "enforce-worktree" => GuardrailsCommands::EnforceWorktree,
@@ -917,6 +920,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WarnWorktreeLocation => "warn-worktree-location",
             GuardrailsCommands::WarnEntryPosture => "warn-entry-posture",
             GuardrailsCommands::WarnStalePrBody => "warn-stale-pr-body",
+            GuardrailsCommands::WarnPostProvenance => "warn-post-provenance",
             GuardrailsCommands::GuardBrowserDevice => "guard-browser-device",
             GuardrailsCommands::InjectGhWriteContext => "inject-gh-write-context",
             GuardrailsCommands::EnforceWorktree => "enforce-worktree",
@@ -1244,6 +1248,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnStalePrBody => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_stale_pr_body::WarnStalePrBody),
+                pre,
+            ),
+            GuardrailsCommands::WarnPostProvenance => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_post_provenance::WarnPostProvenance),
                 pre,
             ),
             GuardrailsCommands::GuardBrowserDevice => CheckPlan::new(
