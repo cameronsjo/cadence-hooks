@@ -171,11 +171,15 @@ At the end of the wait, `verify-pr-autoclose-wait` SHALL check each ref again an
 - **THEN** the hook nudges with the `gh pr merge preflight` checklist
 
 ### Requirement: Unreviewed ready flip
-`warn-unreviewed-ready-flip` (PreToolUse, Bash) SHALL nudge on `gh pr ready` or `gh pr merge` when the PR head has no reviewed signal: an APPROVED review on that head by a human other than the author, or a review whose first line, untrimmed, is `<!-- cadence-review: <reviewer> head=<40-hex SHA> crit=0 imp=0 -->` naming the current head. It SHALL also nudge when a reviewer's latest decisive review is CHANGES_REQUESTED, naming the dismissal command.
+`warn-unreviewed-ready-flip` (PreToolUse, Bash) SHALL nudge on `gh pr ready` or `gh pr merge` when the PR head has no reviewed signal: an APPROVED review on that head by a human other than the author, or a review whose first line, untrimmed, is `<!-- cadence-review: <reviewer> head=<40-hex SHA> crit=0 imp=0 -->` naming the current head. The marker counts only when `<reviewer>`, or one of its `+`-joined seats, is `pr-reviewer` or `security-reviewer`, optionally with a `cadence` or `cadence-forge` prefix or a `-generic` suffix; when a clean marker at the head names only other seats, the nudge SHALL say so without echoing the name. It SHALL also nudge when a reviewer's latest decisive review is CHANGES_REQUESTED, naming the dismissal command.
 
 #### Scenario: Clean marker at head
-- **WHEN** `gh pr ready 5` runs and a review on PR 5 has first line `<!-- cadence-review: code-reviewer head=<current head> crit=0 imp=0 -->`
+- **WHEN** `gh pr ready 5` runs and a review on PR 5 has first line `<!-- cadence-review: pr-reviewer head=<current head> crit=0 imp=0 -->`
 - **THEN** the hook exits 0 with no output
+
+#### Scenario: Clean marker from a specialist only
+- **WHEN** the only marker at PR 5's head is `<!-- cadence-review: agent-experience-reviewer head=<current head> crit=0 imp=0 -->`
+- **THEN** the hook nudges that only a `pr-reviewer` or `security-reviewer` marker counts as a code review
 
 #### Scenario: Marker for an older head
 - **WHEN** the only clean marker names a SHA that is not PR 5's current head

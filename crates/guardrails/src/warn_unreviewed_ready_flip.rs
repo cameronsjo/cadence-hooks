@@ -5,7 +5,8 @@
 //! with a convention: a dispatched reviewer's findings are posted on the PR
 //! as a COMMENT review whose body's first line is a machine-readable marker
 //! —`<!-- cadence-review: <reviewer> head=<40-char SHA> crit=<n> imp=<n> -->` — and
-//! "reviewed" means that marker reads `crit=0 imp=0` on the current head, or
+//! "reviewed" means that marker reads `crit=0 imp=0` on the current head and
+//! names a code or security reviewer ([`names_review_seat`]), or
 //! a non-author human review is APPROVED on it — and no reviewer's latest
 //! decisive review is `CHANGES_REQUESTED`
 //! (`cadence-forge:review-loop` § What "reviewed" means). An outstanding
@@ -113,6 +114,47 @@ static MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("pattern should compile")
 });
+
+/// One seat whose clean marker can clear a head: a reviewer that looks for
+/// bugs. The same pattern as `REVIEW_SEAT_RE` in `poll-prs.sh`
+/// (cameronsjo/cadence), the other reader of this marker; the prefixes are
+/// older spellings it also accepts.
+static REVIEW_SEAT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:cadence(?:-forge)?[:-])?(?:pr|security)-reviewer(?:-generic)?$")
+        .expect("pattern should compile")
+});
+
+/// Does a marker's `<reviewer>` field name a code or security seat, alone or
+/// among `+`-joined seats? A specialist's clean marker says nothing about
+/// bugs, so it does not count by itself (cadence-hooks#1961).
+fn names_review_seat(reviewer: &str) -> bool {
+    reviewer
+        .split('+')
+        .any(|seat| REVIEW_SEAT_RE.is_match(seat))
+}
+
+/// The captures of a marker on `body`'s first line that is clean at `head`,
+/// whichever seat posted it.
+///
+/// The first line, taken as received, and nothing else — the same
+/// string `poll-prs.sh` matches against (`split("\n")[0]`, untrimmed).
+/// Both halves are load-bearing, and neither is obvious:
+///
+/// - No trim. A marker behind a blank line or an indent is not the
+///   first line, and the bash side rejects it.
+/// - One line only. Matching the whole body is not equivalent even
+///   with an identical pattern, because a negated character class in
+///   this crate matches `\n` (only `.` excludes it). So `[^ ]+` on the
+///   reviewer field would swallow a newline and let a marker spanning
+///   two lines parse here while jq — handed one line — rejects it.
+///
+/// Regex-text parity is not consumer parity: what the caller slices
+/// bounds the accepted language as much as the pattern does.
+fn clean_marker_at<'a>(body: &'a str, head: &str) -> Option<regex::Captures<'a>> {
+    MARKER_RE
+        .captures(body.split('\n').next().unwrap_or_default())
+        .filter(|c| &c["head"] == head && &c["crit"] == "0" && &c["imp"] == "0")
+}
 
 /// Runs `gh` CLI commands, returning trimmed stdout on success or `None` on
 /// error. Shared seam with `verify_pr_autoclose::GhRunner` in shape (not
@@ -503,8 +545,8 @@ fn outstanding_changes_requested(reviews: &[ParsedReview]) -> Vec<&ParsedReview>
 /// authored by anyone other than `author`?
 ///
 /// Two independent signals, either sufficient: a non-author human review
-/// APPROVED on `head`, or a cadence-review marker whose `head` matches and
-/// whose `crit`/`imp` are both zero. A marker or approval on a stale head
+/// APPROVED on `head`, or a cadence-review marker from a code or security seat
+/// whose `head` matches and whose `crit`/`imp` are both zero. A marker or approval on a stale head
 /// (a push since the review) does not count.
 fn has_approval_signal(reviews: &[ParsedReview], head: &str, author: &str) -> bool {
     reviews.iter().any(|r| {
@@ -513,24 +555,8 @@ fn has_approval_signal(reviews: &[ParsedReview], head: &str, author: &str) -> bo
         // is posted by the orchestrator's own token on the author's behalf,
         // never the PR author's, so it carries no author check.
         let formal_approved = r.login != author && r.state == "APPROVED" && r.commit_id == head;
-        // The first line, taken as received, and nothing else — the same
-        // string `poll-prs.sh` matches against (`split("\n")[0]`, untrimmed).
-        // Both halves are load-bearing, and neither is obvious:
-        //
-        // - No trim. A marker behind a blank line or an indent is not the
-        //   first line, and the bash side rejects it.
-        // - One line only. Matching the whole body is not equivalent even
-        //   with an identical pattern, because a negated character class in
-        //   this crate matches `\n` (only `.` excludes it). So `[^ ]+` on the
-        //   reviewer field would swallow a newline and let a marker spanning
-        //   two lines parse here while jq — handed one line — rejects it.
-        //
-        // Regex-text parity is not consumer parity: what the caller slices
-        // bounds the accepted language as much as the pattern does.
-        let first_line = r.body.split('\n').next().unwrap_or_default();
-        let marker_clean = MARKER_RE
-            .captures(first_line)
-            .is_some_and(|c| &c["head"] == head && &c["crit"] == "0" && &c["imp"] == "0");
+        let marker_clean =
+            clean_marker_at(&r.body, head).is_some_and(|c| names_review_seat(&c["reviewer"]));
         formal_approved || marker_clean
     })
 }
@@ -600,8 +626,21 @@ fn marker_problems(first_line: &str) -> Vec<String> {
 /// issue comment has to be posted again as a review. The newest review with a
 /// broken marker wins; a comment is reported only when no review mentions a
 /// marker at all. A marker that parses but names another head or non-zero
-/// counts is not a shape problem, and the main message already covers it.
+/// counts is not a shape problem, and the main message already covers it. One
+/// that is clean at this head did not count because of its seat, so that is
+/// said first.
 fn marker_hint(state: &PrState) -> Option<String> {
+    if state
+        .reviews
+        .iter()
+        .any(|r| clean_marker_at(&r.body, &state.head).is_some())
+    {
+        return Some(
+            " Found a clean `cadence-review` marker on this SHA from another kind of reviewer: \
+             only a `pr-reviewer` or `security-reviewer` marker counts as a code review."
+                .to_string(),
+        );
+    }
     let reviews: Vec<&ParsedReview> = state
         .reviews
         .iter()
@@ -850,7 +889,8 @@ pub fn evaluate(
     if !approved {
         msg.push_str(
             " It has no approval signal on this SHA — neither a non-author human APPROVED \
-             review nor a `cadence-review` marker with `crit=0 imp=0`. Post the dispatched \
+             review nor a `pr-reviewer` or `security-reviewer` `cadence-review` marker with \
+             `crit=0 imp=0`. Post the dispatched \
              reviewer's findings on the PR first.",
         );
         if let Some(hint) = marker_hint(&state) {
@@ -1140,7 +1180,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().to_string_lossy().to_string();
         let good = format!(
-            "<!-- cadence-review: cadence:code-reviewer head={SHA_1335} crit=0 imp=0 -->\nhead={SHA_1335} crit=0 imp=0"
+            "<!-- cadence-review: cadence:pr-reviewer head={SHA_1335} crit=0 imp=0 -->\nhead={SHA_1335} crit=0 imp=0"
         );
         std::fs::write(dir.path().join("good.md"), &good).unwrap();
         for command in [
@@ -1285,7 +1325,7 @@ mod tests {
 
     #[test]
     fn marker_regex_extracts_fields() {
-        let body = "<!-- cadence-review: cadence:code-reviewer head=abc123abc123abc123abc123abc123abc123abc1 crit=0 imp=0 -->\n\nfindings";
+        let body = "<!-- cadence-review: cadence:pr-reviewer head=abc123abc123abc123abc123abc123abc123abc1 crit=0 imp=0 -->\n\nfindings";
         let c = MARKER_RE.captures(body).unwrap();
         assert_eq!(&c["head"], "abc123abc123abc123abc123abc123abc123abc1");
         assert_eq!(&c["crit"], "0");
@@ -1307,7 +1347,7 @@ mod tests {
         let forty_one = "a".repeat(41);
 
         let marker = |sha: &str| {
-            format!("<!-- cadence-review: code-reviewer head={sha} crit=0 imp=0 -->\n\nfindings")
+            format!("<!-- cadence-review: pr-reviewer head={sha} crit=0 imp=0 -->\n\nfindings")
         };
 
         assert!(
@@ -1337,7 +1377,7 @@ mod tests {
     #[test]
     fn marker_separators_are_literal_single_spaces() {
         let sha = "a".repeat(40);
-        let canonical = format!("<!-- cadence-review: code-reviewer head={sha} crit=0 imp=0 -->");
+        let canonical = format!("<!-- cadence-review: pr-reviewer head={sha} crit=0 imp=0 -->");
         assert!(
             MARKER_RE.captures(&canonical).is_some(),
             "the documented marker must match"
@@ -1346,27 +1386,27 @@ mod tests {
         for (label, marker) in [
             (
                 "no space after the opening comment",
-                format!("<!--cadence-review: code-reviewer head={sha} crit=0 imp=0 -->"),
+                format!("<!--cadence-review: pr-reviewer head={sha} crit=0 imp=0 -->"),
             ),
             (
                 "double space between fields",
-                format!("<!-- cadence-review: code-reviewer  head={sha} crit=0 imp=0 -->"),
+                format!("<!-- cadence-review: pr-reviewer  head={sha} crit=0 imp=0 -->"),
             ),
             (
                 "tab separator",
-                format!("<!-- cadence-review: code-reviewer\thead={sha} crit=0 imp=0 -->"),
+                format!("<!-- cadence-review: pr-reviewer\thead={sha} crit=0 imp=0 -->"),
             ),
             (
                 "newline mid-marker",
-                format!("<!-- cadence-review: code-reviewer head={sha}\ncrit=0 imp=0 -->"),
+                format!("<!-- cadence-review: pr-reviewer head={sha}\ncrit=0 imp=0 -->"),
             ),
             (
                 "no space before the closing comment",
-                format!("<!-- cadence-review: code-reviewer head={sha} crit=0 imp=0-->"),
+                format!("<!-- cadence-review: pr-reviewer head={sha} crit=0 imp=0-->"),
             ),
             (
                 "non-ASCII digit in crit",
-                format!("<!-- cadence-review: code-reviewer head={sha} crit=\u{0660} imp=0 -->"),
+                format!("<!-- cadence-review: pr-reviewer head={sha} crit=\u{0660} imp=0 -->"),
             ),
         ] {
             assert!(
@@ -1381,7 +1421,7 @@ mod tests {
         // direction, and the one `marker-shape.test.sh` conceded with "no
         // fixture case". Asserting a rejection here failed, which is how the
         // direction got settled rather than assumed.
-        let tabbed = format!("<!-- cadence-review: code\treviewer head={sha} crit=0 imp=0 -->");
+        let tabbed = format!("<!-- cadence-review: pr\treviewer head={sha} crit=0 imp=0 -->");
         assert!(
             MARKER_RE.captures(&tabbed).is_some(),
             "a tab inside the reviewer token parses on both sides"
@@ -1431,7 +1471,7 @@ mod tests {
     #[test]
     fn a_marker_behind_leading_whitespace_does_not_clear_the_gate() {
         let sha = "abc1234abcabc1234abcabc1234abcabc1234abc";
-        let marker = format!("<!-- cadence-review: code-reviewer head={sha} crit=0 imp=0 -->");
+        let marker = format!("<!-- cadence-review: pr-reviewer head={sha} crit=0 imp=0 -->");
 
         for (label, body) in [
             ("blank line first", format!("\n{marker}\nfindings")),
@@ -1487,7 +1527,7 @@ mod tests {
                 "user": {"login": "cameronsjo"},
                 "state": "COMMENTED",
                 "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "body": "<!-- cadence-review: code-reviewer head=aaaaaaaa crit=0 imp=0 -->\nfindings"
+                "body": "<!-- cadence-review: pr-reviewer head=aaaaaaaa crit=0 imp=0 -->\nfindings"
             }]),
         );
         assert!(eval("gh pr merge 5", &gh).is_some());
@@ -1615,7 +1655,7 @@ mod tests {
                 "user": {"login": "cameronsjo"},
                 "state": "COMMENTED",
                 "commit_id": "abc1234abcabc1234abcabc1234abcabc1234abc",
-                "body": "<!-- cadence-review: cadence:code-reviewer head=abc1234abcabc1234abcabc1234abcabc1234abc crit=0 imp=0 -->\nfindings"
+                "body": "<!-- cadence-review: cadence:pr-reviewer head=abc1234abcabc1234abcabc1234abcabc1234abc crit=0 imp=0 -->\nfindings"
             }]),
         );
         assert_eq!(eval("gh pr merge 5", &gh), None);
@@ -1645,7 +1685,7 @@ mod tests {
                 "user": {"login": "cameronsjo"},
                 "state": "COMMENTED",
                 "commit_id": "111aaa111a111aaa111a111aaa111a111aaa111a",
-                "body": "<!-- cadence-review: cadence:code-reviewer head=111aaa111a111aaa111a111aaa111a111aaa111a crit=0 imp=0 -->\nfindings"
+                "body": "<!-- cadence-review: cadence:pr-reviewer head=111aaa111a111aaa111a111aaa111a111aaa111a crit=0 imp=0 -->\nfindings"
             }]),
         );
         assert!(eval("gh pr merge 5", &gh).is_some());
@@ -1660,7 +1700,7 @@ mod tests {
                 "user": {"login": "cameronsjo"},
                 "state": "COMMENTED",
                 "commit_id": "abc1234abcabc1234abcabc1234abcabc1234abc",
-                "body": "<!-- cadence-review: cadence:code-reviewer head=abc1234abcabc1234abcabc1234abcabc1234abc crit=1 imp=0 -->\nfindings"
+                "body": "<!-- cadence-review: cadence:pr-reviewer head=abc1234abcabc1234abcabc1234abcabc1234abc crit=1 imp=0 -->\nfindings"
             }]),
         );
         assert!(eval("gh pr merge 5", &gh).is_some());
@@ -2237,7 +2277,7 @@ mod tests {
             "user": {"login": "cameronsjo", "id": 1},
             "state": "COMMENTED",
             "commit_id": HEAD,
-            "body": format!("<!-- cadence-review: code-reviewer head={HEAD} crit=0 imp=0 -->\nnone")
+            "body": format!("<!-- cadence-review: pr-reviewer head={HEAD} crit=0 imp=0 -->\nnone")
         })
     }
 
@@ -2445,6 +2485,77 @@ mod tests {
     fn query_asks_for_review_and_reviewer_ids() {
         assert!(PR_STATE_QUERY.contains("reviews(last: 100) { nodes { databaseId"));
         assert!(PR_STATE_QUERY.contains("... on User { databaseId }"));
+    }
+
+    // --- reviewer seats (cadence-hooks#1961) ---
+
+    fn eval_marker_from(reviewer: &str) -> Option<String> {
+        let gh = FakeGh::new(
+            HEAD,
+            "cameronsjo",
+            serde_json::json!([{
+                "user": {"login": "cameronsjo"},
+                "state": "COMMENTED",
+                "commit_id": HEAD,
+                "body": format!("<!-- cadence-review: {reviewer} head={HEAD} crit=0 imp=0 -->\nnone")
+            }]),
+        );
+        eval("gh pr merge 5", &gh)
+    }
+
+    #[test]
+    fn a_clean_marker_from_a_code_or_security_seat_is_silent() {
+        for reviewer in [
+            "pr-reviewer",
+            "security-reviewer",
+            "pr-reviewer-generic",
+            "security-reviewer-generic",
+            "cadence:pr-reviewer",
+            "cadence-forge:security-reviewer",
+            "cadence-forge-security-reviewer",
+            "pr-reviewer+security-reviewer",
+            "agent-experience-reviewer+pr-reviewer",
+        ] {
+            assert_eq!(eval_marker_from(reviewer), None, "{reviewer}");
+        }
+    }
+
+    #[test]
+    fn a_clean_marker_from_a_specialist_seat_alone_nudges_and_says_why() {
+        for reviewer in [
+            "agent-experience-reviewer",
+            "operability-reviewer+user-experience-reviewer",
+            "security-posture-reviewer",
+            "code-reviewer",
+            "x-pr-reviewer",
+            "pr-reviewer2",
+            "PR-reviewer",
+        ] {
+            let msg = eval_marker_from(reviewer).unwrap_or_else(|| panic!("{reviewer}: silent"));
+            assert!(msg.contains("no approval signal"), "{reviewer}: {msg}");
+            assert!(msg.contains("`security-reviewer`"), "{reviewer}: {msg}");
+            assert!(!msg.contains("does not parse"), "{reviewer}: {msg}");
+            // The reviewer name is PR text, so it is never echoed.
+            assert!(!msg.contains("agent-experience"), "{reviewer}: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_specialist_marker_beside_a_code_seats_marker_is_silent() {
+        let marker = |reviewer: &str| {
+            serde_json::json!({
+                "user": {"login": "cameronsjo"},
+                "state": "COMMENTED",
+                "commit_id": HEAD,
+                "body": format!("<!-- cadence-review: {reviewer} head={HEAD} crit=0 imp=0 -->")
+            })
+        };
+        let gh = FakeGh::new(
+            HEAD,
+            "cameronsjo",
+            serde_json::json!([marker("pr-reviewer"), marker("agent-experience-reviewer")]),
+        );
+        assert_eq!(eval("gh pr merge 5", &gh), None);
     }
 
     // --- malformed markers (cadence-hooks#838) ---
