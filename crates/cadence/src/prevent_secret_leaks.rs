@@ -2793,6 +2793,80 @@ fn after_pattern_files<'a>(g: &Grammar, argv: &'a [String]) -> Vec<(&'a str, Fil
     files
 }
 
+/// What a search prints instead of the lines it matched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Summary {
+    /// `-l`, `-L`: file names, which a later command may open.
+    Names,
+    /// `-c`, `-q`: a count, or only an exit status.
+    Count,
+}
+
+/// What a `grep` or `rg` prints when it prints no line of any file. `None`
+/// for any other reader, or when an option is not in the grammar, since that
+/// option could change what is printed. `rg --json` prints lines whatever
+/// else is set.
+fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
+    let g = match verb {
+        "grep" | "egrep" | "fgrep" | "zgrep" => &GREP,
+        "rg" => &RG,
+        _ => return None,
+    };
+    let mut summary = None;
+    let mut note = |option: &str| match option {
+        "-l" | "-L" | "--files-with-matches" | "--files-without-match" => {
+            // ripgrep's `-L` is `--follow`.
+            if option != "-L" || verb != "rg" {
+                summary = Some(Summary::Names);
+            }
+        }
+        "-c" | "-q" | "--count" | "--count-matches" | "--quiet" | "--silent" => {
+            summary.get_or_insert(Summary::Count);
+        }
+        _ => {}
+    };
+    let mut i = 1;
+    while let Some(t) = argv.get(i) {
+        i += 1;
+        if t == "--" {
+            break;
+        }
+        if t == "-" || !t.starts_with('-') {
+            continue;
+        }
+        if t.starts_with("--") {
+            let (name, value) = t
+                .split_once('=')
+                .map_or((t.as_str(), None), |(n, v)| (n, Some(v)));
+            if name == "--json" {
+                return None;
+            }
+            if g.role(name)? != Role::Flag && value.is_none() {
+                i += 1;
+            }
+            note(name);
+            continue;
+        }
+        for (at, c) in t[1..].char_indices() {
+            let option = format!("-{c}");
+            if g.role(&option)? != Role::Flag {
+                // The rest of the word, or the next word, is its value.
+                i += usize::from(1 + at + c.len_utf8() == t.len());
+                break;
+            }
+            note(&option);
+        }
+    }
+    summary
+}
+
+/// Can a later command open the file names this script's search prints?
+fn names_reach_a_command(script: &str) -> bool {
+    ["xargs", "parallel", "$(", "`", "<(", "while "]
+        .iter()
+        .any(|word| script.contains(word))
+}
+
 /// The value of `--name VALUE`, `--name=VALUE`, or (for a one-letter `-n`)
 /// `-nVALUE`, for each spelling in `names`.
 fn option_values<'a>(argv: &'a [String], names: &[&str]) -> Vec<&'a str> {
@@ -3031,7 +3105,10 @@ fn shell_options(argv: &[String]) -> ShellOptions {
 /// standard input (cameronsjo/cadence-hooks#1303) — and the command texts it
 /// runs that [`command_segments`] did not expand (process substitutions, a
 /// shell `-c` script behind options it does not walk).
-fn segment_reads(segment: &str) -> SegmentReads {
+///
+/// A search that prints no line of a file ([`search_summary`]) is not a read,
+/// unless `names_open` says a later command may open the names it prints.
+fn segment_reads(segment: &str, names_open: bool) -> SegmentReads {
     let (outer, mut children) = split_process_substitutions(segment);
     let (words, stdin) = words_and_stdin(&outer);
     let mut argv = if words.len() > PEEL_WORD_LIMIT {
@@ -3085,6 +3162,20 @@ fn segment_reads(segment: &str) -> SegmentReads {
         .iter()
         .find(|(name, _)| *name == verb)
         .map(|(_, r)| *r);
+    let through_xargs = words[..words.len() - argv.len()]
+        .iter()
+        .any(|w| command_word(w) == "xargs");
+    // Behind `xargs` the redirected file's text becomes the search's own
+    // words, which its errors print.
+    let summary = (!through_xargs)
+        .then(|| search_summary(&verb, argv))
+        .flatten();
+    if summary == Some(Summary::Count) || (summary == Some(Summary::Names) && !names_open) {
+        return SegmentReads {
+            reads: Vec::new(),
+            children,
+        };
+    }
     let mut found: Vec<String> = reads
         .map(|reads| file_operands(reads, argv))
         .unwrap_or_default()
@@ -3099,9 +3190,6 @@ fn segment_reads(segment: &str) -> SegmentReads {
     // every command inside it (`while read l; do echo "$l"; done < .env`,
     // `{ cat; } < .env`), and `read`/`mapfile` put the file in variables a
     // later command prints.
-    let through_xargs = words[..words.len() - argv.len()]
-        .iter()
-        .any(|w| command_word(w) == "xargs");
     let stdin_read = match reads {
         Some(Reads::Curl | Reads::Wget | Reads::Gh | Reads::CopyToStdout) | None => {
             sends_stdin(&verb, argv) || through_xargs || STDIN_CONSUMERS.contains(&verb.as_str())
@@ -3159,9 +3247,10 @@ fn bash_leaks_secrets(
     // `bash -c` scripts, substitutions, and visible assignments, so a wrapped
     // or `F=.env; cat $F` read is a segment of its own.
     let mut scripts = vec![(command.to_string(), 0)];
+    let names_open = names_reach_a_command(command);
     while let Some((script, depth)) = scripts.pop() {
         for segment in command_segments(&script) {
-            let SegmentReads { reads, children } = segment_reads(&segment);
+            let SegmentReads { reads, children } = segment_reads(&segment, names_open);
             for (verb, token) in reads {
                 if envrc_bash_read_allowed(&token, cwd, || *command_has_cd, || *envrc_replaceable) {
                     continue;
@@ -7038,6 +7127,49 @@ mod tests {
     }
 
     #[test]
+    fn a_search_that_prints_no_line_is_not_a_read() {
+        assert_bash(
+            &[
+                "grep -l FOO .env",
+                "grep -L FOO .env",
+                "grep -rlE 'FOO|BAR' .env .env.local",
+                "grep -c '^FOO=' .env",
+                "grep --count FOO .env",
+                "grep -c FOO < .env",
+                "grep -q '^FOO=' .env && echo yes",
+                "if [ \"$(grep -c FOO .env)\" -gt 0 ]; then echo yes; fi",
+                "rg -l FOO .env",
+                "rg --files-without-match FOO .env",
+                "rg -c FOO .env",
+                "runuser -u app -- grep -c x .env",
+            ],
+            cadence_hooks_core::Outcome::Allow,
+            "a search that prints only names, a count or a status",
+        );
+        assert_bash(
+            &[
+                // The letter is a value, a pattern, or another tool's option.
+                "grep -ie count .env",
+                "grep -e -c .env",
+                "grep -- -c .env",
+                "grep -m 1 FOO .env",
+                "rg -L FOO .env",
+                // Another option prints the lines, or may.
+                "rg -c --json FOO .env",
+                "grep -c --unknown FOO .env",
+                // A later command opens the file the search names.
+                "grep -l FOO .env | xargs cat",
+                "cat $(grep -l FOO .env)",
+                // `xargs` makes the file's text the search's own words.
+                "xargs grep -c FOO < .env",
+                "grep -c FOO .env; cat .env",
+            ],
+            cadence_hooks_core::Outcome::Block,
+            "a search that prints lines, or feeds a reader",
+        );
+    }
+
+    #[test]
     fn a_read_behind_runuser_user_is_seen() {
         // `runuser -u USER [--] CMD…` execs CMD, so a `-c` after `--` is
         // CMD's own (`head -c 5`), not runuser's command option. The user
@@ -7045,7 +7177,7 @@ mod tests {
         assert_bash(
             &[
                 "runuser -u app -- head -c 5 .env",
-                "runuser -u app -- grep -c x .env",
+                "runuser -u app -- grep x .env",
                 "runuser --user=app -- cat .env",
                 "runuser --user=app -- head -c 5 .env",
                 "runuser -uapp -- cat .env",
