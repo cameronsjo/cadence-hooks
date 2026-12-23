@@ -155,9 +155,6 @@ fn build_subagent_record(input: &MetricsInput, ts: &str, include_keys: bool) -> 
         "harness": common::harness(),
         "machineId": common::machine_id(),
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
-        "parentAgentId": input.parent_agent_id,
-        "sourceAgentId": input.source_agent_id,
         "cwd": input.cwd,
         "transcriptPath": input.transcript_path,
         "durationMs": input.duration_ms,
@@ -302,7 +299,11 @@ mod tests {
         assert_eq!(record["durationMs"], 4200);
         assert_eq!(record["ts"], "2026-05-19T00:00:00Z");
         // Absent fields serialize as null, not omitted.
-        assert!(record["parentSessionId"].is_null());
+        assert!(record["cwd"].is_null() && record.get("cwd").is_some());
+        // No hook payload carries these, so the row has no key for them.
+        for key in ["parentSessionId", "parentAgentId", "sourceAgentId"] {
+            assert!(record.get(key).is_none(), "{key} is always null");
+        }
         assert!(record.get("_keys").is_none());
     }
 

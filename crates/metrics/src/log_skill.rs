@@ -21,7 +21,8 @@
 //! its [`crate::log_subagent`] sibling, the record also carries a `repo` field
 //! (basename of the cwd) — a skill invocation is meaningful *per repo* (the
 //! co-fire matrix groups by project), whereas a subagent lifecycle event is
-//! already attributable via its `parentSessionId` chain.
+//! already attributable through its `sessionId`, which is the main session's
+//! id, and its `agentId`.
 
 use crate::common;
 use cadence_hooks_core::{Logger, MetricsInput};
@@ -216,7 +217,6 @@ fn build_skill_record(input: &MetricsInput, ts: &str, include_keys: bool) -> Val
         "argsHash": args_hash(args),
         "agentId": input.agent_id,
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
     });
 
     if include_keys && let Some(obj) = record.as_object_mut() {
@@ -246,7 +246,6 @@ fn build_slash_skill_record(
         "argsHash": args_hash(args),
         "agentId": input.agent_id,
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
     });
 
     if include_keys && let Some(obj) = record.as_object_mut() {
@@ -286,7 +285,8 @@ mod tests {
     #[test]
     fn record_carries_skill_in_clear_and_hashed_args() {
         let record = build_skill_record(&skill_event(), "2026-07-07T00:00:00Z", false);
-        assert_eq!(record["schemaVersion"], common::SKILL_SCHEMA_VERSION);
+        assert_eq!(record["schemaVersion"], 2);
+        assert!(record.get("parentSessionId").is_none(), "always null");
         assert_eq!(record["event"], "skill");
         assert_eq!(record["skill"], "cadence:attune");
         assert_eq!(record["ts"], "2026-07-07T00:00:00Z");
@@ -419,7 +419,8 @@ mod tests {
         let input = MetricsInput::from_json(&payload).expect("parse UserPromptSubmit");
         let (skill, args) = parse_slash_skill(input.prompt.as_deref().unwrap()).unwrap();
         let record = build_slash_skill_record(&input, &skill, args, "2026-12-03T00:00:00Z", false);
-        assert_eq!(record["schemaVersion"], common::SKILL_SCHEMA_VERSION);
+        assert_eq!(record["schemaVersion"], 2);
+        assert!(record.get("parentSessionId").is_none(), "always null");
         assert_eq!(record["event"], "skill");
         assert_eq!(record["source"], "slash");
         assert_eq!(record["sessionId"], "s-slash");

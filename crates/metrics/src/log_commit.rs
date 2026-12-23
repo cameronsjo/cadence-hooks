@@ -215,8 +215,6 @@ fn build_commit_record(
         "sinceMarker": since_marker,
         "agentId": input.agent_id,
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
-        "parentAgentId": input.parent_agent_id,
     });
     record["costUsd"] = json!(cost);
     record
@@ -349,8 +347,10 @@ mod tests {
         assert_eq!(record["lastMessageId"], "m9");
         assert_eq!(record["sinceMarker"], "m1");
         assert_eq!(record["agentType"], "Explore");
-        // Main-thread fields absent → null, not omitted.
-        assert!(record["parentSessionId"].is_null());
+        // No hook payload carries a parent id, so the row has no key for one.
+        for key in ["parentSessionId", "parentAgentId"] {
+            assert!(record.get(key).is_none(), "{key} is always null");
+        }
         // byModel is always present.
         assert!(record["byModel"].is_array());
         assert_eq!(record["byModel"].as_array().unwrap().len(), 1);

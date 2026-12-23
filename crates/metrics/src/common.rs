@@ -1141,7 +1141,10 @@ pub fn filename_safe(s: &str, max_chars: usize) -> String {
 // `TOKEN_RECORD_SCHEMA_VERSION`; a `SubagentStart` row has no tokens and none.
 
 /// Schema version stamped on every `skills.jsonl` row.
-pub const SKILL_SCHEMA_VERSION: u32 = 1;
+///
+/// 2: the always-null `parentSessionId` key is no longer written; no hook
+/// payload carries it (cameronsjo/cadence-hooks#1752).
+pub const SKILL_SCHEMA_VERSION: u32 = 2;
 
 /// Schema version stamped on every `askuserquestion.jsonl` row (both
 /// `asked` and `answered` phases).
