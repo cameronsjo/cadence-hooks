@@ -65,8 +65,9 @@ marked **unverified** could not be confirmed in this repository's code.
 | The release pipeline and its dependencies | Trusted, with controls | Supply chain; see `SECURITY.md`. |
 
 A cooperative actor gets nudges and blocks for the costly cases. An adversarial actor's
-content is parsed as data and is never run, with one exception: a repository that opted in
-to `stop-check` has its own `scripts/check.sh` run (boundary 18).
+content is parsed as data and is never run, with one exception: `stop-check` runs the
+`scripts/check.sh` of a checkout whose `HEAD` opted in (boundary 18, and Known gaps for
+branches from outsiders).
 
 ## Trust boundaries
 
@@ -198,11 +199,15 @@ Each line names where the control is enforced.
     unattended (`is_unattended`); only when `env.CADENCE_STOP_CHECK` is set in the
     `.claude/settings.json` committed at the `HEAD` of the project `CLAUDE_PROJECT_DIR`
     names, so an environment value, an uncommitted edit, a nested clone or a branch in
-    another worktree cannot switch it on; only a script that is in `HEAD` and reached
+    another worktree cannot switch it on (a branch checked out in the project itself can;
+    see Known gaps); only a script that is in `HEAD` and reached
     through no symlink (`plain_file_in`); and only in the project or a linked worktree git
     has registered with it (`worktree_roots`). It has a 540 s limit and its own process
     group, which is killed when the check ends, times out, or the hook gets SIGTERM, SIGINT
-    or SIGHUP. Output is masked and stripped of control characters before the model sees
+    or SIGHUP. Two variables weaken it: any `CADENCE_STOP_CHECK_RUNNING` value skips the
+    check (the hook sets it so a check cannot start itself again), and
+    `CADENCE_STOP_CHECK_DEADLINE_MS` shortens the limit, never lengthens it; a check cut
+    short lets the worker stop, recorded as unknown. Output is masked and stripped of control characters before the model sees
     it. It writes `~/.local/state/cadence/stop-check.jsonl` (mode 0600, no symlink
     followed) and, with `FORGECTL_LEDGER` set, sends the coordinator a message through
     `forgectl surface send`.
@@ -253,11 +258,14 @@ Each is one line with where it lives. None was tested by hand for this document.
 - `verify-pr-autoclose-wait` closes issues named by a PR body that anyone with edit
   rights on the PR wrote; the controls in boundary 10 limit this to open issues in the
   same repository after a real, recent merge.
-- In a repository that opted in to `stop-check`, a branch from an outsider checked out in a
-  linked worktree has its own `scripts/check.sh` run when an unattended worker stops there,
-  and the copy that runs is the working tree's, uncommitted edits included
-  (`crates/session/src/stop_check.rs`). Do not opt in a repository whose workers check out
-  branches from people the operator does not trust.
+- `stop-check` can run an outsider's `scripts/check.sh` when an unattended worker stops
+  (`crates/session/src/stop_check.rs`), in two ways. Whether or not the repository's default
+  branch opted in: the outsider's branch is what the project itself has checked out, so the
+  `HEAD` that decides is theirs, and it can opt itself in. Only where the project's `HEAD`
+  opted in: their branch is in a linked worktree the worker stops in. The copy that runs is
+  the working tree's, uncommitted edits included. Leaving a repository out does not cover the
+  first way; not running unattended workers on branches from people the operator does not
+  trust covers both.
 - A repository's `.claude/cadence.json` can silence nudges such as the shaped tier of
   `redact-external-content` through its allowlist (`crates/core/src/config.rs`).
 - If the private marker directory cannot be made, advisory markers fall back to a shared

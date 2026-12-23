@@ -19,6 +19,7 @@
 //!   project's `HEAD`, never from the process environment, the working tree or
 //!   an entered worktree, so neither a user-level value, an uncommitted edit nor
 //!   a pull request checked out beside the project turns the check on or off.
+//!   One checked out in the project itself can (`THREAT_MODEL.md`, Known gaps).
 //! - **A committed script, as it is in the working tree.** `scripts/check.sh`
 //!   must exist in `HEAD`, but the copy that runs is the one on disk, with any
 //!   uncommitted edit: fixing the script can be the worker's job.
