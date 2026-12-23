@@ -120,6 +120,8 @@
 //! - Anything the model reconstructs from the command text itself.
 
 use crate::credential_scan::{self, PEM_END_RE, PEM_KIND};
+use crate::text_view::strip_ansi_mapped;
+use cadence_hooks_core::display::is_invisible_or_control;
 use cadence_hooks_core::worktree::is_truthy;
 use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookInput, ToolResponse};
 use regex::{Regex, RegexSet};
@@ -391,6 +393,29 @@ pub fn redact(text: &str) -> Option<String> {
     }
     out.push_str(text.get(cursor..)?);
     (out != text).then_some(out)
+}
+
+/// `text` with secret values masked ([`redact`]) and every terminal escape,
+/// control, bidi and invisible character removed, for output a hook relays
+/// itself. Line breaks are kept (a CR counts as one) and a tab becomes a space.
+///
+/// Masked twice: before the strip, because removing an escape can take a
+/// token's first byte with it, and after, because removing an invisible
+/// character can join a token that was split.
+pub fn redact_for_relay(text: &str) -> String {
+    let masked = redact(text);
+    let (plain, _) = strip_ansi_mapped(masked.as_deref().unwrap_or(text));
+    let plain: String = plain
+        .replace("\r\n", "\n")
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' => Some('\n'),
+            '\t' => Some(' '),
+            c if is_invisible_or_control(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    redact(&plain).unwrap_or(plain)
 }
 
 /// Every span the detectors find in `plain` (a stripped view of `text`) and
@@ -3498,6 +3523,24 @@ mod tests {
 
     fn masked(text: &str) -> String {
         redact(text).unwrap_or_else(|| text.to_string())
+    }
+
+    #[test]
+    fn relayed_text_is_masked_and_carries_no_control_or_bidi_character() {
+        let tok = ghp();
+        let (head, tail) = tok.split_at(12);
+        let text = format!(
+            "\u{1b}[31mFAIL\u{1b}[0m a\tb\r\nplain {tok}\nsplit {head}\u{200b}{tail}\nbidi \u{202e}x\u{7}"
+        );
+        let out = redact_for_relay(&text);
+        assert!(!out.contains(&tok), "{out}");
+        assert_eq!(out.matches("[redacted: GitHub token]").count(), 2, "{out}");
+        assert!(out.starts_with("FAIL a b\nplain "), "{out}");
+        assert!(out.ends_with("bidi x"), "{out}");
+        assert!(
+            !out.chars().any(|c| c != '\n' && is_invisible_or_control(c)),
+            "{out:?}"
+        );
     }
 
     /// cameronsjo/cadence-hooks#1538: an escape inside a mask that ends

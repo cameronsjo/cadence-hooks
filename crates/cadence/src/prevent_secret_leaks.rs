@@ -2809,8 +2809,8 @@ enum Summary {
 /// What a `grep` or `rg` prints when it prints no line of any file. `None`
 /// for any other reader, or when an option is not in the grammar, since that
 /// option could change what is printed. `rg --json` prints lines whatever
-/// else is set, and a pattern file (`-f .env`) can be printed by the error for
-/// one bad pattern.
+/// else is set, and a pattern file (`-f .env`) or an ignore file can be printed by the
+/// error for one bad pattern.
 fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
     let g = match verb {
         "grep" | "egrep" | "fgrep" | "zgrep" => &GREP,
@@ -2843,7 +2843,7 @@ fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
             let (name, value) = t
                 .split_once('=')
                 .map_or((t.as_str(), None), |(n, v)| (n, Some(v)));
-            if name == "--json" {
+            if ["--json", "--ignore-file"].contains(&name) {
                 return None;
             }
             let role = g.role(name)?;
@@ -7550,6 +7550,8 @@ mod tests {
                 "grep -l FOO .env | { read -r f; cat \"$f\"; }",
                 // A bad pattern's error prints the pattern file.
                 "rg -lf .env src",
+                "rg --ignore-file .env -c FOO .env",
+                "rg --ignore-file=.env -l FOO .env",
                 "rg -c -f .env src",
                 "grep -rlf .env src",
                 "rg -l --file=.env src",

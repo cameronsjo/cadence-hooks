@@ -6,7 +6,7 @@ The contract every hook subcommand (`cadence-hooks <ns> <hook>`) follows with Cl
 ## Requirements
 
 ### Requirement: Payload in, verdict out
-A hook subcommand SHALL read one JSON payload on stdin and answer with one verdict. Allow MUST exit 0 with no output. A nudge MUST exit 0 with a stdout `hookSpecificOutput` envelope carrying `hookEventName` and `additionalContext`. An ask MUST exit 0 with `permissionDecision: "ask"` and a `permissionDecisionReason`. A block MUST exit 2 with its reason on stderr and nothing on stdout. Messages SHALL be clamped to the per-hook output budget without changing the verdict.
+A hook subcommand SHALL read one JSON payload on stdin and answer with one verdict. Allow MUST exit 0 with no output, or only a `systemMessage`. A nudge MUST exit 0 with a stdout `hookSpecificOutput` envelope carrying `hookEventName` and `additionalContext`. An ask MUST exit 0 with `permissionDecision: "ask"` and a `permissionDecisionReason`. A block MUST exit 2 with its reason on stderr and nothing on stdout. Messages SHALL be clamped to the per-hook output budget without changing the verdict.
 
 #### Scenario: Block goes to stderr only
 - **WHEN** `cadence-hooks cadence git-safety` receives a Bash payload for `git reset --hard`
@@ -23,6 +23,10 @@ A hook subcommand SHALL read one JSON payload on stdin and answer with one verdi
 #### Scenario: Ordinary command is silent
 - **WHEN** `cadence-hooks cadence git-safety` receives a Bash payload for `git status`
 - **THEN** it exits 0 with no stdout and no stderr
+
+#### Scenario: Allow with a message for the person watching
+- **WHEN** `cadence-hooks session stop-check` lets a worker stop on a check it gave up on
+- **THEN** it exits 0 and stdout is one JSON object whose only key is `systemMessage`
 
 ### Requirement: Not run by hand
 A hook subcommand whose stdin is a terminal SHALL print a `cadence-hooks try <ns> <hook>` hint with a sample payload and MUST exit 1 without waiting. A bare `cadence-hooks`, or a namespace with no hook, MUST exit 1 saying hooks are invoked by Claude Code plugins. An unknown subcommand or flag MUST exit 1, never 2, saying a plugin likely expects a newer cadence-hooks, and SHALL record a `version_mismatch` row in `failopen.jsonl`; a hook's same-day repeat of an unknown subcommand exits 0 silently.
