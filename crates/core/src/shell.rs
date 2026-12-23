@@ -1689,6 +1689,55 @@ fn heredoc_bodies_where(command: &str, keep: impl Fn(&str) -> bool) -> Vec<Strin
     bodies
 }
 
+/// One heredoc of a command, with the text around its `<<WORD` operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeredocInContext {
+    /// The command line up to the operator.
+    pub before: String,
+    /// The rest of that command line, after the delimiter word.
+    pub after: String,
+    /// The body as written, without its terminator line.
+    pub body: String,
+}
+
+/// Every heredoc whose body [`strip_heredoc_bodies`] drops from `command`'s
+/// top level, in order: found by the same scan, so quoted text that looks like
+/// a heredoc is not one here either. An unterminated heredoc ends the list,
+/// because that function keeps its lines as code. A heredoc inside
+/// `"$( … )"` stays part of its segment and is not listed.
+pub fn heredocs_in_context(command: &str) -> Vec<HeredocInContext> {
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    let mut lex = HeredocLex::default();
+    let mut found = Vec::new();
+    let mut pos = 0;
+    while pos < chars.len() {
+        let scan = scan_command_line(&chars, pos, &mut lex, true);
+        let mut next = (scan.end + 1).min(chars.len());
+        let count = scan.introducers.len();
+        for (n, intro) in scan.introducers.iter().enumerate() {
+            let mut heredoc = PendingHeredoc::from(&intro.delimiter);
+            heredoc.joins |= intro.in_backticks;
+            let Some(end) = heredoc_body_end(&chars, next, &heredoc, intro.in_subst)
+                .filter(|end| end.at_line_start || n + 1 == count)
+            else {
+                return found;
+            };
+            found.push(HeredocInContext {
+                before: text(pos, intro.start),
+                after: text(intro.delimiter.end.min(scan.end), scan.end),
+                body: text(next, end.body_end),
+            });
+            next = end.resume;
+        }
+        pos = next;
+    }
+    found
+}
+
 /// Decode the body of one `$'…'` run (the text between the quotes) onto
 /// `out`, escapes resolved the way bash resolves them.
 fn decode_ansi_c_run(body: &str, out: &mut String) {
@@ -21138,6 +21187,38 @@ mod tests {
         // An EVEN run of trailing backslashes is a literal backslash, not a
         // continuation — the parity rule `take_logical_line` applies.
         assert_eq!(logical_lines("a\\\\\nb"), vec!["a\\\\", "b"]);
+    }
+
+    #[test]
+    fn heredocs_in_context_pairs_each_body_with_its_command_line() {
+        let read = |command: &str| {
+            heredocs_in_context(command)
+                .into_iter()
+                .map(|h| (h.before, h.after, h.body))
+                .collect::<Vec<_>>()
+        };
+        let row = |b: &str, a: &str, t: &str| (b.to_string(), a.to_string(), t.to_string());
+        assert_eq!(
+            read("ls\ncat <<'A' && tee f <<-B | wc\none\n\ntwo\nA\n\tthree\n\tB\nls"),
+            vec![
+                row("cat ", " && tee f <<-B | wc", "one\n\ntwo\n"),
+                row("cat <<'A' && tee f ", " | wc", "\tthree\n"),
+            ]
+        );
+        assert_eq!(read("cat <<A\nA"), vec![row("cat ", "", "")]);
+        // A body that opens another heredoc is still data.
+        assert_eq!(read("cat <<A\nx <<B\nA"), vec![row("cat ", "", "x <<B\n")]);
+        for none in [
+            "ls",
+            "",
+            "cat <<<A\nA",
+            "echo \"cat <<A\nx\nA\n\"",
+            "git commit -m \"$(cat <<A\nx\nA\n)\"",
+            "cat <<A\nnever closed",
+            "ls # <<A\nx\nA",
+        ] {
+            assert_eq!(read(none), vec![], "{none}");
+        }
     }
 
     #[test]
