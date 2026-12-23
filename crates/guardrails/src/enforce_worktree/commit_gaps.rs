@@ -198,9 +198,16 @@ fn note_git(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) 
     let mut words = words.as_slice();
     let mut moved: Option<Vec<String>> = None;
     let mut precise = precise;
+    let mut hops = 0;
     while let [flag, dir, rest @ ..] = words
         && flag == "-C"
     {
+        // Each hop reads the path the last one built, so a long chain is
+        // quadratic. The commit walk stops at the same count.
+        hops += 1;
+        if hops > super::MAX_DASH_C_HOPS {
+            return;
+        }
         let from: Vec<&str> = match &moved {
             Some(dirs) => dirs.iter().map(String::as_str).collect(),
             None => pwds.to_vec(),
