@@ -28,7 +28,7 @@ cadence-hooks plans work with [OpenSpec](https://github.com/Fission-AI/OpenSpec)
 
 ## Release (automated; never tag or edit the tap formula by hand)
 
-- Each PR adds its changelog entry as a new file in `changes/` (format: `changes/README.md`), never as a bullet in `CHANGELOG.md`. An older PR that has a bullet there still ships with a CI warning; if it conflicts, move the bullet to a `changes/` file and take main's `CHANGELOG.md`.
+- Each PR adds its changelog entry as a new file in `changes/` (format: `changes/README.md`), never as a bullet in `CHANGELOG.md`. An older PR's bullet there still ships, with a CI warning, while it sits under `## [Unreleased]`. If it conflicts, or a release put it under a version heading, move it to a `changes/` file and take main's `CHANGELOG.md`.
 - `ship.yml` merges the release PR each night once its gate passes. Ship now with `gh workflow run ship.yml -R cameronsjo/cadence-hooks`; the gate still applies.
 - Never hand-bump a version, push to `prepare-release/main`, or edit the vendored gate.
 - A red `CI` on main blocks releases.
