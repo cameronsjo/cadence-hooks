@@ -29,7 +29,9 @@
 #
 # Usage: scripts/check.sh [--no-test] [BASE]
 #   BASE is the changelog check's base ref, default origin/main.
-# Exit 0 when every step passed, 1 when any failed.
+# Exit 0 when every step passed, 1 when any failed, 69 when a required tool is
+# missing. 69 stops before the other steps: `session stop-check` reads it as "this
+# machine cannot run the check" and does not send a worker back for it.
 set -uo pipefail
 
 run_test_suite=1
@@ -127,6 +129,10 @@ check_openspec_localize() {
 }
 
 step tools check_tools
+if [[ ${#failed[@]} -gt 0 ]]; then
+  echo "check.sh: not run, a required tool is missing"
+  exit 69
+fi
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 if [[ $run_test_suite -eq 1 ]]; then

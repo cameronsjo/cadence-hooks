@@ -380,8 +380,9 @@ A repo opts in through its committed `.claude/settings.json`:
 - **Retries.** The third failure in a row lets the worker stop. A stop with `stop_hook_active: false` starts a new count.
 - **Skipped runs.** A commit that passed, or was given up on, with a clean tree is not checked again while the tree stays clean.
 - **Deadline.** The check gets 540 s, under the 600 s `timeout` its hooks.json entry needs, because Claude Code lets a stop through silently when a Stop hook times out. At the deadline the hook lets the worker stop and reports the result as unknown.
+- **Missing tools.** A `scripts/check.sh` that exits 69 says this machine lacks a tool it needs, which a worker cannot fix. The hook lets the worker stop, reports the result as unknown and records it as `unavailable`. Any other non-zero exit is a failure.
 - **Leftover processes.** When the check ends, reaches its deadline, or the hook gets SIGTERM, SIGINT or SIGHUP, the hook kills the check's process group. SIGKILL gives it no chance to, and a process that left the group (`setsid`) is not killed.
-- **Record.** A check given up on, by count or by deadline, is one JSON line in `~/.local/state/cadence/stop-check.jsonl`. When `FORGECTL_LEDGER` is set, the coordinator is also told with `forgectl surface send coordinator`.
+- **Record.** A check given up on, by count, by deadline or for a missing tool, is one JSON line in `~/.local/state/cadence/stop-check.jsonl`. When `FORGECTL_LEDGER` is set, the coordinator is also told with `forgectl surface send coordinator`.
 - **Failures of the hook itself** let the worker stop, with a `systemMessage` that says why. A retry-count file it cannot read is removed, so the next stop starts a new count.
 - **Windows** cannot start a `.sh` file directly, so there an opted-in repo gets a message on every worker stop and no check.
 

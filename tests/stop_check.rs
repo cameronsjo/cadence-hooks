@@ -302,6 +302,27 @@ fn the_third_failure_in_a_row_is_recorded_and_lets_the_worker_stop() {
 }
 
 /// Otherwise every later stop would run it three more times and report again.
+/// The worker cannot install a tool the machine lacks, so it is not sent back.
+#[test]
+fn a_check_missing_a_tool_is_recorded_and_lets_the_worker_stop() {
+    let w = World::new("echo 'missing tool: lychee'; exit 69");
+    let message = system_message(&w.stop(false));
+    assert!(message.contains("tool it needs is missing"), "{message}");
+    assert!(message.contains("result is unknown"), "{message}");
+    let records = w.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["outcome"], "unavailable");
+    assert_eq!(records[0]["failures"], 0);
+    assert_eq!(records[0]["lines"], json!(["missing tool: lychee"]));
+
+    assert_silent(&w.stop(false));
+    assert_eq!(
+        w.runs().len(),
+        1,
+        "the same clean commit is not checked again"
+    );
+}
+
 #[test]
 fn a_commit_given_up_on_is_not_checked_again() {
     let w = World::new("exit 1");
