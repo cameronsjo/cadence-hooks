@@ -45,7 +45,7 @@ The identity scan runs at each egress point the binary can see:
 - every string in an `mcp__*` call's input (added 2026-11-14, Linear CAM-714),
   so an issue, comment or document an MCP tool publishes is scanned whatever
   its server names the field. A handful of local tools (`c3` session tools,
-  `easel` charts, `herdr-bridge` pane reads, `rea`'s local analysis) act on
+  `easel` charts, `herdr-bridge` pane reads, `qmd` note searches, `rea`'s local analysis) act on
   this machine and send their text to no tracker, chat, mail or repo, so they
   skip the identity scan; the credential scan still runs on them. Read, search
   and navigation calls to any other server are scanned: their query text and

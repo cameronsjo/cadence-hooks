@@ -35,6 +35,7 @@ pub mod record_scrub;
 pub mod redact_external_content;
 /// Mask secret values in Bash output before they reach the transcript (PostToolUse).
 pub mod redact_secret_output;
+mod scratch_env;
 /// The reviewed list of non-secret `<stem>.env` paths the secret guards honor.
 pub(crate) mod secret_name_exceptions;
 /// Shared secret file patterns for both secret guards.

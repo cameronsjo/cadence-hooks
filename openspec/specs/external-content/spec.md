@@ -342,7 +342,7 @@ On every `mcp__*` call, local tools included, `redact-external-content` SHALL ru
 - **THEN** the hook exits 2
 
 ### Requirement: Local MCP tools skip the identity tier
-The identity tier MUST NOT run on a call to a local tool: `c3` `compact`, `model` or `rename`, `easel` `chart`, `herdr-bridge` `panes` or `read`, or a `rea` tool on the binary's list of rea tools that neither launch a process, reach the network, nor write files. Server and tool are the text after `mcp__` split at the next `__`, matched exactly; a tool holding another `__` is not local. Every other call SHALL get the identity tier, and every call SHALL get the credential tier.
+The identity tier MUST NOT run on a call to a local tool: `c3` `compact`, `model` or `rename`, `easel` `chart`, `herdr-bridge` `panes` or `read`, `qmd` `query`, `get`, `multi_get`, `metadata` or `status`, or a `rea` tool on the binary's list of rea tools that neither launch a process, reach the network, nor write files. Server and tool are the text after `mcp__` split at the next `__`, matched exactly. Every other call SHALL get the identity tier, and every call SHALL get the credential tier.
 
 #### Scenario: Local tool call
 - **WHEN** an `mcp__herdr-bridge__read` call carries an identity term
@@ -359,6 +359,14 @@ The identity tier MUST NOT run on a call to a local tool: `c3` `compact`, `model
 #### Scenario: rea tool that reaches a process or the network
 - **WHEN** an `mcp__rea__gdb_console` call carries an identity term
 - **THEN** the hook exits 2
+
+#### Scenario: Tool name holding another separator
+- **WHEN** an `mcp__rea__cloud__post` call carries an identity term
+- **THEN** the hook exits 2
+
+#### Scenario: Search of local notes
+- **WHEN** an `mcp__qmd__query` call carries an identity term
+- **THEN** the hook exits 0, and exits 2 when it carries a token
 
 ### Requirement: No path exemption on MCP calls
 An MCP call's `file_path` or `path` MUST NOT exempt any string from either tier, whatever it names, and a `path`-scoped allow entry MUST NOT apply to an MCP call: whether a path is local is known only for this machine, and the server that receives the call may be remote. The term source, a code or config file proven local and `~/.ssh/config` are exempt on `Write` and `Edit` only.

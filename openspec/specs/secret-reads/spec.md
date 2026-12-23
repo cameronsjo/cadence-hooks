@@ -562,6 +562,62 @@ When `redact-secret-output` reads several secret-named values on one line, a pla
 - **WHEN** a Bash command prints `Error: password: **** token: <secret>`
 - **THEN** the hook masks the token
 
+### Requirement: The scratch settings carve-out
+An absolute `<name>.env` that resolves into a system temp dir outside any repo SHALL be readable through Read, Grep or a Bash reader only when every line on disk is blank, a comment or `NAME=value` with nothing secret-shaped in it. `.env`, `.env.<x>`, a missing file, or a command with another segment that could replace the file MUST keep the block.
+
+#### Scenario: Plain settings
+- **WHEN** `cat /tmp/slot/context.env` runs and the file holds `PR_NUMBER=42`
+- **THEN** the hook allows
+
+#### Scenario: A scratch copy of a real dotenv
+- **WHEN** the Read tool targets `/tmp/slot/copy.env` holding `API_KEY=abc`
+- **THEN** the hook blocks
+
+### Requirement: A key-name search is allowed
+`prevent-secret-leaks` MUST allow `grep -o` or `rg -o` over a dotenv-family file when its one pattern starts at `^`, holds only name characters or classes of them, and ends at `=`. It SHALL keep the block for any other pattern, an option that could print more (`-z`, `-U`, `-r`), another kind of secret file, and `cut`, `sed` or `awk`. The Bash block message SHALL name the allowed form.
+
+#### Scenario: Names only
+- **WHEN** a Bash command runs `grep -oE '^[A-Za-z0-9_]+=' .env`
+- **THEN** the hook allows
+
+#### Scenario: A value may print
+- **WHEN** a Bash command runs `grep -oE '^[A-Z_]+=.*' .env`, `grep -o '^[^=]*=' .env` or `cut -d= -f1 .env`
+- **THEN** the hook blocks and stderr names `grep -oE '^[A-Za-z0-9_]+='`
+
+#### Scenario: Not a dotenv file
+- **WHEN** a Bash command runs `grep -oE '^[A-Z]+=' ~/.ssh/id_rsa`
+- **THEN** the hook blocks
+
+### Requirement: A print nobody sees is allowed
+`prevent-secret-leaks` MUST allow a plain printer (`cat`, `head`, `tail`, `sort`, `cut`, `diff`, `grep`, `rg` and similar) over a secret file when its output goes only to `/dev/null` or is piped into `wc`, directly or through more plain printers. It SHALL keep the block for any other redirect or stage (`tee`, `sed`), `source`, network senders, `xargs`, a search with a pattern file (`-f`), `sort -c`, and when the same read also runs in the open.
+
+#### Scenario: Discarded or counted
+- **WHEN** a Bash command runs `grep FOO .env >/dev/null && echo yes`, `grep FOO .env &>/dev/null` or `grep FOO .env | wc -l`
+- **THEN** the hook allows
+
+#### Scenario: Shown, saved or run
+- **WHEN** a Bash command runs `cat .env >&2 | wc -l`, `cat .env | tee x | wc -l`, `cat .env > x`, `rg -f .env src | wc -l` or `source .env >/dev/null`
+- **THEN** the hook blocks
+
+#### Scenario: Counted once, then printed
+- **WHEN** a Bash command runs `cat .env | wc -l; cat .env`
+- **THEN** the hook blocks
+
+### Requirement: A search that prints no line is allowed
+`prevent-secret-leaks` MUST allow a `grep` or `rg` over a secret file when its options make it print only file names (`-l`, `grep -L`), counts (`-c`) or an exit status (`-q`), long forms included. It SHALL keep the block when an option is not in the tool's grammar, with `rg --json`, behind `xargs`, and for a file-name search in a command holding `xargs`, `parallel`, a substitution or a `while` loop, which may open the file named.
+
+#### Scenario: Count, status and names
+- **WHEN** a Bash command runs `grep -c '^FOO=' .env`, `grep -q FOO .env`, `grep -l FOO .env` or `rg -c FOO .env`
+- **THEN** the hook allows
+
+#### Scenario: Lines are printed
+- **WHEN** a Bash command runs `grep FOO .env`, `rg -L FOO .env` or `grep -e -c .env`
+- **THEN** the hook blocks
+
+#### Scenario: The named file is opened
+- **WHEN** a Bash command runs `grep -l FOO .env | xargs cat` or `cat $(grep -l FOO .env)`
+- **THEN** the hook blocks
+
 ### Requirement: Reads honor the published exceptions list
 `prevent-secret-leaks` SHALL allow a Read, Grep or Bash read of a `<stem>.env` file whose stem names no secret and is not only an environment name, when the file lies inside its git checkout, the `.cadence/secret-name-exceptions` list on the remote-tracking default branch names its repo-relative path, and the file matches that branch's blob byte for byte. A working-tree or unpushed entry, a local edit, or a local branch named like the remote ref MUST NOT allow a read.
 
