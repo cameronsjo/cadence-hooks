@@ -195,7 +195,7 @@ const MAX_SEGMENT_ATTEMPTS: u32 = 1000;
 /// `stamp` (compact UTC, `YYYYMMDDTHHMMSSZ`): `denials.jsonl` →
 /// `denials.<stamp>-<seq as 3 digits>.jsonl`, in the same directory. The fixed
 /// width makes byte order of the names equal their time order, so a script
-/// can read `<stem>.*.jsonl` sorted by name, then the live file.
+/// can read `<stem>.[0-9]*.jsonl` sorted by name, then the live file.
 pub fn ledger_segment_path(path: &Path, stamp: &str, seq: u32) -> PathBuf {
     let name = path
         .file_name()

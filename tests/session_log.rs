@@ -865,3 +865,31 @@ fn hook_runs_roll_up_onto_the_session_row() {
         "the session's times are removed once rolled up"
     );
 }
+
+/// A session whose id is not a UUID has its rows in the side files
+/// (cameronsjo/cadence-hooks#1751), and with no counter it must still find its
+/// own commits there: each is priced from the one before, and all are counted.
+#[test]
+fn a_non_uuid_session_finds_its_commits_in_the_side_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (metrics, repo) = (dir.path().join("metrics"), dir.path().join("repo"));
+    let transcript = dir.path().join("transcript.jsonl");
+    write_transcript(&transcript);
+    std::fs::create_dir_all(&metrics).unwrap();
+    std::fs::write(
+        metrics.join("commits.testrows.jsonl"),
+        "{\"sessionId\":\"other-id\",\"lastMessageId\":\"m1\"}\n",
+    )
+    .unwrap();
+    commit_and_log(&metrics, &repo, "other-id", &transcript);
+    let end = session_payload("other-id", "SessionEnd", &transcript, None);
+    run_metrics(&metrics, "log-session", &end);
+
+    let last = |file: &str| -> serde_json::Value {
+        let text = std::fs::read_to_string(metrics.join(file)).expect(file);
+        serde_json::from_str(text.lines().last().unwrap()).expect("parse")
+    };
+    assert_eq!(last("commits.testrows.jsonl")["sinceMarker"], "m1");
+    assert_eq!(last("sessions.testrows.jsonl")["commits"], 2);
+    assert!(!metrics.join("commits.jsonl").exists());
+}

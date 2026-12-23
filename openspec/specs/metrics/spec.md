@@ -890,3 +890,7 @@ A ledger row whose `sessionId` is present and not a UUID SHALL be appended to `<
 #### Scenario: Payload without a session id
 - **WHEN** a payload with no `session_id` makes `cadence git-safety` block
 - **THEN** `denials.jsonl` gains a row with a null `sessionId`
+
+#### Scenario: Resumed session with a non-UUID id
+- **WHEN** such a session has no commit counter and its earlier commits are in `commits.testrows.jsonl`
+- **THEN** `log-commit` prices from its last row there, and `log-session` counts those commits

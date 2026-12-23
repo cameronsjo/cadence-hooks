@@ -389,13 +389,7 @@ fn a_stale_snapshot_nudges_and_allows() {
     let root = tempfile::tempdir().unwrap();
     let stale = RED_SNAPSHOT.replace("{polled}", "2020-01-01T00:00:00Z");
     let (repo, path) = merge_fixture(root.path(), &stale);
-    let out = run_merge(
-        root.path(),
-        &repo,
-        &path,
-        "gh pr merge 7 --merge",
-        "00000000-0000-4000-8000-000000000006",
-    );
+    let out = run_merge(root.path(), &repo, &path, "gh pr merge 7 --merge", "s1");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
     assert!(all.contains("forgectl events poll"), "{all}");

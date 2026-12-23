@@ -10,9 +10,11 @@
 //! The side file is an ordinary ledger to the cap rotation and the archive, so
 //! its segments and monthly archives are named after `<ledger>.testrows`.
 
+use crate::common;
 use regex::Regex;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// What the side file's stem adds to its ledger's: `denials` →
@@ -50,10 +52,27 @@ pub(crate) fn file_for<'a>(file: &'a str, row: &Value) -> Cow<'a, str> {
     }
 }
 
+/// [`common::read_ledger_recent`] of the ledger at `path`, for a lookup of
+/// `session_id`'s own rows. A session whose id is not a UUID has them in the
+/// side file, so that is read too, after the live file: the live file can hold
+/// only rows from before the side file existed.
+pub(crate) fn read_recent_for(path: &Path, session_id: &str) -> Option<String> {
+    let live = common::read_ledger_recent(path);
+    let side = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|_| !is_uuid(session_id))
+        .map(|stem| path.with_file_name(format!("{}.jsonl", side_stem(stem))))
+        .and_then(|side| common::read_ledger_recent(&side));
+    match (live, side) {
+        (Some(live), Some(side)) => Some(format!("{live}\n{side}")),
+        (live, side) => live.or(side),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common;
     use serde_json::json;
 
     const UUID: &str = "0b9f2c1e-7a34-4d1b-9c58-2f6e8a1d3b47";
@@ -91,6 +110,19 @@ mod tests {
         let read = |name: &str| std::fs::read_to_string(tmp.path().join(name)).unwrap();
         assert_eq!(read("hooks.jsonl"), format!("{}\n{}\n", rows[0], rows[2]));
         assert_eq!(read("hooks.testrows.jsonl"), format!("{}\n", rows[1]));
+    }
+
+    #[test]
+    fn a_session_lookup_reads_the_side_file_only_for_a_non_uuid_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("commits.jsonl");
+        assert_eq!(read_recent_for(&path, "s"), None);
+        std::fs::write(tmp.path().join("commits.testrows.jsonl"), "new").unwrap();
+        assert_eq!(read_recent_for(&path, "s").as_deref(), Some("new"));
+        assert_eq!(read_recent_for(&path, UUID), None);
+        std::fs::write(&path, "old").unwrap();
+        assert_eq!(read_recent_for(&path, "s").as_deref(), Some("old\nnew"));
+        assert_eq!(read_recent_for(&path, UUID).as_deref(), Some("old"));
     }
 
     /// The live ledger's own readers must not pick up the side file or its
