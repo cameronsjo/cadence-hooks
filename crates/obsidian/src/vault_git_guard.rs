@@ -680,6 +680,8 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
         },
         Single,
         Double,
+        /// Inside `${ … }`, where a `#` never starts a comment.
+        Expansion,
     }
     struct Heredoc {
         marker: String,
@@ -744,6 +746,7 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                     }
                     text_in_quote_at = Some(stack.len());
                 }
+                Frame::Expansion => return true,
                 Frame::Code { words, .. } => {
                     return !path_spelled
                         || s[word_start..].starts_with('/')
@@ -768,6 +771,24 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                     stack.pop();
                 }
             }
+            Frame::Expansion => match b {
+                b'\\' => i += 1,
+                b'}' => {
+                    stack.pop();
+                }
+                b'\'' => stack.push(Frame::Single),
+                b'"' => stack.push(Frame::Double),
+                b'`' => stack.push(code(Some(b'`'))),
+                b'$' if next == Some(b'(') => {
+                    i += 1;
+                    stack.push(code(Some(b')')));
+                }
+                b'$' if next == Some(b'{') => {
+                    i += 1;
+                    stack.push(Frame::Expansion);
+                }
+                _ => {}
+            },
             Frame::Double => {
                 if b == b'\\' {
                     i += 1;
@@ -878,6 +899,14 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                         *in_word = true;
                         i += 1;
                         stack.push(code(Some(b')')));
+                    }
+                    b'$' if next == Some(b'{') => {
+                        // Ends the words before it, as a bare `{` does.
+                        *in_word = true;
+                        end_word(words, cur, in_word);
+                        words.clear();
+                        i += 1;
+                        stack.push(Frame::Expansion);
                     }
                     b'`' if *closer == Some(b'`') => {
                         stack.pop();
@@ -1715,6 +1744,11 @@ mod tests {
             "(( ${#files[@]} > 0 )) && git add .",
             "echo ${#name}; git commit -am wip",
             "echo ${name}#1 && git add .",
+            "line=${line%% #*}; git add .",
+            "x=${y/ #/}; git add .",
+            "echo ${a:-${b%% #*}} && git add .",
+            "echo ${a:-$(git add .)}",
+            "echo ${a:-\"}\"} && git add .",
         ] {
             assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
@@ -1728,6 +1762,7 @@ mod tests {
             "(# git add .\nls)",
             "(ls)# git add .",
             "[ ${#files[@]} -gt 0 ] && ls # then git add .",
+            "echo ${line%% #*} # then git add .",
         ] {
             assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
