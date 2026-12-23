@@ -54,7 +54,7 @@ The guard SHALL scan every outbound commit's added lines, including the root com
 - **THEN** the hook exits 2 and stderr contains `src/cfg.txt` and `AWS access key id` but not the key
 
 #### Scenario: Token kinds
-- **WHEN** outbound content holds a GitHub, GitLab, npm, Slack, Stripe live, Google API, or `sk-` key, or a PEM private-key header
+- **WHEN** outbound content holds a GitHub, GitLab, npm, Slack, Stripe live, Google API, or `sk-` key, or a PEM private key
 - **THEN** the hook blocks naming the kind
 
 #### Scenario: Added then removed
@@ -257,3 +257,14 @@ A listed name whose stem is only an environment (`production`, `prod`, `staging`
 #### Scenario: Listed environment file with a token
 - **WHEN** a listed `deploy/production.env` carries an AWS access key
 - **THEN** the push blocks
+
+### Requirement: A private-key header counts only with a body
+The guard SHALL treat a private-key header as a secret only when key material follows it: an unbroken run of at least 40 base64 characters, within 600 characters and before the next `BEGIN` or `END` line. When the scan stopped at its finding cap, a header alone SHALL still block, since the rest was not read.
+
+#### Scenario: Search pattern
+- **WHEN** an outbound commit adds a script that greps for `-----BEGIN RSA PRIVATE KEY-----` and holds no key body
+- **THEN** the hook allows
+
+#### Scenario: Real key
+- **WHEN** an outbound commit adds a private key, plain, encrypted, indented, or as one line with `\n` escapes
+- **THEN** the hook exits 2

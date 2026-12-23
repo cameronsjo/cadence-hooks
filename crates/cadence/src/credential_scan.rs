@@ -38,7 +38,7 @@ pub struct CredHit {
 }
 
 /// Stop reporting after this many findings; one is enough to block.
-const MAX_HITS: usize = 20;
+pub(crate) const MAX_HITS: usize = 20;
 
 /// Kind names, index-aligned with the named capture groups below.
 const KINDS: &[&str] = &[

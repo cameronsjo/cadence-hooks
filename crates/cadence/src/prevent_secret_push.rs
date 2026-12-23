@@ -160,10 +160,11 @@
 //! The one escape is [`ESCAPE_ENV`], read from the hook's environment, which
 //! allows a found secret AND records a bypass row. A warning needs no escape.
 
-use crate::credential_scan;
+use crate::credential_scan::{self, CredHit};
 use crate::secret_patterns::{
-    BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, is_blocked, is_env_family_secret_at,
-    is_key_material_name, is_safe_template, is_secret_scan_exempt, scan_secret_values,
+    BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, PRIVATE_KEY_VALUE, is_blocked,
+    is_env_family_secret_at, is_key_material_name, is_safe_template, is_secret_scan_exempt,
+    scan_secret_values,
 };
 use cadence_hooks_core::deadline::{self, BudgetState};
 use cadence_hooks_core::push::{PushInvocation, is_safe_ref, push_invocations};
@@ -1135,12 +1136,70 @@ fn outbound(work_dir: &str, range: &Range) -> Result<(Vec<String>, bool), Stop> 
     }
 }
 
-/// Scan text with both corpora; the first pattern name, never the value.
+/// How far past a private-key header its body may start, in characters: room
+/// for the `Proc-Type`/`DEK-Info` lines of an encrypted key.
+const KEY_BODY_WINDOW: usize = 600;
+
+/// Shortest unbroken base64 run read as key material. A PEM body line holds
+/// 64 characters, longer than any word near a header in code or prose.
+const KEY_BODY_RUN: usize = 40;
+
+/// Does key material follow the private-key header at `offset`? A header with
+/// none is a pattern that finds keys, a parser's constant, or a doc's sample.
+fn key_body_follows(text: &str, offset: usize) -> bool {
+    // Past the header's own dashes, so the next marker is another block's.
+    let after = text.get(offset..).unwrap_or("").trim_start_matches('-');
+    let window = after
+        .char_indices()
+        .nth(KEY_BODY_WINDOW)
+        .map_or(after, |(end, _)| &after[..end]);
+    let end = ["-----END", "-----BEGIN"]
+        .iter()
+        .filter_map(|marker| window.find(marker))
+        .min()
+        .unwrap_or(window.len());
+    let mut run = 0;
+    for c in window[..end].chars() {
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '=' => run += 1,
+            // JSON may write `/` as `\/`.
+            '\\' => {}
+            _ => run = 0,
+        }
+        if run >= KEY_BODY_RUN {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan text with both corpora; the first pattern name, never the value. A
+/// private-key header counts only when a key body follows it.
 fn scan_text(text: &str) -> Option<String> {
-    if let Some(hit) = credential_scan::scan(text).first() {
+    let hits = credential_scan::scan(text);
+    let is_header = |hit: &CredHit| hit.kind == credential_scan::PEM_KIND;
+    let found = hits
+        .iter()
+        .find(|hit| !is_header(hit) || key_body_follows(text, hit.offset))
+        // The scan stopped at its cap, so what follows was not read.
+        .or_else(|| {
+            hits.last()
+                .filter(|_| hits.len() >= credential_scan::MAX_HITS)
+        });
+    if let Some(hit) = found {
         return Some(hit.kind.to_string());
     }
-    scan_secret_values(text).map(str::to_string)
+    // This corpus names a private key only when nothing else matched.
+    scan_secret_values(text)
+        .filter(|&kind| {
+            kind != PRIVATE_KEY_VALUE
+                || text.match_indices("-----BEGIN").any(|(offset, begin)| {
+                    let label = text[offset + begin.len()..].split("-----").next();
+                    label.is_some_and(|label| label.contains("PRIVATE"))
+                        && key_body_follows(text, offset)
+                })
+        })
+        .map(str::to_string)
 }
 
 /// The path git printed in a `diff --git a/P b/P` header (no-renames, forced
@@ -2538,6 +2597,63 @@ mod tests {
             let input = make_bash_with_cwd(command, self.work.to_str().unwrap());
             PreventSecretPushGuard.run_with(&input, escape, |_| false)
         }
+    }
+
+    /// A header alone is a pattern or a sample; a header with a body is a key.
+    #[test]
+    fn a_private_key_header_needs_a_body() {
+        let begin = |kind: &str| format!("-----BEGIN {kind}PRIVATE {}-----", "KEY");
+        let end = format!("-----END PRIVATE {}-----", "KEY");
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        for text in [
+            begin(""),
+            format!("grep -r '{}' src/", begin("RSA ")),
+            format!(
+                "const HEADER: &str = \"{}\";\nfn parse() {{}}\n",
+                begin("EC ")
+            ),
+            format!("{}\n...\n{end}\n", begin("")),
+            format!("{}\nMIIE...\n{end}\n{line}\n", begin("RSA ")),
+            format!("{}\n-----BEGIN CERTIFICATE-----\n{line}\n", begin("")),
+        ] {
+            assert_eq!(scan_text(&text), None, "{text}");
+        }
+        for text in [
+            format!("{}\n{line}\n{end}\n", begin("")),
+            format!("{}\r\n{line}\r\n", begin("OPENSSH ")),
+            format!("KEY=\"{}\\n{line}\\n{end}\"", begin("RSA ")),
+            format!("k: |\n    {}\n    {line}\n", begin("")),
+            format!(
+                "{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{}\n\n{line}\n",
+                begin("RSA "),
+                "0A".repeat(16)
+            ),
+            // The pattern first, a real key later in the same file.
+            format!("re = '{}'\n{}\n{line}\n", begin(""), begin("RSA ")),
+            // Another secret beside a bare header, and past the scan's cap.
+            format!("{}\n{}", begin(""), aws_key()),
+            format!("{}{}", format!("{}\n", begin("")).repeat(25), gh_token()),
+        ] {
+            assert!(scan_text(&text).is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn pushing_a_key_search_pattern_is_allowed() {
+        let fx = Fx::new("pem-pattern");
+        let header = format!("-----BEGIN RSA PRIVATE {}-----", "KEY");
+        fx.commit(
+            "scan.sh",
+            &format!("grep -rn -- '{header}' .\n"),
+            "add scan",
+        );
+        assert_allows(&fx.run("git push origin main"));
+        fx.commit(
+            "k.txt",
+            &format!("{header}\n{}\n", "MIIEvQIB".repeat(8)),
+            "oops",
+        );
+        assert_blocks(&fx.run("git push origin main"), &["k.txt"]);
     }
 
     #[track_caller]
