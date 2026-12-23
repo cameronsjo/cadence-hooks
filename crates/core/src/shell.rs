@@ -5621,8 +5621,8 @@ pub fn run_bounded_capped_input(
     }
 }
 
-/// SIGKILL the process group [`run_bounded_capped`] put `child` at the head
-/// of. Best-effort: an already-empty group is `ESRCH`, which is ignored.
+/// SIGKILL the process group `child` leads, for a child spawned with
+/// `process_group(0)` as [`run_bounded_capped`] does. Best-effort: an already-empty group is `ESRCH`, which is ignored.
 ///
 /// On the un-drainable-pipe path the child has already been reaped, so its
 /// pid is signalled as a group id after the reap. The kernel does not hand
@@ -5630,7 +5630,7 @@ pub fn run_bounded_capped_input(
 /// and a live member is exactly what that path detected, so the signal reaches
 /// the orphan and nothing else.
 #[cfg(unix)]
-fn kill_process_group(child: &std::process::Child) {
+pub fn kill_process_group(child: &std::process::Child) {
     let Ok(pgid) = i32::try_from(child.id()) else {
         return;
     };
@@ -5646,8 +5646,9 @@ fn kill_process_group(child: &std::process::Child) {
     }
 }
 
+/// Off Unix there is no group to signal; the caller kills the child itself.
 #[cfg(not(unix))]
-fn kill_process_group(_child: &std::process::Child) {}
+pub fn kill_process_group(_child: &std::process::Child) {}
 
 /// The disabled-deadline run for [`run_git_bounded_input`]: no bound at all.
 /// Input is written from its own thread so a child filling its stdout pipe

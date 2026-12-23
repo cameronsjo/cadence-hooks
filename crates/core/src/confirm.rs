@@ -296,7 +296,8 @@ fn gate_with(
     now: i64,
     write_file: impl Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Gate {
-    let Some(session) = input.session_id().filter(|s| !s.is_empty()) else {
+    // Blank means missing, as in the nudge markers (#1934 review).
+    let Some(session) = crate::markers::non_blank(input.session_id()) else {
         return Gate::Unavailable(Unavailable::NoSession);
     };
     let Some(call) = input.tool_use_id().filter(|id| usable_call_id(id)) else {
@@ -662,6 +663,10 @@ mod tests {
             );
             assert_eq!(
                 gate_at(&input(Some(""), None, Some("t1")), "h", "x", 1000),
+                Gate::Unavailable(Unavailable::NoSession)
+            );
+            assert_eq!(
+                gate_at(&input(Some("  "), None, Some("t1")), "h", "x", 1000),
                 Gate::Unavailable(Unavailable::NoSession)
             );
             assert_eq!(

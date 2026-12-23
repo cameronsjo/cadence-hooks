@@ -28,6 +28,20 @@ A `gh pr merge` that names no PR, or whose `--repo` or URL names a repository ot
 - **WHEN** the command is `gh pr merge --squash`
 - **THEN** it is allowed with no output
 
+### Requirement: Merge gate reads the REST merge call
+The gate SHALL judge the one `gh api` call in a command whose method is `PUT` and whose endpoint is `repos/<owner>/<repo>/pulls/<N>/merge` with a literal owner, repo and number, or with gh's `{owner}/{repo}` placeholders, which name origin. Its `sha` field SHALL be judged as `--match-head-commit` is.
+
+#### Scenario: REST merge on red checks
+- **WHEN** the command is `gh api -X PUT repos/o/r/pulls/7/merge` and the snapshot says checks at the head are `FAILURE`
+- **THEN** the merge is blocked and the message names `o/r#7`
+
+### Requirement: Merge gate allows a REST merge it cannot read
+A `gh api` merge SHALL be allowed with no output when its repo or number is not literal, when the command names a host or sets `GH_REPO`, when it holds two such calls, or when it carries `--help`.
+
+#### Scenario: Number in a variable
+- **WHEN** the command is `gh api -X PUT repos/o/r/pulls/$n/merge`
+- **THEN** the hook exits 0 with no output
+
 ### Requirement: Merge gate is on the confirm tier
 A block SHALL pass once on an identical second attempt in the same session, recorded as `confirmed`, keyed on the PR and the whole command.
 

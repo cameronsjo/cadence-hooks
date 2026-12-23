@@ -380,10 +380,12 @@ pub fn handle_create(origin_host: Option<&str>, stdout: &str, gh: &dyn GhRunner)
 /// of `wait_secs` (none at 0) and no poll.
 ///
 /// Returns the message that wakes Claude, or `None` when there is nothing to
-/// say: no refs, an unmerged or old merge, every ref closed by GitHub, or
+/// say: no refs, an unmerged or old merge, a merge into a branch other than
+/// the default (or an unreadable base), every ref closed by GitHub, or
 /// `bypassed()` true when the wait ends. The message names only the PR and
 /// issue numbers: the stragglers it closed, the refs still open or unreadable
-/// after it tried, or, when the flow deadline cut the wait short, the refs it
+/// after it tried, the refs it did not check because the default branch could
+/// not be read, or, when the flow deadline cut the wait short, the refs it
 /// could not confirm closed.
 ///
 /// `origin_host` is origin's host (`None` for github.com). The PR is resolved
@@ -469,13 +471,23 @@ pub fn handle_merge(
     // GitHub applies closing keywords only on a merge into the default
     // branch (#1923). A stacked PR merged into another branch leaves its refs
     // open on purpose, so there is nothing to verify or close. A base or
-    // default branch the flow cannot read closes nothing either.
+    // default branch the flow cannot read closes nothing either, but says so,
+    // since a real straggler may then stay open.
     let base = value
         .get("baseRefName")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if base.is_empty() || default_branch(gh, slug).as_deref() != Some(base) {
-        return None;
+    match default_branch(gh, slug) {
+        Some(default) if !base.is_empty() && default == base => {}
+        Some(_) => return None,
+        None => {
+            return Some(format!(
+                "verify-pr-autoclose: PR #{pr_num} merged, but the repo's default branch \
+                 could not be read, so issue(s) {} were not checked. Check them with \
+                 `gh issue view <n>`.",
+                issue_list(&refs)
+            ));
+        }
     }
 
     // Only now pay the auto-close wait: there are refs to verify, and GitHub
@@ -1545,11 +1557,10 @@ mod tests {
     }
 
     // A stacked PR merged into a non-default branch: GitHub leaves its refs
-    // open on purpose, so nothing is waited on or closed (#1923). A default
-    // branch the flow cannot read closes nothing either.
+    // open on purpose, so nothing is waited on or closed (#1923).
     #[test]
     fn merge_into_a_non_default_base_closes_nothing() {
-        for (base, default) in [("feat/a", Some("main")), ("main", None), ("", Some("main"))] {
+        for (base, default) in [("feat/a", Some("main")), ("", Some("main"))] {
             let gh = FakeGh::new()
                 .with_issue(5, "OPEN")
                 .with_pr_body("Closes #5")
@@ -1560,6 +1571,23 @@ mod tests {
             assert!(gh.close_calls.borrow().is_empty(), "base={base:?}");
             assert!(clock.sleep_calls.borrow().is_empty(), "base={base:?}");
         }
+    }
+
+    // A default branch the flow cannot read closes nothing, but says which
+    // refs went unchecked, so a real straggler is not left open in silence.
+    #[test]
+    fn unreadable_default_branch_closes_nothing_and_says_so() {
+        let gh = FakeGh::new()
+            .with_issue(5, "OPEN")
+            .with_pr_body("Closes #5")
+            .with_branches("main", None);
+        let clock = FakeClock::new();
+        let msg = handle_merge("owner/repo", None, "gh pr merge 8", &gh, &clock, 10, &never)
+            .expect("an unread default branch should be reported");
+        assert!(msg.contains("PR #8") && msg.contains("#5"), "{msg}");
+        assert!(msg.contains("default branch"), "{msg}");
+        assert!(gh.close_calls.borrow().is_empty());
+        assert!(clock.sleep_calls.borrow().is_empty());
     }
 
     // Case 15: merge #8, body refs #5 OPEN → closes #5 with correct comment

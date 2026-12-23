@@ -362,6 +362,26 @@ mod tests {
         drop(repo);
     }
 
+    /// A submodule checked out inside a linked worktree is part of that
+    /// worktree's work, so its first write on an unpushed branch is checked
+    /// too (cadence-hooks#1937 review).
+    #[test]
+    fn a_submodule_inside_a_linked_worktree_is_checked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_primary_sub, linked_sub) =
+            cadence_hooks_core::git_fixtures::superproject_with_linked_submodule(tmp.path());
+        git_in(&linked_sub, &["checkout", "-q", "-b", "feat/sub"]);
+        let markers = tempfile::tempdir().expect("marker dir");
+        let file = linked_sub.join("new.rs");
+        let mut input = make_write(file.to_str().unwrap(), "x");
+        input.session_id = Some("entry-posture-submodule".into());
+        with_marker_dir(markers.path(), || {
+            let r = WarnEntryPosture.run(&input);
+            assert_eq!(r.outcome, Outcome::Nudge, "{:?}", r.message);
+            assert!(r.message.unwrap().contains("feat/sub"));
+        });
+    }
+
     /// A primary checkout whose `main` is pushed to a bare local remote, and a
     /// linked worktree on `feat/lane` started from `origin/main`, so it tracks
     /// `origin/main` (CAM-2840).
