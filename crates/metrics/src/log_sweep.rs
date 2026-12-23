@@ -133,10 +133,14 @@ mod tests {
 
     #[test]
     fn record_has_expected_fields_with_identity() {
-        let rec = build_sweep_record("heartbeat", Some("sess-1"), 1800);
+        let rec = build_sweep_record(
+            "heartbeat",
+            Some("00000000-0000-4000-8000-000000000001"),
+            1800,
+        );
         assert_eq!(rec["schemaVersion"], 2);
         assert_eq!(rec["trigger"], "heartbeat");
-        assert_eq!(rec["sessionId"], "sess-1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert!(rec.get("name").is_none(), "schema 2 drops name: {rec}");
         assert_eq!(rec["ageSecs"], 1800);
         assert!(rec["ts"].is_string());
@@ -181,12 +185,16 @@ mod tests {
     fn log_sweep_writes_one_line() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_sweep("heartbeat", Some("sess-1"), 1800);
+            log_sweep(
+                "heartbeat",
+                Some("00000000-0000-4000-8000-000000000001"),
+                1800,
+            );
         });
         let rows = read_lines(tmp.path());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["trigger"], "heartbeat");
-        assert_eq!(rows[0]["sessionId"], "sess-1");
+        assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rows[0]["ageSecs"], 1800);
     }
 
@@ -284,7 +292,11 @@ mod tests {
     fn recent_sweep_count_counts_within_window() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_sweep("heartbeat", Some("sess-1"), 1800);
+            log_sweep(
+                "heartbeat",
+                Some("00000000-0000-4000-8000-000000000001"),
+                1800,
+            );
             log_sweep("start", None, 42);
         });
         let count = recent_sweep_count(

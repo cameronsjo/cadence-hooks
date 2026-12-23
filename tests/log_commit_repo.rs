@@ -19,7 +19,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SESSION: &str = "sess-1734";
+const SESSION: &str = "00000000-0000-4000-8000-000000000001";
 
 fn run_metrics(metrics: &Path, sub: &str, payload: &str) {
     let mut cmd = support::cadence_hooks();

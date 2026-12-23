@@ -411,7 +411,7 @@ Before archiving rows of a `denials` segment, `metrics rotate` SHALL append to `
 - **THEN** it still writes its record
 
 ### Requirement: Ledger cat
-`cadence-hooks metrics cat <ledger>` SHALL print the ledger's monthly archives in month order, then its segments in name order, then the live file, one row per line. A segment whose bytes a leftover manifest shows already archived MUST print once. `--since` keeps rows whose `ts` is at or after it. `--include-test-rows` prepends the test-row archive for `denials`. A name other than letters, digits, `-` and `_` exits 2.
+`cadence-hooks metrics cat <ledger>` SHALL print the ledger's monthly archives in month order, then its segments in name order, then the live file, one row per line. A segment whose bytes a leftover manifest shows already archived MUST print once. `--since` keeps rows whose `ts` is at or after it. `--include-test-rows` prints the ledger's test rows first. A name other than letters, digits, `-` and `_` exits 2.
 
 #### Scenario: History in order
 - **WHEN** a ledger has two monthly archives, two segments and a live file
@@ -420,6 +420,14 @@ Before archiving rows of a `denials` segment, `metrics rotate` SHALL append to `
 #### Scenario: Half-done move
 - **WHEN** a crash left a manifest whose archive already holds its segment
 - **THEN** `metrics cat` prints that segment's rows once
+
+#### Scenario: Test rows on request
+- **WHEN** `hooks.testrows.jsonl` holds a row
+- **THEN** `metrics cat hooks` does not print it, and `metrics cat hooks --include-test-rows` prints it before the rows of `hooks.jsonl`
+
+#### Scenario: Quarantined and side-file rows
+- **WHEN** `denials` has a quarantine archive and a side file with archives and segments
+- **THEN** `--include-test-rows` prints the quarantine archive, the side file's archives, its segments, its live file, then the ledger
 
 ### Requirement: A damaged archive is never appended to
 Before growing an archive, `metrics rotate` and `--quarantine-test-rows` SHALL decode it to the end. When that fails, the move MUST fail with a `metrics_rotate_failed` row naming the archive, the source segment MUST stay, and the archive MUST be left byte-identical. The message SHALL give commands that save the intact members under the archive's name, quote every path as one word, and stop without moving anything when `<name>.damaged` exists.
@@ -871,3 +879,14 @@ When a row cannot be appended to a ledger in the metrics directory, the writer S
 #### Scenario: Guard blocks with a broken ledger
 - **WHEN** `denials.jsonl` is a symlink and `cadence git-safety` blocks `git reset --hard`
 - **THEN** it exits 2 with its unchanged stderr, nothing is written through the link, and `failopen.jsonl` gains a row naming `denials.jsonl`
+
+### Requirement: Test-row side file
+A ledger row whose `sessionId` is present and not a UUID SHALL be appended to `<ledger>.testrows.jsonl` in the same directory instead of `<ledger>.jsonl`. A row whose `sessionId` is null or absent MUST stay in the live ledger. The side file SHALL have the private mode, the cap rotation and the archive age of an ordinary ledger, and its rows MUST NOT reach the `denials` rollup. `failopen.jsonl` keeps every row.
+
+#### Scenario: Hand-piped denial
+- **WHEN** a payload with `"session_id":"probe-1"` makes `cadence git-safety` block
+- **THEN** the hook exits 2 as before, `denials.testrows.jsonl` gains the row, and `denials.jsonl` does not
+
+#### Scenario: Payload without a session id
+- **WHEN** a payload with no `session_id` makes `cadence git-safety` block
+- **THEN** `denials.jsonl` gains a row with a null `sessionId`

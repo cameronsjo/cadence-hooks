@@ -74,6 +74,8 @@ pub mod session_grade;
 pub mod session_outcomes;
 /// Snapshot HEAD before a `git commit`.
 pub mod snapshot;
+/// Route rows with a non-UUID session id to a ledger's test-row side file.
+mod test_rows;
 /// Versioned Claude transcript usage scanner.
 pub mod transcript;
 /// Warn at SessionStart when metrics telemetry has gone stale.

@@ -410,7 +410,12 @@ mod tests {
     #[test]
     fn stop_row_shape() {
         let tmp = tempfile::tempdir().unwrap();
-        log_stop(tmp.path(), Some("sid"), "build", 1234);
+        log_stop(
+            tmp.path(),
+            Some("00000000-0000-4000-8000-000000000001"),
+            "build",
+            1234,
+        );
         log_stop(tmp.path(), None, "x", 5);
         let body = std::fs::read_to_string(tmp.path().join("timers.jsonl")).unwrap();
         let rows: Vec<serde_json::Value> = body
@@ -418,7 +423,7 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["sessionId"], "sid");
+        assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rows[0]["label"], "build");
         assert_eq!(rows[0]["elapsedMs"], 1234);
         assert!(rows[0]["ts"].is_string());

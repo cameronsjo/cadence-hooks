@@ -12,7 +12,10 @@ fn cmd(metrics: &std::path::Path) -> Command {
         c.env_remove(v);
     }
     c.env("CADENCE_METRICS_DIR", metrics);
-    c.env("CLAUDE_CODE_SESSION_ID", "sess-gate");
+    c.env(
+        "CLAUDE_CODE_SESSION_ID",
+        "00000000-0000-4000-8000-000000000001",
+    );
     c
 }
 
@@ -39,7 +42,7 @@ fn global_bypass_records_a_row_and_still_exits_zero() {
     assert_eq!(r[0]["kind"], "global_bypass");
     assert_eq!(r[0]["mechanism"], "CADENCE_BYPASS=1");
     assert_eq!(r[0]["hook"], "cadence git-safety");
-    assert_eq!(r[0]["sessionId"], "sess-gate");
+    assert_eq!(r[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
 }
 
 #[test]

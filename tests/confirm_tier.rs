@@ -67,7 +67,11 @@ fn second_attempt_passes_once_and_writes_a_confirmed_row() {
     let root = tempfile::tempdir().unwrap();
     let first = run(
         root.path(),
-        &payload("op item list | grep api", Some("sess-a"), "t1"),
+        &payload(
+            "op item list | grep api",
+            Some("00000000-0000-4000-8000-000000000001"),
+            "t1",
+        ),
     );
     assert_eq!(first.status.code(), Some(2), "{}", stderr(&first));
     assert!(
@@ -79,7 +83,11 @@ fn second_attempt_passes_once_and_writes_a_confirmed_row() {
 
     let second = run(
         root.path(),
-        &payload("op item list | grep api", Some("sess-a"), "t2"),
+        &payload(
+            "op item list | grep api",
+            Some("00000000-0000-4000-8000-000000000001"),
+            "t2",
+        ),
     );
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
     let rows = bypass_rows(root.path());
@@ -89,14 +97,18 @@ fn second_attempt_passes_once_and_writes_a_confirmed_row() {
     assert_eq!(row["kind"], "confirmed");
     assert_eq!(row["mechanism"], "confirm-retry");
     assert_eq!(row["hook"], "guard-op-vault-scan");
-    assert_eq!(row["sessionId"], "sess-a");
+    assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
     // Ledger privacy: no command text.
     assert!(!row.to_string().contains("op item"), "{row}");
 
     // Single use: the identical command blocks again.
     let third = run(
         root.path(),
-        &payload("op item list | grep api", Some("sess-a"), "t3"),
+        &payload(
+            "op item list | grep api",
+            Some("00000000-0000-4000-8000-000000000001"),
+            "t3",
+        ),
     );
     assert_eq!(third.status.code(), Some(2));
 }
@@ -108,11 +120,17 @@ fn two_processes_of_one_call_agree() {
     let root = tempfile::tempdir().unwrap();
     let cmd = "op item list && op vault list";
     for _ in 0..2 {
-        let out = run(root.path(), &payload(cmd, Some("sess-b"), "t1"));
+        let out = run(
+            root.path(),
+            &payload(cmd, Some("00000000-0000-4000-8000-000000000002"), "t1"),
+        );
         assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     }
     for _ in 0..2 {
-        let out = run(root.path(), &payload(cmd, Some("sess-b"), "t2"));
+        let out = run(
+            root.path(),
+            &payload(cmd, Some("00000000-0000-4000-8000-000000000002"), "t2"),
+        );
         assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     }
     // One confirmation, one ledger row, however many processes ran.
@@ -134,10 +152,13 @@ fn two_concurrent_processes_of_one_call_write_one_row() {
     let cmd = "op item list";
     for round in 0..ROUNDS {
         let blocked = format!("arm-{round}");
-        let out = run(root.path(), &payload(cmd, Some("sess-c"), &blocked));
+        let out = run(
+            root.path(),
+            &payload(cmd, Some("00000000-0000-4000-8000-000000000003"), &blocked),
+        );
         assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
         let passing = format!("pass-{round}");
-        let body = payload(cmd, Some("sess-c"), &passing).to_string();
+        let body = payload(cmd, Some("00000000-0000-4000-8000-000000000003"), &passing).to_string();
         let mut children: Vec<_> = (0..2)
             .map(|_| {
                 cadence_hooks(root.path())
@@ -174,7 +195,11 @@ fn container_removal_confirms_once_through_the_binary() {
     let root = tempfile::tempdir().unwrap();
     let hook = "guard-container-rm";
     let cmd = "docker rm -f web";
-    let first = run_hook(root.path(), hook, &payload(cmd, Some("sess-d"), "t1"));
+    let first = run_hook(
+        root.path(),
+        hook,
+        &payload(cmd, Some("00000000-0000-4000-8000-000000000004"), "t1"),
+    );
     assert_eq!(first.status.code(), Some(2), "{}", stderr(&first));
     let msg = stderr(&first);
     assert!(msg.contains("removes `web`"), "{msg}");
@@ -184,11 +209,19 @@ fn container_removal_confirms_once_through_the_binary() {
     let other = run_hook(
         root.path(),
         hook,
-        &payload("docker rm -f db", Some("sess-d"), "t2"),
+        &payload(
+            "docker rm -f db",
+            Some("00000000-0000-4000-8000-000000000004"),
+            "t2",
+        ),
     );
     assert_eq!(other.status.code(), Some(2), "{}", stderr(&other));
 
-    let second = run_hook(root.path(), hook, &payload(cmd, Some("sess-d"), "t3"));
+    let second = run_hook(
+        root.path(),
+        hook,
+        &payload(cmd, Some("00000000-0000-4000-8000-000000000004"), "t3"),
+    );
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
     let rows = bypass_rows(root.path());
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -196,14 +229,22 @@ fn container_removal_confirms_once_through_the_binary() {
     assert_eq!(rows[0]["hook"], hook);
     assert!(!rows[0].to_string().contains("docker"), "{}", rows[0]);
 
-    let third = run_hook(root.path(), hook, &payload(cmd, Some("sess-d"), "t4"));
+    let third = run_hook(
+        root.path(),
+        hook,
+        &payload(cmd, Some("00000000-0000-4000-8000-000000000004"), "t4"),
+    );
     assert_eq!(third.status.code(), Some(2));
 
     // Everything else Docker does passes silently.
     let ps = run_hook(
         root.path(),
         hook,
-        &payload("docker ps -a", Some("sess-d"), "t5"),
+        &payload(
+            "docker ps -a",
+            Some("00000000-0000-4000-8000-000000000004"),
+            "t5",
+        ),
     );
     assert_eq!(ps.status.code(), Some(0), "{}", stderr(&ps));
     assert!(ps.stdout.is_empty() && ps.stderr.is_empty());
@@ -256,7 +297,7 @@ fn merge_fixture(root: &Path, snapshot: &str) -> (std::path::PathBuf, String) {
 
 #[cfg(unix)]
 fn run_merge(root: &Path, repo: &Path, path: &str, command: &str, call: &str) -> Output {
-    let mut p = payload(command, Some("sess-m"), call);
+    let mut p = payload(command, Some("00000000-0000-4000-8000-000000000005"), call);
     p["cwd"] = serde_json::json!(repo);
     let mut child = cadence_hooks(root)
         .args(["guardrails", "guard-gh-merge"])
@@ -348,7 +389,13 @@ fn a_stale_snapshot_nudges_and_allows() {
     let root = tempfile::tempdir().unwrap();
     let stale = RED_SNAPSHOT.replace("{polled}", "2020-01-01T00:00:00Z");
     let (repo, path) = merge_fixture(root.path(), &stale);
-    let out = run_merge(root.path(), &repo, &path, "gh pr merge 7 --merge", "s1");
+    let out = run_merge(
+        root.path(),
+        &repo,
+        &path,
+        "gh pr merge 7 --merge",
+        "00000000-0000-4000-8000-000000000006",
+    );
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
     assert!(all.contains("forgectl events poll"), "{all}");

@@ -176,7 +176,7 @@ mod tests {
 
     fn sample_input() -> MetricsInput {
         MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             transcript_path: Some("/tmp/t.jsonl".into()),
             agent_id: Some("a1".into()),
             ..Default::default()
@@ -202,7 +202,7 @@ mod tests {
         // branch can trip two anchors (#325) — a row without it cannot be told
         // apart from a second genuine ship of the same branch.
         assert_eq!(rec["anchor"], "ready");
-        assert_eq!(rec["sessionId"], "s1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rec["transcriptPath"], "/tmp/t.jsonl");
         assert_eq!(rec["branch"], "feat/x");
         assert_eq!(rec["repo"], "myrepo");
@@ -348,7 +348,7 @@ mod tests {
             .into_owned();
 
         let input = |command: &str| MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             cwd: Some(repo.path().to_str().unwrap().to_string()),
             tool_input: Some(ToolInput {
                 command: Some(command.into()),
@@ -389,7 +389,7 @@ mod tests {
             &["remote", "add", "origin", "git@github-work:own/repo.git"],
         );
         let input = MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             cwd: Some(repo.path().to_str().unwrap().to_string()),
             tool_input: Some(ToolInput {
                 command: Some("gh pr merge -R own/repo".into()),
@@ -451,7 +451,7 @@ mod tests {
             i += 1;
         }
         let input = MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             cwd: Some(repo.path().to_str().unwrap().to_string()),
             tool_input: Some(ToolInput {
                 command: Some(command),

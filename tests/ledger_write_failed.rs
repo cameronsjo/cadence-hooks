@@ -8,9 +8,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Output, Stdio};
 
-const SKILL: &str = r#"{"session_id":"s-1","hook_event_name":"PostToolUse","tool_name":"Skill","tool_input":{"skill":"cadence:attune"}}"#;
+const SKILL: &str = r#"{"session_id":"00000000-0000-4000-8000-000000000001","hook_event_name":"PostToolUse","tool_name":"Skill","tool_input":{"skill":"cadence:attune"}}"#;
 #[cfg(unix)]
-const RESET: &str = r#"{"session_id":"s-1","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git reset --hard HEAD~1"}}"#;
+const RESET: &str = r#"{"session_id":"00000000-0000-4000-8000-000000000001","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git reset --hard HEAD~1"}}"#;
 
 fn run(metrics: &Path, args: &[&str], payload: &str) -> Output {
     let mut child = support::cadence_hooks()
@@ -54,7 +54,7 @@ fn a_logger_records_its_lost_row_once_and_stays_silent() {
     assert_eq!(rows[0]["reason"], "ledger_write_failed");
     assert_eq!(rows[0]["namespace"], "metrics");
     assert_eq!(rows[0]["subcommand"], "skills.jsonl");
-    assert_eq!(rows[0]["sessionId"], "s-1");
+    assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
     let error = rows[0]["error"].as_str().unwrap();
     assert!(error.starts_with("append to skills.jsonl: "), "{error}");
 }

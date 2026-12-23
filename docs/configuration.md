@@ -414,12 +414,15 @@ Every metrics file lives under the metrics directory (`CADENCE_METRICS_DIR`, els
 |---|---|
 | `<ledger>.jsonl` | The live ledger hooks append to. Nothing rewrites it. |
 | `<ledger>.<YYYYMMDDTHHMMSSZ>-<NNN>.jsonl` | A rotated segment: the live file moved aside at the 16 MiB cap (`CADENCE_METRICS_MAX_BYTES`). |
+| `<ledger>.testrows.jsonl` | Rows whose `sessionId` is present but not a UUID, which is what a payload piped in by hand usually carries. Writers put them here instead of `<ledger>.jsonl`. |
 | `archive/<ledger>.<YYYY-MM>.jsonl.gz` | Segments past retention, by the month of the segment stamp. One gzip member per archived segment; `zcat` reads it whole. |
 | `archive/denials.testrows.jsonl.gz` | `denials` rows moved by `metrics rotate --quarantine-test-rows`: every row whose `sessionId` is not a UUID, including a null or absent one. They stay readable with `metrics cat denials --include-test-rows`. |
 | `rollups/denials-daily.jsonl` | Per-day `denials` counts by hook, repo and decision, one row per (day, hook, repo, decision, segment), written before the segment is archived. Each row also names the moved byte range (`movedSha256`, `movedLen`: the hash and length of the segment's first bytes it covers), so a retry or a second move of the same segment rolls up only the rows past that range. |
 | `state/rotate.lock`, `state/rotate-manifest.json` | The run lock, and the record of a move in flight; a leftover manifest is finished or rolled back by the next run. |
 | `state/rotate.last-success`, `state/rotate.day` | The UTC time of the last complete run (`doctor` warns past 3 days), and the date of the last SessionStart attempt. |
 | `state/quarantine-<YYYY-MM-DD>.json` | Host, per-file row counts and source sha256 of a quarantine run. Written on every real run, even one that moved nothing; its presence lets `denials` segments be archived. |
+
+**Rows with a non-UUID session id go to a side file.** Every writer that records a `sessionId` checks it: a value that is present but not a UUID sends the row to `<ledger>.testrows.jsonl`, so a hand-run probe does not skew the counts taken from the live ledger. A row with a null or absent `sessionId` stays in the live ledger, and `failopen.jsonl` keeps every row. The side file rotates at the same cap and is archived after 180 days like any other ledger, under the name `<ledger>.testrows`. A harness whose real session ids are not UUIDs has its rows there too: read them with `metrics cat <ledger> --include-test-rows`. The reports built into the binary (`doctor`, `warn-stale`, the bypass summary) read only the live ledger, so with such a harness they can report a stream as stopped.
 
 `cadence-hooks metrics rotate` moves segments into the archive by age; it never drops a row:
 
@@ -455,7 +458,7 @@ The commands stop, without moving anything, when `<name>.damaged` already exists
 
 `gzip -dc` writes every member it decoded before the damage. It can also write part of the damaged member, which ends mid-row, so the `perl` step keeps only complete lines. Keep `<name>.damaged` until `metrics cat` shows the rows you expect. The error text and `metrics cat`'s stderr line carry the same commands with the real path. `metrics cat` prints a stderr line for a damaged archive, skips its remaining rows, prints every other row, and exits 1. Every other read error names the file or directory and exits 1; an unreadable `archive/` is an error, never an empty history. `metrics rotate` and `--quarantine-test-rows` run only on Unix; elsewhere they exit 1 without changing anything, and the SessionStart run does nothing (cap rotation is Unix-only too, so there are no segments there).
 
-Read a ledger's whole history, archives included, with `cadence-hooks metrics cat <ledger>`; `--since 2026-10-01` limits it to rows whose `ts` is at or after that instant, and `--include-test-rows` adds the quarantined `denials` rows. `cat` holds `state/rotate.lock` shared while it reads, so it waits for an archive move in progress, and a rotate that starts meanwhile skips; no row prints twice or goes missing because of `rotate`. When it cannot open or create the lock file (no write permission, a read-only filesystem), it prints a stderr note and reads unlocked.
+Read a ledger's whole history, archives included, with `cadence-hooks metrics cat <ledger>`; `--since 2026-10-01` limits it to rows whose `ts` is at or after that instant, and `--include-test-rows` prints the ledger's test rows first (its `<ledger>.testrows` files, and for `denials` the quarantined rows). `cat` holds `state/rotate.lock` shared while it reads, so it waits for an archive move in progress, and a rotate that starts meanwhile skips; no row prints twice or goes missing because of `rotate`. When it cannot open or create the lock file (no write permission, a read-only filesystem), it prints a stderr note and reads unlocked.
 
 ## Bypass provenance
 
