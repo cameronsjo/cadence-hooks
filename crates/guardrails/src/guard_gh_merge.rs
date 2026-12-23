@@ -275,15 +275,25 @@ fn target(command: &str, cwd: &str) -> Option<Target> {
         }
     };
     if let Some(api) = api_merge(command) {
-        // Two merges in one command are two targets, so neither is judged.
-        if is_gh_pr_merge(command) {
+        let slug = match api.slug {
+            Some(slug) => slug,
+            None => origin()?,
+        };
+        // Merges of two PRs are two targets, so neither is judged. The same PR
+        // again (`gh pr merge 7 || gh api …/7/merge`) is still one.
+        let same_pr = |segment: &String| {
+            merge_target(segment, "github.com", &slug.to_ascii_lowercase())
+                == MergeTarget::Number(api.number)
+        };
+        if !command_segments(command)
+            .iter()
+            .filter(|segment| is_gh_pr_merge(segment))
+            .all(same_pr)
+        {
             return None;
         }
         return Some(Target {
-            slug: match api.slug {
-                Some(slug) => slug,
-                None => origin()?,
-            },
+            slug,
             number: api.number,
             match_head: api.sha,
         });
@@ -612,11 +622,20 @@ mod tests {
         for cmd in [
             "gh pr merge 9 && gh api -X PUT repos/o/r/pulls/7/merge",
             "gh api -X PUT repos/o/r/pulls/7/merge; gh pr merge 9 --merge",
+            "gh pr merge 7 -R x/y; gh api -X PUT repos/o/r/pulls/7/merge",
+            // A bare merge takes the branch's PR, which is not in the text.
+            "gh pr merge --merge || gh api -X PUT repos/o/r/pulls/7/merge",
         ] {
             assert!(target(cmd, ".").is_none(), "{cmd}");
         }
-        let one = target("gh pr view 9 && gh api -X PUT repos/o/r/pulls/7/merge", ".");
-        assert_eq!(one.map(|t| (t.slug, t.number)), Some(("o/r".into(), 7)));
+        for cmd in [
+            "gh pr view 9 && gh api -X PUT repos/o/r/pulls/7/merge",
+            "gh pr merge 7 --merge || gh api -X PUT repos/o/r/pulls/7/merge",
+            "gh pr merge 7 -R o/r || gh api -X PUT repos/o/r/pulls/7/merge",
+        ] {
+            let one = target(cmd, ".").map(|t| (t.slug, t.number));
+            assert_eq!(one, Some(("o/r".into(), 7)), "{cmd}");
+        }
     }
 
     #[test]
