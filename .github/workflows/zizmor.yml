@@ -1,0 +1,107 @@
+name: zizmor
+
+# Fails a pull request whose GitHub workflows break one of five rules. zizmor is
+# a linter for GitHub Actions; these are the ones the estate treats as hard:
+#
+#   unpinned-uses          an action is not pinned to a commit SHA
+#   excessive-permissions  a token has more permissions than the job needs
+#   template-injection     `${{ … }}` text from an event is expanded in a script
+#   secrets-inherit        `secrets: inherit` hands over every secret
+#   dangerous-triggers     pull_request_target, workflow_run, issue_comment
+#
+# The rest of zizmor's rules are off. To allow one deliberate use, put a comment
+# on the line zizmor reports, with the reason:
+#
+#   pull_request_target: # zizmor: ignore[dangerous-triggers] runs no PR code
+#
+# Other repos call this one from a short zizmor.yml, pinned to a commit SHA. When
+# called, actions/checkout checks out the CALLER's repo.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      runs-on:
+        description: >-
+          Runner label. A reusable workflow bills the repo that calls it, so a
+          public caller uses the free default and a private one can pass its own.
+        type: string
+        default: ubuntu-latest
+      files:
+        description: What to check, space-separated. Shell globs work.
+        type: string
+        default: .github
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    name: zizmor
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    env:
+      ZIZMOR_VERSION: 1.33.1
+      # PyPI's sha256 for the Linux wheels: x86_64, then aarch64.
+      ZIZMOR_HASHES: >-
+        --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151
+        --hash=sha256:0927b0f2f86d67a98444ae7fe2529963e29ffc3acff73e588f479f33361c926c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+
+      - name: Install zizmor
+        run: |
+          set -euo pipefail
+          echo "zizmor==$ZIZMOR_VERSION $ZIZMOR_HASHES" > "$RUNNER_TEMP/zizmor.txt"
+          python3 -m venv "$RUNNER_TEMP/zizmor"
+          "$RUNNER_TEMP/zizmor/bin/pip" install -q --no-deps --only-binary :all: \
+            --require-hashes -r "$RUNNER_TEMP/zizmor.txt"
+          echo "$RUNNER_TEMP/zizmor/bin" >> "$GITHUB_PATH"
+          # Every rule but the five is turned off by name, so a rule that a new
+          # version adds is on until someone decides about it here.
+          {
+            echo "rules:"
+            printf '  %s: {disable: true}\n' \
+              adhoc-packages anonymous-definition archived-uses artipacked \
+              bot-conditions cache-poisoning concurrency-limits \
+              dependabot-cooldown dependabot-execution forbidden-uses github-app \
+              github-env hardcoded-container-credentials impostor-commit \
+              insecure-commands insecure-url-scheme known-vulnerable-actions \
+              misfeature obfuscation overprovisioned-secrets ref-confusion \
+              ref-version-mismatch secrets-outside-env self-hosted-runner \
+              self-repository stale-action-refs superfluous-actions \
+              typosquat-uses undocumented-permissions unpinned-images \
+              unpinned-tools unredacted-secrets unsafe-checkout \
+              unsound-condition unsound-contains unsound-ternary \
+              use-trusted-publishing
+          } > "$RUNNER_TEMP/zizmor.yml"
+
+      # Only here: a workflow that breaks all five must be reported for all five,
+      # so a version bump or a typo above cannot quietly turn a rule off.
+      - name: All five rules still fire
+        if: github.repository == 'cameronsjo/cadence-hooks'
+        run: |
+          set -euo pipefail
+          want="dangerous-triggers excessive-permissions secrets-inherit template-injection unpinned-uses"
+          got=$(zizmor --offline --no-progress --no-exit-codes --format json \
+            --config "$RUNNER_TEMP/zizmor.yml" tests/fixtures/zizmor/breaks-all-five.yml \
+            | jq -r '[.[].ident] | unique | join(" ")')
+          echo "want: $want"
+          echo "got:  $got"
+          [ "$got" = "$want" ]
+
+      - name: Check the workflows
+        env:
+          FILES: ${{ inputs.files || '.github' }}
+        run: |
+          # Unquoted on purpose: FILES is a list and may hold globs. It comes from
+          # the calling workflow, not from an event.
+          # shellcheck disable=SC2086
+          zizmor --offline --no-progress --strict-collection \
+            --config "$RUNNER_TEMP/zizmor.yml" $FILES
