@@ -41,11 +41,16 @@ The identity scan runs at each egress point the binary can see:
   `$(cat F)`, `$(< F)`, `< F` or a piped `cat F` (added 2026-12-15, Linear
   CAM-3153);
 - the content a `Write`/`Edit` introduces, which covers a derived artifact the
-  agent itself writes into a repository;
+  agent itself writes into a repository. A note proven to stay on this machine
+  (a temp dir, `~/.config`, `~/.local` or `~/.cache`, outside any repo and
+  synced folder) warns instead of blocking (added 2026-12-23,
+  cameronsjo/cadence-hooks#1673). A file in a `herdr-worker-*` folder still
+  blocks, because another vendor's agent may read it, and so does a patch
+  file, because it is made to enter a repo;
 - every string in an `mcp__*` call's input (added 2026-11-14, Linear CAM-714),
   so an issue, comment or document an MCP tool publishes is scanned whatever
   its server names the field. A handful of local tools (`c3` session tools,
-  `easel` charts, `herdr-bridge` pane reads, `rea`'s local analysis) act on
+  `easel` charts, `herdr-bridge` pane reads, `qmd` note searches, `rea`'s local analysis) act on
   this machine and send their text to no tracker, chat, mail or repo, so they
   skip the identity scan; the credential scan still runs on them. Read, search
   and navigation calls to any other server are scanned: their query text and
@@ -60,7 +65,12 @@ produced the artifact.
 
 ## Consequences
 
-- No code change follows from this ruling. The block message keeps naming the
+- **Known residual:** a local note that names a term can be posted by a route
+  the post-time scan does not read: a copy into a repo that is then committed,
+  a release upload, a script, `head`, `xargs` or a paste. The warning names the
+  common ones. A brief for another vendor's agent that is saved outside a
+  `herdr-worker-*` folder also only warns.
+- No code change followed from the original ruling. The block message keeps naming the
   term.
 - **Known residual:** a script or tool other than `Write`/`Edit` that copies a
   derived artifact into a checkout, followed by a `git commit` and push. The

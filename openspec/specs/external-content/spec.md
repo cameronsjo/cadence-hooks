@@ -107,10 +107,10 @@ A `scratch_cwd` allow entry SHALL match the session's canonical working director
 
 #### Scenario: Scratch working-directory allow requires a component boundary
 - **WHEN** the term source lists a term with allow `scratch_cwd = "/w/team"` and a scratch-tree draft is written from `/w/team2`
-- **THEN** the hook exits 2, while the same draft written from `/w/team/repo` is allowed
+- **THEN** the hook exits 0 with a warning, while the same draft written from `/w/team/repo` exits 0 with no message
 
 ### Requirement: Identity tier softening switches
-A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
+A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block, except on a local note, which warns. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
 
 #### Scenario: Bypass switch armed
 - **WHEN** `CADENCE_ALLOW_SENSITIVE_TERMS=1` is in the hook's environment and a post carries an identity term
@@ -163,7 +163,7 @@ On Write and Edit calls, `redact-external-content` SHALL run the identity tier o
 
 #### Scenario: Prose draft in a temp directory
 - **WHEN** a Write to `/tmp/pr-body.md` introduces an identity term
-- **THEN** the hook exits 2
+- **THEN** the hook exits 0 with a warning
 
 #### Scenario: Term carried through an edit
 - **WHEN** an Edit's `old_string` holds an identity term once and its `new_string` holds it once
@@ -174,7 +174,7 @@ A `scratch_cwd` allow SHALL excuse a prose draft on Write or Edit only when the 
 
 #### Scenario: Scratch draft from an allowed working directory
 - **WHEN** the term source allows a term with `scratch_cwd = "~/work/team"` and a session working in `~/work/team/repo` writes `/private/tmp/claude-<uid>/s/<id>/issue.md` holding it
-- **THEN** the hook exits 0, while the same draft written to `~/.cache/issue.md` exits 2
+- **THEN** the hook exits 0 with no message, while the same draft written to `~/.cache/issue.md` exits 0 with a warning
 
 ### Requirement: SSH client config is the one exempt file under ~/.ssh
 `~/.ssh/config` SHALL count as a local config file for the file-write exemption only as that exact resolved path under the account home, read as config rather than a prose draft. No other path under `~/.ssh`, no path with a `..` component, and no `~/.ssh/config` that resolves elsewhere MUST be exempt by it; `~/.aws/config` and `~/.kube/config` MUST still be scanned.
@@ -342,7 +342,7 @@ On every `mcp__*` call, local tools included, `redact-external-content` SHALL ru
 - **THEN** the hook exits 2
 
 ### Requirement: Local MCP tools skip the identity tier
-The identity tier MUST NOT run on a call to a local tool: `c3` `compact`, `model` or `rename`, `easel` `chart`, `herdr-bridge` `panes` or `read`, or a `rea` tool on the binary's list of rea tools that neither launch a process, reach the network, nor write files. Server and tool are the text after `mcp__` split at the next `__`, matched exactly; a tool holding another `__` is not local. Every other call SHALL get the identity tier, and every call SHALL get the credential tier.
+The identity tier MUST NOT run on a call to a local tool: `c3` `compact`, `model` or `rename`, `easel` `chart`, `herdr-bridge` `panes` or `read`, `qmd` `query`, `get`, `multi_get`, `metadata` or `status`, or a `rea` tool on the binary's list of rea tools that neither launch a process, reach the network, nor write files. Server and tool are the text after `mcp__` split at the next `__`, matched exactly. Every other call SHALL get the identity tier, and every call SHALL get the credential tier.
 
 #### Scenario: Local tool call
 - **WHEN** an `mcp__herdr-bridge__read` call carries an identity term
@@ -359,6 +359,14 @@ The identity tier MUST NOT run on a call to a local tool: `c3` `compact`, `model
 #### Scenario: rea tool that reaches a process or the network
 - **WHEN** an `mcp__rea__gdb_console` call carries an identity term
 - **THEN** the hook exits 2
+
+#### Scenario: Tool name holding another separator
+- **WHEN** an `mcp__rea__cloud__post` call carries an identity term
+- **THEN** the hook exits 2
+
+#### Scenario: Search of local notes
+- **WHEN** an `mcp__qmd__query` call carries an identity term
+- **THEN** the hook exits 0, and exits 2 when it carries a token
 
 ### Requirement: No path exemption on MCP calls
 An MCP call's `file_path` or `path` MUST NOT exempt any string from either tier, whatever it names, and a `path`-scoped allow entry MUST NOT apply to an MCP call: whether a path is local is known only for this machine, and the server that receives the call may be remote. The term source, a code or config file proven local and `~/.ssh/config` are exempt on `Write` and `Edit` only.
@@ -493,6 +501,17 @@ Within one session, `warn-overshare` SHALL stay silent on a command when it has 
 #### Scenario: Session state not readable
 - **WHEN** the marker directory cannot be created or the marker for the destination is not a regular file, and `git push` runs twice in a session
 - **THEN** each call exits 0 with a nudge
+
+### Requirement: Local notes warn
+On a term in a prose draft proven local, `redact-external-content` SHALL exit 0 with a warning that names the term and says the write was not blocked. A draft with a `herdr-worker-*` folder in its given or resolved path, and a `.patch`, `.diff` or `.mbox` file, MUST still block.
+
+#### Scenario: Worker brief
+- **WHEN** a Write to `/tmp/herdr-worker-a1/brief.md` introduces an identity term
+- **THEN** the hook exits 2
+
+#### Scenario: Post of a local note
+- **WHEN** `/tmp/n.md` holds an identity term and the command is `gh issue create --title t --body-file /tmp/n.md`
+- **THEN** the hook exits 2
 
 ### Requirement: Malformed term source blocks posts
 When the term source is read but does not parse as a term list, `redact-external-content` MUST block (exit 2) the same posts, commit messages and `mcp__*` calls that an unreadable one blocks, naming the path, the line of the error when the parser gives one, and the fix. The message MUST NOT carry the parser's own text, which can quote a value from the file. `redact-scan` MUST exit 1 with the same message, and `--validate-config` names the error in full.

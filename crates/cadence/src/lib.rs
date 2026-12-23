@@ -35,6 +35,7 @@ pub mod record_scrub;
 pub mod redact_external_content;
 /// Mask secret values in Bash output before they reach the transcript (PostToolUse).
 pub mod redact_secret_output;
+mod scratch_env;
 /// Shared secret file patterns for both secret guards.
 pub mod secret_patterns;
 /// Block inclusive terminology violations in written content.

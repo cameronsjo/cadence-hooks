@@ -6434,8 +6434,12 @@ mod tests {
         init_repo(tmp.path());
         let cwd = tmp.path().to_string_lossy().into_owned();
         let metrics_dir = TempDir::new().unwrap();
-        let parent_id = "11111111-2222-3333-4444-555555555561";
-        let transcript = write_child_transcript(tmp.path(), &injected_prompt(parent_id));
+        // One parent per call: replacing a shared one while another test has it
+        // open leaves that handle with no link, which the guard refuses.
+        static NEXT_PARENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT_PARENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parent_id = format!("11111111-2222-3333-4444-6666{n:08x}");
+        let transcript = write_child_transcript(tmp.path(), &injected_prompt(&parent_id));
         fs::create_dir_all(tmp.path().join("docs/plans")).unwrap();
         let write_path = setup(tmp.path());
         let mut input = injected_input(&cwd, &transcript, &unique_session_id("child-861"));
@@ -7145,7 +7149,7 @@ mod tests {
                     # Harmless Refactor\n\nPanel: none — trivial\n\n- [ ] step";
         let unrecorded = write_parent_transcript(
             test_transcripts_root(),
-            "11111111-2222-3333-4444-5555555555b1",
+            "11111111-2222-3333-4444-5555555555b9",
             "# A Different Plan\n\nbody",
         );
         for (label, in_repo) in [("repo-committed jsonl", true), ("unrecorded plan", false)] {
