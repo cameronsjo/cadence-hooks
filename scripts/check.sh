@@ -96,16 +96,20 @@ step_with() {
   step "$@"
 }
 
+# Tried from / too: a broken .cargo/config.toml here fails every cargo command,
+# and must fail its steps instead of reading as a missing component.
+has_component() {
+  cargo "$1" --version >/dev/null 2>&1 || (cd / && cargo "$1" --version) >/dev/null 2>&1
+}
+
 find_missing_tools() {
   local tool
   for tool in cargo git python3 node npm; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if command -v cargo >/dev/null 2>&1; then
-    # From /, so a broken .cargo/config.toml here fails its steps instead of
-    # reading as a missing component.
-    (cd / && cargo fmt --version) >/dev/null 2>&1 || missing+=(rustfmt)
-    (cd / && cargo clippy --version) >/dev/null 2>&1 || missing+=(clippy)
+    has_component fmt || missing+=(rustfmt)
+    has_component clippy || missing+=(clippy)
   fi
   if [[ ${#missing[@]} -gt 0 ]]; then
     printf 'missing tool: %s\n' "${missing[@]}"
@@ -153,7 +157,7 @@ find_missing_tools
 step_with "cargo rustfmt" fmt cargo fmt --all -- --check
 step_with "cargo clippy" clippy cargo clippy --workspace --all-targets -- -D warnings
 if [[ $run_test_suite -eq 1 ]]; then
-  step_with "cargo git python3" test run_tests
+  step_with "cargo git" test run_tests
 else
   printf '==> test\n    skipped (--no-test)\n'
 fi
