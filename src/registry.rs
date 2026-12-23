@@ -492,6 +492,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
+        name: "guard-oauth-token",
+        description: "Block setting CLAUDE_CODE_OAUTH_TOKEN on macOS, which can delete the Keychain login",
+        namespace: "guardrails",
+        events: &[HookEvent::PreToolUse],
+        // Remote: judges command text only.
+        remote: RemotePolicy::Run,
+        suppressible: false,
+    },
+    HookEntry {
         name: "warn-plugin-cache-delete",
         description: "Nudge when rm -r deletes from the plugin cache that running sessions load hooks from",
         namespace: "guardrails",

@@ -6,7 +6,8 @@
 #
 # Usage: commit-via-api.sh <path>...
 # Env:   GH_TOKEN, REPO (owner/name), BRANCH (created or force-moved),
-#        BASE_SHA (the one parent), MESSAGE, FILES_DIR (holds each <path>).
+#        BASE_SHA (the one parent), MESSAGE, FILES_DIR (holds each <path>),
+#        DELETE (optional: paths to delete, one per line).
 # Prints `unchanged` when BRANCH already holds this tree on BASE_SHA,
 # otherwise `commit=<sha>`. Refuses a commit GitHub did not sign.
 set -euo pipefail
@@ -26,6 +27,12 @@ for path in "$@"; do
   [[ "$blob" =~ ^[0-9a-f]{40}$ ]] || { echo "blob for $path: unexpected response" >&2; exit 1; }
   entries="$(jq -c --arg p "$path" --arg s "$blob" '. + [{path: $p, mode: "100644", type: "blob", sha: $s}]' <<< "$entries")"
 done
+
+while IFS= read -r path; do
+  [[ -z "$path" ]] && continue
+  [[ "$path" =~ ^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ ]] || { echo "bad path: $path" >&2; exit 2; }
+  entries="$(jq -c --arg p "$path" '. + [{path: $p, mode: "100644", type: "blob", sha: null}]' <<< "$entries")"
+done <<< "${DELETE:-}"
 
 base_tree="$(gh api "$api/commits/${BASE_SHA}" --jq .tree.sha)"
 tree="$(jq -n --arg b "$base_tree" --argjson e "$entries" '{base_tree: $b, tree: $e}' \

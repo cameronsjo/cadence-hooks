@@ -93,12 +93,18 @@ fn run_wait(env: &[(&str, &str)]) -> (Output, String) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn cadence-hooks");
-    child
+    // A disabled guard exits before it reads stdin, so the pipe can close
+    // mid-write. That BrokenPipe is expected.
+    match child
         .stdin
         .take()
         .expect("stdin")
         .write_all(payload.as_bytes())
-        .expect("write payload");
+    {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("write payload: {e}"),
+    }
     let out = child.wait_with_output().expect("wait");
     let calls = std::fs::read_to_string(&log).unwrap_or_default();
     (out, calls)
