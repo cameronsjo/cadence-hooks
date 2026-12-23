@@ -316,6 +316,10 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails guard-oauth-token",
         "2026-12-22 rules audit: cadence-guardrails wiring PR",
     ),
+    (
+        "guardrails warn-plugin-cache-delete",
+        "2026-12-22 rules audit: cadence-guardrails wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
