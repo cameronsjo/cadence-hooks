@@ -627,24 +627,29 @@ fn marker_problems(first_line: &str) -> Vec<String> {
 /// broken marker wins; a comment is reported only when no review mentions a
 /// marker at all. A marker that parses but names another head or non-zero
 /// counts is not a shape problem, and the main message already covers it. One
-/// that is clean at this head did not count because of its seat, so that is
-/// said first.
+/// that is clean at this head did not count because of its seat; that is said
+/// too, beside any hint about another seat's marker.
 fn marker_hint(state: &PrState) -> Option<String> {
-    if state
+    let other_seat = state
         .reviews
         .iter()
         .any(|r| clean_marker_at(&r.body, &state.head).is_some())
-    {
-        return Some(
+        .then_some(
             " Found a clean `cadence-review` marker on this SHA from another kind of reviewer: \
-             only a `pr-reviewer` or `security-reviewer` marker counts as a code review."
-                .to_string(),
+             only a `pr-reviewer` or `security-reviewer` marker counts as a code review.",
         );
-    }
+    let misplaced = misplaced_marker_hint(state);
+    (other_seat.is_some() || misplaced.is_some())
+        .then(|| other_seat.unwrap_or_default().to_string() + &misplaced.unwrap_or_default())
+}
+
+/// The half of [`marker_hint`] about a marker that is broken or not on a
+/// review.
+fn misplaced_marker_hint(state: &PrState) -> Option<String> {
     let reviews: Vec<&ParsedReview> = state
         .reviews
         .iter()
-        .filter(|r| mentions_marker(&r.body))
+        .filter(|r| mentions_marker(&r.body) && clean_marker_at(&r.body, &state.head).is_none())
         .collect();
     if let Some(broken) = reviews.iter().rev().find_map(|r| {
         let first_line = r.body.split('\n').next().unwrap_or_default();
@@ -2556,6 +2561,33 @@ mod tests {
             serde_json::json!([marker("pr-reviewer"), marker("agent-experience-reviewer")]),
         );
         assert_eq!(eval("gh pr merge 5", &gh), None);
+    }
+
+    #[test]
+    fn a_specialist_marker_does_not_hide_a_fault_in_the_code_seats_marker() {
+        let specialist = serde_json::json!({
+            "user": {"login": "cameronsjo"},
+            "state": "COMMENTED",
+            "commit_id": HEAD,
+            "body": format!("<!-- cadence-review: agent-experience-reviewer head={HEAD} crit=0 imp=0 -->")
+        });
+        let mut broken = specialist.clone();
+        broken["body"] = "<!-- cadence-review: pr-reviewer head=abc1234a crit=0 imp=0 -->".into();
+        let gh = FakeGh::new(
+            HEAD,
+            "cameronsjo",
+            serde_json::json!([broken, specialist.clone()]),
+        );
+        let msg = eval("gh pr merge 5", &gh).unwrap();
+        assert!(msg.contains("another kind of reviewer"), "{msg}");
+        assert!(msg.contains("full 40-character SHA"), "{msg}");
+
+        let on_comment = format!("<!-- cadence-review: pr-reviewer head={HEAD} crit=0 imp=0 -->");
+        let gh = FakeGh::new(HEAD, "cameronsjo", serde_json::json!([specialist]))
+            .with_comments(&[&on_comment]);
+        let msg = eval("gh pr merge 5", &gh).unwrap();
+        assert!(msg.contains("another kind of reviewer"), "{msg}");
+        assert!(msg.contains("issue comment"), "{msg}");
     }
 
     // --- malformed markers (cadence-hooks#838) ---
