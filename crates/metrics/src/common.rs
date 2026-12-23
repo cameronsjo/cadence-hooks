@@ -117,9 +117,10 @@ pub fn open_ledger(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
 /// Append `row` as one line to the ledger `file` in the metrics directory
 /// `dir`, creating the directory when it is missing. True when the row landed.
 ///
-/// Every ledger writer goes through here, so a lost row leaves a record
-/// (cameronsjo/cadence-hooks#1697): a failure adds a `ledger_write_failed` row
-/// to `failopen.jsonl`, at most one per ledger per UTC day
+/// Every hook that writes a row goes through here, except the `failopen.jsonl`
+/// writers, so a lost row leaves a record (cameronsjo/cadence-hooks#1697): a
+/// failure adds a `ledger_write_failed` row to `failopen.jsonl`, once per
+/// ledger per UTC day while the day's marker can be written
 /// ([`crate::log_failopen::log_ledger_write_failure`]). It prints nothing and
 /// never changes the hook's result (ADR-0001).
 ///
@@ -1341,8 +1342,6 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// #425: a new ledger is owner-only, whatever the umask.
-    #[cfg(unix)]
     #[test]
     fn append_row_lands_one_line_and_creates_the_directory() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1392,6 +1391,8 @@ mod tests {
         assert_eq!(text.lines().count(), 1);
     }
 
+    /// #425: a new ledger is owner-only, whatever the umask.
+    #[cfg(unix)]
     #[test]
     fn open_ledger_creates_owner_only() {
         let tmp = tempfile::TempDir::new().unwrap();

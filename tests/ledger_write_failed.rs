@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Output, Stdio};
 
 const SKILL: &str = r#"{"session_id":"s-1","hook_event_name":"PostToolUse","tool_name":"Skill","tool_input":{"skill":"cadence:attune"}}"#;
+#[cfg(unix)]
 const RESET: &str = r#"{"session_id":"s-1","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"git reset --hard HEAD~1"}}"#;
 
 fn run(metrics: &Path, args: &[&str], payload: &str) -> Output {
@@ -102,6 +103,15 @@ fn a_non_object_skill_input_is_recorded_as_drift() {
         assert_eq!(rows[0]["field"], "tool_input");
         assert!(!rows[0].to_string().contains("attune"), "no payload text");
     }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ask =
+        r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":"Which?"}"#;
+    let args = ["metrics", "log-ask-user-question"];
+    assert_eq!(run(tmp.path(), &args, ask).status.code(), Some(0));
+    let rows = failopen(tmp.path());
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["toolName"], "AskUserQuestion");
 
     let tmp = tempfile::tempdir().unwrap();
     let read = SKILL
