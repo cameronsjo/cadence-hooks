@@ -97,6 +97,22 @@ pub fn is_primary_checkout(repo_root: &str) -> bool {
     git_dir_is_common_dir(&git_dir, root)
 }
 
+/// True when `repo_root`'s own tracked settings may speak for its repository
+/// (a repo-declared `CADENCE_ALLOW_MAIN`): a primary checkout, or a submodule
+/// checked out inside a linked worktree. That submodule is not primary
+/// (cadence-hooks#1937), but it is the only checkout of its own repository
+/// there, so its settings are that repository's, as they were before #1937.
+/// A linked worktree of the superproject itself still cannot speak for it.
+pub fn settings_speak_for_repo(repo_root: &str) -> bool {
+    if is_primary_checkout(repo_root) {
+        return true;
+    }
+    let root = Path::new(repo_root);
+    crate::paths::read_gitdir_file(&root.join(".git"), root)
+        .and_then(|git_dir| std::fs::canonicalize(git_dir).ok())
+        .is_some_and(|git_dir| is_linked_worktree_submodule(&git_dir))
+}
+
 /// True when an already-resolved worktree git-dir **is** the repository's
 /// shared common dir — the canonical primary-vs-linked comparison, factored out
 /// so [`is_primary_checkout`] and [`crate::gitstate::GitState`] cannot drift
@@ -592,62 +608,27 @@ mod tests {
 
     // --- is_primary_checkout ---
 
-    /// A superproject `super` with submodule `sub` (checked out in the primary)
-    /// and a linked worktree `wt` with the submodule initialized there too.
-    /// Returns `(primary_sub, linked_sub)`.
-    fn superproject_with_submodule(tmp: &Path) -> (PathBuf, PathBuf) {
-        use crate::git_fixtures::{git_in, init_repo};
-        let upstream = tmp.join("upstream");
-        let primary = tmp.join("super");
-        std::fs::create_dir_all(&upstream).unwrap();
-        std::fs::create_dir_all(&primary).unwrap();
-        init_repo(&upstream);
-        init_repo(&primary);
-        let up = upstream.to_string_lossy();
-        git_in(
-            &primary,
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                &up,
-                "sub",
-            ],
-        );
-        git_in(&primary, &["commit", "-q", "-m", "add sub"]);
-        let wt = tmp.join("wt");
-        let wt_s = wt.to_string_lossy();
-        git_in(&primary, &["worktree", "add", "-q", &wt_s, "-b", "feat/x"]);
-        git_in(
-            &wt,
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "update",
-                "-q",
-                "--init",
-            ],
-        );
-        (primary.join("sub"), wt.join("sub"))
-    }
-
     #[test]
     fn submodule_in_a_linked_worktree_is_not_primary() {
         // cadence-hooks#1937: the submodule's git-dir sits under
         // `.git/worktrees/wt/modules/sub` and has no `commondir`.
         let tmp = tempfile::tempdir().unwrap();
-        let (primary_sub, linked_sub) = superproject_with_submodule(tmp.path());
+        let (primary_sub, linked_sub) =
+            crate::git_fixtures::superproject_with_linked_submodule(tmp.path());
         assert!(
             !is_primary_checkout(linked_sub.to_str().unwrap()),
             "a submodule inside a linked worktree is part of that worktree"
         );
         let state = crate::gitstate::GitState::resolve(&linked_sub).unwrap();
         assert!(!state.is_primary());
+        // Its own settings still speak for its repository (#1937 review).
+        assert!(settings_speak_for_repo(linked_sub.to_str().unwrap()));
         // Control: a submodule of the primary checkout still reads as primary.
         assert!(is_primary_checkout(primary_sub.to_str().unwrap()));
+        assert!(settings_speak_for_repo(primary_sub.to_str().unwrap()));
+        // The superproject's linked worktree does not.
+        let wt = linked_sub.parent().unwrap();
+        assert!(!settings_speak_for_repo(wt.to_str().unwrap()));
         assert!(
             crate::gitstate::GitState::resolve(&primary_sub)
                 .unwrap()

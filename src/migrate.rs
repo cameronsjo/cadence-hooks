@@ -257,7 +257,9 @@ fn migrate_claude_dir(claude_dir: &Path) -> Result<MigrateReport, String> {
 }
 
 /// Write `contents` to `path` through a fresh sibling temp file and a rename
-/// (cameronsjo/cadence-hooks#314).
+/// (cameronsjo/cadence-hooks#314). Shared by `migrate-config` and `configure`.
+/// It never follows a link at `path`, so a caller that means to write through
+/// one (as `configure` does) resolves it first and passes the target.
 ///
 /// Two gaps a direct `fs::write` left open:
 ///
