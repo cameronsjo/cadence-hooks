@@ -17,7 +17,6 @@
 use crate::common;
 use cadence_hooks_core::{HookEvent, HookInput, Outcome};
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// Record a guard's decision at the dispatch seam.
 ///
@@ -60,19 +59,7 @@ pub fn log_denial(hook: &str, event: HookEvent, input: &HookInput, outcomes: &[O
     let record = build_denial_record(hook, event, input, decision, outcomes, nudges_on);
 
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("denials.jsonl");
-
-    if let Ok(mut file) = common::open_ledger(&path) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        // `record` is compact JSON — one line, no embedded newlines.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, "denials.jsonl", &record);
 }
 
 /// True unless `CADENCE_LOG_NUDGES` explicitly opts out: `0` / `false` / `off`

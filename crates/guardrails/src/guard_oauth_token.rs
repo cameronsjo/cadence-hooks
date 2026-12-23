@@ -61,8 +61,11 @@ fn segment_sets_token(segment: &str) -> bool {
         "export" => {
             !has_flag(operands, 'n') && operands.iter().any(|w| w == VAR || assigns_token(w))
         }
+        // `-p` prints the variable and sets nothing, whatever else is given.
         "declare" | "typeset" => {
-            has_flag(operands, 'x') && operands.iter().any(|w| w == VAR || assigns_token(w))
+            has_flag(operands, 'x')
+                && !has_flag(operands, 'p')
+                && operands.iter().any(|w| w == VAR || assigns_token(w))
         }
         "launchctl" => {
             matches!(operands, [sub, name, value, ..] if sub == "setenv" && name == VAR && !value.is_empty())
@@ -143,6 +146,8 @@ mod tests {
             "unset CLAUDE_CODE_OAUTH_TOKEN",
             "unset CLAUDE_CODE_OAUTH_TOKEN; claude -p hi",
             "export -n CLAUDE_CODE_OAUTH_TOKEN",
+            "declare -xp CLAUDE_CODE_OAUTH_TOKEN",
+            "typeset -p -x CLAUDE_CODE_OAUTH_TOKEN",
             "export CLAUDE_CODE_OAUTH_TOKEN=",
             "export CLAUDE_CODE_OAUTH_TOKEN=''",
             "CLAUDE_CODE_OAUTH_TOKEN= claude -p hi",

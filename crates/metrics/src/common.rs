@@ -114,6 +114,37 @@ pub fn open_ledger(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     open_ledger_capped(path.as_ref(), ledger_max_bytes())
 }
 
+/// Append `row` as one line to the ledger `file` in the metrics directory
+/// `dir`, creating the directory when it is missing. True when the row landed.
+///
+/// Every hook that writes a row goes through here, except the `failopen.jsonl`
+/// writers, so a lost row leaves a record (cameronsjo/cadence-hooks#1697): a
+/// failure adds a `ledger_write_failed` row to `failopen.jsonl`, once per
+/// ledger per UTC day while the day's marker can be written
+/// ([`crate::log_failopen::log_ledger_write_failure`]). It prints nothing and
+/// never changes the hook's result (ADR-0001).
+///
+/// The row and its newline go to one `write_all` on an `O_APPEND` handle, so
+/// an append from another session does not land between them (#94). That holds
+/// while the write is not short: `write_all` retries the rest as a second
+/// append, which a signal or a full disk can cause.
+pub fn append_row(dir: &Path, file: &str, row: &serde_json::Value) -> bool {
+    let append = || {
+        std::fs::create_dir_all(dir)?;
+        let mut line = row.to_string();
+        line.push('\n');
+        open_ledger(dir.join(file))?.write_all(line.as_bytes())
+    };
+    match append() {
+        Ok(()) => true,
+        Err(err) => {
+            let session = row.get("sessionId").and_then(serde_json::Value::as_str);
+            crate::log_failopen::log_ledger_write_failure(dir, file, &err, session);
+            false
+        }
+    }
+}
+
 /// Env var that sets the rotation cap, in bytes, for every `<metrics_dir>/*.jsonl`
 /// ledger. `0` turns rotation off; unset, empty, or unparsable keeps
 /// [`DEFAULT_LEDGER_MAX_BYTES`].
@@ -739,9 +770,6 @@ fn append_transcript_diagnostic_to(
     code: &str,
     stream: &str,
 ) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
     let path = dir.join("diagnostics.jsonl");
     if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= MAX_DIAGNOSTICS_BYTES) {
         return;
@@ -756,11 +784,7 @@ fn append_transcript_diagnostic_to(
         "stream": stream,
         "priced": false,
     });
-    if let Ok(mut file) = open_ledger(path) {
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    append_row(dir, "diagnostics.jsonl", &record);
 }
 
 /// The label `CADENCE_MACHINE_ID` may set: short, and safe to print anywhere.
@@ -1316,6 +1340,55 @@ mod tests {
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn append_row_lands_one_line_and_creates_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new/metrics");
+        assert!(append_row(&dir, "x.jsonl", &serde_json::json!({"a": 1})));
+        assert!(append_row(&dir, "x.jsonl", &serde_json::json!({"a": 2})));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.jsonl")).unwrap(),
+            "{\"a\":1}\n{\"a\":2}\n"
+        );
+        assert!(!dir.join("failopen.jsonl").exists());
+    }
+
+    #[test]
+    fn append_row_records_each_broken_ledger_once_a_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        for broken in ["a.jsonl", "b.jsonl"] {
+            std::fs::create_dir(tmp.path().join(broken)).unwrap();
+        }
+        let row = serde_json::json!({"sessionId": "s-1"});
+        for file in ["a.jsonl", "a.jsonl", "b.jsonl", "a.jsonl"] {
+            assert!(!append_row(tmp.path(), file, &row), "{file}");
+        }
+        let rows: Vec<serde_json::Value> =
+            std::fs::read_to_string(tmp.path().join("failopen.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        let named: Vec<_> = rows.iter().map(|r| r["subcommand"].as_str()).collect();
+        assert_eq!(named, [Some("a.jsonl"), Some("b.jsonl")]);
+        assert_eq!(rows[0]["reason"], "ledger_write_failed");
+        assert_eq!(rows[0]["sessionId"], "s-1");
+    }
+
+    #[test]
+    fn append_row_claims_no_day_when_the_failure_was_not_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        for broken in ["a.jsonl", "failopen.jsonl"] {
+            std::fs::create_dir(tmp.path().join(broken)).unwrap();
+        }
+        let row = serde_json::json!({});
+        assert!(!append_row(tmp.path(), "a.jsonl", &row));
+        std::fs::remove_dir(tmp.path().join("failopen.jsonl")).unwrap();
+        assert!(!append_row(tmp.path(), "a.jsonl", &row));
+        let text = std::fs::read_to_string(tmp.path().join("failopen.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 1);
     }
 
     /// #425: a new ledger is owner-only, whatever the umask.
