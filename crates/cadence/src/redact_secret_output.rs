@@ -6130,6 +6130,11 @@ mod tests {
             "webhook: 1234567".to_string(),
             "WEBHOOK=disabled # was hooks.example.com/h/abc".to_string(),
             "WEBHOOK=disabled # old id a1b2c3d4e5f6".to_string(),
+            // Accepted extra masking (#1910 review), as on main: an 8+ byte
+            // letter-digit group, or a comment with a `/`.
+            "webhook: v1alpha1".to_string(),
+            "webhook: deploy2024".to_string(),
+            "webhook: enabled  # see charts/values.yaml".to_string(),
             "webhook: abcdefghijklmnopqrstuvwx".to_string(),
             format!("WEBHOOK=disabled # was https://example.com/h/{v}"),
             format!("- webhook: - https://example.com/h/{v}"),

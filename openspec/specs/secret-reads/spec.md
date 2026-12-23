@@ -373,6 +373,10 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **WHEN** a Bash command prints `webhook: cert-manager-webhook`, `{"webhook": "enabled"}` or `webhook: enabled  # set by helm`
 - **THEN** the hook leaves the output unchanged
 
+#### Scenario: Id-shaped webhook setting masks, as on main
+- **WHEN** a Bash command prints `webhook: v1alpha1` or `webhook: deploy2024` (a word with a letter-and-digit group of 8+ characters), or `webhook: enabled  # see charts/values.yaml` (a comment holding a `/` or an id-shaped word)
+- **THEN** the hook masks the value, as a strong name's value is masked
+
 #### Scenario: Webhook value that is not a lone setting
 - **WHEN** a Bash command prints `{"msg":"webhook: enabled, password: <value>"}`, `--set webhook=enabled,adminPassword=<value>`, `webhook: enabled;password: <value>`, `WEBHOOK=disabled # was https://example.com/h/<value>`, or a UUID `<value>`
 - **THEN** the hook masks from the webhook value to the end of the field, `<value>` included
