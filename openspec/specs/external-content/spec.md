@@ -547,12 +547,12 @@ When the term source is read but does not parse as a term list, `redact-external
 - **THEN** the hook allows it
 
 ### Requirement: An underscore does not hide a credential token
-`redact-external-content` and `redact-scan` SHALL match a credential token that has an underscore directly before it. A fine-grained PAT shape there SHALL match only when its body holds a digit, an upper-case and a lower-case letter.
+`redact-external-content` and `redact-scan` SHALL match a credential token that has an underscore directly before it. A body there that reads as the rest of an identifier or as a placeholder (no digit in an AWS key id; no unbroken random-looking run in a GitHub, Stripe or `sk-` token) MUST NOT match.
 
 #### Scenario: Token after an underscore
 - **WHEN** a posted text carries `X_` directly followed by a credential token
 - **THEN** the hook exits 2
 
 #### Scenario: Identifier that holds a token prefix
-- **WHEN** a posted text carries `test_github_pat_rejects_expired_tokens`
+- **WHEN** a posted text carries `test_github_pat_rejects_expired_tokens` or `REGION_ASIAPACIFICSOUTHEAST1`
 - **THEN** the hook allows it

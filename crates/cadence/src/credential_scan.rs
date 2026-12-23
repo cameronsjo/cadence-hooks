@@ -173,11 +173,25 @@ fn accepts(idx: usize, token: &str, orig: &str, offset: usize) -> bool {
 }
 
 /// Is a token written right after a `_` (`X_ghp_…`) a token rather than the
-/// rest of an identifier (cameronsjo/cadence-hooks#1774)? Only the body of a
-/// fine-grained PAT may hold `_`, so only that shape matches a snake_case name
-/// such as `test_github_pat_rejects_expired_tokens`: it must look random here.
+/// rest of an identifier (cameronsjo/cadence-hooks#1774)? An identifier can
+/// spell the grammar there (`REGION_ASIAPACIFICSOUTHEAST1`,
+/// `test_github_pat_rejects_expired_tokens`, the CSS-module class
+/// `Spinner_sk-fading-circle__3xK9d`), so the body must also look like one.
 fn glued_token_is_real(idx: usize, token: &str) -> bool {
-    idx != 1 || looks_random(&token["github_pat_".len()..])
+    match idx {
+        0 => looks_random(&token["ghp_".len()..]),
+        // A real one opens with 22 letters and digits; a name has a `_` there.
+        1 => token["github_pat_".len()..]
+            .split('_')
+            .next()
+            .is_some_and(|head| head.len() >= 22 && looks_random(head)),
+        2 => token["AKIA".len()..].contains(|c: char| c.is_ascii_digit()),
+        4 => looks_random(&token["sk_live_".len()..]),
+        5 => token["sk-".len()..]
+            .split(['-', '_'])
+            .any(|run| run.len() >= 20 && looks_random(run)),
+        _ => true,
+    }
 }
 
 /// The randomness gate for the shapes a placeholder can take: `sk-` (prose),
@@ -204,10 +218,12 @@ pub struct TokenSpan {
 /// Every credential token written **as-is** in `text`, as byte ranges, with no
 /// hit cap. For `redact-secret-output` (cameronsjo/cadence-hooks#776), which
 /// masks each token in place. Same [`TOKEN_RE`] grammar as [`scan`] (the
-/// block tiers: `redact-external-content`, `prevent-secret-push`), with three
-/// deliberate differences, all toward masking more, because a redactor's miss
+/// block tiers: `redact-external-content`, `prevent-secret-push`), with these
+/// deliberate differences, nearly all toward masking more, because a redactor's miss
 /// leaks a secret while its false positive only costs readability:
 ///
+/// - A `_` before an `sk-` token still hides it here, while [`scan`] reads one
+///   that looks random (#1774). This is the one difference toward masking less.
 /// - **No left-boundary gate** except for the `sk-` shape, whose prefix prose
 ///   can form (`task-…`, `risk-…`). A token glued to a JSON escape (`\n` +
 ///   token), an ANSI colour code or a `%3D` is still a token here.
@@ -299,8 +315,9 @@ pub static PEM_END_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"-----END[A-Z ]*PRIVATE ?KEY(?: ?BLOCK)?-----").expect("pem end regex is valid")
 });
 
-/// Left boundary for the `sk-` shape in the redactor: the block-tier rule,
-/// except that an escape letter (`\n`) or a `%XX` escape ends a word.
+/// Left boundary for the `sk-` shape in the redactor: a letter, digit, `_` or
+/// `-` before it is part of the word, except that an escape letter (`\n`) or a
+/// `%XX` escape ends a word.
 fn sk_boundary(text: &str, offset: usize) -> bool {
     let before = &text[..offset];
     let mut rev = before.chars().rev();
@@ -476,6 +493,11 @@ mod tests {
                 "AWS access key id",
             ),
             (["sk", "-"].concat() + &alnum(40), "API key (sk- shape)"),
+            (
+                ["sk", "-ant-api03-"].concat() + &alnum(40),
+                "API key (sk- shape)",
+            ),
+            (["sk", "_live_"].concat() + &alnum(24), "Stripe live key"),
         ];
         for (tok, kind) in cases {
             let hits = scan(&format!("X_{tok}"));
@@ -495,6 +517,13 @@ mod tests {
             "test_sk_live_keys_are_refused_everywhere",
             "is_npm_token_expired_or_revoked_by_owner",
             "task_sk-learn-pipeline-with-numpy-arrays",
+            "REGION_ASIAPACIFICSOUTHEAST1 REGION_ASIAPACIFICNORTHEAST2",
+            "class=\"Spinner_sk-fading-circle__3xK9d\"",
+            "func Test_github_pat_ReturnsUnauthorized_WhenExpired401(t *testing.T)",
+            // The split pass joins across the `\n+` of a pasted diff.
+            "- test_github_pat_rejects_expired_tokens\n+TestPlan2",
+            "MY_ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "STRIPE_sk_live_xxxxxxxxxxxxxxxxxxxxxxxx",
         ] {
             assert!(kinds(name).is_empty(), "false positive: {name}");
         }
