@@ -11,6 +11,7 @@
 //! subcommand is the first non-flag token, so an unlisted global flag
 //! (`-p`, `--literal-pathspecs`) cannot hide the subcommand (#72).
 
+use cadence_hooks_core::push::{Refspec, push_locations};
 use cadence_hooks_core::shell::{
     command_segments_with_dirs, may_spell_word, parse_work_dir, strip_group_wrappers, tokenize,
     unescape_word,
@@ -36,6 +37,9 @@ const GIT_GLOBAL_FLAGS_WITH_ARG: &[&str] = &[
     "--config-env",
     "--attr-source",
 ];
+
+/// What a force push that is not blocked is called.
+const FORCE_PUSH_READ: &str = "Force push (non-protected branch)";
 
 /// Pathspecs that discard every change in the working tree when handed to
 /// `git checkout` / `git restore` (#73).
@@ -232,6 +236,23 @@ fn force_pushes_bare_head(tokens: &[&str]) -> bool {
     }
     let args = &tokens[git_pos + 2..];
     (args.iter().any(|a| is_force_flag(a)) && args.contains(&"head")) || args.contains(&"+head")
+}
+
+/// True when a push in `segment` names no literal branch to write: none at
+/// all (git picks it), or one the text does not settle (`"$BRANCH"`, `@`, a
+/// pattern). Such a branch was never read, so a message must not call it
+/// non-protected (#1965). `$SHA:topic` writes `topic`, which was read.
+fn pushes_an_unread_branch(segment: &str) -> bool {
+    let unread = |refspec: &Refspec| {
+        let written = refspec.raw.rsplit(':').next().unwrap_or_default();
+        refspec.implicit
+            || matches!(written, "" | "@")
+            // `}` and `)` end an expansion that holds the last `:`.
+            || written.contains(['$', '`', '}', ')', '*'])
+    };
+    push_locations(segment, "")
+        .iter()
+        .any(|push| push.refspecs.iter().any(unread))
 }
 
 /// Current-branch resolution for bare-`HEAD` force pushes.
@@ -608,7 +629,7 @@ impl GitSafetyGuard {
                     .iter()
                     .any(|a| is_force_flag(a) || forced_refspec(a).is_some());
                 if has_force {
-                    return Some("Force push (non-protected branch)".into());
+                    return Some(FORCE_PUSH_READ.into());
                 }
                 None
             }
@@ -942,12 +963,18 @@ impl GitSafetyGuard {
                 return Some((found, action));
             }
             if warned.is_none() {
-                // A script's branch is not looked up, so a bare-`HEAD` force
-                // push cannot be called non-protected.
+                // A script's branch is not looked up, so a force push that
+                // names no literal branch cannot be called non-protected.
                 let found = if force_pushes_bare_head(&tokens) {
                     Some("Force push of HEAD (branch not checked)".into())
                 } else {
-                    self.check_warned(&tokens)
+                    self.check_warned(&tokens).map(|found| {
+                        if found == FORCE_PUSH_READ && pushes_an_unread_branch(&segment) {
+                            "Force push (branch not checked)".into()
+                        } else {
+                            found
+                        }
+                    })
                 };
                 warned = found.map(|found| (found, action));
             }
@@ -1198,6 +1225,61 @@ mod tests {
             assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{body}");
             let msg = r.message.unwrap_or_default();
             assert!(msg.contains(says), "{body}: {msg}");
+        }
+    }
+
+    #[test]
+    fn script_force_push_without_a_literal_branch_says_the_branch_was_not_checked() {
+        let unchecked = "Force push (branch not checked)";
+        let read = "Force push (non-protected branch)";
+        for (push, says) in [
+            // No branch named: git picks it.
+            ("git push --force", unchecked),
+            ("git push -f origin", unchecked),
+            ("git push --force-with-lease -u origin", unchecked),
+            ("git push -f origin -o ci.skip", unchecked),
+            ("git push --force origin 2>&1 | tee push.log", unchecked),
+            ("git push --force origin > push.log", unchecked),
+            ("git push --force origin # publish topic", unchecked),
+            ("git push --force --all origin", unchecked),
+            // The branch is an expansion.
+            ("git push --force origin \"$BRANCH\"", unchecked),
+            (
+                "git push --force origin \"${BRANCH#refs/heads/}\"",
+                unchecked,
+            ),
+            ("git push origin \"+$BRANCH\"", unchecked),
+            ("git push --force origin HEAD:$BRANCH", unchecked),
+            (
+                "git push --force origin topic:refs/heads/$BRANCH",
+                unchecked,
+            ),
+            (
+                "git push --force origin \"$(git branch --show-current)\"",
+                unchecked,
+            ),
+            (
+                "git push --force origin `git branch --show-current`",
+                unchecked,
+            ),
+            ("git push --force origin topic $MORE", unchecked),
+            ("git push --force origin @", unchecked),
+            ("git push --force origin 'refs/heads/*'", unchecked),
+            // The branch it writes was read.
+            ("git push --force origin topic", read),
+            ("git push origin +topic", read),
+            ("git push -f \"$REMOTE\" topic", read),
+            ("git push --force origin \"$SHA:topic\"", read),
+            ("git push --force origin $(git rev-parse HEAD):topic", read),
+            ("git push --force origin HEAD:topic", read),
+            ("git push --force origin topic > push.log", read),
+        ] {
+            let dir = script_dir(&format!("{push}\n"));
+            let cwd = dir.path().to_str().unwrap();
+            let r = GitSafetyGuard.run(&make_bash_with_cwd("bash rewrite.sh", cwd));
+            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge, "{push}");
+            let msg = r.message.unwrap_or_default();
+            assert!(msg.contains(says), "{push}: {msg}");
         }
     }
 
