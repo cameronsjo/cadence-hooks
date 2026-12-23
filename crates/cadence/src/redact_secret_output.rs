@@ -2645,6 +2645,19 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 done = start + vs + end;
                 continue;
             }
+            // After a label (`Error: webhook: enabled # see a/b password: V`)
+            // the label rule masks nothing, so a plain setting word whose
+            // comment was rejected spends only that word: the fields after it
+            // are still read (#1910 review).
+            if strength == Strength::Hook
+                && label
+                && !quoted
+                && let Some((word, end)) = first_word(&rest[vs..ve])
+                && hook_field_word(word, false).is_some()
+            {
+                done = start + vs + end;
+                continue;
+            }
             done = start + ve;
             let mut ve = ve;
             if !quoted && line_mark(text, eol, &mut mark_cache).is_some_and(|mk| mk >= start + vs) {
@@ -6135,6 +6148,7 @@ mod tests {
             "webhook: v1alpha1".to_string(),
             "webhook: deploy2024".to_string(),
             "webhook: enabled  # see charts/values.yaml".to_string(),
+            format!("Error: webhook: enabled # see a/b password: {v}"),
             "webhook: abcdefghijklmnopqrstuvwx".to_string(),
             format!("WEBHOOK=disabled # was https://example.com/h/{v}"),
             format!("- webhook: - https://example.com/h/{v}"),
