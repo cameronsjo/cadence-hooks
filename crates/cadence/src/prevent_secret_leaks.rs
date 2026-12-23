@@ -7353,7 +7353,7 @@ mod tests {
                 "sort -uc .env | wc -l",
                 "sort --check .env >/dev/null",
                 "sort --files0-from .env >/dev/null",
-                "rg --ignore-file .env FOO src >/dev/null",
+                "rg --ignore-file .env FOO .env >/dev/null",
                 "grep -v '^#' .env | sort -c >/dev/null",
                 "base64 -i .env -o /tmp/copy >/dev/null",
                 // The `wc` or `/dev/null` belongs to the inner command.
