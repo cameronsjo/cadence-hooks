@@ -208,6 +208,8 @@ pub mod guard_gh_merge;
 pub mod guard_gh_write;
 /// Nudge to scaffold project standards after `git init`.
 pub mod guard_git_init;
+/// Block setting `CLAUDE_CODE_OAUTH_TOKEN` on macOS, which can delete the Keychain login.
+pub mod guard_oauth_token;
 /// Block uninvited 1Password vault enumeration (`op item list`).
 pub mod guard_op_vault_scan;
 /// Nudge when git push targets a non-owned remote.
@@ -240,10 +242,14 @@ pub mod warn_cron_datetime;
 pub mod warn_entry_posture;
 /// Pre-flight checklist nudge before `gh pr merge` (draft, worktree, verify).
 pub mod warn_gh_merge_preflight;
+/// Nudge on `hc send`, which presses Enter after it pastes.
+pub mod warn_hc_send;
 /// Nudge when `gh issue create` targets an owned repo other than the canonical issue tracker.
 pub mod warn_issue_tracker;
 /// Warn when editing files directly on main/master branch.
 pub mod warn_main_branch;
+/// Nudge when `rm -r` deletes from the plugin cache that running sessions load hooks from.
+pub mod warn_plugin_cache_delete;
 /// Remind on `gh pr create` when the PR body has no closing keyword linking to an issue.
 pub mod warn_pr_issue_link;
 /// Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS.

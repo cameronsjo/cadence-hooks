@@ -307,7 +307,8 @@ fn render_list(entries: &[String]) -> String {
 /// link is resolved and the file it points at is replaced, so the link and the
 /// tracked file both survive. Renaming over the link itself would have left an
 /// unmanaged copy and the tracked file unchanged (cameronsjo/cadence-hooks#1926).
-/// A dangling link is refused.
+/// A dangling link is refused, and so is a link into a read-only directory
+/// ([`replace_error`]).
 pub fn save(path: &Path, root: &Map<String, Value>) -> Result<(), String> {
     let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
     let target = if is_link {
@@ -330,7 +331,28 @@ pub fn save(path: &Path, root: &Map<String, Value>) -> Result<(), String> {
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
 
     crate::migrate::write_atomically(&target, (output + "\n").as_bytes())
-        .map_err(|e| format!("Failed to replace {}: {e}", target.display()))
+        .map_err(|e| replace_error(path, &target, is_link, &e))
+}
+
+/// The error text for a failed replace. A link into a read-only directory (a
+/// nix or home-manager store) is refused rather than replaced by a plain file,
+/// since the next switch would overwrite that file and lose the change, so the
+/// text says to edit the file at its source.
+fn replace_error(path: &Path, target: &Path, is_link: bool, e: &std::io::Error) -> String {
+    let read_only = matches!(
+        e.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    );
+    if is_link && read_only {
+        format!(
+            "Failed to replace {}: {e}. {} is a link into a read-only location \
+             (a nix or home-manager store?); edit the file at its source, then re-run",
+            target.display(),
+            path.display()
+        )
+    } else {
+        format!("Failed to replace {}: {e}", target.display())
+    }
 }
 
 /// Re-read the settings file and confirm nobody changed the allowlist while the
@@ -1042,5 +1064,23 @@ mod tests {
             owners(&["detected"])
         );
         assert!(seed_owners(&[], &empty, None).is_empty());
+    }
+
+    #[test]
+    fn read_only_link_target_error_says_edit_the_source() {
+        let link = Path::new("/home/u/.claude/settings.json");
+        let target = Path::new("/nix/store/abc-settings/settings.json");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let msg = replace_error(link, target, true, &denied);
+        assert!(
+            msg.contains("read-only location") && msg.contains("source"),
+            "{msg}"
+        );
+        let rofs = std::io::Error::from(std::io::ErrorKind::ReadOnlyFilesystem);
+        assert!(replace_error(link, target, true, &rofs).contains("read-only location"));
+        // A plain file, or another failure, keeps the plain text.
+        assert!(!replace_error(link, target, false, &denied).contains("read-only location"));
+        let full = std::io::Error::other("disk full");
+        assert!(!replace_error(link, target, true, &full).contains("read-only location"));
     }
 }

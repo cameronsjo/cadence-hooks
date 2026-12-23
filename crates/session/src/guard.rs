@@ -266,13 +266,18 @@ pub fn is_branch_switch(command: &str) -> bool {
 
 /// Index of git's subcommand in `tokens`, scanning from `start` (the token
 /// after `git`). Skips git's own options, and the value of each global option
-/// that takes a separate one: `-C <path>` and `-c <key=val>`. Without the `-c`
+/// that takes a separate one: `-C <path>`, `-c <key=val>`, `--git-dir`,
+/// `--work-tree` and `--namespace`. Without the `-c`
 /// skip, `git -c commit.gpgsign=false commit` read the config value as the
 /// subcommand (#1930). Returns `tokens.len()` when no subcommand follows.
 pub(crate) fn git_subcommand_index(tokens: &[&str], start: usize) -> usize {
     let mut idx = start;
     while idx < tokens.len()
-        && (tokens[idx].starts_with('-') || matches!(tokens[idx - 1], "-C" | "-c"))
+        && (tokens[idx].starts_with('-')
+            || matches!(
+                tokens[idx - 1],
+                "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace"
+            ))
     {
         idx += 1;
     }
@@ -758,6 +763,13 @@ mod tests {
             "git -c advice.detachedHead=false checkout main"
         )); // #1930
         assert!(!is_branch_switch("git -c core.pager=cat status"));
+        // Long global options with a separate value (#1930 review).
+        assert!(is_branch_switch("git --git-dir .git checkout main"));
+        assert!(is_branch_switch("git --work-tree . switch feat/x"));
+        assert!(is_branch_switch("git --namespace ns checkout main"));
+        assert!(is_branch_switch("git --git-dir=.git checkout main"));
+        assert!(!is_branch_switch("git --git-dir checkout status"));
+        assert!(is_blanket_add("git --work-tree . add -A"));
         assert!(is_branch_switch("git switch feat/x"));
         assert!(is_branch_switch("git checkout -b new-branch"));
         assert!(is_branch_switch("git switch -c new-branch"));

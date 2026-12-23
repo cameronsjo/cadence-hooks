@@ -566,6 +566,9 @@ mod tests {
             "cat > body.md <<'EOF'\nCloses #5\nEOF\ngh pr create --title t -F body.md",
             r#"git commit -m "Fixes #3" && gh pr create --fill"#,
             r#"git commit -m "Fixes #3" && gh pr create --title t --body "$(git log -1 --format=%b)""#,
+            // A heredoc body is in no segment, so a commit message fed by one
+            // counts like any other keyword in the command (the spec says so).
+            "git commit -F - <<'EOF'\nFixes #3\nEOF\ngh pr create --title t --body tidy",
         ]
         .into_iter()
         .filter(|cmd| {

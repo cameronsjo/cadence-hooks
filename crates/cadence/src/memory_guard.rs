@@ -115,9 +115,14 @@ impl Check for MemoryGuard {
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .map_or(0, |c| c.lines().count());
                 if line_count <= current {
+                    let change = if line_count < current {
+                        "down from"
+                    } else {
+                        "was"
+                    };
                     return CheckResult::nudge(format!(
                         "⚠️  MEMORY.md is {line_count} lines (limit: {MEMORY_HARD_LIMIT}), \
-                         down from {current}. Keep moving details to topic files."
+                         {change} {current}. Keep moving details to topic files."
                     ));
                 }
                 return CheckResult::block(format!(
@@ -493,6 +498,47 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("240 lines")
+        );
+    }
+
+    #[test]
+    fn edit_keeping_line_count_of_over_limit_memory_md_says_was() {
+        let (_dir, path) = on_disk_memory(250);
+        let input = HookInput {
+            tool_name: Some("Edit".into()),
+            tool_input: Some(cadence_hooks_core::ToolInput {
+                file_path: Some(path),
+                old_string: Some("Line 0\n".into()),
+                new_string: Some("Line 0 edited\n".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = MemoryGuard.run(&input);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        let msg = result.message.unwrap_or_default();
+        assert!(
+            msg.contains("250 lines") && msg.contains("was 250"),
+            "{msg}"
+        );
+        assert!(!msg.contains("down from"), "{msg}");
+    }
+
+    #[test]
+    fn write_replacing_over_limit_memory_md_judged_against_disk() {
+        let (_dir, path) = on_disk_memory(250);
+        let shorter = MemoryGuard.run(&make_input(&path, 230));
+        assert_eq!(shorter.outcome, cadence_hooks_core::Outcome::Nudge);
+        assert!(
+            shorter
+                .message
+                .unwrap_or_default()
+                .contains("down from 250"),
+            "a shorter Write is the remedy"
+        );
+        assert_eq!(
+            MemoryGuard.run(&make_input(&path, 260)).outcome,
+            cadence_hooks_core::Outcome::Block
         );
     }
 
