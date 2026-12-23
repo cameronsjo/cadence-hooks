@@ -6,5 +6,5 @@
 ## 2. Docs
 
 - [x] 2.1 Update the module doc and docs/hooks.md
-- [x] 2.2 Stage the CHANGELOG.md bullet under [Unreleased]
+- [x] 2.2 Add the changelog entry as `changes/mask-repeated-secret-values.md`
 - [x] 2.3 Archive the change in this PR

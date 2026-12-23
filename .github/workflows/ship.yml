@@ -62,6 +62,7 @@ jobs:
             Cargo.toml
             Cargo.lock
             CHANGELOG.md
+          FRAGMENT_DIR: "changes"
           REQUIRED_CHECKS: ""
         run: bash .github/scripts/ship-gate.sh
 
