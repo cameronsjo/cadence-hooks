@@ -100,37 +100,47 @@ impl Family {
     }
 }
 
-/// True when the switch leaves Opus 5.5 for a model that cannot read its
-/// earlier thinking blocks (anything but Fable 5.1 or Mythos 5.1).
-fn drops_opus_5_5_reasoning(from: &str, to: &str) -> bool {
-    let is_opus_5_5 = |model: &str| {
-        model
-            .to_ascii_lowercase()
-            .split('[')
-            .next()
-            .is_some_and(|base| base == "claude-opus-5-5")
+/// What the switch loses when the target model cannot read the earlier
+/// thinking blocks, for the two Opus versions whose limits this knows. From
+/// the "Which model switches keep the reasoning" table in the Claude docs
+/// (build-with-claude/preserved-thinking).
+fn dropped_reasoning(from: &str, to: &str) -> Option<&'static str> {
+    let base = |model: &str| {
+        let lower = model.to_ascii_lowercase();
+        lower.split('[').next().unwrap_or_default().to_string()
     };
-    is_opus_5_5(from)
-        && !is_opus_5_5(to)
-        && !matches!(
-            model_family(to),
-            Some(Family::Tier(Tier::Fable) | Family::Mythos)
-        )
+    let (from, to) = (base(from), base(to));
+    match from.as_str() {
+        "claude-opus-5-5" => {
+            let reads = matches!(
+                to.as_str(),
+                "claude-opus-5-5" | "claude-opus-5-6" | "claude-sonnet-5-6"
+            ) || matches!(
+                model_family(&to),
+                Some(Family::Tier(Tier::Fable) | Family::Mythos)
+            );
+            (!reads).then_some(
+                " This switch drops the earlier turns' reasoning: outside Fable and Mythos, \
+                 only Opus 5.6 and Sonnet 5.6 can read Opus 5.5's.",
+            )
+        }
+        "claude-opus-5-6" => (to != from).then_some(
+            " This switch drops the earlier turns' reasoning: no other model can read \
+             Opus 5.6's.",
+        ),
+        _ => None,
+    }
 }
 
 /// The confirm reason. Built only from closed-enum names and constants.
-fn confirm_message(driver: Tier, target: Family, drops_reasoning: bool) -> String {
+fn confirm_message(driver: Tier, target: Family, dropped: Option<&'static str>) -> String {
     let mut msg = format!(
         "This session's in-flight plan names {} as its driver (## Orchestrator → Driver:), \
          and this switch moves to {}. A switch also re-sends the whole prompt cache.",
         driver.as_str(),
         target.as_str()
     );
-    if drops_reasoning {
-        msg.push_str(
-            " Leaving Opus 5.5 for anything but Fable 5.1 or Mythos 5.1 drops the earlier turns' reasoning.",
-        );
-    }
+    msg.push_str(dropped.unwrap_or_default());
     msg.push_str(" Switch anyway?");
     msg
 }
@@ -191,8 +201,8 @@ fn decide(
         return CheckResult::allow();
     }
     let drops = match (input.from_model.as_deref(), input.to_model.as_deref()) {
-        (Some(from), Some(to)) => drops_opus_5_5_reasoning(from, to),
-        _ => false,
+        (Some(from), Some(to)) => dropped_reasoning(from, to),
+        _ => None,
     };
     CheckResult::ask(confirm_message(driver, target, drops))
 }
@@ -506,7 +516,7 @@ mod tests {
     }
 
     #[test]
-    fn opus_5_5_reasoning_note_table() {
+    fn dropped_reasoning_note_table() {
         // (from, to, note)
         let cases: &[(&str, &str, bool)] = &[
             ("claude-opus-5-5", "claude-sonnet-5-5", true),
@@ -517,9 +527,23 @@ mod tests {
             ("claude-sonnet-5-5", "claude-haiku-4-5", false),
             // Opus 5.5 to itself (a plan driver of another family): no loss.
             ("claude-opus-5-5", "claude-opus-5-5[1m]", false),
+            // The 5.6 models read Opus 5.5's reasoning (#1998).
+            ("claude-opus-5-5", "claude-sonnet-5-6", false),
+            ("claude-opus-5-5", "claude-opus-5-6[1m]", false),
+            // Only Opus 5.6 reads its own.
+            ("claude-opus-5-6", "claude-sonnet-5-6", true),
+            ("claude-opus-5-6[1m]", "claude-haiku-5-5", true),
+            ("claude-opus-5-6", "claude-opus-5-5", true),
+            ("claude-opus-5-6", "claude-fable-5-2", true),
+            ("claude-opus-5-6", "claude-mythos-5-2", true),
+            ("claude-opus-5-6", "claude-opus-5-6[1m]", false),
         ];
         for (from, to, note) in cases {
-            assert_eq!(drops_opus_5_5_reasoning(from, to), *note, "{from} -> {to}");
+            assert_eq!(
+                dropped_reasoning(from, to).is_some(),
+                *note,
+                "{from} -> {to}"
+            );
         }
     }
 }
