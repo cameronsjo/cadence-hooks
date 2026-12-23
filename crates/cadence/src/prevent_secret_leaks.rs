@@ -3272,7 +3272,7 @@ fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
     if !known
         || runners.iter().any(|w| command_word(w) == "xargs")
         || writes_an_output_file(&verb, argv)
-        || reads_a_pattern_file(&verb, argv)
+        || quotes_input_in_an_error(&verb, argv)
         || cuts_a_substitution(segment)
     {
         return None;
@@ -3315,16 +3315,19 @@ fn writes_an_output_file(verb: &str, argv: &[String]) -> bool {
     }
 }
 
-/// Does a search take its patterns from a file? `rg` prints the whole file on
-/// standard error when one line is not a valid pattern, wherever standard
-/// output goes. Over-reading keeps a block.
-fn reads_a_pattern_file(verb: &str, argv: &[String]) -> bool {
-    matches!(verb, "grep" | "egrep" | "fgrep" | "zgrep" | "rg")
-        && argv.iter().skip(1).any(|w| {
-            w == "--file"
-                || w.starts_with("--file=")
-                || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
-        })
+/// Can `argv` print its input on standard error, wherever standard output
+/// goes? `rg -f` prints the whole pattern file when one line is not a valid
+/// pattern, and `sort -c` prints the first line out of order. Over-reading
+/// keeps a block.
+fn quotes_input_in_an_error(verb: &str, argv: &[String]) -> bool {
+    let (letter, long) = match verb {
+        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" => ('f', "--fi"),
+        "sort" => ('c', "--c"),
+        _ => return false,
+    };
+    argv.iter().skip(1).any(|w| {
+        w.starts_with(long) || (w.starts_with('-') && !w.starts_with("--") && w.contains(letter))
+    })
 }
 
 /// Does `segment` open a parenthesis or backtick it does not close, or close
@@ -7344,6 +7347,11 @@ mod tests {
                 "rg -nf .env src >/dev/null",
                 "grep --file=.env -r src | wc -l",
                 "cut -d= -f2- .env | rg -f - src | wc -l",
+                // `sort -c` prints the first line out of order on stderr.
+                "sort -c .env >/dev/null && echo sorted",
+                "sort -uc .env | wc -l",
+                "sort --check .env >/dev/null",
+                "grep -v '^#' .env | sort -c >/dev/null",
                 "base64 -i .env -o /tmp/copy >/dev/null",
                 // The `wc` or `/dev/null` belongs to the inner command.
                 "cat .env | head -n $(cat t | wc -l)",
