@@ -3569,13 +3569,12 @@ fn listed_bash_read_allowed(
 ) -> bool {
     let trimmed = token.strip_prefix('@').unwrap_or(token);
     let trimmed = trimmed.trim_end_matches(')');
-    if !trimmed.to_ascii_lowercase().ends_with(".env") || may_be_replaced() {
-        return false;
-    }
-    if !Path::new(trimmed).is_absolute() && command_has_cd() {
-        return false;
-    }
-    listed_read_allowed(Some(trimmed), cwd)
+    // The file check comes first: the other two scan the whole command, which
+    // is slow on a very long one, and few reads name a listed file.
+    trimmed.to_ascii_lowercase().ends_with(".env")
+        && listed_read_allowed(Some(trimmed), cwd)
+        && (Path::new(trimmed).is_absolute() || !command_has_cd())
+        && !may_be_replaced()
 }
 
 /// Read the on-disk `.envrc` and classify it for a content-aware carve-out
