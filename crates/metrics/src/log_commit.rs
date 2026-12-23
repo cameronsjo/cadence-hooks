@@ -2,6 +2,10 @@
 //! token usage since the last commit (or session start), compute cost, and
 //! append one line to `<metrics_dir>/commits.jsonl`.
 //!
+//! The rows are a best-effort split of the session's cost. The session's own
+//! `sessions.jsonl` row reads the whole transcript in one pass and is the
+//! authoritative total (cameronsjo/cadence-hooks#1786).
+//!
 //! Port of `log-commit.sh`. Silent no-op on any failure — never blocks.
 
 use crate::common;
@@ -113,10 +117,12 @@ impl Logger for LogCommit {
             scan,
             last_offset,
             partial,
+            counted_ids,
         }) = scan_transcript_file(
             Path::new(transcript_path),
             last_message_id.as_deref(),
             hint_offset,
+            &session_commits::billed_ids(&state, session_id),
         )
         else {
             return;
@@ -162,6 +168,7 @@ impl Logger for LogCommit {
         mark_partial(&mut record, partial);
 
         if common::append_row(&dir, "commits.jsonl", &record) {
+            session_commits::record_billed(&state, session_id, &counted_ids);
             session_commits::record_with_offset(
                 &state,
                 session_id,
