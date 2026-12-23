@@ -84,11 +84,17 @@ const SECRET_NAME_PARTS: &[&str] = &[
     "dsn",
     "bearer",
     "license",
+    "phrase",
+    "mnemonic",
+    "recovery",
 ];
 
 /// The same, for words too short to match inside a longer one (`PAT` in
 /// `PATH`).
-const SECRET_NAME_WORDS: &[&str] = &["pat", "pw", "pwd", "pin", "otp", "conn", "sid", "jwt"];
+const SECRET_NAME_WORDS: &[&str] = &["pat", "ghpat", "pin", "conn", "sid", "jwt", "login"];
+
+/// The same, for words often joined to the end of another (`ROOTPW`, `TOTP`).
+const SECRET_NAME_ENDINGS: &[&str] = &["pw", "pwd", "otp", "psk"];
 
 fn is_secret_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -98,7 +104,7 @@ fn is_secret_name(name: &str) -> bool {
             && (is_secret_shaped_var_name(word)
                 || SECRET_NAME_PARTS.iter().any(|part| word.contains(part))
                 || SECRET_NAME_WORDS.contains(&word)
-                || word.ends_with("pwd"))
+                || SECRET_NAME_ENDINGS.iter().any(|end| word.ends_with(end)))
     })
 }
 
@@ -168,6 +174,14 @@ mod tests {
             "PR=1\nDB_PASSWORD=x",
             "DB_PASS=x",
             "DBPWD=hunter2",
+            "ROOTPW=hunter2",
+            "DB_PW=hunter2",
+            "WIFI_PSK=hunter2",
+            "GHPAT=x",
+            "TOTP=x",
+            "MNEMONIC=\"test walk nut\"",
+            "RECOVERY_PHRASE=\"test walk nut\"",
+            "ADMIN_LOGIN=admin:hunter2",
             "HTTP_AUTHORIZATION=\"Basic dXNlcjpodW50ZXIy\"",
             "# Authorization: Basic dXNlcjpodW50ZXIy",
             "c2VjcmV0dG9rZW4xMjM0NTY3ODkw=",
