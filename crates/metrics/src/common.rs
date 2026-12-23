@@ -676,33 +676,71 @@ pub fn open_state_marker(path: &Path, exclusive: bool) -> std::io::Result<std::f
     options.open(path)
 }
 
-/// The `.before` marker `snapshot` writes for `log-commit`: HEAD's SHA, then
-/// on a second line the repo directory HEAD was read from when the command's
-/// leading `cd` moved it (cameronsjo/cadence-hooks#1734). A SHA-only marker is
-/// the format before that, and still what `snapshot` writes when it reads HEAD
-/// from the hook's own cwd.
-pub fn format_before_marker(sha: &str, dir: Option<&str>) -> String {
-    match dir {
-        Some(dir) => format!("{sha}\n{dir}"),
-        None => sha.to_string(),
+/// The `.before` marker `snapshot` writes for `log-commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeforeMarker {
+    /// HEAD's SHA before the command ran.
+    pub sha: String,
+    /// The directory `sha` was read from. `None` in a SHA-only marker, which
+    /// older versions wrote and `snapshot` still writes when the payload has
+    /// no `cwd` or its path holds a newline.
+    pub dir: Option<String>,
+    /// `dir` is only the hook's own cwd: `snapshot` could not name the repo
+    /// the commit runs in (a `cd` or `git -C` that is conditional, or that
+    /// leaves the session's tree).
+    pub unresolved: bool,
+}
+
+/// Third line of a marker whose [`BeforeMarker::unresolved`] is set.
+const UNRESOLVED_LINE: &str = "unresolved";
+
+impl BeforeMarker {
+    /// The marker text: the SHA, then on a second line the directory it was
+    /// read from. That is the commit's own repo when the command's leading
+    /// `cd` or `git -C` names one (cameronsjo/cadence-hooks#1734, #1767), the
+    /// PreToolUse `cwd` when it has neither, and the `cwd` followed by an
+    /// `unresolved` line when the repo cannot be named (#1768).
+    pub fn format(&self) -> String {
+        let mut text = self.sha.clone();
+        if let Some(dir) = &self.dir {
+            text.push('\n');
+            text.push_str(dir);
+            if self.unresolved {
+                text.push('\n');
+                text.push_str(UNRESOLVED_LINE);
+            }
+        }
+        text
+    }
+
+    /// `None` when the SHA line is empty. The directory is kept only when it
+    /// is absolute and holds no NUL; anything else reads as a SHA-only marker,
+    /// so `log-commit` falls back to its own cwd.
+    pub fn parse(contents: &str) -> Option<Self> {
+        let mut lines = contents.lines();
+        let sha = lines.next()?.trim();
+        if sha.is_empty() {
+            return None;
+        }
+        let dir = lines
+            .next()
+            .filter(|d| !d.contains('\0') && Path::new(d).is_absolute())
+            .map(String::from);
+        Some(Self {
+            sha: sha.to_string(),
+            unresolved: dir.is_some() && lines.next() == Some(UNRESOLVED_LINE),
+            dir,
+        })
     }
 }
 
-/// Parse a `.before` marker into the SHA and the recorded repo directory.
-/// `None` when the SHA line is empty. The directory is kept only when it is
-/// absolute and holds no NUL; anything else reads as no directory, so
-/// `log-commit` falls back to its own cwd.
-pub fn parse_before_marker(contents: &str) -> Option<(String, Option<String>)> {
-    let mut lines = contents.lines();
-    let sha = lines.next()?.trim();
-    if sha.is_empty() {
-        return None;
-    }
-    let dir = lines
-        .next()
-        .filter(|d| !d.contains('\0') && Path::new(d).is_absolute())
-        .map(String::from);
-    Some((sha.to_string(), dir))
+/// Whether two directories are in one repository, any of its worktrees
+/// included. `false` when they differ and either is in no readable repo. Reads
+/// files only; it never runs git.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    use cadence_hooks_core::gitstate::GitState;
+    let common_dir = |d: &str| GitState::resolve(Path::new(d)).map(|s| s.git_common_dir);
+    a == b || common_dir(a).is_some_and(|dir| common_dir(b) == Some(dir))
 }
 
 fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
@@ -1307,35 +1345,48 @@ mod tests {
 
     #[test]
     fn before_marker_parses_each_shape() {
-        type Want<'a> = Option<(&'a str, Option<&'a str>)>;
+        type Want<'a> = Option<(&'a str, Option<&'a str>, bool)>;
         #[allow(unused_mut)] // pushed to only on Unix
         let mut cases: Vec<(&str, Want)> = vec![
-            ("abc", Some(("abc", None))),
-            ("abc\n", Some(("abc", None))),
-            ("abc\nrel/dir", Some(("abc", None))),
-            ("abc\n/x\0y", Some(("abc", None))),
+            ("abc", Some(("abc", None, false))),
+            ("abc\n", Some(("abc", None, false))),
+            ("abc\nrel/dir", Some(("abc", None, false))),
+            ("abc\nrel/dir\nunresolved", Some(("abc", None, false))),
+            ("abc\n/x\0y", Some(("abc", None, false))),
             ("", None),
             ("\n/x", None),
         ];
         // `/x/y` is absolute only on Unix; Windows needs a drive prefix.
         #[cfg(unix)]
-        cases.push(("abc\n/x/y\n", Some(("abc", Some("/x/y")))));
+        cases.extend([
+            ("abc\n/x/y\n", Some(("abc", Some("/x/y"), false))),
+            ("abc\n/x/y\nunresolved", Some(("abc", Some("/x/y"), true))),
+            ("abc\n/x/y\nother", Some(("abc", Some("/x/y"), false))),
+        ]);
         for (input, want) in cases {
-            let got = parse_before_marker(input);
-            let want = want.map(|(s, d)| (s.to_string(), d.map(String::from)));
-            assert_eq!(got, want, "input {input:?}");
+            let want = want.map(|(sha, dir, unresolved)| BeforeMarker {
+                sha: sha.into(),
+                dir: dir.map(String::from),
+                unresolved,
+            });
+            assert_eq!(BeforeMarker::parse(input), want, "input {input:?}");
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn before_marker_round_trips() {
-        for dir in [None, Some("/repo/inner")] {
-            let marker = format_before_marker("abc123", dir);
-            assert_eq!(
-                parse_before_marker(&marker),
-                Some(("abc123".to_string(), dir.map(String::from)))
-            );
+        for (dir, unresolved) in [
+            (None, false),
+            (Some("/repo/inner"), false),
+            (Some("/repo"), true),
+        ] {
+            let marker = BeforeMarker {
+                sha: "abc123".into(),
+                dir: dir.map(String::from),
+                unresolved,
+            };
+            assert_eq!(BeforeMarker::parse(&marker.format()), Some(marker));
         }
     }
 

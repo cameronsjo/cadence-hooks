@@ -53,8 +53,19 @@ impl Logger for LogCommit {
         let Ok(marker) = std::fs::read_to_string(&before_file) else {
             return;
         };
-        let _ = std::fs::remove_file(&before_file);
-        let Some((sha_before, marker_dir)) = common::parse_before_marker(&marker) else {
+        // Two `hooks.json` entries can match one call (`git commit` and
+        // `git -C`); only the process that removes the marker writes the row.
+        if let Err(e) = std::fs::remove_file(&before_file)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            return;
+        }
+        let Some(common::BeforeMarker {
+            sha: sha_before,
+            dir: marker_dir,
+            unresolved,
+        }) = common::BeforeMarker::parse(&marker)
+        else {
             return;
         };
         // The repo `snapshot` read the before-SHA from. PostToolUse `cwd`
@@ -62,7 +73,20 @@ impl Logger for LogCommit {
         // the snapshot did, or the same old directory when the `cd` did not
         // persist; reading before and after from one directory avoids both
         // (cameronsjo/cadence-hooks#1734).
-        let repo_dir = marker_dir.as_deref().or(input.cwd.as_deref());
+        //
+        // An unresolved marker names only the directory before the command, so
+        // the after-SHA comes from this hook's own `cwd`. When that is in
+        // another repo the two SHAs are unrelated and the row is dropped
+        // (#1768). The commit state stays put, so the session's next row
+        // prices this commit's tokens.
+        let own_cwd = input.cwd.as_deref();
+        if unresolved
+            && let (Some(read_from), Some(own)) = (marker_dir.as_deref(), own_cwd)
+            && !common::same_repo(read_from, own)
+        {
+            return;
+        }
+        let repo_dir = marker_dir.as_deref().filter(|_| !unresolved).or(own_cwd);
 
         let Some(sha_after) = common::head_sha(repo_dir) else {
             return;
