@@ -7,10 +7,11 @@
 # loaded machine; --no-test skips it for a fast check (fmt, clippy, scripts).
 #
 # Runs (ci.yml job in brackets):
-#   tools           cargo, rustfmt, clippy, git, python3, node, npm present
+#   tools           cargo, rustfmt, clippy, git, python3, node, npm, shasum present
 #   fmt             cargo fmt --all -- --check                      [check]
 #   clippy          cargo clippy --workspace --all-targets -- -D warnings  [check]
 #   test            cargo test --workspace --no-fail-fast (not with --no-test)  [check]
+#   check-test      scripts/test-check.sh, this script's own test      [openspec]
 #   metrics-check-test  scripts/test-check-metrics-isolation.sh     [check]
 #   changelog-test  scripts/test-check-changelog-sections.sh        [changelog]
 #   changelog       scripts/check-changelog-sections.sh <base>      [changelog]
@@ -29,11 +30,11 @@
 #
 # Usage: scripts/check.sh [--no-test] [BASE]
 #   BASE is the changelog check's base ref, default origin/main.
-# Exit 0 when every step passed, 1 when any failed.
+# Exit 0 when every step passed, 1 when any failed, 2 on a usage error.
 set -uo pipefail
 
 run_test_suite=1
-base=origin/main
+base=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h | --help | help)
@@ -45,10 +46,17 @@ while [[ $# -gt 0 ]]; do
       echo "check.sh: unknown option: $1 (see --help)" >&2
       exit 2
       ;;
-    *) base="$1" ;;
+    *)
+      if [[ -n "$base" ]]; then
+        echo "check.sh: only one BASE is allowed, got: $base $1 (see --help)" >&2
+        exit 2
+      fi
+      base="$1"
+      ;;
   esac
   shift
 done
+base="${base:-origin/main}"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 1
@@ -76,7 +84,7 @@ step() {
 
 check_tools() {
   local missing=() tool
-  for tool in cargo git python3 node npm; do
+  for tool in cargo git python3 node npm shasum; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if command -v cargo >/dev/null 2>&1; then
@@ -106,12 +114,17 @@ check_changelog() {
 
 # CI runs the localize script on a clean checkout and fails on any diff. Here
 # the tree may hold uncommitted or untracked work, so compare a snapshot of the
-# tracked diff plus untracked file contents before and after.
+# tracked diff plus untracked file contents before and after. git lists a nested
+# checkout (a worktree under .claude) as one directory, which has no content to
+# hash. A hashing error fails the step: an empty snapshot would match itself.
 localize_snapshot() {
+  local file
   git diff --no-ext-diff -- .claude .agents/skills || return 1
   git ls-files -o --exclude-standard -z -- .claude .agents/skills |
-    xargs -0 shasum -- 2>/dev/null
-  return 0
+    while IFS= read -r -d '' file; do
+      if [[ -f "$file" ]]; then printf '%s\0' "$file"; fi
+    done |
+    xargs -0 shasum --
 }
 
 check_openspec_localize() {
@@ -134,6 +147,7 @@ if [[ $run_test_suite -eq 1 ]]; then
 else
   printf '==> test\n    skipped (--no-test)\n'
 fi
+step check-test bash scripts/test-check.sh
 step metrics-check-test bash scripts/test-check-metrics-isolation.sh
 step changelog-test bash scripts/test-check-changelog-sections.sh
 step changes-test bash scripts/test-prepare-release.sh
