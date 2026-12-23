@@ -424,7 +424,17 @@ fn checkout_staleness_line(cwd: &str) -> Option<String> {
     let default = state.default_branch?;
     let common_dir = state.git_common_dir;
 
-    let range = format!("refs/heads/{default}..refs/remotes/origin/{default}");
+    let local = format!("refs/heads/{default}");
+    let remote = format!("refs/remotes/origin/{default}");
+    // Two refs at one commit are 0 behind, which needs no `git` process. Under
+    // machine load a spawn is most of this hook's time (cadence-hooks#1858).
+    if let Some(at) = read_ref(&common_dir, &local)
+        && read_ref(&common_dir, &remote).as_ref() == Some(&at)
+    {
+        return None;
+    }
+
+    let range = format!("{local}..{remote}");
     // `run_git_bounded` directly, not `git_command`/`git_command_detailed`:
     // the latter's `GitQuery::Value` maps empty stdout to `Failed`, and while
     // `rev-list --count` never emits empty stdout on success, spawning
@@ -479,6 +489,45 @@ fn checkout_staleness_line(cwd: &str) -> Option<String> {
     })
 }
 
+/// Largest `packed-refs` [`read_ref`] reads; a bigger one is left to `git`.
+const MAX_PACKED_REFS_BYTES: u64 = 1024 * 1024;
+
+/// The object id `name` (`refs/…`) holds, read from the ref files as git does:
+/// the loose file first, then `packed-refs`. `None` when the files do not say
+/// (a symbolic ref, the reftable format, a missing ref), which means ask `git`.
+fn read_ref(common_dir: &Path, name: &str) -> Option<String> {
+    // The name comes from repo text; keep the read inside the git dir.
+    if name.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    let object_id = |text: &str| {
+        let id = text.trim();
+        (matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| id.to_string())
+    };
+    let loose = common_dir.join(name);
+    // A loose ref wins over a packed one, so one that is there but not plain
+    // is not looked up further.
+    if std::fs::symlink_metadata(&loose).is_ok() {
+        return object_id(&cadence_hooks_core::paths::read_capped(&loose, 256)?);
+    }
+    let packed = common_dir.join("packed-refs");
+    cadence_hooks_core::paths::read_capped(&packed, MAX_PACKED_REFS_BYTES)?
+        .lines()
+        .find_map(|line| line.split_once(' ').filter(|(_, found)| *found == name))
+        .and_then(|(id, _)| object_id(id))
+}
+
+/// Whether `common_dir` has no linked worktree. Git keeps one directory per
+/// linked worktree under `worktrees/`, so an absent or empty one means none.
+/// Any other read error is `false`: ask `git`.
+fn has_no_linked_worktree(common_dir: &Path) -> bool {
+    match std::fs::read_dir(common_dir.join("worktrees")) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Minimum number of linked worktrees that surfaces a quiet heads-up even when
 /// none are prunable or true-merge ancestors (covers squash-merge accumulation
 /// without any network call).
@@ -528,6 +577,10 @@ fn count_merged_branches(common_dir: &Path, def_ref: &str, branches: &[String]) 
 fn stale_worktrees_line(cwd: &str) -> Option<String> {
     let state = cadence_hooks_core::gitstate::GitState::resolve(Path::new(cwd))?;
     let common_dir = state.git_common_dir;
+    // Every line below is about a linked worktree (cadence-hooks#1858).
+    if has_no_linked_worktree(&common_dir) {
+        return None;
+    }
     let default_ref = state
         .default_branch
         .as_deref()
@@ -1357,6 +1410,42 @@ mod tests {
             None,
             "freshly fetched and up to date → silence"
         );
+    }
+
+    /// The file read agrees with git for a loose ref, a packed ref, and a
+    /// loose ref newer than its packed copy; anything else is `None`.
+    #[test]
+    fn read_ref_agrees_with_git() {
+        let scratch = scratch("staleness-read-ref");
+        let (primary, _bare) = repo_with_origin(scratch.path());
+        let git_dir = primary.join(".git");
+        let names = ["refs/heads/main", "refs/remotes/origin/main"];
+        let agree = |step: &str| {
+            for name in names {
+                let git = cadence_hooks_core::shell::git_command(
+                    &primary.to_string_lossy(),
+                    &["rev-parse", name],
+                );
+                assert!(git.is_some());
+                assert_eq!(read_ref(&git_dir, name), git, "{step}: {name}");
+            }
+        };
+        agree("loose");
+        git_in(&primary, &["pack-refs", "--all"]);
+        assert!(!git_dir.join("refs/heads/main").exists());
+        agree("packed");
+        git_in(&primary, &["commit", "-q", "--allow-empty", "-m", "next"]);
+        agree("loose over packed");
+
+        for name in [
+            "refs/remotes/origin/HEAD",
+            "refs/heads/absent",
+            "refs/heads/../heads/main",
+        ] {
+            assert_eq!(read_ref(&git_dir, name), None, "{name}");
+        }
+        std::fs::write(git_dir.join("refs/heads/main"), "not an id\n").unwrap();
+        assert_eq!(read_ref(&git_dir, "refs/heads/main"), None);
     }
 
     #[test]
