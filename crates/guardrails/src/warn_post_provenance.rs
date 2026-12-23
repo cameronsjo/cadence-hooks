@@ -228,7 +228,8 @@ fn body_source(body: BodyArg) -> BodyArg {
 }
 
 /// Whether `command` sets the host or repo gh uses, by `GH_HOST=`, `GH_REPO=`
-/// or `--hostname`. A quoted body is one word, so only a real one counts.
+/// or `--hostname`. A quoted body is one word, so it does not count. A heredoc
+/// line that starts a word with one does, which only costs a nudge.
 fn picks_its_own_target(command: &str) -> bool {
     tokenize(command).iter().any(|word| {
         word == "--hostname"
@@ -285,6 +286,8 @@ fn gh_uses_origin(remotes: &str) -> bool {
     let mut resolved = Vec::new();
     for line in remotes.lines() {
         let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        // Remote names keep their case in git config; gh ranks them without it.
+        let key = key.to_ascii_lowercase();
         preferred |= key == "remote.upstream.url" || key == "remote.github.url";
         if key.ends_with(".gh-resolved") {
             resolved.push((key, value));
@@ -292,7 +295,7 @@ fn gh_uses_origin(remotes: &str) -> bool {
     }
     match resolved.as_slice() {
         [] => !preferred,
-        [only] => *only == ("remote.origin.gh-resolved", "base"),
+        [(key, value)] => key == "remote.origin.gh-resolved" && *value == "base",
         _ => false,
     }
 }
@@ -624,6 +627,7 @@ mod tests {
             ("remote.fork.url u", true),
             ("remote.upstream.url u", false),
             ("remote.github.url u", false),
+            ("remote.Upstream.url u", false),
             (
                 "remote.upstream.url u\nremote.origin.gh-resolved base",
                 true,
