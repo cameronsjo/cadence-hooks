@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Run, cache, revert and unarchive writes
-`guard-gh-write` SHALL treat `gh run delete`, `cancel` and `rerun`, `gh cache delete` and `gh pr revert` as writes, judged on the same targets as every other `-R` write. It SHALL treat `gh repo unarchive` as a write, judged on its argument, a URL included, or on the checkout when it has none. A bare name, which gh takes as a repo of the logged-in user, MUST be allowed.
+`guard-gh-write` SHALL treat `gh run delete`, `cancel` and `rerun`, `gh cache delete` and `gh pr revert` as writes, judged on the same targets as every other `-R` write. It SHALL treat `gh repo unarchive` as a write, judged on its argument, a URL included, or on the checkout when it has none. A bare name, which gh takes as a repo of the logged-in user, and an argument it cannot read MUST be allowed. With `--help` or `-h`, none of these six is a write.
 
 #### Scenario: Run, cache and revert writes on an unowned repo
 - **WHEN** the command is `gh run delete 1`, `gh run cancel 1`, `gh run rerun 1`, `gh cache delete --all` or `gh pr revert 1`, with `-R evil/x`
