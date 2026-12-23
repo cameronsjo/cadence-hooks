@@ -1758,7 +1758,7 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
 /// letters, digits, `_`, `.` and `-` (at most [`MAX_HOOK_WORD`] bytes), is not
 /// credential-shaped ([`hook_word_is_credential`]), and is followed only by
 /// blanks, or, when `comment` (an unquoted value), by blanks and a `#`
-/// comment that holds no `/` and no credential-shaped word: `enabled`,
+/// comment that holds no `/`, `=` or `:` and no credential-shaped word: `enabled`,
 /// `cert-manager-webhook`,
 /// `enabled  # set by helm`.
 /// A quoted value reaches here without its quotes and must be the word alone
@@ -1785,13 +1785,14 @@ fn hook_field_word(value: &str, comment: bool) -> Option<usize> {
     let rest = &value[i + n..];
     let after = rest.trim_start();
     // A comment is read only up to [`MAX_HOOK_COMMENT`] bytes and must hold no
-    // `/` and no credential-shaped word, so a URL, a path or an id left in it
-    // (`disabled # was hooks.example.com/h/<id>`) masks.
+    // `/`, `=` or `:` and no credential-shaped word, so a URL, a path, an id or
+    // a `name=value` field left in it (`disabled # was hooks.example.com/h/<id>`,
+    // `enabled #password=<secret>`) masks (#1910 review).
     let note = comment
         && after.starts_with('#')
         && after.len() < rest.len()
         && after.len() <= MAX_HOOK_COMMENT
-        && !after.contains('/')
+        && !after.contains(['/', '=', ':'])
         && !after
             .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
             .any(hook_word_is_credential);
@@ -6154,6 +6155,16 @@ mod tests {
         ] {
             let out = masked(&input);
             assert!(!out.contains(&v) && out.contains(m), "{input:?} -> {out:?}");
+        }
+        // A `name=value` or `name:value` field glued into a setting's comment
+        // masks even when its value is not credential-shaped (#1910 review).
+        for input in [
+            "WEBHOOK=enabled #password=hunter2",
+            "webhook: enabled #token=hunter2",
+            "WEBHOOK=enabled #token:hunter2",
+        ] {
+            let out = masked(input);
+            assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
         }
         for plain in [
             "webhook: enabled",
