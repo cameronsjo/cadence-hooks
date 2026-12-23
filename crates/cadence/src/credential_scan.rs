@@ -162,12 +162,22 @@ fn accepts(idx: usize, token: &str, orig: &str, offset: usize) -> bool {
     // Left boundary, judged in the ORIGINAL text so a token fused onto a
     // quote seam (`x""ghp_…`) is still seen but `task-…` never is.
     if let Some(prev) = orig[..offset].chars().next_back()
-        && (prev.is_ascii_alphanumeric() || prev == '_' || (idx == 5 && prev == '-'))
+        && (prev.is_ascii_alphanumeric()
+            || (idx == 5 && prev == '-')
+            || (prev == '_' && !glued_token_is_real(idx, token)))
     {
         return false;
     }
     // sk- also needs a random-looking body: prose can resemble it.
     random_enough(idx, token)
+}
+
+/// Is a token written right after a `_` (`X_ghp_…`) a token rather than the
+/// rest of an identifier (cameronsjo/cadence-hooks#1774)? Only the body of a
+/// fine-grained PAT may hold `_`, so only that shape matches a snake_case name
+/// such as `test_github_pat_rejects_expired_tokens`: it must look random here.
+fn glued_token_is_real(idx: usize, token: &str) -> bool {
+    idx != 1 || looks_random(&token["github_pat_".len()..])
 }
 
 /// The randomness gate for the shapes a placeholder can take: `sk-` (prose),
@@ -450,6 +460,43 @@ mod tests {
         for (tok, kind) in cases {
             let body = format!("here is my key: {tok} thanks");
             assert_eq!(kinds(&body), vec![kind], "case {kind}");
+        }
+    }
+
+    #[test]
+    fn token_after_an_underscore_blocks() {
+        let cases = [
+            (ghp(), "GitHub token"),
+            (
+                ["github", "_pat_"].concat() + &alnum(60),
+                "GitHub fine-grained token",
+            ),
+            (
+                ["AK", "IA"].concat() + "ABCDEFGH23456789",
+                "AWS access key id",
+            ),
+            (["sk", "-"].concat() + &alnum(40), "API key (sk- shape)"),
+        ];
+        for (tok, kind) in cases {
+            let hits = scan(&format!("X_{tok}"));
+            assert_eq!(hits.len(), 1, "{kind}");
+            assert_eq!((hits[0].kind, hits[0].offset), (kind, 2));
+            // A letter or digit still means the prefix is part of a word.
+            assert!(kinds(&format!("X{tok}")).is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn identifiers_holding_a_token_prefix_stay_allowed() {
+        for name in [
+            "fn test_github_pat_rejects_expired_tokens() {}",
+            "MY_GITHUB_PAT_ROTATION_REMINDER_DAYS_2024",
+            "check_ghp_prefix_is_masked_in_the_output_2024",
+            "test_sk_live_keys_are_refused_everywhere",
+            "is_npm_token_expired_or_revoked_by_owner",
+            "task_sk-learn-pipeline-with-numpy-arrays",
+        ] {
+            assert!(kinds(name).is_empty(), "false positive: {name}");
         }
     }
 
