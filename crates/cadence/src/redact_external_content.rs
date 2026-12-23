@@ -76,6 +76,8 @@ use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookI
 mod context;
 mod identity;
 
+pub(crate) use context::is_local_temp_file;
+
 use crate::credential_scan;
 use regex::Regex;
 use serde::Deserialize;
