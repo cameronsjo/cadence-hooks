@@ -55,6 +55,8 @@ fn holds_only_plain_settings(content: &str) -> bool {
                     && !value.ends_with('\\')
                     && !names_a_secret_option(value)
                     && !holds_opaque_value(name, value)
+                    // A bare base64 line ending in `=` reads as a name.
+                    && !holds_opaque_value("", name)
             })
         })
 }
@@ -89,13 +91,20 @@ const SECRET_NAME_PARTS: &[&str] = &[
 const SECRET_NAME_WORDS: &[&str] = &["pat", "pw", "pwd", "pin", "otp", "conn", "sid", "jwt"];
 
 fn is_secret_name(name: &str) -> bool {
-    // `PR_AUTHOR` is a login name, not an `auth` value.
-    let lower = name.to_ascii_lowercase().replace("author", "");
-    is_secret_shaped_var_name(&lower)
-        || SECRET_NAME_PARTS.iter().any(|part| lower.contains(part))
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| SECRET_NAME_WORDS.contains(&word))
+    let lower = name.to_ascii_lowercase();
+    words(&lower).any(|word| {
+        // `PR_AUTHOR` is a login name, not an `auth` value.
+        word != "author"
+            && (is_secret_shaped_var_name(word)
+                || SECRET_NAME_PARTS.iter().any(|part| word.contains(part))
+                || SECRET_NAME_WORDS.contains(&word)
+                || word.ends_with("pwd"))
+    })
+}
+
+/// The words of a name, split at `_` and any other separator.
+fn words(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
 }
 
 /// Does the value itself set something secret-named (`--password=x`,
@@ -116,9 +125,8 @@ fn holds_opaque_value(name: &str, value: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
-    let names_a_commit = ["sha", "commit", "oid", "rev", "head", "base"]
-        .iter()
-        .any(|word| lower.contains(word));
+    let names_a_commit =
+        words(&lower).any(|w| ["sha", "commit", "oid", "rev", "head", "base"].contains(&w));
     let is_commit_id = |run: &str| {
         matches!(run.len(), 40 | 64) && run.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
@@ -159,6 +167,13 @@ mod tests {
             "API_KEY=abc",
             "PR=1\nDB_PASSWORD=x",
             "DB_PASS=x",
+            "DBPWD=hunter2",
+            "HTTP_AUTHORIZATION=\"Basic dXNlcjpodW50ZXIy\"",
+            "# Authorization: Basic dXNlcjpodW50ZXIy",
+            "c2VjcmV0dG9rZW4xMjM0NTY3ODkw=",
+            // `SHARED` holds `sha` and `DATABASE` holds `base`: not commits.
+            "SHARED_HMAC=0123456789abcdef0123456789abcdef01234567",
+            "DATABASE_ID=0123456789abcdef0123456789abcdef01234567",
             "GH_PAT=x",
             "A=1\n# OLD_TOKEN=abc",
             "DATABASE_URL=postgres://user:hunter2@db/app",
