@@ -163,7 +163,7 @@ When a command runs text `git-safety` cannot read (a script file it cannot read 
 - **THEN** the nudge does not mention `git stash`
 
 ### Requirement: Script files a command runs
-When a Bash segment runs a script file by a literal name (`bash F`, `source F`, `. F`, or a `*.sh`/`*.bash` path), `git-safety` SHALL read it from the segment's directory and, when it holds a git operation that would block or nudge if typed, nudge naming the script, that operation, and an action that keeps what the operation destroys. It MUST NOT block on or echo script text, MUST skip a file that is not regular UTF-8 of at most 64 KiB, and MUST NOT follow a script run from the script. It does not look up the branch a script's push would write, so it MUST call a force push "non-protected" only when the push names a literal branch, and otherwise SHALL say the branch was not checked.
+When a Bash segment runs a script file by a literal name (`bash F`, `source F`, `. F`, or a `*.sh`/`*.bash` path), `git-safety` SHALL read it from the segment's directory and, when it holds a git operation that would block or nudge if typed, nudge naming the script, that operation, and an action that keeps what the operation destroys. It MUST NOT block on or echo script text, MUST skip a file that is not regular UTF-8 of at most 64 KiB, and MUST NOT follow a script run from the script.
 
 #### Scenario: History rewrite in a script
 - **WHEN** a Bash command is `bash rewrite.sh` and `rewrite.sh` holds `git filter-branch -f --msg-filter cat HEAD~2..HEAD`
@@ -177,10 +177,17 @@ When a Bash segment runs a script file by a literal name (`bash F`, `source F`, 
 - **WHEN** a Bash command is `bash tidy.sh` and `tidy.sh` holds `git stash clear`
 - **THEN** the nudge says to put a branch on each stash to keep, and does not advise `git stash`
 
+#### Scenario: Script that cannot be read
+- **WHEN** a Bash command is `bash missing.sh` and no such file exists
+- **THEN** the hook judges only the typed text and allows it
+
+### Requirement: Force push in a script
+`git-safety` does not look up the branch a script's push would write. It MUST call a script's force push "non-protected" only when the push names a literal branch, and otherwise SHALL say the branch was not checked.
+
 #### Scenario: Script that force-pushes without naming a branch
 - **WHEN** a Bash command is `bash publish.sh` and `publish.sh` holds `git push --force`, or `git push --force origin "$BRANCH"`
 - **THEN** the nudge says `Force push (branch not checked)`
 
-#### Scenario: Script that cannot be read
-- **WHEN** a Bash command is `bash missing.sh` and no such file exists
-- **THEN** the hook judges only the typed text and allows it
+#### Scenario: Script that force-pushes a literal branch
+- **WHEN** a Bash command is `bash publish.sh` and `publish.sh` holds `git push --force origin topic`
+- **THEN** the nudge says `Force push (non-protected branch)`
