@@ -519,6 +519,13 @@ const FILE_OPERATION_KEYS: &[&str] = &[
 /// non-object value there cannot be ordinary per-tool variance.
 const OBJECT_INPUT_TOOLS: &[&str] = &["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"];
 
+/// Tools whose `tool_input` a logger reads a row from and Claude Code always
+/// sends as an object. Any other shape is drift: `log-skill` would write a row
+/// with a null `skill`, and `log-ask-user-question` none, with nothing to say
+/// why. The guarded tools in [`OBJECT_INPUT_TOOLS`] are not here, because a
+/// guard already records an unreadable input for them.
+const LOGGED_OBJECT_INPUT_TOOLS: &[&str] = &["AskUserQuestion", "Skill"];
+
 /// Tool-specific fields from the hook input.
 ///
 /// `Serialize` is derived so the dedupe gate can fingerprint a whole tool
@@ -743,7 +750,8 @@ fn drop_foreign_args(value: &mut serde_json::Value) {
 /// `lenient_option`'s degradation (cadence-hooks#364).
 ///
 /// A non-object `tool_input`/`tool_response` (a `Read` string, a `Glob` array)
-/// is expected per-tool variance and is not reported. An object only fails on
+/// is expected per-tool variance and is not reported, except a `tool_input` for
+/// one of [`LOGGED_OBJECT_INPUT_TOOLS`] (cadence-hooks#1697). An object only fails on
 /// a wrong-typed *declared* field, since neither struct denies unknown fields,
 /// so that case is what a Claude Code rename or reshape looks like. MCP tools
 /// (`mcp__*`) are skipped: their input and response shapes belong to
@@ -757,14 +765,25 @@ fn schema_drift(value: &serde_json::Value) -> Vec<SchemaDrift> {
     if is_mcp {
         return Vec::new();
     }
+    let logged_tool = value
+        .get("tool_name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| LOGGED_OBJECT_INPUT_TOOLS.contains(&name));
     let mut drift = Vec::new();
-    if let Some(v @ serde_json::Value::Object(map)) = value.get("tool_input")
-        && ToolInput::deserialize(v).is_err()
-    {
-        drift.push(SchemaDrift {
-            key: "tool_input",
-            field: first_mistyped::<ToolInput>(map, TOOL_INPUT_KEYS, "tool_input"),
-        });
+    match value.get("tool_input") {
+        Some(v @ serde_json::Value::Object(map)) if ToolInput::deserialize(v).is_err() => {
+            drift.push(SchemaDrift {
+                key: "tool_input",
+                field: first_mistyped::<ToolInput>(map, TOOL_INPUT_KEYS, "tool_input"),
+            });
+        }
+        Some(v) if logged_tool && !v.is_object() && !v.is_null() => {
+            drift.push(SchemaDrift {
+                key: "tool_input",
+                field: "tool_input",
+            });
+        }
+        _ => {}
     }
     if let Some(v @ serde_json::Value::Object(map)) = value.get("tool_response")
         && ToolResponse::deserialize(v).is_err()
@@ -787,7 +806,8 @@ pub struct SchemaDrift {
     /// The alphabetically first modeled field whose value fails its typed
     /// shape on its own, from [`TOOL_INPUT_KEYS`] or [`TOOL_RESPONSE_KEYS`].
     /// Equals [`Self::key`] when every field passes alone and only their
-    /// combination fails (duplicate aliases such as `source` + `sourcePath`).
+    /// combination fails (duplicate aliases such as `source` + `sourcePath`),
+    /// or when the value is not an object ([`LOGGED_OBJECT_INPUT_TOOLS`]).
     pub field: &'static str,
 }
 

@@ -28,7 +28,6 @@ use cadence_hooks_core::markers::{
 use cadence_hooks_core::transcript::{PolishScan, polish_run_in_transcripts};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// Appends a nudge-fire line to `polish_nudges.jsonl`.
 pub struct LogPolishNudge;
@@ -96,10 +95,6 @@ impl Logger for LogPolishNudge {
         let marker = combine_marker_lookups(&lookups);
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let path = dir.join("polish_nudges.jsonl");
 
         let mut record = build_polish_nudge_record(
             &common::utc_timestamp(),
@@ -113,13 +108,7 @@ impl Logger for LogPolishNudge {
 
         common::mark_partial(&mut record, partial);
 
-        if let Ok(mut file) = common::open_ledger(&path) {
-            // Single `write_all` of record + newline so concurrent appends from
-            // other sessions can't interleave (mirrors log_commit).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "polish_nudges.jsonl", &record);
     }
 }
 

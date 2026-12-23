@@ -22,6 +22,7 @@ use crate::registry;
 use cadence_hooks_core::capability::on_path;
 use cadence_hooks_core::display::shell_single_quote;
 use cadence_hooks_core::paths::cloud_sync_marker;
+use cadence_hooks_metrics::log_failopen::LEDGER_WRITE_FAILED_REASON;
 // The session crate's `registry` (peer-session liveness) — aliased because the
 // bare name is already taken by the binary's hook-catalog `registry` above.
 use cadence_hooks_session::identity as session_identity;
@@ -2475,7 +2476,7 @@ fn failopen_findings(
     failopen_findings_with_wiring(dir, window, now, current_version, None, false)
 }
 
-/// Fail-open telemetry as doctor `Finding`s — up to 5 (one per `reason`), or
+/// Fail-open telemetry as doctor `Finding`s — up to 6 (one per `reason`), or
 /// none when all counts are below their thresholds. `panic` and `parse` are
 /// reported on any/moderate occurrence (`panic` as a Note when no row is on the
 /// current version, see below); the #271 deadline pair is load-correlated
@@ -2527,7 +2528,12 @@ fn failopen_findings_with_wiring(
         window,
         now,
         current_version,
-        &["parse", "panic", "version_mismatch"],
+        &[
+            "parse",
+            "panic",
+            "version_mismatch",
+            LEDGER_WRITE_FAILED_REASON,
+        ],
         blockers_only.then_some("version_mismatch"),
     );
     let days = window.as_secs() / 86_400;
@@ -2746,10 +2752,63 @@ fn failopen_findings_with_wiring(
         });
     }
 
+    // Threshold 1: the writer keeps one row per ledger per day, so each row
+    // stands for a day on which that ledger lost rows (#1697).
+    if counts.ledger_write_failed >= 1 {
+        let last = recency
+            .get(LEDGER_WRITE_FAILED_REASON)
+            .map(|r| {
+                let error = r.last_error.as_deref().unwrap_or("no error recorded");
+                format!("; last: {} {error}", r.last_ts)
+            })
+            .unwrap_or_default();
+        findings.push(Finding {
+            severity: Severity::Warning,
+            blocker: Blocker::No,
+            plugin: "cadence-metrics".to_string(),
+            file: dir.to_path_buf(),
+            line: None,
+            snippet: format!("ledger_write_failed: {}", counts.ledger_write_failed),
+            diagnosis: format!(
+                "{} failed ledger write row(s) in the last {days} days (failopen.jsonl; one \
+                 row per ledger per UTC day{last}) — the metrics rows of those writes are lost",
+                counts.ledger_write_failed
+            ),
+            remediation: format!(
+                "list the ledgers with `{}`, then make each one a regular file you can write: \
+                 a ledger that is a symlink or a directory is never written",
+                failopen_inspect_cmd(dir, LEDGER_WRITE_FAILED_REASON)
+            ),
+        });
+    }
+
     // `schema_drift` has one owner: the telemetry health findings
     // ([`health_skew_findings`]), which count this binary's own rows (#1741).
 
     findings
+}
+
+/// A `Warning` when hooks cannot write ledgers under `dir` at all, the one
+/// failure they cannot record in `failopen.jsonl` themselves (#1697).
+fn metrics_write_findings(dir: &Path) -> Vec<Finding> {
+    let Some(why) = cadence_hooks_metrics::ledger_canary::write_blocker(dir) else {
+        return Vec::new();
+    };
+    vec![Finding {
+        severity: Severity::Warning,
+        blocker: Blocker::No,
+        plugin: "cadence-metrics".to_string(),
+        file: dir.to_path_buf(),
+        line: None,
+        snippet: "metrics cannot be written".to_string(),
+        diagnosis: format!(
+            "hooks cannot write metrics or record the failure, so rows are lost without a \
+             trace: {why}"
+        ),
+        remediation: "make that path writable for this user, or point CADENCE_METRICS_DIR at a \
+                      directory that is"
+            .to_string(),
+    }]
 }
 
 /// Ledger-health canary findings for `cadence-hooks doctor` (#1740):
@@ -5196,6 +5255,7 @@ pub fn run(
                 .is_none()
                 .then(|| cadence_hooks_core::paths::claude_config_dir().join("metrics"))
                 .filter(|legacy| *legacy != metrics_dir);
+            findings.extend(metrics_write_findings(&metrics_dir));
             findings.extend(ledger_canary_findings(
                 &metrics_dir,
                 legacy_metrics_dir.as_deref(),
@@ -7159,6 +7219,37 @@ mod tests {
         fs::write(tmp.path().join("failopen.jsonl"), format!("{row}\n")).unwrap();
 
         assert!(failopen_findings(tmp.path(), WEEK, SystemTime::now(), "1.0.0").is_empty());
+    }
+
+    #[test]
+    fn a_lost_ledger_row_is_a_warning_that_names_the_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("skills.jsonl")).unwrap();
+        assert!(!cadence_hooks_metrics::append_row(
+            tmp.path(),
+            "skills.jsonl",
+            &serde_json::json!({})
+        ));
+        let findings = failopen_findings(tmp.path(), WEEK, SystemTime::now(), "1.0.0");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].blocker, Blocker::No);
+        assert_eq!(findings[0].snippet, "ledger_write_failed: 1");
+        assert!(findings[0].diagnosis.contains("append to skills.jsonl:"));
+        assert!(findings[0].remediation.contains("ledger_write_failed"));
+    }
+
+    #[test]
+    fn a_metrics_path_that_cannot_be_written_is_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(metrics_write_findings(tmp.path()).is_empty());
+        let file = tmp.path().join("metrics");
+        std::fs::write(&file, "").unwrap();
+        let findings = metrics_write_findings(&file);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].blocker, Blocker::No);
+        assert!(findings[0].diagnosis.contains("is not a directory"));
     }
 
     #[test]

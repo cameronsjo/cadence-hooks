@@ -21,7 +21,6 @@
 use crate::common;
 use cadence_hooks_core::{BypassKind, BypassProvenance, HookInput};
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// One bypass event, ready to serialize. Built via [`BypassEvent::used`] (at the
 /// dispatch seam) or [`BypassEvent::armed`] (at dismiss time). Fields the event
@@ -179,15 +178,7 @@ pub fn log_bypass(event: BypassEvent) {
         return;
     }
     let record = event.to_record();
-    let path = dir.join("bypasses.jsonl");
-
-    // One `write_all` of the record + newline, so a concurrent append from
-    // another session can't interleave a record with its trailing newline.
-    let mut line = record.to_string();
-    line.push('\n');
-    let written = common::open_ledger(&path)
-        .and_then(|mut file| file.write_all(line.as_bytes()))
-        .is_ok();
+    let written = common::append_row(&dir, "bypasses.jsonl", &record);
     // A claim whose row never landed is released, so the next use retries
     // instead of the session's only row being lost.
     if !written && let Some(marker) = marker {

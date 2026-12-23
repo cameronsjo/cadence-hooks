@@ -439,6 +439,8 @@ The first SessionStart of each UTC day runs it through `metrics log-session-star
 
 The same run removes per-session state left by sessions that never reached SessionEnd, once untouched for 7 days: `state/subagents/<session>/` (subagent Start markers), `state/bypass/<session>/` (bypass claims) and `state/commits/<session>/` (the per-session commit counter, cameronsjo/cadence-hooks#1599). It also removes `state/failopen-version-mismatch-<16 hex>` markers last written more than 7 days ago: the `version_mismatch` writer keeps one per (binary version, namespace, subcommand) pair to hold that pair to one `failopen.jsonl` row a day, and never deletes one itself, so they pile up with every upgrade. A marker for a pair that still fires is rewritten each day it fires, so it stays. Only regular files with that exact name shape are removed, never a symlink or a directory.
 
+A row that cannot be appended to its ledger is lost, and the hook goes on as if it had been. The writer records that as a `ledger_write_failed` row in `failopen.jsonl` naming the ledger, once per ledger per UTC day, and `doctor` warns about it for 7 days. The usual causes are a ledger that is a symlink or a directory, and one you cannot write. If `failopen.jsonl` or the whole directory cannot be written, no hook can record it, so `doctor` checks for that itself. A full disk is not detected.
+
 An archive that no longer decodes to the end (a truncated or damaged gzip member) is never appended to: the move fails with a `metrics_rotate_failed` row in `failopen.jsonl` naming it, that archive's segments stay, the archive is left as it is, and the rest of the run goes on with other archives (it writes no `rotate.last-success`). To recover, save its intact rows and rerun:
 
 ```bash
