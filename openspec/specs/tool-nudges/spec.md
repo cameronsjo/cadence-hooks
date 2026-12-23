@@ -243,6 +243,17 @@ Nudges from `warn-cron-datetime`, `warn-chezmoi-apply`, `warn-agent-dispatch`, `
 - **WHEN** the Bash command is `timeout 10 cargo test` on macOS
 - **THEN** the hook exits 0 with a nudge naming `perl -e 'alarm N; exec @ARGV' -- cmd`
 
+### Requirement: Deleting the plugin cache nudges
+`cadence-hooks guardrails warn-plugin-cache-delete` SHALL nudge, and never block, when a Bash command runs a recursive `rm` on `plugins/cache`, or a path inside it, in a folder named `.claude…` or under `$CLAUDE_CONFIG_DIR`. The nudge SHALL name `/reload-plugins` and `claude plugin update`.
+
+#### Scenario: One plugin's cached versions
+- **WHEN** the command is `rm -rf ~/.claude/plugins/cache/workbench/cadence`
+- **THEN** the hook exits 0 with a nudge naming `/reload-plugins`
+
+#### Scenario: A scratch folder
+- **WHEN** the command is `rm -rf /tmp/x/plugins/cache/workbench`
+- **THEN** the hook exits 0 with no output
+
 ### Requirement: hc send traps nudge every time
 `cadence-hooks guardrails warn-hc-send` SHALL nudge, and never block, on each `hc send` whose text is empty or blank, and on each whose text starts with a slash command. It SHALL NOT read a path such as `/Users/me/plan.md` as a slash command.
 

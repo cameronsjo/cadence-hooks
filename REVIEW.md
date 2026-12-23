@@ -44,7 +44,7 @@ Do not repeat what these checks cover. The skip does not apply to a check whose 
 
 - `cargo fmt` and `cargo clippy -D warnings` on Linux and Windows, and `cargo test --workspace` on Linux, Windows and macOS. Nothing lints macOS-only code.
 - Release-profile timing budgets, and tests that write to the default metrics directory.
-- New `CHANGELOG.md` bullets sitting under `[Unreleased]`.
+- The format of new `changes/` entries, and direct `CHANGELOG.md` bullets sitting under `[Unreleased]`.
 - OpenSpec validation, and the pinned CLI path and tool grants in the generated OpenSpec skills. Other text in those skills is not checked.
 - `cargo audit` and `cargo deny` (bans, licenses, sources). `deny.toml` allows wildcard versions, so check new dependencies for them.
 

@@ -148,7 +148,7 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 - **THEN** that hook still runs
 
 #### Scenario: Masking survives a disable
-- **WHEN** `CADENCE_DISABLE=redact-secret-output` and a Bash result prints a credential token
+- **WHEN** `CADENCE_DISABLE=redact-secret-output`, neither `CADENCE_ALLOW_SECRET_OUTPUT` nor `CADENCE_BYPASS=1` is set, and a Bash result prints a credential token
 - **THEN** `cadence redact-secret-output` still returns the output with the token masked
 
 #### Scenario: Space-separated list
@@ -347,6 +347,21 @@ When a payload's `tool_response` is an object and one of its modeled fields has 
 #### Scenario: Mistyped response field
 - **WHEN** an `ExitPlanMode` `tool_response` carries `isAgent: false`, a plan, and a `filePath` that is a JSON object
 - **THEN** the parsed response keeps `isAgent` and the plan, drops `filePath`, and a `schema_drift` row naming `filePath` is still written
+
+### Requirement: Only a Skill call's args is typed
+`tool_input.args` SHALL be typed as a string only when `tool_name` is `Skill`. A non-string `args` on any other tool SHALL be dropped from the typed input before the schema drift check, SHALL NOT write a `schema_drift` row, and its value MUST NOT be logged. For an MCP call (`mcp__*`) the value SHALL stay in the raw `tool_input` snapshot that the external-posting content guards scan.
+
+#### Scenario: Workflow args object
+- **WHEN** a `Workflow` payload's `tool_input.args` is a JSON object
+- **THEN** no `schema_drift` row is written, and the parsed input has no `args`
+
+#### Scenario: Skill args object
+- **WHEN** a `Skill` payload's `tool_input.args` is a JSON object
+- **THEN** the `schema_drift` row has `toolName` `Skill` and `field` `args`, and does not contain the object's text
+
+#### Scenario: MCP args object
+- **WHEN** an `mcp__github__create_issue` payload's `tool_input.args` is a JSON object holding a string
+- **THEN** no `schema_drift` row is written, the typed input has no `args`, and the raw MCP `tool_input` snapshot still holds the nested string
 
 ### Requirement: Version-mismatch notice once a day
 The notice for an unknown subcommand run with a hook payload on stdin, and for an unknown `group` member, SHALL show once per UTC day for each binary version, namespace and hook. A repeat that day MUST NOT print it: a standalone run exits 0 with no stderr, and a group drops the notice. The `version_mismatch` row is unchanged. A group's notice SHALL say the member did not run and name `cadence-hooks doctor` for the update command. An unreadable or unwritable marker MUST show the notice again.

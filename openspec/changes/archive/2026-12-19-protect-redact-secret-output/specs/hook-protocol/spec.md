@@ -17,7 +17,7 @@
 
 
 #### Scenario: Masking survives a disable
-- **WHEN** `CADENCE_DISABLE=redact-secret-output` and a Bash result prints a credential token
+- **WHEN** `CADENCE_DISABLE=redact-secret-output`, neither `CADENCE_ALLOW_SECRET_OUTPUT` nor `CADENCE_BYPASS=1` is set, and a Bash result prints a credential token
 - **THEN** `cadence redact-secret-output` still returns the output with the token masked
 
 ### Requirement: Session-start enforcement report

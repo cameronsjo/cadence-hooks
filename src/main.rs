@@ -451,6 +451,10 @@ enum GuardrailsCommands {
     GuardOpVaultScan,
     /// Ask before docker rm removes a container (confirm tier: an identical retry passes once)
     GuardContainerRm,
+    /// Block setting CLAUDE_CODE_OAUTH_TOKEN on macOS, which can delete the Keychain login
+    GuardOauthToken,
+    /// Nudge when rm -r deletes from the plugin cache that running sessions load hooks from
+    WarnPluginCacheDelete,
     /// Nudge on hc send, which presses Enter: an empty text, a slash command, and once a session
     WarnHcSend,
     /// Block a sops decrypt whose plaintext is not consumed by an allowed tool
@@ -742,6 +746,8 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "verify-pr-autoclose-wait" => GuardrailsCommands::VerifyPrAutocloseWait,
             "guard-op-vault-scan" => GuardrailsCommands::GuardOpVaultScan,
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
+            "guard-oauth-token" => GuardrailsCommands::GuardOauthToken,
+            "warn-plugin-cache-delete" => GuardrailsCommands::WarnPluginCacheDelete,
             "warn-hc-send" => GuardrailsCommands::WarnHcSend,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
@@ -895,6 +901,8 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::VerifyPrAutocloseWait => "verify-pr-autoclose-wait",
             GuardrailsCommands::GuardOpVaultScan => "guard-op-vault-scan",
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
+            GuardrailsCommands::GuardOauthToken => "guard-oauth-token",
+            GuardrailsCommands::WarnPluginCacheDelete => "warn-plugin-cache-delete",
             GuardrailsCommands::WarnHcSend => "warn-hc-send",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
@@ -1177,6 +1185,14 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::GuardContainerRm => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::guard_container_rm::ContainerRmGuard),
+                pre,
+            ),
+            GuardrailsCommands::GuardOauthToken => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::guard_oauth_token::GuardOauthToken),
+                pre,
+            ),
+            GuardrailsCommands::WarnPluginCacheDelete => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_plugin_cache_delete::WarnPluginCacheDelete),
                 pre,
             ),
             GuardrailsCommands::WarnHcSend => CheckPlan::new(
