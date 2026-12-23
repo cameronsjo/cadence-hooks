@@ -308,9 +308,23 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
     ),
     // UserPromptSubmit wiring on the cadence plugin follows in a cadence PR.
     ("session nudge-desk-watch", "CAM-2555: cadence wiring PR"),
+    // Stop wiring on the cadence plugin follows in a cadence PR after release.
+    ("session stop-check", "cadence Stop wiring PR"),
     (
         "guardrails warn-shell-gate-traps",
         "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",
+    ),
+    (
+        "guardrails guard-oauth-token",
+        "2026-12-22 rules audit: cadence-guardrails wiring PR",
+    ),
+    (
+        "guardrails warn-plugin-cache-delete",
+        "2026-12-22 rules audit: cadence-guardrails wiring PR",
+    ),
+    (
+        "guardrails warn-hc-send",
+        "2026-12-22 rules audit: cadence-guardrails wiring PR",
     ),
 ];
 
@@ -2528,6 +2542,8 @@ fn main_rs_event_types() -> BTreeMap<String, String> {
             "PreToolUse"
         } else if window.contains(", prompt") || window.contains("prompt)") {
             "UserPromptSubmit"
+        } else if window.contains(", stop") || window.contains("stop)") {
+            "Stop"
         } else {
             continue;
         };
