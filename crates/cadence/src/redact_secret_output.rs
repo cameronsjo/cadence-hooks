@@ -140,7 +140,9 @@
 //!   where its name gives it away; its other copies stay readable. That
 //!   includes ordinary words (`postgres`), short values, and lowercase
 //!   hyphenated passwords or passphrases (`correct-horse-battery`) and
-//!   lowercase UUIDs, which look like resource names ([`echo_worthy`]).
+//!   lowercase UUIDs, which look like resource names, and lowercase
+//!   passwords shaped like an identifier (`pass4word`, `my_pass_1`)
+//!   ([`echo_worthy`]).
 //! - Anything the model reconstructs from the command text itself.
 
 use crate::credential_scan::{self, PEM_END_RE, PEM_KIND};
@@ -533,6 +535,21 @@ fn echo_core(raw: &str) -> &str {
 /// around identifiers and numbers only (`Optional[str]`, `map[string]string`,
 /// `[32]byte`, `interface{}`, `varchar(255)`, `Box<[u8; 32]>`).
 fn type_or_call_shape(v: &str) -> bool {
+    // A call or literal left open at the end of a line (`tokenizer.expect(`,
+    // `frozenset(`, `map[string]string{`), or a stray closer: code when what
+    // is left is an identifier, a type name or a type shape.
+    let unmatched_close = v.ends_with(')') && v.matches('(').count() < v.matches(')').count();
+    if let Some(head) = v
+        .strip_suffix(['(', '[', '{'])
+        .or(unmatched_close.then(|| &v[..v.len() - 1]))
+    {
+        let ident = !head.is_empty()
+            && head.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if ident || type_name(head) || type_or_call_shape(head) {
+            return true;
+        }
+    }
     if v.starts_with(['*', '&']) {
         return true;
     }
@@ -601,9 +618,48 @@ fn type_name(v: &str) -> bool {
     }
     if v.contains("::") || v.contains('.') {
         let segs: Vec<&str> = v.split("::").flat_map(|s| s.split('.')).collect();
-        return segs.len() > 1 && segs.iter().all(|s| ident(s));
+        return segs.len() > 1
+            && segs
+                .iter()
+                .all(|s| ident(s) || lower_ident(s) || camel_type(s));
     }
-    camel_type(v)
+    camel_type(v) || lower_ident(v)
+}
+
+/// A lowercase identifier as source code names a variable, module or C type:
+/// letters and digits split by `_` (`oauth2_scheme`, `sqlite3_int64`,
+/// `x25519_dalek`) or with digits inside a word (`oauth2Client`, `aws4auth`).
+/// Each `_` part alternates letters and digits at most twice, and a letter
+/// run after the first is at least two letters, so a random lowercase token
+/// (`a8f3k2m9x1`) is not one. A word with only trailing digits (`summer24`,
+/// `password123`) is a password shape, not an identifier.
+fn lower_ident(v: &str) -> bool {
+    if !v.starts_with(|c: char| c.is_ascii_lowercase())
+        || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let inner_digits = v
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0].is_ascii_digit() && w[1].is_ascii_alphabetic());
+    if !v.contains('_') && !inner_digits {
+        return false;
+    }
+    v.split('_').all(|seg| {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut runs: Vec<(bool, usize)> = Vec::new();
+        for c in seg.chars() {
+            let digit = c.is_ascii_digit();
+            match runs.last_mut() {
+                Some((d, n)) if *d == digit => *n += 1,
+                _ => runs.push((digit, 1)),
+            }
+        }
+        runs.len() <= 3 && runs.iter().skip(1).all(|&(digit, n)| digit || n >= 2)
+    })
 }
 
 /// [`type_name`] for one CamelCase word: starts upper case, every lowercase
@@ -5500,10 +5556,10 @@ mod tests {
         // Sixteen values one byte short of the longest leave 16 bytes: a
         // longest value no longer fits, a 16-byte value fits exactly.
         let mut vals: Vec<String> = (0..16u8)
-            .map(|i| format!("{}1{}", (b'a' + i) as char, "x".repeat(MAX_ECHO - 3)))
+            .map(|i| format!("{}1{}", (b'A' + i) as char, "x".repeat(MAX_ECHO - 3)))
             .collect();
-        vals.push(format!("z1{}", "y".repeat(MAX_ECHO - 2)));
-        vals.push("exactfit16bytes!".to_string());
+        vals.push(format!("Z1{}", "y".repeat(MAX_ECHO - 2)));
+        vals.push("Ex4ctF1t16bytes!".to_string());
         let text: String = vals.iter().map(|v| format!("password={v}\n")).collect();
         let spans = detector_spans(&text);
         let kept = masked_values(&[text.as_str()], &[spans]);
@@ -5743,6 +5799,32 @@ mod tests {
             ["wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"].concat(),
             "https://user:Zq9vKx7Wp2@db.example.com/x".to_string(),
         ] {
+            let out = masked(&format!("secret: {v}\nsee {v}\n"));
+            assert!(!out.contains(&format!("see {v}")), "{v} -> {out}");
+        }
+    }
+
+    /// #1908 security review at `174e58e`: a call or literal left open at
+    /// the end of a line, and a lowercase identifier with an underscore or
+    /// inner digits, are not looked for elsewhere; each row first proves the
+    /// name masked it. A word with trailing digits is still a password.
+    #[test]
+    fn open_calls_and_lower_identifiers_are_not_echo_masked() {
+        let m = NAMED_MARK;
+        for v in [
+            "tokenizer.expect(",
+            "frozenset(",
+            "map[string]string{",
+            "oauth2Client",
+            "oauth2_scheme",
+            "x25519_dalek::StaticSecret",
+            "aws4auth",
+            "sqlite3_int64",
+        ] {
+            let out = masked(&format!("secret: {v}\nsee {v}\n"));
+            assert_eq!(out, format!("secret: {m}\nsee {v}\n"), "{v}");
+        }
+        for v in ["Hunter42xQ", "summer24", "password123"] {
             let out = masked(&format!("secret: {v}\nsee {v}\n"));
             assert!(!out.contains(&format!("see {v}")), "{v} -> {out}");
         }

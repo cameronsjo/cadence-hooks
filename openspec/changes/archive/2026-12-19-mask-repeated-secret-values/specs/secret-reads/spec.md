@@ -55,8 +55,12 @@ Once `redact-secret-output` masks a credential-shaped value (8+ characters, not 
 - **WHEN** a Bash command prints `secret: op://Private/github/token`, `secret: ghcr.io/acme/auth:v1.2.3`, `secret: AccessToken?` or `secret: 2026-12-22T10:00:00Z` and later the same text
 - **THEN** the hook leaves the later copy readable
 
+#### Scenario: An open call or a lowercase identifier
+- **WHEN** a Bash command prints `secret: tokenizer.expect(` or `auth: oauth2Client,` and later the same text
+- **THEN** the hook leaves the later copy readable
+
 #### Scenario: A password shaped like a word and digits
-- **WHEN** a Bash command prints `secret: Summer24` and later `Summer24`
+- **WHEN** a Bash command prints `secret: Summer24` or `secret: password123` and later the same value
 - **THEN** the hook masks the later copy
 
 #### Scenario: Many distinct values
