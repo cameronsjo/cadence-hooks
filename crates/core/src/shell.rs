@@ -4104,6 +4104,42 @@ const REVIEW_FLAGS: FlagGrammar = FlagGrammar {
     reads_head: false,
 };
 
+/// The flags of `gh pr revert`, `gh run cancel`, `gh run rerun` and `gh cache
+/// delete` (gh 2.89.0 `--help`), read as [`REVIEW_FLAGS`] is: the no-value
+/// halves decide whether a `-R` after one of them is certain. `gh run delete`
+/// has no flags of its own.
+const REVERT_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "bFt",
+    short_bools: "dh",
+    long_values: &["body", "body-file", "title"],
+    long_bools: &["draft", "help"],
+    reads_head: false,
+};
+
+const RUN_CANCEL_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "",
+    short_bools: "h",
+    long_values: &[],
+    long_bools: &["force", "help"],
+    reads_head: false,
+};
+
+const RUN_RERUN_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "j",
+    short_bools: "dh",
+    long_values: &["job"],
+    long_bools: &["debug", "failed", "help"],
+    reads_head: false,
+};
+
+const CACHE_DELETE_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "r",
+    short_bools: "ah",
+    long_values: &["ref"],
+    long_bools: &["all", "help", "succeed-on-no-caches"],
+    reads_head: false,
+};
+
 const MERGE_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "AbFt",
     short_bools: "dhmrs",
@@ -4664,6 +4700,10 @@ fn repo_flag_grammar(argv: &[String]) -> Option<&'static FlagGrammar> {
     match gh_command_path(argv, 2).as_slice() {
         ["pr", "review"] => Some(&REVIEW_FLAGS),
         ["pr", "ready"] => Some(&READY_FLAGS),
+        ["pr", "revert"] => Some(&REVERT_FLAGS),
+        ["run", "cancel"] => Some(&RUN_CANCEL_FLAGS),
+        ["run", "rerun"] => Some(&RUN_RERUN_FLAGS),
+        ["cache", "delete"] => Some(&CACHE_DELETE_FLAGS),
         _ => None,
     }
 }
@@ -4860,6 +4900,7 @@ const GH_SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
     ("pr", "edit", GH_EDIT_VALUE_FLAGS, "tbFBm"),
     ("pr", "review", &["--body", "--body-file"], "bF"),
     ("pr", "ready", &[], ""),
+    ("pr", "revert", &["--body", "--body-file", "--title"], "bFt"),
     ("pr", "reopen", &["--comment"], "c"),
     ("pr", "lock", &["--reason"], "r"),
     ("pr", "unlock", &[], ""),
@@ -19485,6 +19526,14 @@ mod tests {
             // `gh pr review`'s booleans, long and short.
             ("gh pr review 1 --approve -R own/a", target("own/a")),
             ("gh pr review 1 -a -R own/a", target("own/a")),
+            ("gh pr revert 1 -d -R own/a", target("own/a")),
+            ("gh run cancel 1 --force -R own/a", target("own/a")),
+            ("gh run rerun 1 --failed -d -R own/a", target("own/a")),
+            ("gh cache delete -a -R own/a", target("own/a")),
+            (
+                "gh cache delete --all --succeed-on-no-caches -R own/a",
+                target("own/a"),
+            ),
             ("gh pr review 1 --comment -R own/a", target("own/a")),
             ("gh pr review 1 -c -R own/a", target("own/a")),
             ("gh pr review 1 --request-changes -R own/a", target("own/a")),

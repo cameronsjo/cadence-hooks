@@ -114,7 +114,7 @@ const REPO_TARGET_VERBS: &[&str] = &[
 /// for them names the argument, never `-R` (cameronsjo/cadence-hooks#1491).
 /// `rename` is left out because its argument is the new name and it does take
 /// `-R`. `fork` lands under the operator's account, and `clone` is a read.
-const REPO_ARGUMENT_VERBS: &[&str] = &["archive", "delete", "edit", "create"];
+const REPO_ARGUMENT_VERBS: &[&str] = &["archive", "unarchive", "delete", "edit", "create"];
 
 /// The write verbs among [`WRITE_ACTIONS`] and [`WRITE_ACTIONS_EXTRA`] whose
 /// unowned-target fix may keep the repo's name under an allowed owner
@@ -242,6 +242,11 @@ fn argv_names_write(segment: &str) -> bool {
 /// and `pkg/cmd/repo/autolink/{create,delete}`; `new` is `create`'s alias).
 /// Both groups take `-R` and read `GH_REPO`. The pair returned for them is
 /// `[repo, deploy-key]` or `[repo, autolink]`.
+///
+/// So are the Actions run and cache writes, `gh pr revert` and `gh repo
+/// unarchive` (cameronsjo/cadence-hooks#1527). `gh issue pin`, `gh pr
+/// update-branch` and `gh repo sync` are left out on purpose: each is easy to
+/// undo.
 fn argv_write_path(argv: &[String]) -> Option<[&str; 2]> {
     let path = gh_command_path(argv, 3);
     let [group, verb, ..] = path[..] else {
@@ -251,6 +256,15 @@ fn argv_write_path(argv: &[String]) -> Option<[&str; 2]> {
         path[..],
         ["repo", "deploy-key", "add" | "delete"]
             | ["repo", "autolink", "create" | "new" | "delete"]
+    ) {
+        return Some([group, verb]);
+    }
+    if matches!(
+        (group, verb),
+        ("run", "delete" | "cancel" | "rerun")
+            | ("cache", "delete")
+            | ("pr", "revert")
+            | ("repo", "unarchive")
     ) {
         return Some([group, verb]);
     }
@@ -1282,8 +1296,8 @@ fn inline_gh_repo(command: &str) -> Option<String> {
 
 /// The `gh repo` verbs that read `GH_REPO`: the ones gh gives `-R`
 /// (`cmdutil.EnableRepoOverride` in gh 2.104.0's `pkg/cmd/repo/rename`,
-/// `deploy-key` and `autolink`). `create`, `edit`, `archive`, `delete` and
-/// `fork` take their repository from an argument or the checkout and never
+/// `deploy-key` and `autolink`). `create`, `edit`, `archive`, `unarchive`,
+/// `delete` and `fork` take their repository from an argument or the checkout and never
 /// read it.
 const REPO_VERBS_READING_GH_REPO: &[&str] = &["rename", "deploy-key", "autolink"];
 
@@ -5564,6 +5578,126 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn run_cache_revert_and_unarchive_writes_are_judged() {
+        // cameronsjo/cadence-hooks#1527: these verbs block on an unowned
+        // repo, on the same targets as every other write.
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let unowned = origin_checkout("https://github.com/evil/up.git");
+        with_env(&owners_env(), || {
+            let check = |command: &str, dir: &tempfile::TempDir, want: bool| {
+                let cwd = dir.path().to_str().expect("utf-8 path");
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+            };
+            for write in [
+                "run delete 5",
+                "run cancel 5",
+                "run cancel 5 --force",
+                "run rerun 5",
+                "run rerun 5 --failed",
+                "run rerun 5 -d",
+                "run rerun --job 7",
+                "cache delete --all",
+                "cache delete -a --succeed-on-no-caches",
+                "cache delete key --ref refs/heads/x",
+                "pr revert 5",
+                "pr revert 5 --title t --body b",
+                "pr revert 5 --draft",
+            ] {
+                check(&format!("gh {write} -R evil/x"), &owned, true);
+                check(&format!("gh -R evil/x {write}"), &owned, true);
+                check(&format!("GH_REPO=evil/x gh {write}"), &owned, true);
+                check(&format!("gh {write}"), &unowned, true);
+                // An owned target never blocks, wherever the command runs.
+                check(&format!("gh {write}"), &owned, false);
+                check(&format!("gh {write} -R cameronsjo/x"), &owned, false);
+                check(&format!("gh {write} -R cameronsjo/x"), &unowned, false);
+                check(&format!("GH_REPO=cameronsjo/x gh {write}"), &unowned, false);
+                // A target the guard cannot read is allowed (ADR-0046 rule 3).
+                check(&format!("gh {write} -R \"$REPO\""), &owned, false);
+            }
+            // `gh repo unarchive` names its repo by argument and has no `-R`.
+            for (command, dir, want) in [
+                ("gh repo unarchive evil/x --yes", &owned, true),
+                ("gh repo unarchive --yes evil/x", &owned, true),
+                ("gh repo unarchive -y", &unowned, true),
+                ("gh repo unarchive cameronsjo/x --yes", &unowned, false),
+                ("gh repo unarchive --yes", &owned, false),
+                // gh reads a PR URL before `-R` and the checkout.
+                (
+                    "gh pr revert https://github.com/evil/x/pull/1",
+                    &owned,
+                    true,
+                ),
+                (
+                    "gh pr revert https://github.com/cameronsjo/x/pull/1",
+                    &unowned,
+                    false,
+                ),
+                (
+                    "gh pr revert 5 --body https://github.com/evil/x/pull/1",
+                    &owned,
+                    false,
+                ),
+            ] {
+                check(command, dir, want);
+            }
+        });
+    }
+
+    #[test]
+    fn verbs_left_out_of_the_write_set_still_allow() {
+        // cameronsjo/cadence-hooks#1527 left these alone, and the words of a
+        // judged verb inside a quoted value are not a write.
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let cwd = owned.path().to_str().expect("utf-8 path");
+        with_env(&owners_env(), || {
+            for command in [
+                "gh issue pin 5 -R evil/x",
+                "gh issue unpin 5 -R evil/x",
+                "gh pr update-branch 5 -R evil/x",
+                "gh repo sync evil/x",
+                "gh run list -R evil/x",
+                "gh run view 5 --log-failed -R evil/x",
+                "gh run watch 5 -R evil/x",
+                "gh run download 5 -R evil/x",
+                "gh cache list -R evil/x",
+                "gh issue list --search \"gh run cancel\" -R evil/x",
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert!(!blocks(&result), "{command}: {}", msg(&result));
+            }
+        });
+    }
+
+    #[test]
+    fn run_cache_revert_and_unarchive_fixes_name_a_usable_target() {
+        // `gh repo unarchive` rejects `-R`, so its fix names the argument. The
+        // rest change something that exists, so no fix keeps the repo's name,
+        // beside a create either (cameronsjo/cadence-hooks#1527).
+        for (command, fix) in [
+            (
+                "gh repo unarchive work-org/thing --yes",
+                "gh repo unarchive cameronsjo/<repo>",
+            ),
+            ("gh run delete 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            ("gh run cancel 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            ("gh run rerun 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            (
+                "gh cache delete k -R work-org/thing",
+                "-R cameronsjo/<repo>",
+            ),
+            ("gh pr revert 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            (
+                "gh issue create -R work-org/thing -t x -b y && gh run cancel 5",
+                "-R cameronsjo/<repo>",
+            ),
+        ] {
+            assert_eq!(unowned_fix(command, "/tmp"), fix, "{command}");
+        }
     }
 
     #[test]
@@ -11461,6 +11595,8 @@ mod tests {
             (format!("gh pr merge -m {URL_W}"), w()),
             (format!("gh pr review -c {URL_W}"), w()),
             (format!("gh pr lock {ISSUE_W}"), w()),
+            (format!("gh pr revert -d {URL_W}"), w()),
+            (format!("gh pr revert --title t {URL_W}"), w()),
             (format!("gh issue close {ISSUE_W}"), w()),
             (format!("gh issue edit 5 {ISSUE_W}"), w()),
             // A flag's value, a second argument, a read or another verb.
@@ -11470,6 +11606,8 @@ mod tests {
             (format!("gh pr comment --body {URL_W} 5"), vec![]),
             (format!("gh pr comment --attach {URL_W} 5"), vec![]),
             (format!("gh pr close -c {URL_W} 5"), vec![]),
+            (format!("gh pr revert -b {URL_W} 5"), vec![]),
+            (format!("gh pr revert -F {URL_W} 5"), vec![]),
             (format!("gh pr close 5 -c {URL_W}"), vec![]),
             (format!("gh pr merge 5 -t {URL_W}"), vec![]),
             (format!("gh pr merge 5 {URL_W}"), vec![]),
