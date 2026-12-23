@@ -33,7 +33,6 @@ use cadence_hooks_core::{AskQuestion, Logger, MetricsInput};
 use cadence_hooks_rules::askuserquestion::{is_recommended_label, stance};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
 
 /// Appends an `asked`/`answered` line to `askuserquestion.jsonl`.
 pub struct LogAskUserQuestion;
@@ -84,17 +83,7 @@ impl Logger for LogAskUserQuestion {
         };
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-
-        if let Ok(mut file) = common::open_ledger(dir.join("askuserquestion.jsonl")) {
-            // Single `write_all` of record + newline so concurrent appends from
-            // other sessions can't interleave (mirrors log_commit / log_polish_nudge).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "askuserquestion.jsonl", &record);
     }
 }
 

@@ -15,7 +15,6 @@
 
 use crate::common;
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// Schema version stamped on every `guard_nudges.jsonl` row. A new stream.
 const GUARD_NUDGE_SCHEMA_VERSION: u32 = 1;
@@ -69,16 +68,7 @@ pub fn log_guard_nudge(
         &common::repo_basename(cwd),
     );
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(mut handle) = common::open_ledger(dir.join("guard_nudges.jsonl")) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = handle.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, "guard_nudges.jsonl", &record);
 }
 
 #[cfg(test)]

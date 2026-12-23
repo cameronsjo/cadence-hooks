@@ -202,7 +202,7 @@ Hooks SHALL append JSONL rows under the metrics directory (`CADENCE_METRICS_DIR`
 
 #### Scenario: Fail-open reasons
 - **WHEN** a hook fails open
-- **THEN** the `failopen.jsonl` row's `reason` is one of `parse`, `panic`, `version_mismatch`, `unreadable_input`, `schema_drift`, `deadline`, `deadline_block_suppressed`, `group_deadline`, `group_spawn` or `unjudged`
+- **THEN** the `failopen.jsonl` row's `reason` is one of `parse`, `panic`, `version_mismatch`, `unreadable_input`, `schema_drift`, `deadline`, `deadline_block_suppressed`, `group_deadline`, `group_spawn`, `unjudged` or `ledger_write_failed`
 
 ### Requirement: Ledgers stay private and harmless
 Ledger rows MUST name the hook, event, tool and repo, but MUST NOT contain command text, file paths or edited content. A failed ledger write MUST NOT change any verdict, message or exit code.
@@ -422,3 +422,14 @@ Every PreToolUse block (exit 2) SHALL say once in its stderr that this call did 
 #### Scenario: PostToolUse block
 - **WHEN** a hook blocks on PostToolUse
 - **THEN** stderr carries no line about other tool calls
+
+### Requirement: A logged tool's non-object input is drift
+A `Skill` or `AskUserQuestion` payload whose `tool_input` is a string, array, number or boolean SHALL write a `schema_drift` row whose `field` is `tool_input`, because a logger reads its row from that object. A non-object `tool_input` of any other tool MUST NOT write a `schema_drift` row.
+
+#### Scenario: Skill input is a string
+- **WHEN** a `Skill` payload's `tool_input` is a string and `metrics log-skill` runs
+- **THEN** the `skills.jsonl` row has a null `skill`, and `failopen.jsonl` gains a `schema_drift` row with `toolName` `Skill` that does not contain the string
+
+#### Scenario: Read input is a string
+- **WHEN** a `Read` payload's `tool_input` is a string
+- **THEN** no `schema_drift` row is written

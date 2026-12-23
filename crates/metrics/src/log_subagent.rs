@@ -19,7 +19,6 @@ use crate::transcript::{TranscriptScan, UsageScan, scan_transcript};
 use cadence_hooks_core::transcript::read_transcript_capped;
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Appends a line to `subagents.jsonl` for each subagent lifecycle event.
@@ -42,10 +41,6 @@ impl Logger for LogSubagent {
         }
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-
         let debug = std::env::var("CADENCE_METRICS_DEBUG").as_deref() == Ok("1");
         let mut record = build_subagent_record(input, &common::utc_timestamp(), debug);
         let marker = start_marker_path(
@@ -82,15 +77,7 @@ impl Logger for LogSubagent {
             }
         }
 
-        if let Ok(mut file) = common::open_ledger(dir.join("subagents.jsonl")) {
-            // Build the whole line (record + newline) and write it in one
-            // write_all, matching log_commit.rs — a single O_APPEND write is
-            // atomic, so concurrent appends from parallel subagents can't
-            // interleave a record with its trailing newline (#94).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "subagents.jsonl", &record);
     }
 }
 
@@ -147,7 +134,7 @@ fn write_start_marker(marker: &Path, ms: u64) {
         && common::create_private_dir(parent).is_ok()
         && let Ok(mut file) = common::open_state_marker(marker, false)
     {
-        let _ = file.write_all(ms.to_string().as_bytes());
+        let _ = std::io::Write::write_all(&mut file, ms.to_string().as_bytes());
     }
 }
 
