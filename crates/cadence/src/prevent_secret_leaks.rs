@@ -10,6 +10,7 @@
 //! (.env.example, .env.test) are always allowed. Environment dumps nudge.
 
 use crate::forgectl_hint::{HintKind, with_forgectl_hint};
+use crate::scratch_env::scratch_env_read_allowed;
 use crate::secret_patterns::{
     FileUse, Filename, ProgramOpen, curl_file_values, envrc_carveout_allows, is_ambiguous,
     is_blocked, is_safe_template, is_secret_name_at, is_secret_shaped_var_name, program_opens,
@@ -3166,6 +3167,12 @@ fn bash_leaks_secrets(
                 if envrc_bash_read_allowed(&token, cwd, || *command_has_cd, || *envrc_replaceable) {
                     continue;
                 }
+                // Another segment could put different content at the path
+                // before the read, as with `.envrc` (#1078).
+                let path = token.strip_prefix('@').unwrap_or(&token);
+                if scratch_env_read_allowed(path) && !*envrc_replaceable {
+                    continue;
+                }
                 return Some(read_block(&verb, &token, detect));
             }
             if depth < NESTED_SCAN_DEPTH {
@@ -3272,7 +3279,10 @@ impl Check for SecretLeaksGuard {
                 }
 
                 if is_blocked(filename, &path) {
-                    if envrc_read_allowed(filename, raw_file_path(input)) {
+                    let raw = raw_file_path(input);
+                    if envrc_read_allowed(filename, raw)
+                        || raw.is_some_and(scratch_env_read_allowed)
+                    {
                         return CheckResult::allow();
                     }
                     return CheckResult::block(with_forgectl_hint(
@@ -3310,7 +3320,10 @@ impl Check for SecretLeaksGuard {
                 }
 
                 if is_blocked(filename, &path) {
-                    if envrc_read_allowed(filename, raw_file_path(input)) {
+                    let raw = raw_file_path(input);
+                    if envrc_read_allowed(filename, raw)
+                        || raw.is_some_and(scratch_env_read_allowed)
+                    {
                         return CheckResult::allow();
                     }
                     return CheckResult::block(with_forgectl_hint(
@@ -3363,6 +3376,38 @@ mod tests {
 
     use cadence_hooks_core::test_builders::make_bash as make_bash_input;
     use cadence_hooks_core::test_builders::make_bash_with_cwd;
+
+    #[test]
+    fn a_plain_scratch_env_file_can_be_read_and_a_secret_one_cannot() {
+        // cameronsjo/cadence-hooks#1849.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("context.env");
+        let secret = dir.path().join("copy.env");
+        std::fs::write(&plain, "PR_NUMBER=42\nBASE_REF=main\n").unwrap();
+        std::fs::write(&secret, "PR_NUMBER=42\nAPI_KEY=abc\n").unwrap();
+        let (plain, secret) = (plain.display().to_string(), secret.display().to_string());
+        if !crate::redact_external_content::is_local_temp_file(&plain) {
+            eprintln!("skipped: TMPDIR is not a system temp dir");
+            return;
+        }
+        let run = |i: &HookInput| SecretLeaksGuard::default().run(i).outcome;
+        let allow = cadence_hooks_core::Outcome::Allow;
+        let block = cadence_hooks_core::Outcome::Block;
+        assert_eq!(run(&make_read_input(&plain)), allow);
+        assert_eq!(run(&make_read_input(&secret)), block);
+        for (cmd, want) in [
+            (format!("cat {plain}"), allow),
+            (format!("grep PR_NUMBER {plain} | cut -d= -f2"), allow),
+            (format!("source {plain} && echo \"$PR_NUMBER\""), block),
+            (format!("cat {secret}"), block),
+            (format!("cat {plain} {secret}"), block),
+            // The file read is not the file judged.
+            (format!("cp ~/app/.env {plain}; cat {plain}"), block),
+            (format!("cat {}/*.env", dir.path().display()), block),
+        ] {
+            assert_eq!(run(&make_bash_input(&cmd)), want, "{cmd}");
+        }
+    }
 
     #[test]
     fn enumerated_readers_block_literal_secret_names() {

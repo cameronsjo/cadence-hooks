@@ -77,6 +77,16 @@ pub(super) fn is_provably_local(file_path: Option<&str>) -> bool {
     is_provably_local_in(file_path, &LocalRoots::current())
 }
 
+/// Is `path` a file in a system temp dir, with every other condition
+/// [`is_provably_local`] sets (resolved links, no repo, no sync or mount)?
+pub(crate) fn is_local_temp_file(path: &str) -> bool {
+    let roots = LocalRoots {
+        home: None,
+        system_temp: true,
+    };
+    is_provably_local_in(Some(path), &roots)
+}
+
 /// [`is_provably_local`] against explicit roots, so tests can place a home
 /// directory outside the system temp dirs.
 fn is_provably_local_in(file_path: Option<&str>, roots: &LocalRoots) -> bool {
