@@ -3030,8 +3030,9 @@ fn shell_options(argv: &[String]) -> ShellOptions {
 /// A pattern that matches a setting's name and nothing after its `=`, from
 /// the start of the line: `^[A-Z_]+=`, `^DB_[A-Z]*=`. Without the `=`, or with
 /// a class such as `[^=]`, a later line of a multi-line value would match too.
+/// Only the usual ranges count: `[0-z]` holds `=`.
 static KEY_NAME_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\^(?:[A-Za-z0-9_]|\[[A-Za-z0-9_-]+\](?:[+*]|\\\+)?)+=$")
+    Regex::new(r"^\^(?:[A-Za-z0-9_]|\[(?:a-z|A-Z|0-9|[A-Za-z0-9_])+\](?:[+*]|\\\+)?)+=$")
         .expect("key name pattern compiles")
 });
 
@@ -7107,6 +7108,7 @@ mod tests {
                 r"grep -oE '[A-Za-z_]+=' .env",
                 r"grep -E '^[A-Za-z_]+=' .env",
                 r"grep -oE '^[A-Za-z_=]+=' .env",
+                r"grep -oE '^[0-z]+=' .env",
                 r"grep -ozE '^[^=]*=' .env",
                 r"rg -oU '^[^=]*=' .env",
                 r"rg -o -r x '^[A-Z]+=' .env",
