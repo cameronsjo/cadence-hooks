@@ -4,8 +4,9 @@
 //! # Why this exists
 //!
 //! A control that cannot go red is not a control. `trash-guard` blocks in four
-//! independent routes — a deleting verb, a clobbering redirect, a harness
-//! delete (`Edit` with `operation: "delete"`), and an empty `Write` — and a
+//! independent routes — a deleting verb, a clobbering redirect, an MCP
+//! delete tool (`mcp__*delete*`, normalized to `operation: "delete"`), and an
+//! empty `Write` — and a
 //! change to one of them (a refactor, a peel that stops peeling, a vault-path
 //! resolver that stops resolving) leaves the others green. `Allow` is a silent
 //! exit 0, so "inspected and allowed" and "never looked" are byte-identical
@@ -29,7 +30,7 @@
 //! | `rm <file>` from the vault, through the hook entry point | Block |
 //! | `rm <absolute vault path>` from outside it | Block |
 //! | `: > <file>` on an existing vault file | Block |
-//! | `Edit` `operation: "delete"` of a vault path, through the entry point | Block |
+//! | `mcp__obsidian__delete_note` of a vault path, through the entry point | Block |
 //! | `Write` of empty content to an existing vault file | Block |
 //! | `npm run format` from the vault (control) | Allow |
 //! | `Write` of real content to an existing vault file (control) | Allow |
@@ -149,11 +150,11 @@ fn run_probes(vault: &str) -> Result<Vec<Probe>, String> {
         )?),
     });
     probes.push(Probe {
-        route: "harness delete of a vault path",
+        route: "MCP delete of a vault path",
         expected: Outcome::Block,
         actual: entry(&payload(
-            "Edit",
-            serde_json::json!({ "file_path": probe_path, "operation": "delete" }),
+            "mcp__obsidian__delete_note",
+            serde_json::json!({ "path": probe_path }),
             "/",
         )?),
     });

@@ -451,6 +451,12 @@ enum GuardrailsCommands {
     GuardOpVaultScan,
     /// Ask before docker rm removes a container (confirm tier: an identical retry passes once)
     GuardContainerRm,
+    /// Block setting CLAUDE_CODE_OAUTH_TOKEN on macOS, which can delete the Keychain login
+    GuardOauthToken,
+    /// Nudge when rm -r deletes from the plugin cache that running sessions load hooks from
+    WarnPluginCacheDelete,
+    /// Nudge on hc send, which presses Enter: an empty text, a slash command, and once a session
+    WarnHcSend,
     /// Block a sops decrypt whose plaintext is not consumed by an allowed tool
     GuardSopsDecrypt,
     /// Block an unscrubbed Write/Edit (or any Bash write) into $CADENCE_RUNBOOKS_DIR
@@ -640,6 +646,8 @@ enum SessionCommands {
     NudgeContext,
     /// Remind once to start `forgectl desk watch` after a desk add or ask no watch covered (UserPromptSubmit)
     NudgeDeskWatch,
+    /// Run the repo's scripts/check.sh when an unattended worker stops, and send it back while the check fails (Stop)
+    StopCheck,
     /// Wall-clock stopwatch: start, lap, or stop a named timer (stop logs to timers.jsonl)
     Timer {
         /// start | lap | stop
@@ -740,6 +748,9 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "verify-pr-autoclose-wait" => GuardrailsCommands::VerifyPrAutocloseWait,
             "guard-op-vault-scan" => GuardrailsCommands::GuardOpVaultScan,
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
+            "guard-oauth-token" => GuardrailsCommands::GuardOauthToken,
+            "warn-plugin-cache-delete" => GuardrailsCommands::WarnPluginCacheDelete,
+            "warn-hc-send" => GuardrailsCommands::WarnHcSend,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
             "warn-gh-merge-preflight" => GuardrailsCommands::WarnGhMergePreflight,
@@ -796,6 +807,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "nudge-afk-gap" => SessionCommands::NudgeAfkGap,
             "nudge-context" => SessionCommands::NudgeContext,
             "nudge-desk-watch" => SessionCommands::NudgeDeskWatch,
+            "stop-check" => SessionCommands::StopCheck,
             "plan-driver" => SessionCommands::PlanDriver,
             _ => return None,
         }),
@@ -892,6 +904,9 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::VerifyPrAutocloseWait => "verify-pr-autoclose-wait",
             GuardrailsCommands::GuardOpVaultScan => "guard-op-vault-scan",
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
+            GuardrailsCommands::GuardOauthToken => "guard-oauth-token",
+            GuardrailsCommands::WarnPluginCacheDelete => "warn-plugin-cache-delete",
+            GuardrailsCommands::WarnHcSend => "warn-hc-send",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
             GuardrailsCommands::WarnGhMergePreflight => "warn-gh-merge-preflight",
@@ -957,6 +972,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             SessionCommands::NudgeAfkGap => "nudge-afk-gap",
             SessionCommands::NudgeContext => "nudge-context",
             SessionCommands::NudgeDeskWatch => "nudge-desk-watch",
+            SessionCommands::StopCheck => "stop-check",
             SessionCommands::PlanDriver => "plan-driver",
             // declare, status, plans, and timer are CLI actions, not hooks — no
             // hooks.json wiring and not subject to CADENCE_DISABLE (same
@@ -1015,6 +1031,7 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
     let post = HookEvent::PostToolUse;
     let session = HookEvent::SessionStart;
     let prompt = HookEvent::UserPromptSubmit;
+    let stop = HookEvent::Stop;
     let pre_model_switch = HookEvent::PreModelSwitch;
     Some(match cmd {
         Commands::Cadence(cmd) => match cmd {
@@ -1175,6 +1192,18 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_guardrails::guard_container_rm::ContainerRmGuard),
                 pre,
             ),
+            GuardrailsCommands::GuardOauthToken => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::guard_oauth_token::GuardOauthToken),
+                pre,
+            ),
+            GuardrailsCommands::WarnPluginCacheDelete => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_plugin_cache_delete::WarnPluginCacheDelete),
+                pre,
+            ),
+            GuardrailsCommands::WarnHcSend => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_hc_send::WarnHcSend),
+                pre,
+            ),
             GuardrailsCommands::GuardSopsDecrypt => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::guard_sops_decrypt::SopsDecryptGuard),
                 pre,
@@ -1321,6 +1350,12 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             SessionCommands::NudgeDeskWatch => CheckPlan::new(
                 Box::new(cadence_hooks_session::desk_watch::NudgeDeskWatch),
                 prompt,
+            ),
+            SessionCommands::StopCheck => CheckPlan::new(
+                Box::new(cadence_hooks_session::stop_check::StopCheck::new(
+                    cadence_hooks_cadence::redact_secret_output::redact_for_relay,
+                )),
+                stop,
             ),
             SessionCommands::PlanDriver => CheckPlan::new(
                 Box::new(cadence_hooks_session::plan_driver::PlanDriver),

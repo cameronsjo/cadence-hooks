@@ -1,5 +1,7 @@
-//! Block a `gh pr merge` when forgectl's last snapshot of the PR says the
-//! merge is not safe yet (cadence-ecosystem ADR-0046, amendment 2026-11-27).
+//! Block a `gh pr merge`, or the REST merge call it wraps (`gh api -X PUT
+//! repos/<owner>/<repo>/pulls/<N>/merge`), when forgectl's last snapshot of
+//! the PR says the merge is not safe yet (cadence-ecosystem ADR-0046,
+//! amendment 2026-11-27).
 //!
 //! The facts come from `forgectl events state <owner/repo#N> --json`, which
 //! the forgectl poller keeps: the PR's head, the check rollup at that head,
@@ -9,8 +11,8 @@
 //! - checks at the head are not `SUCCESS` (a PR with no checks has none to fail);
 //! - no cadence-review marker counts at the head, or one says `crit` > 0;
 //! - the PR carries `CITL` (its last step needs the operator's hands);
-//! - `--match-head-commit` names a SHA (7 to 40 hex digits) the PR's head
-//!   does not start with.
+//! - `--match-head-commit` (or the REST call's `sha` field) names a SHA (7 to
+//!   40 hex digits) the PR's head does not start with.
 //!
 //! Confirm tier: the first attempt blocks and names each fact, and an
 //! identical retry passes once (recorded as `confirmed`).
@@ -19,13 +21,18 @@
 //! the shared matcher cannot pin to one PR in origin's github.com repo
 //! ([`merge_target`]), which includes a bare `gh pr merge` that names no PR
 //! (the current branch's PR is not resolved), a `--repo` or URL naming another
-//! repository, `--auto` (GitHub waits for required checks itself), no
-//! forgectl on PATH or no snapshot of the PR (silent), or a PR that is not
+//! repository, `--auto` (GitHub waits for required checks itself), a `gh api`
+//! merge whose repo or number is not literal ([`api_merge`]), no forgectl on
+//! PATH or no snapshot of the PR (silent), or a PR that is not
 //! open. When forgectl answers with a snapshot the guard cannot use (older
 //! than [`STALE_SECS`], or unreadable), the allow carries a nudge that names
 //! the command that would let the guard check.
 
-use cadence_hooks_core::shell::{gh_pr_subcommand, git_command, pr_flip_segments};
+use cadence_hooks_core::gh_bodies::{ApiField, parse_gh_api};
+use cadence_hooks_core::shell::{
+    command_segments, executable_tokens, gh_pr_subcommand, git_command, pr_flip_segments,
+    skip_transparent_prefixes, unescape_word,
+};
 use cadence_hooks_core::time::{now_unix_seconds, rfc3339_unix_seconds};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use serde::Deserialize;
@@ -113,7 +120,7 @@ pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
         && !head.starts_with(&want.to_ascii_lowercase())
     {
         problems.push(format!(
-            "the head moved: --match-head-commit names {}, the PR is at {}",
+            "the head moved: this merge names {}, the PR is at {}",
             short(want),
             short(head)
         ));
@@ -174,6 +181,123 @@ fn merge_flags(command: &str) -> (Option<String>, bool) {
     (head, auto)
 }
 
+/// A REST merge call this guard read exactly.
+#[derive(Debug, PartialEq, Eq)]
+struct ApiMerge {
+    /// `owner/repo` as the endpoint spells it, or `None` for gh's own
+    /// `{owner}/{repo}` placeholders, which name origin's repo.
+    slug: Option<String>,
+    number: u64,
+    /// The `sha` field: GitHub refuses the merge unless the head equals it.
+    sha: Option<String>,
+}
+
+/// The one `gh api -X PUT repos/<owner>/<repo>/pulls/<N>/merge` in `command`.
+///
+/// `None` unless exactly one segment is such a call and every part that picks
+/// the PR is literal. A command that names a host (`--hostname`, `GH_HOST`, a
+/// full URL endpoint) or sets `GH_REPO` is `None` too: the call may reach a
+/// server or repo forgectl does not watch. So is `--help`, which merges
+/// nothing.
+fn api_merge(command: &str) -> Option<ApiMerge> {
+    // Cheap prefilter: the endpoint has to be spelled out to be read.
+    if !command.contains("/merge") || command.contains("GH_HOST") || command.contains("GH_REPO") {
+        return None;
+    }
+    let mut found = None;
+    for segment in command_segments(command) {
+        let tokens = executable_tokens(&segment);
+        let argv = skip_transparent_prefixes(&tokens);
+        let Some(req) = parse_gh_api(argv) else {
+            continue;
+        };
+        if req.effective_method() != "PUT" {
+            continue;
+        }
+        let endpoint = unescape_word(&req.endpoint).into_owned();
+        let path = endpoint.trim_start_matches('/');
+        let ["repos", owner, repo, "pulls", number, "merge"] =
+            path.split('/').collect::<Vec<_>>()[..]
+        else {
+            continue;
+        };
+        let redirected = argv
+            .iter()
+            .any(|t| t == "--help" || t == "-h" || t.starts_with("--hostname"));
+        if redirected || found.is_some() {
+            return None;
+        }
+        let slug = match (owner, repo) {
+            ("{owner}", "{repo}") => None,
+            _ if is_name(owner) && is_name(repo) => Some(format!("{owner}/{repo}")),
+            _ => return None,
+        };
+        let sha = req.fields.iter().rev().find_map(|(key, value)| {
+            match (unescape_word(key).as_ref(), value) {
+                ("sha", ApiField::Literal(v)) => Some(v.clone()),
+                _ => None,
+            }
+        });
+        found = Some(ApiMerge {
+            slug,
+            number: number.parse().ok()?,
+            sha,
+        });
+    }
+    found
+}
+
+/// A literal GitHub owner or repo name.
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The PR a command merges, and the head it expects.
+struct Target {
+    slug: String,
+    number: u64,
+    match_head: Option<String>,
+}
+
+/// The one PR `command` merges, by either spelling. `None` whenever a part of
+/// it could not be read (ADR-0046 rule 3).
+fn target(command: &str, cwd: &str) -> Option<Target> {
+    let origin = || {
+        let dir = cadence_hooks_core::target_repo::command_repo_dir(command, cwd)?;
+        // github.com only: forgectl's poller reads nothing else.
+        let remote = git_command(&dir, &["remote", "get-url", "origin"])?;
+        match parse_remote(&remote)? {
+            (None, slug) => Some(slug),
+            _ => None,
+        }
+    };
+    if let Some(api) = api_merge(command) {
+        return Some(Target {
+            slug: match api.slug {
+                Some(slug) => slug,
+                None => origin()?,
+            },
+            number: api.number,
+            match_head: api.sha,
+        });
+    }
+    let (match_head, auto) = merge_flags(command);
+    if auto {
+        return None;
+    }
+    let slug = origin()?;
+    match merge_target(command, "github.com", &slug.to_ascii_lowercase()) {
+        MergeTarget::Number(number) => Some(Target {
+            slug,
+            number,
+            match_head,
+        }),
+        _ => None,
+    }
+}
+
 /// Parse forgectl's answer. `None` when it is not a snapshot of `want`.
 pub fn parse_snapshot(stdout: &str, want_repo: &str, want_number: u64) -> Option<Snapshot> {
     let snap: Snapshot = serde_json::from_str(stdout).ok()?;
@@ -203,30 +327,20 @@ impl Check for GuardGhMerge {
         let Some(command) = input.command() else {
             return CheckResult::allow();
         };
-        let (match_head, auto) = merge_flags(command);
-        if auto {
-            return CheckResult::allow();
-        }
         let cwd = input.cwd.as_deref().unwrap_or(".");
-        let Some(dir) = cadence_hooks_core::target_repo::command_repo_dir(command, cwd) else {
+        let Some(Target {
+            slug,
+            number,
+            match_head,
+        }) = target(command, cwd)
+        else {
             return CheckResult::allow();
-        };
-        let Some(remote) = git_command(&dir, &["remote", "get-url", "origin"]) else {
-            return CheckResult::allow();
-        };
-        // github.com only: forgectl's poller reads nothing else.
-        let Some((None, slug)) = parse_remote(&remote) else {
-            return CheckResult::allow();
-        };
-        let number = match merge_target(command, "github.com", &slug.to_ascii_lowercase()) {
-            MergeTarget::Number(n) => n,
-            _ => return CheckResult::allow(),
         };
         let pr = format!("{slug}#{number}");
         let Some(stdout) = run_tool(
             "forgectl",
             &["events", "state", &pr, "--json"],
-            std::path::Path::new(&dir),
+            std::path::Path::new(cwd),
             &[],
         ) else {
             // No forgectl, no snapshot (exit 3), or a timeout: nothing read.
@@ -424,6 +538,68 @@ mod tests {
         );
         assert_eq!(merge_flags("gh pr merge 7 --auto --squash"), (None, true));
         assert_eq!(merge_flags("gh pr view 7"), (None, false));
+    }
+
+    fn api(slug: Option<&str>, number: u64, sha: Option<&str>) -> Option<ApiMerge> {
+        Some(ApiMerge {
+            slug: slug.map(str::to_string),
+            number,
+            sha: sha.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn api_merge_reads_the_rest_call() {
+        for cmd in [
+            "gh api -X PUT repos/o/r/pulls/7/merge",
+            "gh api repos/o/r/pulls/7/merge -X PUT",
+            "gh api --method PUT /repos/o/r/pulls/7/merge -f merge_method=squash",
+            "gh api --method=put 'repos/o/r/pulls/7/merge' --jq .sha",
+            "gh api -XPUT repos/o/r/pulls/7/merge | jq .merged",
+            "cd /x && gh api -X PUT repos/o/r/pulls/7/merge",
+            "GH_TOKEN=x gh api -X PUT repos/o/r/pulls/7/merge",
+            "/opt/homebrew/bin/gh api -X PUT repos/o/r/pulls/7/merge",
+        ] {
+            assert_eq!(api_merge(cmd), api(Some("o/r"), 7, None), "{cmd}");
+        }
+        assert_eq!(
+            api_merge(&format!(
+                "gh api -X PUT repos/o/r/pulls/7/merge -f merge_method=merge -f sha={HEAD}"
+            )),
+            api(Some("o/r"), 7, Some(HEAD))
+        );
+        assert_eq!(
+            api_merge("gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge'"),
+            api(None, 7, None)
+        );
+    }
+
+    #[test]
+    fn api_merge_skips_what_is_not_a_merge_it_can_read() {
+        for cmd in [
+            // Reads, and other writes under the same PR.
+            "gh api repos/o/r/pulls/7/merge",
+            "gh api repos/o/r/pulls/7",
+            "gh api -X PUT repos/o/r/pulls/7/update-branch",
+            "gh api -X POST repos/o/r/merges -f base=main -f head=x",
+            "gh api -X PUT repos/o/r/pulls/7/ccr/auto_merge -f merge_method=squash",
+            // The PR is not literal.
+            "gh api -X PUT repos/o/r/pulls/$n/merge",
+            "gh api -X PUT repos/$REPO/pulls/7/merge",
+            "gh api -X \"$M\" repos/o/r/pulls/7/merge",
+            // Another server or repo.
+            "gh api --hostname ghe.example.com -X PUT repos/o/r/pulls/7/merge",
+            "GH_HOST=ghe.example.com gh api -X PUT repos/o/r/pulls/7/merge",
+            "gh api -X PUT https://ghe.example.com/api/v3/repos/o/r/pulls/7/merge",
+            "GH_REPO=x/y gh api -X PUT 'repos/{owner}/{repo}/pulls/7/merge'",
+            // Two merges, help, and prose.
+            "gh api -X PUT repos/o/r/pulls/7/merge; gh api -X PUT repos/o/r/pulls/8/merge",
+            "gh api -X PUT repos/o/r/pulls/7/merge --help",
+            "git commit -m 'gh api -X PUT repos/o/r/pulls/7/merge'",
+            "echo gh api -X PUT repos/o/r/pulls/7/merge",
+        ] {
+            assert_eq!(api_merge(cmd), None, "{cmd}");
+        }
     }
 
     #[test]

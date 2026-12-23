@@ -103,6 +103,12 @@ pub enum HookEvent {
     /// an `ask` is refused exactly like a `deny`** — so a check that means to
     /// confirm, never block, must ask only on an interactive `source`.
     PreModelSwitch,
+    /// Stop — fires when the main agent is about to finish its turn. A
+    /// `Block` (exit 2) sends it back with stderr as the reason; a hook that
+    /// hits its external timeout lets the stop through with no message. A
+    /// message that must not send it back is
+    /// [`CheckResult::system_message`], never a nudge.
+    Stop,
 }
 
 impl HookEvent {
@@ -116,6 +122,7 @@ impl HookEvent {
             HookEvent::UserPromptSubmit => "UserPromptSubmit",
             HookEvent::PostModelSwitch => "PostModelSwitch",
             HookEvent::PreModelSwitch => "PreModelSwitch",
+            HookEvent::Stop => "Stop",
         }
     }
 
@@ -130,6 +137,7 @@ impl HookEvent {
             "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
             "PostModelSwitch" => Some(HookEvent::PostModelSwitch),
             "PreModelSwitch" => Some(HookEvent::PreModelSwitch),
+            "Stop" => Some(HookEvent::Stop),
             _ => None,
         }
     }
@@ -152,6 +160,9 @@ impl HookEvent {
             }
             HookEvent::PreModelSwitch => {
                 r#"{"session_id":"test","hook_event_name":"PreModelSwitch","from_model":"claude-opus-5-5","to_model":"claude-sonnet-5-5","requested_model":"claude-sonnet-5-5","source":"command"}"#
+            }
+            HookEvent::Stop => {
+                r#"{"session_id":"test","hook_event_name":"Stop","stop_hook_active":false}"#
             }
         }
     }
@@ -349,6 +360,15 @@ pub struct HookInput {
     /// every other event. Deserializes to `None` when absent, so existing
     /// PreToolUse/PostToolUse/SessionStart hooks are unaffected.
     pub prompt: Option<String>,
+    /// Present on `Stop`: true when the agent is already continuing because a
+    /// Stop hook sent it back. An unreadable value reads as `true`
+    /// ([`lenient_bool`]), so a retry count carries on instead of restarting.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    pub stop_hook_active: Option<bool>,
+    /// Present on `Stop` and `SubagentStop`: the session's in-flight background
+    /// tasks, empty when there are none. Untyped, because a hook only needs to
+    /// know whether there is one ([`Self::has_background_task`]).
+    pub background_tasks: Option<serde_json::Value>,
     /// SessionEnd exit reason (`clear`, `prompt_input_exit`, `other`, ...),
     /// absent on every other event. Mirrors [`MetricsInput::reason`], so a
     /// logger run as a `group` member sees it too (#1928).
@@ -385,7 +405,8 @@ pub struct HookInput {
     pub mistyped_top_level: Vec<&'static str>,
     /// An MCP call's `tool_input` exactly as the payload sent it, captured by
     /// [`Self::from_json`] before the per-field salvage drops anything that
-    /// fails [`ToolInput`]'s typed shape (Linear CAM-714, cameronsjo/cadence-hooks#1623). A
+    /// fails [`ToolInput`]'s typed shape (Linear CAM-714, cameronsjo/cadence-hooks#1623)
+    /// and before [`drop_foreign_args`] removes a non-string `args`. A
     /// third-party server's `content` can be an array of blocks or its
     /// `description` an object, and the salvage would remove either from the
     /// typed view; a guard that must read every string the call publishes
@@ -428,6 +449,8 @@ struct StrictHookInput {
     agent_id: Option<String>,
     tool_use_id: Option<String>,
     prompt: Option<String>,
+    stop_hook_active: Option<bool>,
+    background_tasks: Option<serde_json::Value>,
     reason: Option<String>,
 }
 
@@ -449,6 +472,8 @@ impl From<StrictHookInput> for HookInput {
             agent_id: s.agent_id,
             tool_use_id: s.tool_use_id,
             prompt: s.prompt,
+            stop_hook_active: s.stop_hook_active,
+            background_tasks: s.background_tasks,
             reason: s.reason,
             schema_drift: Vec::new(),
             mistyped_tool_input: Vec::new(),
@@ -551,7 +576,10 @@ pub struct ToolInput {
     /// Skill tool: the invoked skill id (e.g. `cadence:attune`).
     pub skill: Option<String>,
     /// Skill tool: the skill's argument string. NEVER logged raw — only a
-    /// non-reversible hash of it is recorded (see `log_skill`).
+    /// non-reversible hash of it is recorded (see `log_skill`). Typed for
+    /// Skill only: another tool's non-string `args` (Workflow's is any JSON
+    /// value) is removed before parsing by [`drop_foreign_args`], so it is
+    /// neither drift nor a mistyped field (cadence-hooks#1895).
     pub args: Option<String>,
     /// ExitPlanMode tool: the plan's markdown body as carried on the CALL
     /// side. The current harness fills this at call time (live-verified
@@ -683,6 +711,31 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// Remove a non-string `tool_input.args` from any tool but `Skill`
+/// (cadence-hooks#1895).
+///
+/// [`ToolInput::args`] is the Skill tool's argument string, but other tools
+/// name an input `args` too: Workflow's is any JSON value, usually an object.
+/// Left in place, that object failed the `String` type, so every Workflow call
+/// wrote a `schema_drift` row and named `args` as a mistyped field, though the
+/// payload was valid and nothing reads another tool's `args`. The value is
+/// dropped, not moved into [`ToolInput::extra`], so raw args still reach no
+/// row. A Skill payload is untouched, so a non-string Skill `args` is still
+/// drift. Runs before [`schema_drift`] and the salvage on both parse paths,
+/// and after [`HookInput::mcp_tool_input`] is captured, so an MCP call's
+/// object `args` still reaches the guards that scan that snapshot.
+fn drop_foreign_args(value: &mut serde_json::Value) {
+    let is_skill = value.get("tool_name").and_then(serde_json::Value::as_str) == Some("Skill");
+    if is_skill {
+        return;
+    }
+    if let Some(serde_json::Value::Object(map)) = value.get_mut("tool_input")
+        && map.get("args").is_some_and(|v| !v.is_string())
+    {
+        map.remove("args");
+    }
 }
 
 /// Payload keys whose value is a JSON object that fails its typed shape, each
@@ -1221,16 +1274,19 @@ impl HookInput {
                 value["tool_input"] = serde_json::json!({"patch": patch});
             }
         }
-        let drift = schema_drift(&value);
-        let tool_input_non_object = value
-            .get("tool_input")
-            .is_some_and(|v| !v.is_null() && !v.is_object());
-        // Before the salvage below can drop a mistyped field from it.
+        // Before `drop_foreign_args` and the salvage below can drop a field
+        // from it: an MCP call's object `args` still reaches the guards that
+        // read every string the call publishes.
         let mcp_tool_input = tool_name
             .starts_with("mcp__")
             .then(|| value.get("tool_input").cloned())
             .flatten()
             .filter(|v| !v.is_null());
+        drop_foreign_args(&mut value);
+        let drift = schema_drift(&value);
+        let tool_input_non_object = value
+            .get("tool_input")
+            .is_some_and(|v| !v.is_null() && !v.is_object());
         let mistyped = salvage_tool_input(&mut value);
         let mistyped_response = salvage_tool_response(&mut value);
         let mistyped_top_level = salvage_top_level::<HookInput>(&mut value);
@@ -1727,6 +1783,15 @@ impl HookInput {
         self.session_id.as_deref()
     }
 
+    /// Whether a `Stop` payload lists a background task still in flight, so the
+    /// session is pausing rather than finished.
+    pub fn has_background_task(&self) -> bool {
+        self.background_tasks
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|tasks| !tasks.is_empty())
+    }
+
     /// The absolute path to the session transcript (`.jsonl`), if present.
     /// A documented common field on every hook event (PreToolUse included).
     pub fn transcript_path(&self) -> Option<&str> {
@@ -1883,6 +1948,7 @@ impl MetricsInput {
     pub fn from_json(s: &str) -> Result<Self, String> {
         let mut value: serde_json::Value =
             serde_json::from_str(s).map_err(|e| json_parse_failure(&e, s, || None))?;
+        drop_foreign_args(&mut value);
         let drift = schema_drift(&value);
         // Same per-field salvage as `HookInput` (cadence-hooks#1087), so one
         // mistyped field does not cost a logger the whole `tool_input`.
@@ -2063,6 +2129,12 @@ pub struct CheckResult {
     /// a wrong shape. `None` everywhere else: an identity rewrite would compete
     /// last-write-wins with a sibling hook's real rewrite.
     pub updated_tool_output: Option<serde_json::Value>,
+    /// Text for the person watching, emitted as a top-level `systemMessage`.
+    /// Only ever set on an `Allow` by [`CheckResult::system_message`], for an
+    /// event such as `Stop` where context for the agent would itself change
+    /// what happens. A `group` does not render it; no hook that sets it can
+    /// join one.
+    pub system_message: Option<String>,
 }
 
 impl CheckResult {
@@ -2073,6 +2145,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2083,6 +2156,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2093,6 +2167,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2106,6 +2181,7 @@ impl CheckResult {
             block_metadata: Some(meta),
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2120,6 +2196,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: None,
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2134,6 +2211,7 @@ impl CheckResult {
             block_metadata: None,
             bypass: Some(bypass),
             updated_tool_output: None,
+            system_message: None,
         }
     }
 
@@ -2158,6 +2236,15 @@ impl CheckResult {
     pub fn rewrite_output(output: serde_json::Value) -> Self {
         Self {
             updated_tool_output: Some(output),
+            ..Self::allow()
+        }
+    }
+
+    /// Allow, and show `message` to the person watching the session. Exit 0
+    /// with a `systemMessage` on stdout; the agent is not given it.
+    pub fn system_message(message: impl Into<String>) -> Self {
+        Self {
+            system_message: Some(message.into()),
             ..Self::allow()
         }
     }
@@ -2255,6 +2342,15 @@ fn resolve_feedback_footer(
     } else {
         Some(FEEDBACK_FOOTER.to_string())
     }
+}
+
+/// The footer `result` carries on `event`: hard blocks only, and never on
+/// `Stop`, where a block reports a failing check rather than a guard's
+/// judgment that could have misfired.
+fn footer_for(result: &CheckResult, event: HookEvent) -> Option<String> {
+    (result.outcome == Outcome::Block && event != HookEvent::Stop)
+        .then(feedback_footer)
+        .flatten()
 }
 
 /// Compose the message body emitted for an outcome, appending the feedback
@@ -2501,9 +2597,7 @@ pub fn with_resolved_dir_variables(input: &HookInput) -> std::borrow::Cow<'_, Ho
 /// Behaviourally identical to the tail of the pre-split [`run_check`], so the
 /// `render_output` matrix tests remain the safety net for the output shape.
 pub fn emit_and_exit(result: &CheckResult, event: HookEvent) -> ! {
-    let footer = (result.outcome == Outcome::Block)
-        .then(feedback_footer)
-        .flatten();
+    let footer = footer_for(result, event);
     let (rendered, code) = render_check_result(result, event, footer.as_deref());
     if let Some(out) = rendered.stdout {
         crate::outln!("{out}");
@@ -2521,9 +2615,7 @@ pub fn emit_and_exit(result: &CheckResult, event: HookEvent) -> ! {
 /// and has to merge their outputs into the single response one hook process
 /// may give. Same renderer, same clamp, same footer as [`emit_and_exit`].
 pub fn render_result(result: &CheckResult, event: HookEvent) -> (Option<String>, Option<String>) {
-    let footer = (result.outcome == Outcome::Block)
-        .then(feedback_footer)
-        .flatten();
+    let footer = footer_for(result, event);
     let (rendered, _) = render_check_result(result, event, footer.as_deref());
     (rendered.stdout, rendered.stderr)
 }
@@ -2577,6 +2669,18 @@ fn render_check_result(
         return (
             RenderedOutput {
                 stdout: Some(updated_tool_output_json(event, output, context.as_deref())),
+                stderr: None,
+            },
+            0,
+        );
+    }
+    if let Some(message) = &result.system_message
+        && result.outcome == Outcome::Allow
+    {
+        let message = display::clamp_hook_output(message, display::HOOK_OUTPUT_BUDGET_UTF16, None);
+        return (
+            RenderedOutput {
+                stdout: Some(serde_json::json!({ "systemMessage": message.as_ref() }).to_string()),
                 stderr: None,
             },
             0,
@@ -2838,6 +2942,8 @@ mod tests {
         assert_eq!(rename.len(), 2);
         assert_eq!(rename[0].file_path().as_deref(), Some("a"));
         assert_eq!(rename[1].file_path().as_deref(), Some("b"));
+        assert_eq!(rename[0].operation(), Some("rename-source"));
+        assert_eq!(rename[1].operation(), Some("rename-destination"));
     }
 
     /// The `grep`/`search`/`find_file` and `get_file`/`fetch_file`/`load_file`
@@ -2909,6 +3015,18 @@ mod tests {
                 .map(HookInput::normalized_tool_name)
                 .collect::<Vec<_>>(),
             [Some("Write"), Some("Edit"), Some("Write"), Some("Edit")]
+        );
+        // A move's source is tagged `rename-source`, never `delete`: trash-guard's
+        // delete route keys on `operation() == Some("delete")`, and its remedy is
+        // a move (cameronsjo/cadence-hooks#1802).
+        assert_eq!(
+            targets.iter().map(HookInput::operation).collect::<Vec<_>>(),
+            [
+                Some("create"),
+                Some("rename-source"),
+                Some("rename-destination"),
+                Some("delete")
+            ]
         );
     }
 
@@ -4470,6 +4588,57 @@ mod tests {
     }
 
     #[test]
+    fn non_skill_object_args_is_not_drift_and_is_dropped() {
+        // cadence-hooks#1895: Workflow's `args` is any JSON value. It is not
+        // drift, not a mistyped field, and its value is kept nowhere.
+        let json = r#"{"tool_name":"Workflow","tool_input":{"args":{"q":"never-keep-this"},"description":"d"}}"#;
+        let hook = HookInput::from_json(json).unwrap();
+        assert!(hook.schema_drift.is_empty(), "{:?}", hook.schema_drift);
+        assert!(hook.mistyped_tool_input.is_empty());
+        let ti = hook
+            .tool_input
+            .as_ref()
+            .expect("the rest of the input reads");
+        assert_eq!(ti.description.as_deref(), Some("d"));
+        assert!(ti.args.is_none());
+        assert!(!format!("{ti:?}").contains("never-keep-this"));
+        let metrics = MetricsInput::from_json(json).unwrap();
+        assert!(
+            metrics.schema_drift.is_empty(),
+            "{:?}",
+            metrics.schema_drift
+        );
+    }
+
+    #[test]
+    fn mcp_object_args_stays_in_the_raw_snapshot() {
+        // PR #1901 review: the args drop must not hide an MCP call's nested
+        // strings from the guards that scan `mcp_tool_input`.
+        let json = r#"{"tool_name":"mcp__github__create_issue","tool_input":{"title":"t","args":{"body":"nested-term"}}}"#;
+        let hook = HookInput::from_json(json).unwrap();
+        let raw = hook.mcp_tool_input.as_ref().expect("an MCP snapshot");
+        assert_eq!(raw["args"]["body"], "nested-term");
+        assert!(hook.tool_input.as_ref().unwrap().args.is_none());
+        assert!(hook.schema_drift.is_empty());
+    }
+
+    #[test]
+    fn skill_non_string_args_is_still_drift() {
+        for args in [r#"{"q":1}"#, "[1]", "7"] {
+            let json =
+                format!(r#"{{"tool_name":"Skill","tool_input":{{"skill":"s","args":{args}}}}}"#);
+            let hook = HookInput::from_json(&json).unwrap();
+            let drifted: Vec<_> = hook.schema_drift.iter().map(|d| (d.key, d.field)).collect();
+            assert_eq!(drifted, [("tool_input", "args")], "{json}");
+            assert_eq!(hook.mistyped_tool_input, ["args"], "{json}");
+            let metrics = MetricsInput::from_json(&json).unwrap();
+            assert_eq!(metrics.schema_drift.len(), 1, "{json}");
+        }
+        let ok = r#"{"tool_name":"Skill","tool_input":{"skill":"s","args":"x"}}"#;
+        assert!(HookInput::from_json(ok).unwrap().schema_drift.is_empty());
+    }
+
+    #[test]
     fn schema_drift_ignores_expected_non_object_variance() {
         // #364: a string / array / null shape is per-tool variance, not drift.
         for json in [
@@ -4761,6 +4930,7 @@ mod tests {
         assert_eq!(HookEvent::UserPromptSubmit.name(), "UserPromptSubmit");
         assert_eq!(HookEvent::PostModelSwitch.name(), "PostModelSwitch");
         assert_eq!(HookEvent::PreModelSwitch.name(), "PreModelSwitch");
+        assert_eq!(HookEvent::Stop.name(), "Stop");
     }
 
     #[test]
@@ -4787,14 +4957,58 @@ mod tests {
 
     /// Every modeled event, so an added variant joins the enumerated tests
     /// instead of quietly skipping them.
-    const EVERY_EVENT: [HookEvent; 6] = [
+    const EVERY_EVENT: [HookEvent; 7] = [
         HookEvent::PreToolUse,
         HookEvent::PostToolUse,
         HookEvent::SessionStart,
         HookEvent::UserPromptSubmit,
         HookEvent::PostModelSwitch,
         HookEvent::PreModelSwitch,
+        HookEvent::Stop,
     ];
+
+    #[test]
+    fn stop_hook_active_reads_leniently() {
+        let active = |json: &str| HookInput::from_json(json).unwrap().stop_hook_active;
+        assert_eq!(active(r#"{"stop_hook_active":true}"#), Some(true));
+        assert_eq!(active(r#"{"stop_hook_active":false}"#), Some(false));
+        assert_eq!(active(r#"{"session_id":"s"}"#), None);
+        // Unreadable carries a retry count on rather than restarting it.
+        assert_eq!(active(r#"{"stop_hook_active":[]}"#), Some(true));
+    }
+
+    #[test]
+    fn a_listed_background_task_is_one_in_flight() {
+        let pausing = |tasks: &str| {
+            let json = format!(r#"{{"session_id":"s","background_tasks":{tasks}}}"#);
+            let input = HookInput::from_json(&json).unwrap();
+            assert_eq!(input.session_id(), Some("s"), "{tasks}");
+            input.has_background_task()
+        };
+        assert!(pausing(
+            r#"[{"id":"task-001","type":"shell","status":"running"}]"#
+        ));
+        for none in ["[]", "null", r#""x""#, "{}"] {
+            assert!(!pausing(none), "{none}");
+        }
+        assert!(!HookInput::from_json("{}").unwrap().has_background_task());
+    }
+
+    #[test]
+    fn a_system_message_renders_alone_on_stdout_with_exit_zero() {
+        let result = CheckResult::system_message("heads up");
+        let (out, code) = render_check_result(&result, HookEvent::Stop, None);
+        assert_eq!(code, 0);
+        assert!(out.stderr.is_none());
+        let v: serde_json::Value = serde_json::from_str(&out.stdout.unwrap()).unwrap();
+        assert_eq!(v, serde_json::json!({"systemMessage": "heads up"}));
+    }
+
+    #[test]
+    fn a_stop_block_carries_no_feedback_footer() {
+        let block = CheckResult::block("the check failed");
+        assert_eq!(footer_for(&block, HookEvent::Stop), None);
+    }
 
     #[test]
     fn sample_payloads_parse_as_hook_input() {
