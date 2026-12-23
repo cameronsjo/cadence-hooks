@@ -1758,7 +1758,8 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
 /// letters, digits, `_`, `.` and `-` (at most [`MAX_HOOK_WORD`] bytes), is not
 /// credential-shaped ([`hook_word_is_credential`]), and is followed only by
 /// blanks, or, when `comment` (an unquoted value), by blanks and a `#`
-/// comment that holds no URL: `enabled`, `cert-manager-webhook`,
+/// comment that holds no `/` and no credential-shaped word: `enabled`,
+/// `cert-manager-webhook`,
 /// `enabled  # set by helm`.
 /// A quoted value reaches here without its quotes and must be the word alone
 /// (`{"webhook": "enabled"}`): inside quotes a `#` is text, so
@@ -1784,12 +1785,16 @@ fn hook_field_word(value: &str, comment: bool) -> Option<usize> {
     let rest = &value[i + n..];
     let after = rest.trim_start();
     // A comment is read only up to [`MAX_HOOK_COMMENT`] bytes and must hold no
-    // URL, so a URL left in it (`disabled # was https://…/<id>`) masks.
+    // `/` and no credential-shaped word, so a URL, a path or an id left in it
+    // (`disabled # was hooks.example.com/h/<id>`) masks.
     let note = comment
         && after.starts_with('#')
         && after.len() < rest.len()
         && after.len() <= MAX_HOOK_COMMENT
-        && !after.contains("://");
+        && !after.contains('/')
+        && !after
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .any(hook_word_is_credential);
     let alone = after.is_empty() || note;
     (alone && !hook_word_is_credential(&value[i..i + n])).then_some(i + n)
 }
@@ -1806,7 +1811,8 @@ const MAX_HOOK_COMMENT: usize = 256;
 /// A plain word that still reads as a credential, so a bare `webhook` name
 /// masks it (#1910 review): it is mixed-case with a digit (`Zq9vKhunter7Xw`),
 /// has a `-`/`_`/`.` group of 16+ bytes (a hex or letters-only token), a run
-/// of 8+ digits (an id), or two or more groups that mix letters and digits (a
+/// of 7+ digits (an id), a group of 8+ bytes that mixes letters and digits
+/// (`a1b2c3d4e5f6`), or two or more groups that mix letters and digits (a
 /// UUID). `enabled`, `v2`, `cert-manager-webhook` and `deploy-2024` are not.
 fn hook_word_is_credential(word: &str) -> bool {
     let b = word.as_bytes();
@@ -1814,13 +1820,18 @@ fn hook_word_is_credential(word: &str) -> bool {
     let mixed = b.iter().any(u8::is_ascii_uppercase) && b.iter().any(u8::is_ascii_lowercase);
     let groups = || word.split(['-', '_', '.']);
     let long = groups().any(|g| g.len() >= 16);
-    let digit_run = b.split(|c| !c.is_ascii_digit()).any(|run| run.len() >= 8);
+    let digit_run = b.split(|c| !c.is_ascii_digit()).any(|run| run.len() >= 7);
     let mixed_groups = groups()
         .filter(|g| {
             g.bytes().any(|c| c.is_ascii_digit()) && g.bytes().any(|c| c.is_ascii_alphabetic())
         })
         .count();
-    (digit && mixed) || long || digit_run || mixed_groups >= 2
+    let long_mixed = groups().any(|g| {
+        g.len() >= 8
+            && g.bytes().any(|c| c.is_ascii_digit())
+            && g.bytes().any(|c| c.is_ascii_alphabetic())
+    });
+    (digit && mixed) || long || digit_run || mixed_groups >= 2 || long_mixed
 }
 
 /// A bare `YES`/`NO`, optionally closing a parenthesis: MySQL's
@@ -6115,6 +6126,10 @@ mod tests {
             "WEBHOOK=3f2b8c1e-9a4d-4c7e-b2a1-5d6e7f8a9b0c".to_string(),
             "{\"webhook\": \"3f2b8c1e-9a4d-4c7e-b2a1-5d6e7f8a9b0c\"}".to_string(),
             "webhook: 123456789012".to_string(),
+            "WEBHOOK=a1b2c3d4e5f6".to_string(),
+            "webhook: 1234567".to_string(),
+            "WEBHOOK=disabled # was hooks.example.com/h/abc".to_string(),
+            "WEBHOOK=disabled # old id a1b2c3d4e5f6".to_string(),
             "webhook: abcdefghijklmnopqrstuvwx".to_string(),
             format!("WEBHOOK=disabled # was https://example.com/h/{v}"),
             format!("- webhook: - https://example.com/h/{v}"),
