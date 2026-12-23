@@ -1206,6 +1206,7 @@ fn aggregate_results(mut results: Vec<CheckResult>) -> Option<Aggregated> {
     let mut block_metadata = None;
     let mut winning_bypass = None;
     let mut updated_tool_output = None;
+    let mut system_message = None;
     let mut bypasses: Vec<BypassProvenance> = Vec::new();
     for result in &mut results {
         // Harvested from EVERY result, not just the winners: a bypass ridden by
@@ -1233,6 +1234,9 @@ fn aggregate_results(mut results: Vec<CheckResult>) -> Option<Aggregated> {
         if let Some(message) = result.message.take() {
             messages.push(message);
         }
+        if system_message.is_none() {
+            system_message = result.system_message.take();
+        }
         if block_metadata.is_none() {
             block_metadata = result.block_metadata.take();
         }
@@ -1246,6 +1250,7 @@ fn aggregate_results(mut results: Vec<CheckResult>) -> Option<Aggregated> {
             // every existing consumer of this field sees what it always did.
             bypass: winning_bypass,
             updated_tool_output,
+            system_message,
         },
         outcomes,
         bypasses,
@@ -1933,6 +1938,7 @@ mod tests {
                 block_metadata: None,
                 bypass: None,
                 updated_tool_output: None,
+                system_message: None,
             };
 
             for _ in 0..3 {

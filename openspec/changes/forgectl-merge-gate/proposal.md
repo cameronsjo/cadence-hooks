@@ -9,6 +9,7 @@ Policy: cadence-ecosystem ADR-0046, amendment 2026-11-27 (the merge gate joins r
 ## What Changes
 
 - **New guard `guardrails guard-gh-merge`** (PreToolUse Bash). On a `gh pr merge` the shared matcher pins to one PR in origin's github.com repo, it runs `forgectl events state <owner/repo#N> --json` and blocks, on the confirm tier, when a snapshot under 10 minutes old says: checks at the head are not `SUCCESS`; no cadence-review marker from the operator's login counts at the head, or one says `crit` > 0; the PR carries `CITL`; or `--match-head-commit` names another SHA. It allows `--auto`, a PR that is not open, and anything it cannot read; with forgectl present but no fresh snapshot it nudges once with the command that would let it check.
+- **The gate also reads the REST merge call**, `gh api -X PUT repos/<owner>/<repo>/pulls/<N>/merge`, when the repo and number are literal. Cloud threads and the API-only GitHub setup merge this way, and the guard never saw it. Approved by the operator on 2026-12-22 (cadence rules audit).
 - **New hook `guardrails watch-created-pr`** (PostToolUse Bash). After `gh pr create` prints exactly one github.com PR URL, it runs `forgectl events watch --session <session_id> <owner/repo#N>`, so the c3 mod hands that session its checks, reviews and merge. Silent; any failure changes nothing.
 - Both enter `PENDING_WIRING_HOOKS` until the cadence-guardrails `hooks.json` entries land in the cadence monorepo.
 

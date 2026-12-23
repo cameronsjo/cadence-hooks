@@ -18,15 +18,14 @@
 //!
 //! # Fail directions, which run in two different directions on purpose
 //!
-//! - **The guard's own failure is fail-open** (ADR-0001): no file, malformed,
-//!   zero terms → the tier is inert and the check allows. A guard that
-//!   hard-fails on a missing config makes every commit impossible on a machine
-//!   that never had the file.
-//! - **A term source that exists but cannot be read stops posts**
+//! - **A machine without the tier is fail-open** (ADR-0001): no file, or a
+//!   file with zero terms → the tier is inert and the check allows. A guard
+//!   that hard-fails on a missing config makes every commit impossible on a
+//!   machine that never had the file.
+//! - **A term source that exists but cannot be read or parsed stops posts**
 //!   (cameronsjo/cadence-hooks#1617). The file being there says the machine is
-//!   set up to scan, so an unreadable one is a disarm, not a machine without
-//!   the tier. The block names the path and both ways out: fix the file's
-//!   permissions, or remove it to run without the tier on purpose.
+//!   set up to scan, so a broken one is a disarm, not a machine without the
+//!   tier. The block names the path and the fix.
 //! - **A term match is fail-closed**: it blocks, and no repo config can excuse
 //!   it.
 //!
@@ -325,8 +324,17 @@ pub(crate) enum Status {
     /// an unreadable file means the machine expects the tier and nothing can
     /// be checked, the silent-disarm class the lenient-config work closed.
     Unreadable,
-    /// Read, but did not parse as the expected schema.
-    Malformed(String),
+    /// Read, but did not parse as the expected schema. The posting hook blocks
+    /// on it, for the same reason as [`Status::Unreadable`]: one stray bracket
+    /// in the file would otherwise disarm the tier with nothing said per post.
+    Malformed {
+        /// 1-based line of the parse error, when the parser gives a position.
+        line: Option<usize>,
+        /// The parser's own message. It can quote a value from the file (a
+        /// wrong type reads `invalid type: string "…"`), so the status and
+        /// validation reports print it and a block message does not.
+        error: String,
+    },
     /// Parsed, but carries zero terms.
     ZeroTerms,
 }
@@ -337,12 +345,14 @@ impl Status {
         !matches!(self, Status::Armed(_))
     }
 
-    /// Does this state stop external posts? Only [`Status::Unreadable`]: a
-    /// file is there, so the machine expects the tier, and nothing can be
-    /// scanned against it (cameronsjo/cadence-hooks#1617). An absent file is a
-    /// machine without the tier and stays inert.
+    /// Does this state stop external posts? [`Status::Unreadable`] and
+    /// [`Status::Malformed`] do: a file is there, so the machine expects the
+    /// tier, and nothing can be scanned against it
+    /// (cameronsjo/cadence-hooks#1617). An absent file is a machine without the
+    /// tier and stays inert. So does a file that parses and lists no terms:
+    /// it was read exactly, and it says there is nothing to scan for.
     pub fn blocks_posts(&self) -> bool {
-        matches!(self, Status::Unreadable)
+        matches!(self, Status::Unreadable | Status::Malformed { .. })
     }
 }
 
@@ -476,8 +486,9 @@ pub(crate) fn is_term_source(file_path: Option<&str>) -> bool {
 
 /// Load the term source, returning both the list and why it is what it is.
 ///
-/// Every failure yields an empty list — the guard's own failure is fail-open.
-/// The [`Status`] is what keeps that from being silent.
+/// Every failure yields an empty list, and the [`Status`] says which failure it
+/// was. A caller that gates a post checks [`Status::blocks_posts`] first: a file
+/// that is there but unusable stops the post, an absent one does not.
 pub(crate) fn load() -> (IdentityList, Status) {
     let Some(path) = terms_path() else {
         return (IdentityList::default(), Status::Absent);
@@ -513,12 +524,18 @@ pub(crate) fn load_from(path: &std::path::Path) -> (IdentityList, Status) {
                 (list, Status::ZeroTerms)
             }
         }
-        // The parse error names a line/column but never the file's content —
-        // safe to surface.
-        Err(e) => (
-            IdentityList::default(),
-            Status::Malformed(e.message().to_string()),
-        ),
+        Err(e) => {
+            let line = e
+                .span()
+                .and_then(|span| raw.get(..span.start))
+                // An unclosed bracket or string is reported at the end of the
+                // file, which can be one line past the last.
+                .map(|before| before.matches('\n').count() + 1)
+                .map(|line| line.min(raw.lines().count().max(1)));
+            // The parser splits its message over lines; the reports print one.
+            let error = e.message().trim().replace('\n', "; ");
+            (IdentityList::default(), Status::Malformed { line, error })
+        }
     }
 }
 
@@ -1209,13 +1226,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_toml_is_fail_open_with_a_named_status() {
-        // Not via load() (which reads the real path) — parse directly.
-        let err = toml::from_str::<IdentityList>("terms = [ this is not toml").unwrap_err();
-        assert!(!err.message().is_empty());
-    }
-
-    #[test]
     fn load_from_tells_absent_from_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load_from(&dir.path().join("none.toml")).1, Status::Absent);
@@ -1244,6 +1254,47 @@ mod tests {
         }
     }
 
+    fn malformed() -> Status {
+        Status::Malformed {
+            line: Some(3),
+            error: "x".into(),
+        }
+    }
+
+    #[test]
+    fn a_parse_error_carries_the_line_it_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redaction.toml");
+        for (text, want) in [
+            ("version = 1\n\n[[terms]\nid = \"T1\"\n", 3),
+            ("version = 1\nterms = \"oops\"\n", 2),
+            ("version = 1\r\n\r\n[[terms]\r\nid = \"T1\"\r\n", 3),
+            // Unclosed at the end of the file: the last line, not one past it.
+            ("version = 1\nterms = [\n", 2),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let (list, status) = load_from(&path);
+            assert!(!list.is_armed());
+            match status {
+                Status::Malformed { line, .. } => assert_eq!(line, Some(want), "{text:?}"),
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_file_that_is_there_and_unusable_blocks_posts() {
+        for (s, blocks) in [
+            (Status::Unreadable, true),
+            (malformed(), true),
+            (Status::Absent, false),
+            (Status::ZeroTerms, false),
+            (Status::Armed(3), false),
+        ] {
+            assert_eq!(s.blocks_posts(), blocks, "{s:?}");
+        }
+    }
+
     #[test]
     fn status_notices_every_unarmed_state() {
         assert!(!Status::Armed(3).needs_notice());
@@ -1251,7 +1302,7 @@ mod tests {
             Status::Absent,
             Status::Unreadable,
             Status::ZeroTerms,
-            Status::Malformed("x".into()),
+            malformed(),
         ] {
             assert!(s.needs_notice(), "{s:?} must notify");
         }

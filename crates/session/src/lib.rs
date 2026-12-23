@@ -34,6 +34,7 @@
 //! | `nudge-afk-gap`     | UserPromptSubmit (opt-in) | [`afk_gap`] |
 //! | `nudge-context`     | UserPromptSubmit          | [`context_nudge`] |
 //! | `nudge-desk-watch`  | UserPromptSubmit          | [`desk_watch`] |
+//! | `stop-check`        | Stop         | [`stop_check`]  |
 //! | `timer`             | CLI action   | [`timer`]       |
 
 /// Opt-in UserPromptSubmit marker for a long idle gap ("6 hours later…", #480).
@@ -77,6 +78,9 @@ pub use cadence_hooks_core::provenance;
 pub mod registry;
 /// SessionStart hook: register self, sweep stale, disclose live peers.
 pub mod start;
+/// Stop: run the repo's `scripts/check.sh` when an unattended worker tries to
+/// stop, and send it back while the check fails.
+pub mod stop_check;
 /// CLI action: `session timer start|lap|stop` wall-clock stopwatch (#480).
 pub mod timer;
 /// Per-worktree unpushed-commit counts, feeding the outro backstop.
