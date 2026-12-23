@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Prepare the next release from CHANGELOG.md's [Unreleased] section
+# Prepare the next release from changes/ and CHANGELOG.md's [Unreleased] section
 # (cadence-ecosystem ADR-0044). Run from a clean checkout of main by
 # .github/workflows/prepare-release.yml; safe to run by hand.
 #
 # Usage: scripts/prepare-release.sh [YYYY-MM-DD]   (date defaults to today, UTC)
 #
-# Prints `action=close` when [Unreleased] is empty. Otherwise bumps the version
+# First moves each changes/*.md entry into [Unreleased] (scripts/fold-changes.py).
+# Prints `action=close` when [Unreleased] is then empty. Otherwise bumps the version
 # (`### Fixed` only -> patch, anything else -> minor) and prints `action=open`,
-# `version=X.Y.Z`, `bump=patch|minor`. It edits exactly three files, in a shape
-# the ship gate accepts:
+# `version=X.Y.Z`, `bump=patch|minor`. It edits three files and
+# deletes the moved entries, in a shape the ship gate accepts:
 #   Cargo.toml    `make bump` changes the one [workspace.package] version line
 #   Cargo.lock    the workspace members' `version` lines, nothing else
-#   CHANGELOG.md  additions only: a `## [X.Y.Z] - DATE` heading goes in under
+#   CHANGELOG.md  additions only: the moved entries, and a `## [X.Y.Z] - DATE` heading goes in under
 #                 `## [Unreleased]`, which stays and is left empty
 set -euo pipefail
 
@@ -37,6 +38,8 @@ kind() {
 
 heads="$(grep -c '^## \[Unreleased\]$' "$CHANGELOG" || true)"
 [[ "$heads" == 1 ]] || { echo "CHANGELOG.md has ${heads} '## [Unreleased]' headings, expected 1" >&2; exit 1; }
+
+python3 "$ROOT/scripts/fold-changes.py" --root "$ROOT"
 
 bump="$(unreleased | kind)"
 if [[ "$bump" == empty ]]; then
