@@ -603,6 +603,23 @@ mod tests {
     }
 
     #[test]
+    fn a_rest_merge_is_judged_whatever_cli_merge_sits_beside_it() {
+        let rest = "gh api -X PUT repos/o/r/pulls/7/merge";
+        for cmd in [
+            format!("gh pr merge 7 --squash || {rest}"),
+            format!("GH_TOKEN=x gh pr merge 7 || {rest}"),
+            format!("(gh pr merge 7) || {rest}"),
+            format!("if ! gh pr merge 7 --squash; then {rest}; fi"),
+            format!("gh pr merge --squash || {rest}"),
+            format!("gh pr merge $PR || {rest}"),
+            format!("gh pr merge 9 && {rest}"),
+        ] {
+            let judged = target(&cmd, ".").map(|t| (t.slug, t.number));
+            assert_eq!(judged, Some(("o/r".into(), 7)), "{cmd}");
+        }
+    }
+
+    #[test]
     fn block_message_lists_every_fact() {
         let msg = block_message("o/r#7", &["a".into(), "b".into()]);
         assert!(msg.starts_with("guard-gh-merge: forgectl's last read of o/r#7"));

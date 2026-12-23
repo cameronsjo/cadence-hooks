@@ -2533,6 +2533,26 @@ pub fn executable_tokens_marked(segment: &str) -> (Vec<String>, Vec<usize>) {
     (tokens, unquoted_prefix_lens)
 }
 
+/// [`executable_tokens`] with redirections (`>log`, `2> log`, `</dev/null`) and
+/// their targets removed, so a reader of operands never takes one for an
+/// argument. A quoted `'>log'` is an ordinary word and stays.
+pub fn executable_tokens_without_redirects(segment: &str) -> Vec<String> {
+    let (tokens, unquoted) = executable_tokens_marked(segment);
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut words = tokens.into_iter().zip(unquoted);
+    while let Some((word, unquoted_len)) = words.next() {
+        match redirect_operator_span(&word) {
+            Some((len, bare)) if unquoted_len >= len => {
+                if bare {
+                    words.next();
+                }
+            }
+            _ => kept.push(word),
+        }
+    }
+    kept
+}
+
 /// A group opener (or an empty parameter list) standing as its own token, left
 /// behind by `{ cmd; }`, `( cmd )`, and `function f () { … }`.
 fn strip_group_tokens(tokens: &[String]) -> &[String] {
@@ -27663,6 +27683,25 @@ mod tests {
         // cuts before `&>`.
         assert_eq!(split_segments_with_ops("a 2>&1").len(), 1);
         assert_eq!(split_segments_with_ops("a &>/dev/null").len(), 2);
+    }
+
+    #[test]
+    fn operands_are_read_without_redirections() {
+        for (cmd, want) in [
+            ("rm -rf /tmp/x 2> /tmp/log", "rm|-rf|/tmp/x"),
+            ("rm -rf /tmp/x 2>/tmp/log b", "rm|-rf|/tmp/x|b"),
+            ("rm >log 2>&1 a", "rm|a"),
+            ("rm &> 'a log' b", "rm|b"),
+            ("hc send t7 '>/dev/null'", "hc|send|t7|>/dev/null"),
+            ("hc send t7 '>' next", "hc|send|t7|>|next"),
+            ("hc send t7 '' >/dev/null", "hc|send|t7|"),
+        ] {
+            assert_eq!(
+                executable_tokens_without_redirects(cmd).join("|"),
+                want,
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
