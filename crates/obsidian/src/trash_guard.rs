@@ -13,7 +13,7 @@ use cadence_hooks_core::shell::{
     git_rm_keeps_the_tree, installs_trap_action, is_assignment_word, looks_absolute,
     peel_command_runners, redirect_operator_span, redirect_targets, segment_scripts,
     segment_work_dirs, skip_git_global_options, strip_verbatim_prefix, substitution_bodies,
-    tokenize,
+    token_redirects, tokenize,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
 
@@ -650,6 +650,78 @@ fn is_inert_segment(argv: &[String], segment: &str) -> bool {
     runs_inert_verb(argv) && redirect_targets(segment).is_empty()
 }
 
+/// Commands that fill, read or send a fresh `mktemp` file and leave what its
+/// deletion hits alone (cameronsjo/cadence-hooks#1536). Each runs in a process
+/// of its own, so it cannot give the shell's variable another value, and none
+/// moves an existing file into the fresh path, which would put a vault file
+/// under the deletion. `mv`, `rsync`, `tee`, an interpreter and every other
+/// command keep the block. `git` is on it only for
+/// [`FRESH_TEMP_GIT_SUBCOMMANDS`].
+const FRESH_TEMP_COMPANIONS: &[&str] = &[
+    "gh", "curl", "jq", "yq", "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tail", "wc",
+    "sort", "uniq", "cut", "tr", "diff", "cmp", "date", "stat", "du",
+];
+
+/// The `git` subcommands among [`FRESH_TEMP_COMPANIONS`]: those that read,
+/// commit or send. None moves or deletes a work-tree file, as `mv`, `rm`,
+/// `clean`, `checkout` or `stash` can.
+const FRESH_TEMP_GIT_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "apply",
+    "archive",
+    "blame",
+    "branch",
+    "cat-file",
+    "clone",
+    "commit",
+    "describe",
+    "diff",
+    "diff-tree",
+    "fetch",
+    "for-each-ref",
+    "format-patch",
+    "grep",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "push",
+    "remote",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "status",
+    "tag",
+];
+
+/// Is this segment one of the commands above, or an inert one, with every
+/// output redirect into a fresh `mktemp` path or `/dev/null`? It leaves a
+/// fresh path fresh, but a literal path beside it can still change (a `git
+/// clone` can create a link), so [`deletions_all_outside_vault`] accepts it
+/// only when every deletion in the command is of a fresh path. Behind `xargs`
+/// its words are not all in view.
+fn is_fresh_temp_companion(tokens: &[String], argv: &[String], segment: &str) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let verb = command_word(first);
+    let named = if verb == "git" {
+        skip_git_global_options(&argv[1..])
+            .first()
+            .is_some_and(|sub| FRESH_TEMP_GIT_SUBCOMMANDS.contains(&command_word(sub).as_ref()))
+    } else {
+        FRESH_TEMP_COMPANIONS.contains(&verb.as_ref()) || runs_inert_verb(argv)
+    };
+    named
+        && !tokens[..tokens.len() - argv.len()]
+            .iter()
+            .any(|t| command_word(t) == "xargs")
+        && redirect_targets(segment)
+            .iter()
+            .all(|target| target == "/dev/null" || is_fresh_temp_word(target))
+}
+
 /// Can the command give a variable a value that no assignment segment shows,
 /// or skip an assignment [`command_segments`] reads as made? Then a variable
 /// assigned from `mktemp` need not hold that path at its deletion:
@@ -693,20 +765,23 @@ fn uses_parameter_default(command: &str) -> bool {
 
 /// Does the command assign a bare `*`, as `t=*` or `t="*"`? The `*` must end
 /// the value: a blank, a `;`, `&`, `|`, `)` or a closing quote comes next, or
-/// nothing does. A closing quote counts anywhere, not only at the end of a
-/// quoted `trap` action (`trap 'tmp=*' INT`), which is why
-/// `echo 'a=*' > "$t"` also keeps the block. [`command_segments`] lists a `*`
+/// nothing does. A closing quote counts only when the command mentions `trap`,
+/// whose quoted action can end in one (`trap 'tmp=*' INT`): without one,
+/// `echo 'a=*' > "$t"` is text. [`command_segments`] lists a `*`
 /// beside an assignment from `mktemp`, so the operand walk passes that
 /// segment ([`is_fresh_temp_bookkeeping`]). A `*` the command typed never
 /// shows in the raw text that way: it is a glob, and after
 /// `trap 'rm -rf $t' EXIT; t=*` the trap deletes every file in the cwd.
 fn assigns_a_bare_star(command: &str) -> bool {
+    let traps = command.contains("trap");
     command.match_indices('=').any(|(at, _)| {
         command[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             && ["*", "\"*\""].iter().any(|star| {
                 command[at + 1..].strip_prefix(star).is_some_and(|rest| {
                     rest.chars().next().is_none_or(|c| {
-                        c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')' | '\'' | '"')
+                        c.is_whitespace()
+                            || matches!(c, ';' | '&' | '|' | ')')
+                            || (traps && matches!(c, '\'' | '"'))
                     })
                 })
             })
@@ -749,8 +824,9 @@ fn assigns_after_logical_operator(command: &str) -> bool {
 /// that does not exist), whatever its options, template or `TMPDIR`.
 /// [`command_segments`] writes a variable assigned from such a call into the
 /// later segments as the call itself, so `t=$(mktemp); rm "$t"` reads
-/// `rm "$(mktemp)"`. The call is read only over plain words: a `/`, a quote,
-/// a `$` or a nested substitution in it is not read.
+/// `rm "$(mktemp)"`. The call is read only over plain words: a quote, a `$` or
+/// a nested substitution in it is not read. A `/` only says where the new path
+/// goes.
 fn is_fresh_temp_word(word: &str) -> bool {
     let Some(inner) = word
         .strip_prefix("$(")
@@ -764,7 +840,7 @@ fn is_fresh_temp_word(word: &str) -> bool {
     };
     inner
         .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '='))
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '=' | '/'))
         && inner.split_whitespace().next() == Some("mktemp")
 }
 
@@ -782,8 +858,9 @@ fn is_fresh_temp_word(word: &str) -> bool {
 ///
 /// Unquoted, the shell splits and globs what the call prints, which is one
 /// path except under GNU's `--help` and `--version` (or an abbreviation) and
-/// its undocumented `-V`, alone or in a group (`-dV`): `rm -f $(mktemp --help)`
-/// deletes any file named `a` or `file`. This does not put such a call back
+/// its undocumented `-V`, alone or in a group (`-dV`, but not after a `p`,
+/// which takes the rest of the group as its directory: `-pVault`):
+/// `rm -f $(mktemp --help)` deletes any file named `a` or `file`. This does not put such a call back
 /// together, so that spelling keeps the block.
 fn unquoted_fresh_temp_span(words: &[String], unquoted_prefix_lens: &[usize]) -> Option<usize> {
     if !words.first()?.starts_with("$(") {
@@ -793,7 +870,9 @@ fn unquoted_fresh_temp_span(words: &[String], unquoted_prefix_lens: &[usize]) ->
     for (count, (word, &len)) in words.iter().zip(unquoted_prefix_lens).enumerate() {
         let prints_text = word.starts_with("--h")
             || word.starts_with("--v")
-            || (word.starts_with('-') && !word.starts_with("--") && word.contains('V'));
+            || (word.starts_with('-')
+                && !word.starts_with("--")
+                && word.split('p').next().is_some_and(|own| own.contains('V')));
         if len < word.len() || prints_text {
             return None;
         }
@@ -864,23 +943,38 @@ fn is_fresh_temp_bookkeeping(tokens: &[String], argv: &[String], segment: &str) 
 /// Is every word after the head of each command in this `trap`'s action,
 /// options aside, one that starts with `$` (`rm -rf "$tmp"`, `rm -f $a ${b}`)?
 /// Read standalone, so a variable stays the reference it is. This tells a
-/// variable from a path. It does not own redirects: the clobber check blocks
-/// one over an existing vault file wherever it sits, and one to a new file
-/// only creates it. It still refuses a redirect (`2>/dev/null`) and the `]`
-/// of a `[` test, which are not variables, so those cleanup lines keep the
-/// block though they delete no vault file; cameronsjo/cadence-hooks#1536
-/// lists them. The action's commands are segments of the operand walk too
-/// and are judged there like any other: a deletion of a variable that is not
-/// a fresh `mktemp` path, or a command that is not inert, keeps the block.
+/// variable from a path. The closing `]` of a `[` test, a redirect to
+/// `/dev/null` and a descriptor copy (`2>&1`) name no file, so they pass; a
+/// redirect to any other target does not. The action's commands are segments
+/// of the operand walk too and are judged there like any other: a deletion of
+/// a variable that is not a fresh `mktemp` path, or a command that is not
+/// inert, keeps the block.
 fn trap_action_takes_only_variables(segment: &str) -> bool {
     segment_scripts(segment).iter().all(|script| {
         command_segments(script).iter().all(|inner| {
-            let tokens = executable_tokens(inner);
-            let argv = peel_command_runners(&tokens);
-            argv.iter()
-                .skip(1)
-                .filter(|arg| !arg.starts_with('-'))
-                .all(|arg| arg.starts_with('$'))
+            let (tokens, lens) = executable_tokens_marked(inner);
+            let head = tokens.len() - peel_command_runners(&tokens).len();
+            let is_test = tokens.get(head).is_some_and(|t| command_word(t) == "[");
+            let mut skip = std::collections::HashSet::new();
+            for redirect in token_redirects(&tokens, &lens) {
+                let target = redirect.target.as_deref();
+                let copies = redirect.operator.ends_with('&')
+                    && target.is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()));
+                if !redirect.certain || !(copies || target == Some("/dev/null")) {
+                    return false;
+                }
+                skip.insert(redirect.index);
+                if tokens[redirect.index].ends_with(['>', '<', '&', '|']) {
+                    skip.insert(redirect.index + 1);
+                }
+            }
+            tokens
+                .iter()
+                .enumerate()
+                .skip(head + 1)
+                .filter(|(at, _)| !skip.contains(at))
+                .filter(|(at, arg)| !(is_test && *arg == "]" && at + 1 == tokens.len()))
+                .all(|(_, arg)| arg.starts_with(['-', '$']))
         })
     })
 }
@@ -1079,7 +1173,9 @@ fn option_moves(tool: &str, word: &str) -> bool {
 /// the block. An operand that is a fresh `mktemp` path ([`is_fresh_temp_word`],
 /// which is what [`command_segments`] makes of `rm "$t"` after `t=$(mktemp)`,
 /// and unquoted, [`unquoted_fresh_temp_span`]) holds no vault file, and the
-/// segments that make or fill one pass ([`is_fresh_temp_bookkeeping`]).
+/// segments that make or fill one pass ([`is_fresh_temp_bookkeeping`]). When
+/// every deletion is of such a path, so do the everyday commands that use one
+/// ([`is_fresh_temp_companion`]): `git diff > "$t"`, `gh … --body-file "$t"`.
 /// Options are skipped only before the first operand or `--`, so a `-f` a
 /// strict-POSIX `rm` would treat as a file is judged as one. A redirection is
 /// skipped only when its operator is unquoted — a quoted `'>note.md'` is a
@@ -1123,6 +1219,10 @@ fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) 
     // is read only when it runs nothing else.
     let fresh_temps = !assigns_unseen(command, &segments) && !mktemp_call_runs_more(command);
     let mut judged = 0;
+    // A companion of a fresh path vouches for nothing else, so it and an
+    // operand that is a literal path do not mix.
+    let mut passed_a_companion = false;
+    let mut deletes_a_literal = false;
     for segment in &segments {
         let (tokens, unquoted_prefix_lens) = executable_tokens_marked(segment);
         let argv = peel_command_runners(&tokens);
@@ -1137,7 +1237,10 @@ fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) 
                 && !is_script_wrapper(&tokens, argv, segment, &listed)
                 && !(fresh_temps && is_fresh_temp_bookkeeping(&tokens, argv, segment))
             {
-                return false;
+                if !(fresh_temps && is_fresh_temp_companion(&tokens, argv, segment)) {
+                    return false;
+                }
+                passed_a_companion = true;
             }
             continue;
         }
@@ -1176,15 +1279,16 @@ fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) 
                 i += span;
                 continue;
             }
-            if !(operand_outside_vault(arg, vault, meta)
-                || (fresh_temps && is_fresh_temp_word(arg)))
-            {
-                return false;
+            if !(fresh_temps && is_fresh_temp_word(arg)) {
+                if !operand_outside_vault(arg, vault, meta) {
+                    return false;
+                }
+                deletes_a_literal = true;
             }
             i += 1;
         }
     }
-    true
+    !(passed_a_companion && deletes_a_literal)
 }
 
 /// With the shell standing inside the vault, does every deletion run in a
@@ -4014,12 +4118,134 @@ mod tests {
         }
     }
 
+    /// The cleanup shapes cadence-hooks#1536 lists, each deleting only the path
+    /// `mktemp` made, beside the near misses that must keep the block.
+    #[test]
+    fn a_script_that_fills_and_deletes_a_fresh_temp_path_is_allowed() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        let cases: &[(&str, cadence_hooks_core::Outcome)] = &[
+            // A command that reads or sends, filling or using the temp file.
+            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t""#, Allow),
+            (
+                r#"t=$(mktemp); git diff > "$t"; wc -l "$t"; rm -f "$t""#,
+                Allow,
+            ),
+            (
+                r#"t=$(mktemp); git -C /repo log -3 > "$t"; rm -f "$t""#,
+                Allow,
+            ),
+            (
+                r#"t=$(mktemp); git log | grep fix > "$t"; rm -f "$t""#,
+                Allow,
+            ),
+            (
+                r#"t=$(mktemp); git diff > "$t" 2>/dev/null; rm -f "$t""#,
+                Allow,
+            ),
+            (
+                r#"body=$(mktemp); printf 'hi' > "$body"; gh pr create --body-file "$body"; rm -f "$body""#,
+                Allow,
+            ),
+            (
+                r#"m=$(mktemp); echo 'fix: x' > "$m"; git commit -F "$m" && git push; rm -f "$m""#,
+                Allow,
+            ),
+            (
+                r#"d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; git clone -q https://github.com/o/r "$d"; grep -rn x "$d""#,
+                Allow,
+            ),
+            (
+                r#"t=$(mktemp); curl -fsS https://x.dev/a > "$t"; jq .a "$t"; rm -f "$t""#,
+                Allow,
+            ),
+            // The same commands can move or swap what a path names, so they
+            // excuse no operand but the fresh one.
+            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t" /tmp/a"#, Block),
+            (
+                r#"t=$(mktemp); git diff > "$t"; rm -f "$t"; rm /tmp/a"#,
+                Block,
+            ),
+            ("git status; rm -f /tmp/a", Block),
+            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t" note.md"#, Block),
+            (
+                r#"t=$(mktemp); git diff > "$t"; rm -f "$t"; rm note.md"#,
+                Block,
+            ),
+            (r#"t=$(mktemp); git diff > note.md; rm -f "$t""#, Block),
+            // A git command that moves or deletes files, or one not listed.
+            (
+                r#"d=$(mktemp -d -p .); git mv note.md "$d"; rm -rf "$d""#,
+                Block,
+            ),
+            (r#"t=$(mktemp); git clean -fd; rm -f "$t""#, Block),
+            (r#"t=$(mktemp); git rm note.md; rm -f "$t""#, Block),
+            // A command that can give the variable another value, or one whose
+            // words arrive on stdin.
+            (r#"t=$(mktemp); ls | while read t; do rm "$t"; done"#, Block),
+            (r#"t=$(mktemp); for t in *.md; do rm "$t"; done"#, Block),
+            (
+                r#"t=$(mktemp); source ./env; git diff > "$t"; rm "$t""#,
+                Block,
+            ),
+            (r#"t=$(mktemp); ls | xargs git add; rm "$t""#, Block),
+            (r#"t=$(mktemp); python3 x.py > "$t"; rm "$t""#, Block),
+            // A trap action with a null redirect or a `[` test.
+            (
+                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null' EXIT"#,
+                Allow,
+            ),
+            (
+                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" >/dev/null 2>&1' EXIT"#,
+                Allow,
+            ),
+            (
+                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2> /dev/null' EXIT"#,
+                Allow,
+            ),
+            (
+                r#"tmp=$(mktemp -d); trap '[ -n "$tmp" ] && rm -rf "$tmp"' EXIT"#,
+                Allow,
+            ),
+            (r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" ]' EXIT"#, Block),
+            (
+                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null note.md' EXIT"#,
+                Block,
+            ),
+            (
+                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null' EXIT; rm note.md"#,
+                Block,
+            ),
+            // `-p` takes the rest of its cluster as the directory.
+            ("rm -f $(mktemp -pVault)", Allow),
+            ("rm -rf $(mktemp -dpVault)", Allow),
+            ("rm -f $(mktemp -Vp .)", Block),
+            ("rm -f $(mktemp -tV)", Block),
+            // A quoted `a=*` is text, not an assignment, unless a trap could
+            // run it.
+            (r#"t=$(mktemp); echo 'a=*' > "$t"; rm -f "$t""#, Allow),
+            (r#"t=$(mktemp); echo "a=*" > "$t"; rm -f "$t""#, Allow),
+            (
+                r#"t=$(mktemp); git log --format='x=*' > "$t"; rm -f "$t""#,
+                Allow,
+            ),
+            (
+                r#"t=$(mktemp); printf '%s\n' 'PATH=*' > "$t"; rm -f "$t""#,
+                Allow,
+            ),
+        ];
+        for &(command, expected) in cases {
+            let result =
+                check_destructive_in_vault(command, "/vault", "/vault", &FakeFs::with(&["/tmp"]));
+            assert_eq!(result.outcome, expected, "{command}");
+        }
+    }
+
     /// With the shell standing in the vault, a variable assigned from a bare
     /// `$(mktemp …)` in the same command, or such a call as the operand, holds
     /// only the path `mktemp` just made, so deleting it deletes no vault file,
     /// whatever the call's options, template or `TMPDIR`. A call the guard does
     /// not read, a reassignment, an assignment that may not have run, a suffix,
-    /// another operand, or a sibling that is not inert keeps the block.
+    /// another operand, or a sibling that is not listed keeps the block.
     #[test]
     fn a_fresh_mktemp_path_holds_no_vault_file() {
         use cadence_hooks_core::Outcome::{Allow, Block};
@@ -4093,11 +4319,12 @@ mod tests {
             // No assignment, so the variable is not read.
             (r#"rm -f "$t""#, Block),
             (r#"trap 'rm -rf "$tmp"' EXIT"#, Block),
-            // A call with a `/` in it is not read.
-            (r#"t=$(mktemp -p /vault/x); rm "$t""#, Block),
-            (r#"t=$(mktemp --tmpdir=/vault); rm "$t""#, Block),
-            (r#"t=$(mktemp /tmp/x.XXXX); rm "$t""#, Block),
-            (r#"t=$(mktemp -t /tmp/x.XXXX); rm "$t""#, Block),
+            // A `/` in the call is only where the new path goes.
+            (r#"t=$(mktemp -p /vault/x); rm "$t""#, Allow),
+            (r#"t=$(mktemp --tmpdir=/vault); rm "$t""#, Allow),
+            (r#"t=$(mktemp /tmp/x.XXXX); rm "$t""#, Allow),
+            (r#"t=$(mktemp -t /tmp/x.XXXX); rm "$t""#, Allow),
+            (r#"t=$(mktemp /tmp/x.XXXX)/note.md; rm "$t""#, Block),
             // A `TMPDIR` assignment is a sibling that is not inert, and a call
             // behind a `TMPDIR=` prefix is not read.
             (r#"TMPDIR=.; t=$(mktemp); rm "$t""#, Block),
