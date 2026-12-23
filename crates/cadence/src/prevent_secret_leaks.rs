@@ -1802,7 +1802,8 @@ fn read_block(cmd_word: &str, token: &str, detect: fn() -> bool) -> CheckResult 
              Found: `{token}` as an operand of `{cmd_word}`\n\
              Fix: secrets are available to programs via direnv (`direnv allow`) — \
              run the program directly instead of reading its secret file.\n\
-             Allowed: metadata-only commands (ls, stat, wc, rm, touch, …) and \
+             Allowed: key names only (`grep -oE '^[A-Za-z0-9_]+='` on a dotenv file), \
+             metadata-only commands (ls, stat, wc, rm, touch, …) and \
              safe templates (.env.example, id_rsa.pub, .aws/credentials.example, …)."
         ),
         HintKind::Read,
@@ -3026,6 +3027,49 @@ fn shell_options(argv: &[String]) -> ShellOptions {
     options
 }
 
+/// A pattern that matches a setting's name and nothing after its `=`, from
+/// the start of the line: `^[A-Z_]+=`, `^DB_[A-Z]*=`. Without the `=`, or with
+/// a class such as `[^=]`, a later line of a multi-line value would match too.
+static KEY_NAME_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\^(?:[A-Za-z0-9_]|\[[A-Za-z0-9_-]+\](?:[+*]|\\\+)?)+=$")
+        .expect("key name pattern compiles")
+});
+
+/// Is `argv` a `grep` or `rg` that prints only the names of a dotenv file's
+/// settings: `-o` with a [`KEY_NAME_PATTERN`]? Only options that cannot print
+/// more are accepted (not `-r`, `-U`, `-z` or a second pattern).
+fn lists_key_names(verb: &str, argv: &[String]) -> bool {
+    if !matches!(verb, "grep" | "egrep" | "rg") {
+        return false;
+    }
+    let mut only_matching = false;
+    let mut words = argv[1..].iter().peekable();
+    while let Some(option) = words.next_if(|w| w.starts_with('-')) {
+        match option.as_str() {
+            "--only-matching" => only_matching = true,
+            "--extended-regexp" | "--no-filename" => {}
+            _ if option[1..].chars().all(|c| "oEhHnis".contains(c))
+                // ripgrep's `-E` takes a value, and its `-h` is help.
+                && (verb != "rg" || !option.contains(['E', 'h'])) =>
+            {
+                only_matching |= option.contains('o');
+            }
+            _ => return false,
+        }
+    }
+    only_matching
+        && words
+            .next()
+            .is_some_and(|pattern| KEY_NAME_PATTERN.is_match(pattern))
+        && !words.any(|w| w.starts_with('-'))
+}
+
+/// Is `word`'s file name in the dotenv family, whose lines are settings?
+fn is_dotenv_path(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or(word).to_lowercase();
+    name.starts_with(".env") || name.ends_with(".env")
+}
+
 /// One segment's `(verb, secret word)` reads — a literal secret name handed
 /// to an enumerated reader or sender as a file, or redirected into one's
 /// standard input (cameronsjo/cadence-hooks#1303) — and the command texts it
@@ -3114,6 +3158,9 @@ fn segment_reads(segment: &str) -> SegmentReads {
                 .into_iter()
                 .filter(|w| names_a_secret(w, Filename::Known)),
         );
+    }
+    if !through_xargs && lists_key_names(&verb, argv) {
+        found.retain(|w| !is_dotenv_path(w));
     }
     let reads = found.into_iter().map(|w| (verb.clone(), w)).collect();
     SegmentReads { reads, children }
@@ -7034,6 +7081,55 @@ mod tests {
             ],
             cadence_hooks_core::Outcome::Block,
             "a literal read beside a function definition",
+        );
+    }
+
+    #[test]
+    fn a_search_that_prints_only_key_names_is_not_a_read() {
+        assert_bash(
+            &[
+                r"grep -oE '^[A-Za-z_]+=' .env",
+                r"grep -oE '^[A-Z_][A-Z0-9_]*=' .env.local prod.env",
+                r"grep -o '^[A-Z_]\+=' .env | sort",
+                r"grep -ohE '^DB_[A-Z]+=' .env",
+                r"rg -o '^[A-Z_]+=' .env",
+                r"grep -oE '^[A-Z_]+=' < .env",
+                r"grep -o '^[A-Z_]*=' .env | tr -d =",
+            ],
+            cadence_hooks_core::Outcome::Allow,
+            "a search that prints only setting names",
+        );
+        assert_bash(
+            &[
+                r"grep -o '^[^=]*=' .env | tr -d =",
+                r"grep -oE '^[A-Za-z_]+' .env",
+                r"grep -oE '^[A-Za-z_]+=.*' .env",
+                r"grep -oE '[A-Za-z_]+=' .env",
+                r"grep -E '^[A-Za-z_]+=' .env",
+                r"grep -oE '^[A-Za-z_=]+=' .env",
+                r"grep -ozE '^[^=]*=' .env",
+                r"rg -oU '^[^=]*=' .env",
+                r"rg -o -r x '^[A-Z]+=' .env",
+                r"grep -oE '^[A-Z]+=' .env -e .",
+                r"grep -oE '^[A-Z]+=' ~/.ssh/id_rsa",
+                r"xargs grep -oE '^[A-Z]+=' < .env",
+                r"grep -oE '^[A-Z]+=' .env; cat .env",
+                r"cut -d= -f1 .env",
+                r"sed 's/=.*//' .env",
+                r"cat .env",
+            ],
+            cadence_hooks_core::Outcome::Block,
+            "a search that may print a value",
+        );
+        let block = SecretLeaksGuard::default().run(&make_bash_input("cat .env"));
+        let message = block.message.unwrap();
+        let form = "grep -oE '^[A-Za-z0-9_]+='";
+        assert!(message.contains(form), "{message}");
+        // The form the message offers is one the guard allows.
+        assert_bash(
+            &[&format!("{form} .env")],
+            cadence_hooks_core::Outcome::Allow,
+            "the form the block message offers",
         );
     }
 
