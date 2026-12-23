@@ -20,7 +20,9 @@
 //!
 //! It also stays silent when the command picks its own host or repo by
 //! `GH_HOST=`, `GH_REPO=` or `--hostname`, and in a fork checkout, where gh may
-//! post to the parent. A `gh api --input` file is not read.
+//! post to the parent. A body on standard input is read only from a literal
+//! heredoc on the `gh pr` or `gh issue` command itself, not from a pipe or a
+//! `gh api` field. A `gh api --input` file is not read.
 //!
 //! Advisory only, and fails open on every error (ADR-0001).
 
@@ -38,7 +40,9 @@ use regex::Regex;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
-use crate::body_args::{BodyArg, body_written_earlier, last_body_flag, same_command_heredoc_body};
+use crate::body_args::{
+    BodyArg, body_written_earlier, last_body_flag, same_command_heredoc_body, stdin_heredoc_body,
+};
 use crate::bounded_tool::BoundedGhRunner;
 use crate::guard_gh_write::gh_argv;
 use crate::warn_unreviewed_ready_flip::GhRunner;
@@ -318,7 +322,7 @@ fn is_owned(repo: &Repo) -> bool {
 fn body_text(post: &Post, command: &str, segment: &str, dir: &str) -> Option<String> {
     let path = match &post.body {
         BodyArg::Inline(text) => return Some(text.clone()),
-        BodyArg::File(path) if path == "-" => return None,
+        BodyArg::File(path) if path == "-" => return stdin_heredoc_body(segment, command),
         BodyArg::File(path) => path,
     };
     let segments = command_segments(command);

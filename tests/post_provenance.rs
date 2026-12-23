@@ -95,6 +95,8 @@ fn an_issue_with_bare_lines_gets_the_hidden_block_without_asking_github() {
         format!(
             "cat > new.md <<'EOF'\nGoal\n\n{LINES}\nEOF\ngh issue create -R acme/app -t t -F new.md"
         ),
+        format!("gh issue create -R acme/app -t t -F - <<'EOF'\nGoal\n\n{LINES}\nEOF"),
+        format!("gh issue edit 4 -R acme/app --body-file - <<EOF\nGoal\n\n{LINES}\nEOF"),
         "gh api repos/acme/app/issues -f title=t -F body=@b.md".to_string(),
         format!("git status && gh issue create -R acme/app -t t -b '>>> Provenance\n\n{LINES}'"),
     ] {
@@ -119,6 +121,12 @@ fn right_bodies_and_unowned_repos_are_silent() {
         format!("gh issue comment 4 -R acme/app -b '{LINES}'"),
         format!("git commit -m 'fix: x\n\n{LINES}'"),
         "gh issue create -R acme/app -t t -F missing.md".to_string(),
+        // Standard input that is not a literal heredoc on the gh command.
+        format!("cat <<'EOF' | gh issue create -R acme/app -t t -F -\n{LINES}\nEOF"),
+        format!("gh issue create -R acme/app -t t -F - <<EOF\n{LINES}\n$MORE\nEOF"),
+        format!(
+            "gh issue create -R acme/app -t t -F - <<'EOF'\n<!-- provenance\n{LINES}\n-->\nEOF"
+        ),
         // Another host or repo than the one the flags read as.
         format!("GH_HOST=ghe.corp gh api repos/acme/app/pulls -f title=t -f body='{LINES}'"),
         format!("gh api --hostname ghe.corp repos/acme/app/pulls -f body='{LINES}'"),
@@ -152,6 +160,9 @@ fn a_pr_follows_the_repos_squash_setting() {
         text.contains("bare lines") && !text.contains("<!--"),
         "{text}"
     );
+
+    let stdin = format!("gh pr create -R acme/app -t t --body-file - <<'EOF'\n{LINES}\nEOF");
+    assert!(nudge(messages.path(), &stdin).is_some());
 
     let offline = scratch("exit 1");
     assert_eq!(nudge(offline.path(), &bare), None);

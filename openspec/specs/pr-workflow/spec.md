@@ -247,6 +247,10 @@ GitHub applies closing keywords only on a merge into the repository's default br
 - **WHEN** `gh issue create -R acme/app -t t --body-file b.md` runs, `acme` is an allowed owner, and `b.md` ends with a bare `Session-Id: abc` line
 - **THEN** the hook exits 0 with a nudge holding `<!-- provenance`, this session's `Session-Id:` line and `-->`, and asks GitHub nothing
 
+#### Scenario: Body on standard input
+- **WHEN** `gh issue create -R acme/app -t t -F - <<'EOF'` passes the same lines in its heredoc
+- **THEN** the hook nudges as it does for a file, and stays silent when the text is piped in or its heredoc holds an expansion
+
 #### Scenario: Hidden block
 - **WHEN** the same lines sit inside `<!-- provenance … -->`
 - **THEN** the hook exits 0 with no output
