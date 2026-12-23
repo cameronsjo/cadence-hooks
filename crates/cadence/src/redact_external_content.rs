@@ -8430,6 +8430,8 @@ destinations = ["me/*", "them/exact"]
             ("Write", "/tmp/.pr-body.md".into(), Outcome::Nudge),
             ("Write", "/tmp/commit.msg".into(), Outcome::Nudge),
             ("Write", "/tmp/notes.md.bak".into(), Outcome::Nudge),
+            // The name alone is not a worker's folder.
+            ("Write", "/tmp/herdr-worker-notes.md".into(), Outcome::Nudge),
             // A patch is made to enter a repo.
             ("Write", "/tmp/fix.patch".into(), Outcome::Block),
             ("Write", "/tmp/fix.diff".into(), Outcome::Block),
@@ -9247,6 +9249,23 @@ destinations = ["me/*", "them/exact"]
                 Outcome::Block
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_name_linked_to_a_patch_still_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        for (target, want) in [("out.patch", Outcome::Block), ("out.md", Outcome::Nudge)] {
+            if want == Outcome::Nudge && !context::scratch_counts_as_system_temp(root.path()) {
+                continue;
+            }
+            let link = root.path().join(format!("{target}-link.md"));
+            std::fs::write(root.path().join(target), "x").unwrap();
+            std::os::unix::fs::symlink(root.path().join(target), &link).unwrap();
+            with_env(FIXTURE, &[], || {
+                assert_eq!(draft_write(&link, None).outcome, want, "{target}");
+            });
+        }
     }
 
     #[cfg(unix)]
