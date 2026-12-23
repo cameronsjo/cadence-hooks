@@ -624,7 +624,7 @@ fn marker_problems(first_line: &str) -> Vec<String> {
 /// The two places have different fixes, so they are told apart: a marker on
 /// a review that does not parse names its broken fields; a marker only on an
 /// issue comment has to be posted again as a review. The newest review with a
-/// broken marker wins; a comment is reported only when no review mentions a
+/// broken marker wins; a comment is reported only when no other review mentions a
 /// marker at all. A marker that parses but names another head or non-zero
 /// counts is not a shape problem, and the main message already covers it. One
 /// that is clean at this head did not count because of its seat; that is said
