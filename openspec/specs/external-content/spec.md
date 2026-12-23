@@ -35,6 +35,13 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** `notes.md` holds an identity term and the command is `gh pr create --body 'run $(cat notes.md)'`
 - **THEN** the hook exits 0 and opens no file
 
+### Requirement: Body files over the read cap
+When a file a post reads, named by a body flag or read by the shell, is over 1 MiB, `redact-external-content` SHALL scan its first 1 MiB, when that is UTF-8, as posted text and, where the tier is armed, say on stderr that no more than that was checked. An over-long `--input` JSON SHALL be scanned as raw text. Size alone MUST NOT block.
+
+#### Scenario: Body file over the read cap
+- **WHEN** a 2 MiB `big.md` holds an identity term in its first 1 MiB and the command is `gh pr create --body-file big.md` or `cat big.md | gh pr create --body-file -`
+- **THEN** the hook exits 2; when the term sits only past the first 1 MiB it exits 0 and stderr says at most the first 1048576 bytes are covered
+
 ### Requirement: A file the command writes first
 A file the same command writes before posting it SHALL also be judged by the text feeding that writing segment. When every such writer's text is in view, every writer replaces the file, and a write surely runs before the post, the file's older content on disk MUST NOT be read; otherwise it SHALL be read as well. A write surely runs first only when it is joined to the post by `;`, `&&`, a newline or a pipe into the post, sits outside any compound command, and has no `cd` after it.
 

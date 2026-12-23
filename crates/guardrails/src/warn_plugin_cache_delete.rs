@@ -13,7 +13,9 @@
 //! script, and any other way to delete are not seen.
 
 use crate::guard_op_vault_scan::executed_argv;
-use cadence_hooks_core::shell::{command_segments, command_word, executable_tokens, unescape_word};
+use cadence_hooks_core::shell::{
+    command_segments, command_word, executable_tokens_without_redirects, unescape_word,
+};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
 const NUDGE: &str = "warn-plugin-cache-delete: running sessions load their hooks and skills from \
@@ -41,7 +43,7 @@ fn in_plugin_cache(operand: &str) -> bool {
 
 /// Does this segment run a recursive `rm` on the plugin cache?
 fn segment_deletes_cache(segment: &str) -> bool {
-    let tokens = executable_tokens(segment);
+    let tokens = executable_tokens_without_redirects(segment);
     let [head, operands @ ..] = executed_argv(&tokens) else {
         return false;
     };
@@ -89,6 +91,7 @@ mod tests {
         for cmd in [
             "rm -rf ~/.claude/plugins/cache",
             "rm -rf ~/.claude/plugins/cache/",
+            "rm -rf ~/.claude/plugins/cache/workbench 2>/dev/null",
             "rm -rf ~/.claude/plugins/cache/*",
             "rm -fr ~/.claude/plugins/cache/workbench/cadence/abc123",
             "rm -r -f \"$HOME/.claude/plugins/cache/workbench\"",
@@ -115,6 +118,8 @@ mod tests {
             "rm -rf ~/.claude/plugins/cachet",
             "rm -rf ~/.cache/pip",
             "rm -rf target",
+            "rm -rf /tmp/x 2> ~/.claude/plugins/cache/cleanup.log",
+            "rm -rf /tmp/x >~/.claude/plugins/cache/cleanup.log",
             "git commit -m 'docs: do not rm -rf ~/.claude/plugins/cache'",
             "echo 'rm -rf ~/.claude/plugins/cache'",
             "ls ~/.claude/plugins/cache && rm -rf /tmp/x",

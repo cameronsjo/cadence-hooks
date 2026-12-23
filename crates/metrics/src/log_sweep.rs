@@ -14,7 +14,6 @@
 
 use crate::common;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -86,16 +85,7 @@ pub fn log_registry_parse_skip(file: &str) {
 /// Append one JSON row to `<metrics_dir>/<file>`. Fail-open at every step.
 fn append_row(file: &str, record: &Value) {
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(mut handle) = common::open_ledger(dir.join(file)) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = handle.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, file, record);
 }
 
 /// Count `sweeps.jsonl` rows whose `ts` is within `window` of `now`. Pure —

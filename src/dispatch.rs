@@ -1349,7 +1349,7 @@ pub fn run_logged_logger(
     process::exit(0);
 }
 
-/// One `schema_drift` row in `failopen.jsonl` per payload key whose object
+/// One `schema_drift` row in `failopen.jsonl` per payload key whose
 /// value failed its typed shape (cadence-hooks#364). The degradation to `None`
 /// already happened and is unchanged; this only makes a drift-shaped mismatch
 /// observable. `drift` holds static key and field names from
@@ -1380,7 +1380,7 @@ fn log_schema_drift(
             hook,
             env!("CARGO_PKG_VERSION"),
             Some(&format!(
-                "{}: object did not match its typed shape",
+                "{}: value did not match its typed shape",
                 entry.key
             )),
             session_id,

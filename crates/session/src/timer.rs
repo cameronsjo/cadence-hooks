@@ -22,7 +22,6 @@
 //! stderr, so a script can tell "no timer" from an elapsed time on stdout.
 
 use crate::afk_gap::write_private;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The label used when none is given.
@@ -222,20 +221,13 @@ fn not_running(label: &str) -> TimerOutcome {
 
 /// Append one stopped-timer row to `<metrics_dir>/timers.jsonl`. Best-effort.
 fn log_stop(metrics_dir: &Path, session_id: Option<&str>, label: &str, elapsed_ms: u64) {
-    if std::fs::create_dir_all(metrics_dir).is_err() {
-        return;
-    }
     let row = serde_json::json!({
         "ts": cadence_hooks_metrics::common::utc_timestamp(),
         "sessionId": session_id,
         "label": label,
         "elapsedMs": elapsed_ms,
     });
-    if let Ok(mut file) = cadence_hooks_metrics::open_ledger(metrics_dir.join("timers.jsonl")) {
-        let mut line = row.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    cadence_hooks_metrics::append_row(metrics_dir, "timers.jsonl", &row);
 }
 
 /// `session timer` entry point. Returns the process exit code.

@@ -367,6 +367,47 @@ pub(crate) fn log_rotation_failure(ledger: &Path, error: &std::io::Error) {
     }
 }
 
+/// The `reason` of the row a lost ledger append leaves.
+pub const LEDGER_WRITE_FAILED_REASON: &str = "ledger_write_failed";
+
+/// Record that a row could not be appended to the ledger `file` in `dir`
+/// (`reason` `ledger_write_failed`, the ledger name in `subcommand`), once per
+/// ledger per UTC day: a broken ledger fails on every hook call. Two first
+/// failures at the same moment can both write a row.
+///
+/// The day is claimed only after the row lands, in one marker per ledger under
+/// `state/`, so the markers do not pile up. When `failopen.jsonl` cannot be
+/// written either, nothing is recorded here; `doctor` checks for that directly
+/// ([`crate::ledger_canary::write_blocker`]). A hook must keep its stderr
+/// unchanged, so nothing is printed.
+pub(crate) fn log_ledger_write_failure(
+    dir: &Path,
+    file: &str,
+    error: &std::io::Error,
+    session_id: Option<&str>,
+) {
+    let marker = format!("ledger-write-failed-{file}");
+    if common::daily_alarm_seen(dir, &marker, "seen") {
+        return;
+    }
+    let record = build_failopen_record(
+        LEDGER_WRITE_FAILED_REASON,
+        Some("metrics"),
+        Some(file),
+        env!("CARGO_PKG_VERSION"),
+        Some(&format!("append to {file}: {error}")),
+        session_id,
+    );
+    let mut line = record.to_string();
+    line.push('\n');
+    let landed = common::open_ledger(dir.join("failopen.jsonl"))
+        .and_then(|mut ledger| ledger.write_all(line.as_bytes()))
+        .is_ok();
+    if landed {
+        common::record_daily_alarm(dir, &marker, "seen");
+    }
+}
+
 /// Fail-open row counts within a time window, grouped by `reason`.
 ///
 /// `version_mismatch` is pre-filtered (by [`counts_from`]) to rows whose
@@ -386,6 +427,9 @@ pub struct FailopenCounts {
     /// Host payload schema drift (`tool_input` / `tool_response` failed typed
     /// deserialization and degraded to `None`, cameronsjo/cadence-hooks#1740).
     pub schema_drift: u64,
+    /// Ledgers that could not be appended to, one row per ledger per UTC day
+    /// (cameronsjo/cadence-hooks#1697): rows were lost.
+    pub ledger_write_failed: u64,
 }
 
 /// How many distinct `namespace subcommand` pairs a recency clause names before
@@ -565,6 +609,7 @@ fn counts_from(rows: &[Value], current_version: &str) -> FailopenCounts {
         deadline: count_recent(rows, "deadline", None),
         deadline_block_suppressed: count_recent(rows, "deadline_block_suppressed", None),
         schema_drift: count_recent(rows, "schema_drift", None),
+        ledger_write_failed: count_recent(rows, LEDGER_WRITE_FAILED_REASON, None),
     }
 }
 
@@ -743,7 +788,7 @@ mod tests {
             Some("session"),
             Some("persist-plan-approval"),
             "0.0.0",
-            Some("tool_input: object did not match its typed shape"),
+            Some("tool_input: value did not match its typed shape"),
             Some("sess-123"),
             &[("toolName", Some("Bash\u{1b}[31m")), ("field", None)],
         );
@@ -1455,6 +1500,7 @@ mod tests {
                 deadline: 0,
                 deadline_block_suppressed: 0,
                 schema_drift: 0,
+                ledger_write_failed: 0,
             }
         );
     }

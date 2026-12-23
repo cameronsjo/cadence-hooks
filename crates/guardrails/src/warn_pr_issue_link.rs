@@ -11,8 +11,9 @@
 use crate::issue_refs::{body_has_closing_keyword, count_closing_keywords, has_closing_keyword};
 use cadence_hooks_core::gh_bodies::read_body_file;
 use cadence_hooks_core::shell::{
-    command_segments_with_dirs, command_word, executable_tokens, gh_pr_segments, gh_pr_subcommand,
-    skip_git_global_options, skip_transparent_prefixes, split_segments, tokenize,
+    HeredocInContext, command_segments_with_dirs, command_word, executable_tokens, gh_pr_segments,
+    gh_pr_subcommand, heredocs_in_context, redirect_targets, skip_git_global_options,
+    skip_transparent_prefixes, split_segments, split_segments_with_ops, tokenize,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
@@ -126,6 +127,32 @@ fn is_git_commit(segment: &str) -> bool {
             .is_some_and(|sub| sub == "commit")
 }
 
+/// True when `heredoc` is only a commit message: read by `git commit` itself,
+/// or by a `cat` that writes no file and pipes straight into one.
+fn feeds_git_commit(heredoc: &HeredocInContext) -> bool {
+    // `_` stands in for the `<<WORD` operator, so a separator just before it
+    // still ends the earlier segment.
+    let reader = split_segments(&format!("{} _", heredoc.before)).pop();
+    let Some(reader) = reader else {
+        return false;
+    };
+    if is_git_commit(&reader) {
+        return true;
+    }
+    let tokens = executable_tokens(&reader);
+    let is_cat = skip_transparent_prefixes(&tokens)
+        .first()
+        .is_some_and(|head| command_word(head) == "cat");
+    let mut rest = split_segments_with_ops(&format!("_ {}", heredoc.after)).into_iter();
+    let (Some((own, Some("|" | "|&"))), Some((next, _))) = (rest.next(), rest.next()) else {
+        return false;
+    };
+    is_cat
+        && redirect_targets(&reader).is_empty()
+        && redirect_targets(&own).is_empty()
+        && is_git_commit(&next)
+}
+
 /// True when the PR body may be taken from a commit message: `gh pr create
 /// --fill` (and its variants) in `create`, or a `git log`/`git show` anywhere
 /// in `command`.
@@ -143,6 +170,7 @@ fn body_may_come_from_a_commit(command: &str, create: &str) -> bool {
 /// check reads neither variables nor pending writes, so any such keyword counts.
 ///
 /// Compared by count, because a heredoc body is in `command` but in no segment.
+/// One that feeds a `git commit` is counted with the commits (#1963).
 fn has_keyword_outside_commits(command: &str, create: &str) -> bool {
     let total = count_closing_keywords(command);
     if total == 0 || body_may_come_from_a_commit(command, create) {
@@ -153,7 +181,12 @@ fn has_keyword_outside_commits(command: &str, create: &str) -> bool {
         .filter(|segment| is_git_commit(segment))
         .map(|segment| count_closing_keywords(segment))
         .sum();
-    total > in_commits
+    let fed_to_commits: usize = heredocs_in_context(command)
+        .iter()
+        .filter(|heredoc| feeds_git_commit(heredoc))
+        .map(|heredoc| count_closing_keywords(&heredoc.body))
+        .sum();
+    total > in_commits + fed_to_commits
 }
 
 /// Nudges on `gh pr create` when no closing keyword is found in the PR body.
@@ -566,9 +599,16 @@ mod tests {
             "cat > body.md <<'EOF'\nCloses #5\nEOF\ngh pr create --title t -F body.md",
             r#"git commit -m "Fixes #3" && gh pr create --fill"#,
             r#"git commit -m "Fixes #3" && gh pr create --title t --body "$(git log -1 --format=%b)""#,
-            // A heredoc body is in no segment, so a commit message fed by one
-            // counts like any other keyword in the command (the spec says so).
-            "git commit -F - <<'EOF'\nFixes #3\nEOF\ngh pr create --title t --body tidy",
+            // A heredoc that feeds a commit, where the keyword still reaches
+            // the body: by `--fill`, or from another heredoc or a file.
+            "git commit -F - <<'EOF'\nFixes #3\nEOF\ngh pr create --fill",
+            "git commit -F - <<'M'\nFixes #3\nM\ncat > body.md <<'B'\nCloses #5\nB\ngh pr create --title t -F body.md",
+            "git commit -F - <<'M' && gh pr create --title t -F - <<'B'\nFixes #3\nM\nCloses #5\nB",
+            "cat > body.md <<'EOF' && git commit -F body.md && gh pr create --title t -F body.md\nCloses #5\nEOF",
+            "tee body.md <<'EOF' | git commit -F -\nCloses #5\nEOF\ngh pr create --title t -F body.md",
+            "git commit -m \"$(cat <<'M'\nFixes #3\nM\n)\" && gh pr create --title t --body \"$(cat <<'B'\nCloses #5\nB\n)\"",
+            // The commit's heredoc is itself quoted text in the PR body.
+            "gh pr create --title t --body \"Run:\ngit commit -F - <<'EOF'\nFixes #3\nEOF\n\"",
         ]
         .into_iter()
         .filter(|cmd| {
@@ -583,6 +623,13 @@ mod tests {
             r#"echo "tidy" >> body.md && gh pr create --title t -F body.md"#,
             r#"git -C . commit -m "Fixes #3" && gh pr create --title t --body "tidy""#,
             "git commit -m \"$(cat <<'EOF'\nFixes #3\nEOF\n)\" && gh pr create --title t --body tidy",
+            // A commit message fed by a heredoc is commit text too (#1963).
+            "git commit -F - <<'EOF'\nFixes #3\nEOF\ngh pr create --title t --body tidy",
+            "git commit -F - <<EOF\nFixes #3\nEOF\ngh pr create --title t --body tidy",
+            "git -C . commit -F- <<-'EOF' && gh pr create --title t --body tidy\n\tFixes #3\n\tEOF",
+            "git add . && git commit --file=- <<'EOF' && git push\nCloses #3\nEOF\ngh pr create --title t --body tidy",
+            "cat <<'EOF' | git commit -F -\nFixes #3\nEOF\ngh pr create --title t --body tidy",
+            "git commit -F - <<'M' && cat > n.txt <<'B' && gh pr create --title t --body tidy\nFixes #3\nM\ntidy\nB",
         ] {
             let result = WarnPrIssueLink.run(&make_bash_with_cwd(cmd, cwd));
             assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");

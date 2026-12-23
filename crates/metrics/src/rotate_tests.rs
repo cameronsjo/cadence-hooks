@@ -2734,6 +2734,32 @@ fn a_rollup_retry_from_the_old_to_the_recent_branch_counts_once() {
     assert_eq!(rollup_total(dir), 2, "the two parsed rows once");
 }
 
+/// An old-branch attempt rolls up a segment whose last row is still torn, then
+/// dies; the writer finishes that row before the retry. The archive holds the
+/// whole row, so the rollup counts it too (cameronsjo/cadence-hooks#1757).
+#[test]
+fn a_row_finished_between_a_killed_rollup_and_the_retry_is_counted() {
+    // Cut the last row at its start, middle and end: `cut` bytes were on disk
+    // when the first attempt read the segment.
+    let last = denial(2, Some(UUID));
+    for cut in [1, last.len() / 2, last.len() - 1, last.len()] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        quarantined(dir);
+        let seg = write_segment(dir, "denials", &days_ago(100), 0, &[denial(1, Some(UUID))]);
+        let path = dir.join(&seg);
+        append_row(&path, &last[..cut]);
+        age_file(&path, 3600);
+        assert!(rotate(dir, &opts(&fail_at(Step::AfterRollup))).is_err());
+        append_row(&path, &format!("{}\n", &last[cut..]));
+        // A second killed attempt must not count the finished row again.
+        assert!(rotate(dir, &opts(&fail_at(Step::AfterRollup))).is_err());
+        run_ok(dir);
+        assert_eq!(raw_rows(dir, &["denials"]).len(), 2, "cut {cut}");
+        assert_eq!(rollup_total(dir), 2, "cut {cut}: rollup");
+    }
+}
+
 /// A row from an earlier build with no moved range means the segment was
 /// rolled up in full.
 #[test]

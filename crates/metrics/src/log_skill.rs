@@ -28,7 +28,6 @@ use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
 
 /// Maximum character length of a single slash-command segment (`plugin` or
 /// `name`), keeping pathological inputs out of `skills.jsonl`.
@@ -128,19 +127,7 @@ impl Logger for LogSkill {
         };
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-
-        if let Ok(mut file) = common::open_ledger(dir.join("skills.jsonl")) {
-            // Build the whole line (record + newline) and write it in one
-            // write_all, matching log_subagent.rs — a single O_APPEND write is
-            // atomic, so concurrent appends can't interleave a record with its
-            // trailing newline (#94).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "skills.jsonl", &record);
     }
 }
 
