@@ -2645,19 +2645,6 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 done = start + vs + end;
                 continue;
             }
-            // After a label (`Error: webhook: enabled # see a/b password: V`)
-            // the label rule masks nothing, so a plain setting word whose
-            // comment was rejected spends only that word: the fields after it
-            // are still read (#1910 review).
-            if strength == Strength::Hook
-                && label
-                && !quoted
-                && let Some((word, end)) = first_word(&rest[vs..ve])
-                && hook_field_word(word, false).is_some()
-            {
-                done = start + vs + end;
-                continue;
-            }
             done = start + ve;
             let mut ve = ve;
             if !quoted && line_mark(text, eol, &mut mark_cache).is_some_and(|mk| mk >= start + vs) {
@@ -2680,6 +2667,15 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
                 && value.trim().contains(' ')
                 && !is_header_name(tail_name(&head[..colon]))
             {
+                // Nothing masks here, so a plain `webhook` setting word spends
+                // only itself and the fields after it are still read
+                // (`Error: webhook: enabled # see a/b password: V`, #1910).
+                if strength == Strength::Hook
+                    && let Some((word, end)) = first_word(value)
+                    && hook_field_word(word, false).is_some()
+                {
+                    done = done.min(start + vs + end);
+                }
                 false
             } else {
                 value_masks(strength, value, true)
@@ -6149,6 +6145,9 @@ mod tests {
             "webhook: deploy2024".to_string(),
             "webhook: enabled  # see charts/values.yaml".to_string(),
             format!("Error: webhook: enabled # see a/b password: {v}"),
+            // A tab after the setting word is not the label rule's space, so
+            // the whole value still masks (#1910 review).
+            format!("Error: webhook: enabled\thttps://example.com/h/{v}"),
             "webhook: abcdefghijklmnopqrstuvwx".to_string(),
             format!("WEBHOOK=disabled # was https://example.com/h/{v}"),
             format!("- webhook: - https://example.com/h/{v}"),
