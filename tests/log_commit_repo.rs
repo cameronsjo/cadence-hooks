@@ -306,10 +306,16 @@ fn a_commit_with_no_cd_records_the_cwd_in_the_marker() {
 #[test]
 fn git_dash_c_into_a_nested_repo_logs_the_commit() {
     let f = fixture();
+    std::fs::create_dir_all(f.outer.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&f.inner, f.outer.join("my app")).unwrap();
     for command in [
         "git -C inner commit -m two".to_string(),
         "git -C inner add -A && git -C inner commit -m two".to_string(),
         format!("git -C '{}' commit -m two", f.inner.display()),
+        "git -C 'my app' commit -m two".to_string(),
+        "git -c user.name=x -C inner commit -m two".to_string(),
+        "git -C sub -C ../inner commit -m two".to_string(),
+        "(git -C inner commit -m two)".to_string(),
     ] {
         let _ = std::fs::remove_file(f.metrics.join("commits.jsonl"));
         let before = git(&f.inner, &["rev-parse", "HEAD"]);
@@ -327,10 +333,6 @@ fn git_dash_c_into_a_nested_repo_logs_the_commit() {
         assert_eq!(rows[0]["commitHashBefore"], before.as_str(), "{command}");
         assert_eq!(rows[0]["commitHashAfter"], after.as_str(), "{command}");
         assert_eq!(rows[0]["repo"], "inner", "{command}");
-
-        // A second entry that matches the same call finds the marker gone.
-        run_metrics(&f.metrics, "log-commit", &post);
-        assert_eq!(commit_rows(&f.metrics).len(), 1, "{command}");
     }
 }
 
@@ -354,4 +356,47 @@ fn git_dash_c_outside_the_session_tree_is_not_followed() {
         &payload(&f, "PostToolUse", &command, &f.outer),
     );
     assert!(commit_rows(&f.metrics).is_empty());
+}
+
+/// Two `hooks.json` entries can match one call and run at once; one row is
+/// written however many processes see the marker.
+#[test]
+fn concurrent_log_commits_write_one_row() {
+    let f = fixture();
+    let command = "git -C inner commit -m two";
+    run_metrics(
+        &f.metrics,
+        "snapshot",
+        &payload(&f, "PreToolUse", command, &f.outer),
+    );
+    git(&f.inner, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let post = payload(&f, "PostToolUse", command, &f.outer);
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| run_metrics(&f.metrics, "log-commit", &post));
+        }
+    });
+    assert_eq!(commit_rows(&f.metrics).len(), 1);
+}
+
+/// The command removed the directory the snapshot read. git given a missing
+/// directory would run in the hook process's own, so no row is written.
+#[test]
+fn a_repo_removed_by_the_command_writes_no_row() {
+    let f = fixture();
+    let command = "git -C inner commit -m two && rm -r inner";
+    run_metrics(
+        &f.metrics,
+        "snapshot",
+        &payload(&f, "PreToolUse", command, &f.outer),
+    );
+    std::fs::remove_dir_all(&f.inner).unwrap();
+    // The test process runs inside this checkout, a third repo.
+    run_metrics(
+        &f.metrics,
+        "log-commit",
+        &payload(&f, "PostToolUse", command, &f.outer),
+    );
+    let rows = commit_rows(&f.metrics);
+    assert!(rows.is_empty(), "a row from another repo: {rows:?}");
 }

@@ -279,6 +279,16 @@ pub fn commit_repo_dir(command: &str, cwd: &str) -> Option<String> {
     repo_root_in_session_tree(cwd, &work)
 }
 
+/// True when `command` runs a `git commit` placed by `-C`, in any spelling
+/// [`commit_repo_dir`] reads: a quoted directory, other global options, a
+/// subshell.
+pub fn runs_git_dash_c_commit(command: &str) -> bool {
+    crate::shell::split_segments(command)
+        .iter()
+        .filter_map(|segment| git_commit_dirs(segment))
+        .any(|dirs| dirs.is_some_and(|dirs| !dirs.is_empty()))
+}
+
 /// The `-C` directories of the `git commit` that `segment` runs, in order:
 /// `None` when it runs no `git commit`, `Some(None)` when `--git-dir` or
 /// `--work-tree` places it somewhere `-C` does not say.

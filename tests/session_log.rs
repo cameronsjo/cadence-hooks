@@ -770,15 +770,16 @@ fn a_message_split_by_a_commit_is_billed_once() {
         ) + "\n"
     };
     let mut text = String::new();
-    // The last range holds only repeats: it keeps its row, at zero cost.
-    for range in [["m1", "m2"], ["m1", "m3"], ["m2", "m1"]] {
+    // The third range repeats its marker `m3` after the new `m4`. The last holds
+    // only repeats: it keeps its row, at zero cost.
+    for range in [["m1", "m2"], ["m1", "m3"], ["m4", "m3"], ["m2", "m1"]] {
         text.extend(range.map(line));
         std::fs::write(&transcript, &text).unwrap();
         commit_and_log(&metrics, &repo, "sess-b", &transcript);
     }
     let rows = commit_rows(&metrics);
     let tokens: Vec<_> = rows.iter().map(|r| r["tokens"]["input"].clone()).collect();
-    assert_eq!(tokens, [2_000_000, 1_000_000, 0], "{rows:?}");
+    assert_eq!(tokens, [2_000_000, 1_000_000, 1_000_000, 0], "{rows:?}");
 
     let end = session_payload("sess-b", "SessionEnd", &transcript, Some("other"));
     run_metrics(&metrics, "log-session", &end);

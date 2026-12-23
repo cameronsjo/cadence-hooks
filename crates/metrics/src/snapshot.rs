@@ -26,7 +26,7 @@ impl Logger for Snapshot {
         let Some(command) = input.command() else {
             return;
         };
-        if !common::is_git_commit(command) {
+        if !common::is_logged_commit(command) {
             return;
         }
 

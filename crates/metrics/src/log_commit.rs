@@ -33,7 +33,7 @@ impl Logger for LogCommit {
         let Some(command) = input.command() else {
             return;
         };
-        if !common::is_git_commit(command) {
+        if !common::is_logged_commit(command) {
             return;
         }
 
@@ -59,9 +59,7 @@ impl Logger for LogCommit {
         };
         // Two `hooks.json` entries can match one call (`git commit` and
         // `git -C`); only the process that removes the marker writes the row.
-        if let Err(e) = std::fs::remove_file(&before_file)
-            && e.kind() == std::io::ErrorKind::NotFound
-        {
+        if std::fs::remove_file(&before_file).is_err() {
             return;
         }
         let Some(common::BeforeMarker {
@@ -91,6 +89,12 @@ impl Logger for LogCommit {
             return;
         }
         let repo_dir = marker_dir.as_deref().filter(|_| !unresolved).or(own_cwd);
+        // The command can remove the directory (`git -C wt commit && git
+        // worktree remove wt`). git would then run in this process's own
+        // directory, which can be any repo.
+        if repo_dir.is_some_and(|dir| !Path::new(dir).is_dir()) {
+            return;
+        }
 
         let Some(sha_after) = common::head_sha(repo_dir) else {
             return;

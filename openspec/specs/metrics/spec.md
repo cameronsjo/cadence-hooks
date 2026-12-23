@@ -881,7 +881,7 @@ When a row cannot be appended to a ledger in the metrics directory, the writer S
 - **THEN** it exits 2 with its unchanged stderr, nothing is written through the link, and `failopen.jsonl` gains a row naming `denials.jsonl`
 
 ### Requirement: A commit whose repo cannot be named writes no cross-repo row
-When a commit's `cd` or `git -C` is conditional or leaves the session's tree, `snapshot` SHALL read HEAD in its own `cwd`, MUST NOT run git in the named repo, and SHALL add a third marker line `unresolved`. `log-commit` SHALL then read from its own `cwd`, and SHALL write no row and leave the commit state alone when that is in another repo than the marker's directory.
+When a commit's `cd` or `git -C` is conditional or leaves the session's tree, `snapshot` SHALL read HEAD in its own `cwd`, MUST NOT run git in the named repo, and SHALL add a third marker line `unresolved`. `log-commit` SHALL then read from its own `cwd`, and SHALL write no row and leave the commit state alone when that is in another repo than the marker's directory. Linked worktrees of one repo count as the same repo.
 
 #### Scenario: A persisted cd outside the session's tree
 - **WHEN** the command `cd`s into a repo outside the session's tree and the PostToolUse `cwd` is that repo, whether or not a commit landed
@@ -890,6 +890,13 @@ When a commit's `cd` or `git -C` is conditional or leaves the session's tree, `s
 #### Scenario: git -C outside the session's tree
 - **WHEN** `git -C ../other commit -m two` names a repo outside the session's tree
 - **THEN** `snapshot` does not run git in `other` and no row is written
+
+### Requirement: A removed commit directory writes no row
+`log-commit` MUST NOT run git when the directory it would read no longer exists, and SHALL then write no row and leave the commit state alone.
+
+#### Scenario: Worktree removed after the commit
+- **WHEN** `git -C wt commit -m x && git worktree remove wt` commits and removes `wt`
+- **THEN** no row is written
 
 ### Requirement: A commits flatline says script commits are not logged
 A flatline nudge that names `commits.jsonl` SHALL say that commits made by a script are not logged, so a quiet `commits.jsonl` can be normal. A flatline that does not name it MUST NOT say so.

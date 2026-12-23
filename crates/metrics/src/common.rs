@@ -25,6 +25,13 @@ pub fn is_git_commit(command: &str) -> bool {
     commit_regex().is_match(command)
 }
 
+/// True when `snapshot` and `log-commit` act on `command`: [`is_git_commit`],
+/// or a `git -C` commit its pattern does not match, such as a quoted directory
+/// with a space (cameronsjo/cadence-hooks#1767).
+pub fn is_logged_commit(command: &str) -> bool {
+    is_git_commit(command) || cadence_hooks_core::target_repo::runs_git_dash_c_commit(command)
+}
+
 /// The metrics root directory.
 ///
 /// Resolution order:

@@ -128,6 +128,8 @@ pub struct TokenScanner<'a> {
     marker: &'a str,
     started: bool,
     marker_seen: bool,
+    /// The scan began after the marker's last billed line ([`Self::resumed`]).
+    resumed: bool,
     tokens: Tokens,
     by_model: BTreeMap<String, Tokens>,
     /// Usage already counted per message id: Claude Code writes one line per
@@ -154,6 +156,7 @@ impl<'a> TokenScanner<'a> {
             marker,
             started,
             marker_seen: started,
+            resumed: false,
             tokens: Tokens::default(),
             by_model: BTreeMap::new(),
             counted: HashMap::new(),
@@ -172,6 +175,7 @@ impl<'a> TokenScanner<'a> {
         Self {
             started: true,
             marker_seen: true,
+            resumed: true,
             ..Self::new(Some(marker))
         }
     }
@@ -276,10 +280,19 @@ impl<'a> TokenScanner<'a> {
         // The previous range ended at the marker's LAST line (that is the
         // offset it recorded), so everything between an earlier marker line
         // and this one was billed there too. A scan from byte 0 starts at the
-        // first marker line, so it starts over here, as the resume path does
+        // first marker line, so it starts over here
         // (#1711: lines `m1, m2, m1` with marker `m1` billed `m2` twice).
+        //
+        // Not when the scan resumed after that last line, nor when the billed
+        // ids already leave out what was billed: a message between marker
+        // lines is then new, and starting over would lose it (#1786).
         if !self.marker.is_empty() && id == self.marker {
-            if self.messages_scanned > 0 && self.last_id.as_deref() != Some(self.marker) {
+            let billed_ids_cover_it = self.billed.is_some_and(|b| b.contains(&id));
+            if !self.resumed
+                && !billed_ids_cover_it
+                && self.messages_scanned > 0
+                && self.last_id.as_deref() != Some(self.marker)
+            {
                 self.tokens = Tokens::default();
                 self.by_model.clear();
                 self.counted.clear();
@@ -847,6 +860,21 @@ mod tests {
             assert_eq!(result.last_message_id, "m1");
             assert_eq!(end, (text.len() - line("m1", 9).len()) as u64);
             assert_eq!(scan.counted_ids, ["m3"]);
+        }
+    }
+
+    /// #1786: `m2` is new, so a later line of the marker `m1` must not drop it.
+    #[test]
+    fn a_new_message_before_a_late_marker_line_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text = ["m1", "m2", "m1"].map(|id| repeated(id, &[7])).join("\n");
+        std::fs::write(&path, text).unwrap();
+        let billed = HashSet::from(["m1".to_string()]);
+        for hint in [Some(0), None] {
+            let scan = scan_tokens_file_capped(&path, Some("m1"), hint, &billed, u64::MAX).unwrap();
+            assert_eq!(scan.result.unwrap().0.tokens.output, 7, "hint {hint:?}");
+            assert_eq!(scan.counted_ids, ["m2"], "hint {hint:?}");
         }
     }
 
