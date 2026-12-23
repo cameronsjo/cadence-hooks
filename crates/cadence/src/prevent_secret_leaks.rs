@@ -3156,7 +3156,10 @@ enum Stdout {
 }
 
 /// Read `segment` as a [`STDOUT_PRINTERS`] stage, or as `wc` when `counter`.
-/// `None` for any other command or redirect (`>&2`, `> file`).
+/// `None` for any other command or redirect (`>&2`, `> file`), for one told to
+/// write a file (`sort -o out`), and for a piece of a substitution that the
+/// splitter cut: in `head -n $(cat t | wc -l)`, the `wc` is not where the
+/// outer pipeline ends.
 fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
     let (tokens, unquoted) = executable_tokens_marked(segment);
     let argv = peel_command_runners(&tokens);
@@ -3169,7 +3172,11 @@ fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
     };
     // `xargs` turns text into arguments, which an error message prints.
     let runners = &tokens[..tokens.len() - argv.len()];
-    if !known || runners.iter().any(|w| command_word(w) == "xargs") {
+    if !known
+        || runners.iter().any(|w| command_word(w) == "xargs")
+        || writes_an_output_file(&verb, argv)
+        || cuts_a_substitution(segment)
+    {
         return None;
     }
     let mut stdout = Stdout::Inherited;
@@ -3192,6 +3199,35 @@ fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
         }
     }
     Some(stdout)
+}
+
+/// Do `argv`'s own arguments name a file to write? Over-reading keeps a block.
+fn writes_an_output_file(verb: &str, argv: &[String]) -> bool {
+    let args = argv.get(1..).unwrap_or(&[]);
+    match verb {
+        "sort" | "base64" => args.iter().any(|w| {
+            w.starts_with("--o") || (w.starts_with('-') && !w.starts_with("--") && w.contains('o'))
+        }),
+        // `uniq INPUT OUTPUT`.
+        "uniq" => args.iter().filter(|w| !w.starts_with('-')).count() > 1,
+        _ => false,
+    }
+}
+
+/// Does `segment` open a parenthesis or backtick it does not close, or close
+/// one it did not open? Quotes are not read, so a pattern with a lone `(`
+/// counts too, which keeps its block.
+fn cuts_a_substitution(segment: &str) -> bool {
+    let mut open = 0usize;
+    for c in segment.chars() {
+        match c {
+            '(' => open += 1,
+            ')' if open == 0 => return true,
+            ')' => open -= 1,
+            _ => {}
+        }
+    }
+    open > 0 || segment.matches('`').count() % 2 == 1
 }
 
 /// The segments of `script` whose output nobody sees: a [`STDOUT_PRINTERS`]
@@ -7153,6 +7189,8 @@ mod tests {
                 "if grep FOO .env >/dev/null; then echo yes; fi",
                 "diff .env .env.local >/dev/null; echo $?",
                 "wc -l .env",
+                "sort -u .env | uniq -c | wc -l",
+                "grep -E '^(FOO|BAR)=' .env | wc -l",
             ],
             cadence_hooks_core::Outcome::Allow,
             "a print sent to /dev/null or counted by wc",
@@ -7181,6 +7219,17 @@ mod tests {
                 "F=.env; cat $F; cat .env | wc -l",
                 r#"bash -c "cat .env"; cat .env | wc -l"#,
                 r#"echo "$(cat .env)" | wc -l; cat .env"#,
+                // The output file holds the secret.
+                "sort -o /tmp/copy .env >/dev/null",
+                "sort .env -uo /tmp/copy | wc -l",
+                "sort --output=/tmp/copy .env | wc -l",
+                "uniq .env /tmp/copy >/dev/null",
+                "base64 -i .env -o /tmp/copy >/dev/null",
+                // The `wc` or `/dev/null` belongs to the inner command.
+                "cat .env | head -n $(cat t | wc -l)",
+                "cat .env | head -n `cat t | wc -l`",
+                "cat .env | tail -n +$(( $(cat t | wc -l) + 1 ))",
+                "cat .env $(test -f .env.local >/dev/null && echo .env.local)",
             ],
             cadence_hooks_core::Outcome::Block,
             "a print that is shown, saved or sent",
