@@ -886,6 +886,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
+        name: "stop-check",
+        description: "When an unattended worker (FORGECTL_DRAIN_WORKER, FORGECTL_WORKER or CLAUDE_CODE_REMOTE) stops in a repo whose committed .claude/settings.json sets env.CADENCE_STOP_CHECK to 1 or no-test, run its scripts/check.sh and send the worker back while it fails, three times at most (Stop)",
+        namespace: "session",
+        events: &[HookEvent::Stop],
+        // Remote: a cloud session is one of the unattended workers it is for.
+        remote: RemotePolicy::Run,
+        suppressible: false,
+    },
+    HookEntry {
         name: "nudge-afk-gap",
         description: "Mark a long idle gap (\"6 hours later…\") on the next prompt; opt-in via CADENCE_AFK_GAP=1, threshold CADENCE_AFK_GAP_MINUTES (default 240) (UserPromptSubmit)",
         namespace: "session",

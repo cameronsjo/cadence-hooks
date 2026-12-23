@@ -357,10 +357,35 @@ id.
 | `nudge-afk-gap` | UserPromptSubmit (opt-in) | Inert unless `CADENCE_AFK_GAP` is truthy. Records each prompt's time in a private per-session stamp under `<metrics_dir>/state/`, and when the gap since the session's last activity (previous prompt or a throttled tool-activity stamp that `persist-plan-approval` writes only while the hook is enabled, whichever is later; `session start` on resume does not count) reaches `CADENCE_AFK_GAP_MINUTES` (default 240), injects one line: `6 hours later…`, with a prompt to re-check git state, peers, and earlier claims. Silent on a session's first prompt. Self-disables in cloud sessions, where `persist-plan-approval` does not run to refresh the activity stamp | self-disable |
 | `nudge-context` | UserPromptSubmit | Reads the transcript tail and says once per session when the last main-thread turn's context reached `CADENCE_CONTEXT_NUDGE_TOKENS` (default 450000), suggesting `/compact` at a clean point or a handoff and fresh session; and once when the previous prompt ran `CADENCE_GRIND_NUDGE_TURNS` (default 30) assistant turns. Advisory, never blocks. State: `<metrics_dir>/state/<sid>.context-nudge`. `CADENCE_NO_CONTEXT_NUDGE` (non-empty) turns it off with no file read | run |
 | `nudge-desk-watch` | UserPromptSubmit | Reads the transcript tail (main-thread Bash calls and their output only). A `forgectl desk add FILE` is tracked by the `NN-<stem>` name it printed (`name=` or `--json` `name`), else by FILE's stem; a `forgectl desk ask` by the `ask-…` id it printed, unless it carries `--notify` (forgectl accepts only `self` or `$HC_TERMINAL_ID`, and both report back). An add whose result is an error and printed no name is not tracked. An item is covered by a later `forgectl desk watch NAME` (a watch whose name is the stem or ends in `-<stem>` when the add's output was unread; a name built by an expansion, such as `"$name"`, covers every earlier script, while a literal that is no item name, such as `./fix.sh`, covers nothing), or `desk watch --responses <id>` (asks; with no id or one it cannot read, every earlier ask). A bare `desk watch` is forgectl's usage error and covers nothing. Values of forgectl's value-taking flags (`--deadline`, `--skip`, `--title`, …) are never read as names. Each uncovered item is named once per session, on the next prompt, with the watch command to start in the background. A session that never ran forgectl is silent; names outside `[A-Za-z0-9._:@+-]` or over 64 characters are skipped. Advisory, never blocks; an unreadable state file only risks naming an item again. State: `<metrics_dir>/state/<sid>.desk-watch`. Unwired until the cadence plugin entry lands | run |
+| `stop-check` | Stop | Runs the repo's `scripts/check.sh` when an unattended worker tries to stop, and sends it back (exit 2, the check's last 80 lines on stderr, secrets masked) while the check fails. See [Worker stop check](#worker-stop-check) | run |
 
 Liveness is mtime-based: a session that crashes or closes simply stops heartbeating
 and is presumed dead after 30 minutes (`CADENCE_SESSION_STALE_MINUTES`). No
 deregistration ceremony. Stale entries are swept on the next `session start`.
+
+### Worker stop check
+
+`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file. A stop with a background task still in flight is a pause, so it goes through without a check. When a check was due, the record file gains a `skipped` line, because a dev server or watcher left running would otherwise hide a red branch. A skip is not sent to the coordinator.
+
+The repo it checks is the session's own, named by `CLAUDE_PROJECT_DIR`. When that is the primary checkout and the worker stopped in a linked worktree of it, that worktree is checked. A project that is itself a linked worktree is always the one checked, and a clone or a second repo the worker stopped in is ignored. The message to the worker names the directory. Without an absolute `CLAUDE_PROJECT_DIR` nothing runs, and a message says so.
+
+A repo opts in through its committed `.claude/settings.json`:
+
+```json
+{ "env": { "CADENCE_STOP_CHECK": "1" } }
+```
+
+`"1"` runs `scripts/check.sh`; `"no-test"` runs `scripts/check.sh --no-test`. The value is read from the project's `HEAD`, so neither user settings, an uncommitted edit nor a branch checked out in another worktree turns the check on or off. **A pull request checked out in the project itself can opt itself in**, even when the default branch has not, because its commit is then the project's `HEAD`. In a repo that opted in, one checked out in a linked worktree also has its own `scripts/check.sh` run when a worker stops there. The script has the worker's access and no sandbox, so do not run unattended workers on branches from people you do not trust. The script must exist in `HEAD`, be executable, and be reached through no symlink. **The copy that runs is the one in the working tree**, uncommitted edits included, because fixing the script can be the worker's job. A repo without the script is left alone.
+
+- **Retries.** The third failure in a row lets the worker stop. A stop with `stop_hook_active: false` starts a new count.
+- **Skipped runs.** A commit that passed, or was given up on, with a clean tree is not checked again while the tree stays clean.
+- **Deadline.** The check gets 540 s, under the 600 s `timeout` its hooks.json entry needs, because Claude Code lets a stop through silently when a Stop hook times out. At the deadline the hook lets the worker stop and reports the result as unknown.
+- **Leftover processes.** When the check ends, reaches its deadline, or the hook gets SIGTERM, SIGINT or SIGHUP, the hook kills the check's process group. SIGKILL gives it no chance to, and a process that left the group (`setsid`) is not killed.
+- **Record.** A check given up on, by count or by deadline, is one JSON line in `~/.local/state/cadence/stop-check.jsonl`. When `FORGECTL_LEDGER` is set, the coordinator is also told with `forgectl surface send coordinator`.
+- **Failures of the hook itself** let the worker stop, with a `systemMessage` that says why. A retry-count file it cannot read is removed, so the next stop starts a new count.
+- **Windows** cannot start a `.sh` file directly, so there an opted-in repo gets a message on every worker stop and no check.
+
+The hook sets `CADENCE_STOP_CHECK_RUNNING=1` for the check, and does nothing when it finds that set, so a check that runs the hook does not start itself again.
 
 ### Living-plan guards
 

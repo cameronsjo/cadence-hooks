@@ -8,7 +8,7 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 
 ## Hooks
 
-85 hooks across 6 namespaces, each named for the plugin it serves:
+86 hooks across 6 namespaces, each named for the plugin it serves:
 
 | Namespace | Plugin | Hooks | Focus |
 |-----------|--------|-------|-------|
@@ -17,7 +17,7 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 | `rules` | cadence-rules | 4 | Frontmatter validation + a security anti-pattern scan |
 | `obsidian` | cadence-obsidian | 3 | Block `rm`, empty `Write`s, and non-`.claude/` git writes inside the Obsidian vault; SessionStart liveness check |
 | `metrics` | cadence-metrics | 9 | Cost-per-commit and subagent JSONL loggers (never block) |
-| `session` | cadence | 16 | Multi-session identity, peer disclosure, lane warnings, living-plan guards, desk-watch reminder |
+| `session` | cadence | 17 | Multi-session identity, peer disclosure, lane warnings, living-plan guards, desk-watch reminder, worker stop check |
 
 **Full catalog:** [docs/hooks.md](docs/hooks.md) — every hook with its event and behavior, plus the CLI actions (`session declare`/`status`, `dismiss-main-branch-warn`) that are commands rather than hooks.
 
