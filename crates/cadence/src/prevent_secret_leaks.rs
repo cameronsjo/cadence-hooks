@@ -2805,7 +2805,8 @@ enum Summary {
 /// What a `grep` or `rg` prints when it prints no line of any file. `None`
 /// for any other reader, or when an option is not in the grammar, since that
 /// option could change what is printed. `rg --json` prints lines whatever
-/// else is set.
+/// else is set, and a pattern file (`-f .env`) can be printed by the error for
+/// one bad pattern.
 fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
     let g = match verb {
         "grep" | "egrep" | "fgrep" | "zgrep" => &GREP,
@@ -2841,7 +2842,11 @@ fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
             if name == "--json" {
                 return None;
             }
-            if g.role(name)? != Role::Flag && value.is_none() {
+            let role = g.role(name)?;
+            if role == Role::File {
+                return None;
+            }
+            if role != Role::Flag && value.is_none() {
                 i += 1;
             }
             note(name);
@@ -2849,7 +2854,11 @@ fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
         }
         for (at, c) in t[1..].char_indices() {
             let option = format!("-{c}");
-            if g.role(&option)? != Role::Flag {
+            let role = g.role(&option)?;
+            if role == Role::File {
+                return None;
+            }
+            if role != Role::Flag {
                 // The rest of the word, or the next word, is its value.
                 i += usize::from(1 + at + c.len_utf8() == t.len());
                 break;
@@ -2862,7 +2871,7 @@ fn search_summary(verb: &str, argv: &[String]) -> Option<Summary> {
 
 /// Can a later command open the file names this script's search prints?
 fn names_reach_a_command(script: &str) -> bool {
-    ["xargs", "parallel", "$(", "`", "<(", "while "]
+    ["xargs", "parallel", "$(", "`", "<(", "while ", "read "]
         .iter()
         .any(|word| script.contains(word))
 }
@@ -7163,6 +7172,12 @@ mod tests {
                 // `xargs` makes the file's text the search's own words.
                 "xargs grep -c FOO < .env",
                 "grep -c FOO .env; cat .env",
+                "grep -l FOO .env | { read -r f; cat \"$f\"; }",
+                // A bad pattern's error prints the pattern file.
+                "rg -lf .env src",
+                "rg -c -f .env src",
+                "grep -rlf .env src",
+                "rg -l --file=.env src",
             ],
             cadence_hooks_core::Outcome::Block,
             "a search that prints lines, or feeds a reader",
