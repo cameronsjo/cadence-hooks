@@ -255,8 +255,15 @@ GitHub applies closing keywords only on a merge into the repository's default br
 - **WHEN** the target's owner is in neither `CADENCE_ALLOWED_OWNERS` nor `CADENCE_ALLOWED_REPOS`
 - **THEN** the hook exits 0 with no output
 
+### Requirement: Provenance check stays off uncertain targets
+With no repo in the command, `warn-post-provenance` SHALL judge `GH_REPO` from its environment, else `origin`. It MUST stay silent and send no request when the command sets `GH_HOST=`, `GH_REPO=` or `--hostname`, when a `gh api` endpoint is a full URL, or when gh may use another remote than `origin` (an `upstream` or `github` remote, or a `gh repo set-default` that is not `origin`).
+
+#### Scenario: Fork checkout
+- **WHEN** `gh issue create -t t -b "$BODY"` posts bare lines from a checkout with an owned `origin` and an `upstream` remote
+- **THEN** the hook exits 0 with no output
+
 ### Requirement: Provenance follows the squash setting
-Before it nudges on a PR body, `warn-post-provenance` SHALL ask GitHub for the repo's `squash_merge_commit_message`. On `PR_BODY`, or when GitHub does not answer, bare lines MUST draw no nudge. The Linear form SHALL draw one either way, printing bare lines for `PR_BODY` and the hidden comment otherwise. A body with no fault, and an issue body, MUST make no request.
+Before it nudges on a PR body, `warn-post-provenance` SHALL ask GitHub for the repo's `squash_merge_commit_message`. On `PR_BODY`, or when GitHub does not answer, bare lines MUST draw no nudge. The Linear form SHALL draw one either way, printing bare lines for `PR_BODY` and the hidden comment otherwise. A REST edit of `issues/N` SHALL first ask whether N is a PR. No other issue body, and no body without a fault, MUST cause a request.
 
 #### Scenario: Squash takes the PR body
 - **WHEN** a PR body ends with bare `Session-Id:` lines and the repo's setting is `PR_BODY`

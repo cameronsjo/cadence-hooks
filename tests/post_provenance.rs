@@ -91,6 +91,7 @@ fn an_issue_with_bare_lines_gets_the_hidden_block_without_asking_github() {
             "gh issue create -R acme/app -t t --body \"$(cat <<'EOF'\nGoal\n\n{LINES}\nEOF\n)\""
         ),
         "gh issue edit 4 -R acme/app --body-file b.md".to_string(),
+        "gh issue create -R acme/app -t t --body \"$(cat b.md)\"".to_string(),
         format!(
             "cat > new.md <<'EOF'\nGoal\n\n{LINES}\nEOF\ngh issue create -R acme/app -t t -F new.md"
         ),
@@ -118,6 +119,11 @@ fn right_bodies_and_unowned_repos_are_silent() {
         format!("gh issue comment 4 -R acme/app -b '{LINES}'"),
         format!("git commit -m 'fix: x\n\n{LINES}'"),
         "gh issue create -R acme/app -t t -F missing.md".to_string(),
+        // Another host or repo than the one the flags read as.
+        format!("GH_HOST=ghe.corp gh api repos/acme/app/pulls -f title=t -f body='{LINES}'"),
+        format!("gh api --hostname ghe.corp repos/acme/app/pulls -f body='{LINES}'"),
+        format!("gh api https://ghe.corp/api/v3/repos/acme/app/pulls -f body='{LINES}'"),
+        format!("GH_REPO=acme/app gh issue create -t t -b '{LINES}'"),
         // No repo named and no checkout to read one from.
         format!("gh issue create -t t -b '{LINES}'"),
     ] {
@@ -150,4 +156,63 @@ fn a_pr_follows_the_repos_squash_setting() {
     let offline = scratch("exit 1");
     assert_eq!(nudge(offline.path(), &bare), None);
     assert!(nudge(offline.path(), &linear).is_some());
+}
+
+/// With no `-R`, the checkout's `origin` is judged, unless gh may post to a
+/// fork's parent.
+#[test]
+fn the_checkout_names_the_repo_unless_it_is_a_fork() {
+    let tmp = scratch("exit 1");
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/acme/app.git"]);
+    let command = format!("gh issue create -t t -b '{LINES}'");
+    assert!(nudge(tmp.path(), &command).is_some());
+
+    git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/canon/app.git",
+    ]);
+    assert_eq!(nudge(tmp.path(), &command), None);
+
+    git(&[
+        "config",
+        "remote.origin.url",
+        "https://github.com/other/app.git",
+    ]);
+    git(&["remote", "remove", "upstream"]);
+    assert_eq!(nudge(tmp.path(), &command), None);
+    assert_eq!(calls(tmp.path()), "");
+}
+
+/// `PATCH issues/N` edits a PR's body too, so GitHub says which N is.
+#[test]
+fn a_numbered_rest_edit_is_judged_by_what_the_number_is() {
+    let bare = format!("gh api -X PATCH repos/acme/app/issues/7 -f body='{LINES}'");
+    let linear = bare.replace("Session-Id", ">>> Provenance\nSession-Id");
+    let answers = |is_pr: &str| {
+        scratch(&format!(
+            "case \"$2\" in */issues/7) echo {is_pr};; *) echo PR_BODY;; esac"
+        ))
+    };
+
+    let issue = answers("false");
+    for command in [&bare, &linear] {
+        let text = nudge(issue.path(), command).expect("nudges");
+        assert!(text.contains("<!-- provenance"), "{text}");
+    }
+    let pr = answers("true");
+    assert_eq!(nudge(pr.path(), &bare), None);
+    let text = nudge(pr.path(), &linear).expect("nudges");
+    assert!(text.contains("bare lines"), "{text}");
 }

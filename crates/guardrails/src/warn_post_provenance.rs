@@ -14,8 +14,13 @@
 //!
 //! A PR in a repo whose squash commits take the PR body (`PR_BODY`) is the
 //! exception: there bare lines are right, because they become the commit's
-//! trailers. That setting is asked from GitHub, once, only after a PR body
-//! already looks wrong. When GitHub does not answer, bare lines draw no nudge.
+//! trailers. That setting is asked from GitHub only after a PR body already
+//! looks wrong. When GitHub does not answer, bare lines draw no nudge. A REST
+//! edit of `issues/N` may be either kind, so GitHub is asked which it is first.
+//!
+//! It also stays silent when the command picks its own host or repo by
+//! `GH_HOST=`, `GH_REPO=` or `--hostname`, and in a fork checkout, where gh may
+//! post to the parent. A `gh api --input` file is not read.
 //!
 //! Advisory only, and fails open on every error (ADR-0001).
 
@@ -26,10 +31,12 @@ use cadence_hooks_core::gh_bodies::{ApiField, parse_gh_api, read_body_file};
 use cadence_hooks_core::shell::{
     GhRepoFlag, command_segments, command_segments_with_dirs, gh_command_path, gh_repo_flags,
     gh_selector_url_targets, git_command, host_and_repo_from_url, parse_gh_repo_value,
-    strip_group_wrappers,
+    strip_group_wrappers, tokenize,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
+use regex::Regex;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use crate::body_args::{BodyArg, body_written_earlier, last_body_flag, same_command_heredoc_body};
 use crate::bounded_tool::BoundedGhRunner;
@@ -44,12 +51,19 @@ struct Repo {
     name: String,
 }
 
+/// What a body belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    Pr,
+    Issue,
+    /// A REST edit of `issues/N`, which reaches PR N too.
+    Numbered(String),
+}
+
 /// One body about to be posted.
 #[derive(Debug, PartialEq, Eq)]
 struct Post {
-    /// The body belongs to a PR, or may: the REST issues endpoint also edits
-    /// PRs, so a numbered `issues/N` counts.
-    maybe_pr: bool,
+    kind: Kind,
     body: BodyArg,
     /// The repository the command itself names, if it names one.
     named: Option<Repo>,
@@ -87,7 +101,9 @@ fn provenance_fault(body: &str) -> Option<Fault> {
                     }
                     continue;
                 }
-                None if run >= 3 => {
+                // A backtick fence's info string holds no backtick, so
+                // "```x``` is it" is text, not a fence.
+                None if run >= 3 && !(mark == Some('`') && trimmed[run..].contains('`')) => {
                     fence = mark.map(|m| (m, run));
                     continue;
                 }
@@ -138,13 +154,13 @@ fn outside_comments(line: &str, in_comment: &mut bool) -> String {
 
 /// Read `argv` (`gh` at index 0) as a post of a PR or issue body.
 fn read_post(segment: &str, argv: &[String]) -> Option<Post> {
-    let maybe_pr = match gh_command_path(argv, 2).as_slice() {
-        ["pr", "create" | "new" | "edit"] => true,
-        ["issue", "create" | "new" | "edit"] => false,
+    let kind = match gh_command_path(argv, 2).as_slice() {
+        ["pr", "create" | "new" | "edit"] => Kind::Pr,
+        ["issue", "create" | "new" | "edit"] => Kind::Issue,
         ["api", ..] => return read_api_post(argv),
         _ => return None,
     };
-    let body = last_body_flag(segment)?;
+    let body = body_source(last_body_flag(segment)?);
     let named = match gh_repo_flags(argv).resolve() {
         // Readings that disagree name no one repo, so say nothing.
         GhRepoFlag::Ambiguous => return None,
@@ -156,29 +172,30 @@ fn read_post(segment: &str, argv: &[String]) -> Option<Post> {
         Some((host, slug)) => Some(repo_from_slug(host, &slug)?),
         None => named,
     };
-    Some(Post {
-        maybe_pr,
-        body,
-        named,
-    })
+    Some(Post { kind, body, named })
 }
 
 /// A `gh api` call that creates or edits a PR or issue with a `body` field.
 fn read_api_post(argv: &[String]) -> Option<Post> {
     let request = parse_gh_api(argv)?;
+    // A full URL names its own host.
+    if request.endpoint.contains("://") {
+        return None;
+    }
     let path: Vec<&str> = request.endpoint_path().split('/').collect();
     let (owner, name, kind, number) = match path.as_slice() {
         ["repos", owner, name, kind] => (*owner, *name, *kind, None),
         ["repos", owner, name, kind, number] => (*owner, *name, *kind, Some(*number)),
         _ => return None,
     };
-    let maybe_pr = match (kind, number.is_some(), request.effective_method().as_str()) {
-        ("pulls", false, "POST") | ("pulls" | "issues", true, "PATCH") => true,
-        ("issues", false, "POST") => false,
+    let kind = match (kind, number, request.effective_method().as_str()) {
+        ("pulls", None, "POST") | ("pulls", Some(_), "PATCH") => Kind::Pr,
+        ("issues", None, "POST") => Kind::Issue,
+        ("issues", Some(number), "PATCH") => Kind::Numbered(number.to_string()),
         _ => return None,
     };
     let body = match request.body.clone()? {
-        ApiField::Literal(text) => BodyArg::Inline(text),
+        ApiField::Literal(text) => body_source(BodyArg::Inline(text)),
         ApiField::File(path) => BodyArg::File(path),
         ApiField::Stdin => return None,
     };
@@ -189,10 +206,35 @@ fn read_api_post(argv: &[String]) -> Option<Post> {
         owner: owner.to_string(),
         name: name.to_string(),
     });
-    Some(Post {
-        maybe_pr,
-        body,
-        named,
+    Some(Post { kind, body, named })
+}
+
+/// `$(cat FILE)` or `$(<FILE)` as a whole body, with a literal path.
+static CAT_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"^\$\(\s*(?:cat\s+|<\s*)["']?([^\s"'$`|;&<>()\\*?-][^\s"'$`|;&<>()\\*?]*)["']?\s*\)$"#,
+    )
+    .expect("cat body pattern compiles")
+});
+
+/// `body`, read as its file when it is only a `$(cat FILE)`.
+fn body_source(body: BodyArg) -> BodyArg {
+    if let BodyArg::Inline(text) = &body
+        && let Some(found) = CAT_BODY.captures(text.trim())
+    {
+        return BodyArg::File(found[1].to_string());
+    }
+    body
+}
+
+/// Whether `command` sets the host or repo gh uses, by `GH_HOST=`, `GH_REPO=`
+/// or `--hostname`. A quoted body is one word, so only a real one counts.
+fn picks_its_own_target(command: &str) -> bool {
+    tokenize(command).iter().any(|word| {
+        word == "--hostname"
+            || ["--hostname=", "GH_HOST=", "GH_REPO="]
+                .iter()
+                .any(|p| word.starts_with(p))
     })
 }
 
@@ -215,16 +257,44 @@ fn repo_from_slug(host: String, slug: &str) -> Option<Repo> {
 }
 
 /// The repo gh would use when the command names none: `GH_REPO`, else the
-/// checkout's `origin`.
+/// checkout's `origin`. `None` in a checkout where gh may pick another remote:
+/// it prefers `upstream` and `github` to `origin`, unless `gh repo set-default`
+/// marked one.
 fn default_repo(dir: &str) -> Option<Repo> {
     if let Ok(value) = std::env::var("GH_REPO")
         && !value.is_empty()
     {
         return repo_value(&value);
     }
+    let remotes = git_command(
+        dir,
+        &["config", "--get-regexp", r"^remote\..*\.(url|gh-resolved)$"],
+    )?;
+    if !gh_uses_origin(&remotes) {
+        return None;
+    }
     let url = git_command(dir, &["remote", "get-url", "origin"])?;
     let (host, slug) = host_and_repo_from_url(&url)?;
     repo_from_slug(host, &slug)
+}
+
+/// Whether gh resolves to `origin`, from `git config --get-regexp` lines
+/// (`remote.<name>.<key> <value>`). Pure.
+fn gh_uses_origin(remotes: &str) -> bool {
+    let mut preferred = false;
+    let mut resolved = Vec::new();
+    for line in remotes.lines() {
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        preferred |= key == "remote.upstream.url" || key == "remote.github.url";
+        if key.ends_with(".gh-resolved") {
+            resolved.push((key, value));
+        }
+    }
+    match resolved.as_slice() {
+        [] => !preferred,
+        [only] => *only == ("remote.origin.gh-resolved", "base"),
+        _ => false,
+    }
 }
 
 /// Whether this machine counts `repo` as owned, by the lists `guard-gh-write`
@@ -260,6 +330,24 @@ fn body_text(post: &Post, command: &str, segment: &str, dir: &str) -> Option<Str
 /// `BLANK`. `None` when GitHub does not say, which includes an account that
 /// may not see the setting.
 fn squash_message(repo: &Repo, gh: &dyn GhRunner) -> Option<String> {
+    let endpoint = repo_endpoint(repo)?;
+    let answer = gh.run(&["api", &endpoint, "--jq", ".squash_merge_commit_message"])?;
+    matches!(answer.as_str(), "PR_BODY" | "COMMIT_MESSAGES" | "BLANK").then_some(answer)
+}
+
+/// Whether `number` is a PR in `repo`. `None` when GitHub does not say.
+fn is_pr(repo: &Repo, number: &str, gh: &dyn GhRunner) -> Option<bool> {
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let endpoint = format!("{}/issues/{number}", repo_endpoint(repo)?);
+    gh.run(&["api", &endpoint, "--jq", r#"has("pull_request")"#])?
+        .parse()
+        .ok()
+}
+
+/// `repos/OWNER/NAME`, or `None` for a name that would change the endpoint.
+fn repo_endpoint(repo: &Repo) -> Option<String> {
     let plain = |part: &str| {
         !matches!(part, "" | "." | "..")
             && part
@@ -269,23 +357,23 @@ fn squash_message(repo: &Repo, gh: &dyn GhRunner) -> Option<String> {
     if !plain(&repo.owner) || !plain(&repo.name) {
         return None;
     }
-    let endpoint = format!("repos/{}/{}", repo.owner, repo.name);
-    let answer = gh.run(&["api", &endpoint, "--jq", ".squash_merge_commit_message"])?;
-    matches!(answer.as_str(), "PR_BODY" | "COMMIT_MESSAGES" | "BLANK").then_some(answer)
+    Some(format!("repos/{}/{}", repo.owner, repo.name))
 }
 
 /// The nudge for `fault`, or `None` when the body is right for this repo.
-/// `squash` is asked only for a PR.
+/// `is_pr` is `None` when it could not be told; `squash` is asked only for a PR.
 fn judge(
     fault: Fault,
-    maybe_pr: bool,
+    is_pr: Option<bool>,
     squash: impl FnOnce() -> Option<String>,
     lines: impl FnOnce() -> Vec<String>,
 ) -> Option<String> {
-    let squash = if maybe_pr { squash() } else { None };
+    let squash = if is_pr == Some(true) { squash() } else { None };
     let trailers = squash.as_deref() == Some("PR_BODY");
     let problem = match fault {
-        Fault::BareLines if maybe_pr && (trailers || squash.is_none()) => return None,
+        Fault::BareLines if is_pr != Some(false) && (trailers || squash.is_none()) => {
+            return None;
+        }
         Fault::BareLines => {
             "this body shows its provenance lines (`Session-Id:` and the rest) on the page"
         }
@@ -327,6 +415,7 @@ impl Check for WarnPostProvenance {
             return CheckResult::allow();
         }
         let cwd = input.cwd.as_deref().unwrap_or(".");
+        let mut own_target = None;
         for (segment, dir) in command_segments_with_dirs(command, cwd) {
             let segment = strip_group_wrappers(&segment);
             let Some(post) = gh_argv(segment).and_then(|argv| read_post(segment, &argv)) else {
@@ -337,6 +426,9 @@ impl Check for WarnPostProvenance {
             else {
                 continue;
             };
+            if *own_target.get_or_insert_with(|| picks_its_own_target(command)) {
+                return CheckResult::allow();
+            }
             let Some(repo) = post.named.clone().or_else(|| default_repo(&dir)) else {
                 continue;
             };
@@ -347,9 +439,14 @@ impl Check for WarnPostProvenance {
                 cwd: PathBuf::from(&*dir),
                 env: vec![("GH_HOST".to_string(), repo.host.clone())],
             };
+            let is_pr = match &post.kind {
+                Kind::Pr => Some(true),
+                Kind::Issue => Some(false),
+                Kind::Numbered(number) => is_pr(&repo, number, &gh),
+            };
             if let Some(message) = judge(
                 fault,
-                post.maybe_pr,
+                is_pr,
                 || squash_message(&repo, &gh),
                 || cadence_hooks_session::warn_commit_provenance::provenance_lines(input),
             ) {
@@ -379,6 +476,7 @@ mod tests {
             &format!("Goal\n\n```\n{LINES}\n```\n"),
             &format!("Goal\n\n\\`\\`\\`text\n{LINES}\n\\`\\`\\`\n"),
             &format!("~~~~\n```\n{LINES}\n~~~\n~~~~"),
+            &format!("```x``` is it\n\n```\n{LINES}\n```"),
             "    Session-Id: abc",
             "The `Session-Id:` line is missing.",
             "Session-Id: the header we add to commits",
@@ -413,7 +511,10 @@ mod tests {
     }
 
     fn post(command: &str) -> Option<Post> {
-        read_post(command, &gh_argv(command)?)
+        // `default_host` reads GH_HOST, which other tests set.
+        crate::with_env(&[("GH_HOST", None)], || {
+            read_post(command, &gh_argv(command)?)
+        })
     }
 
     fn slug(post: &Post) -> Option<String> {
@@ -424,39 +525,43 @@ mod tests {
 
     #[test]
     fn posting_commands_are_read() {
-        for (command, maybe_pr, named) in [
-            ("gh pr create -t t -b x", true, None),
-            ("gh pr edit 5 --body x", true, None),
-            ("gh issue create -t t --body=x", false, None),
-            ("gh issue edit 5 -R o/r -b x", false, Some("github.com/o/r")),
+        for (command, kind, named) in [
+            ("gh pr create -t t -b x", Kind::Pr, None),
+            ("gh pr edit 5 --body x", Kind::Pr, None),
+            ("gh issue create -t t --body=x", Kind::Issue, None),
+            (
+                "gh issue edit 5 -R o/r -b x",
+                Kind::Issue,
+                Some("github.com/o/r"),
+            ),
             (
                 "gh pr edit https://github.com/o/r/pull/5 -b x",
-                true,
+                Kind::Pr,
                 Some("github.com/o/r"),
             ),
             (
                 "gh api repos/o/r/issues -f title=t -f body=x",
-                false,
+                Kind::Issue,
                 Some("github.com/o/r"),
             ),
             (
                 "gh api -X PATCH repos/o/r/pulls/5 -f body=x",
-                true,
+                Kind::Pr,
                 Some("github.com/o/r"),
             ),
             (
                 "gh api -X PATCH repos/o/r/issues/5 -f body=x",
-                true,
+                Kind::Numbered("5".into()),
                 Some("github.com/o/r"),
             ),
             (
                 "gh api 'repos/{owner}/{repo}/pulls' -f body=x -f head=h",
-                true,
+                Kind::Pr,
                 None,
             ),
         ] {
             let post = post(command).unwrap_or_else(|| panic!("not read: {command}"));
-            assert_eq!(post.maybe_pr, maybe_pr, "{command}");
+            assert_eq!(post.kind, kind, "{command}");
             assert_eq!(slug(&post).as_deref(), named, "{command}");
             assert_eq!(post.body, BodyArg::Inline("x".into()), "{command}");
         }
@@ -470,18 +575,79 @@ mod tests {
             "gh api repos/o/r/issues",
             "gh api -X PATCH repos/o/r/issues/5 -F body=@-",
             "gh api graphql -f query=x",
+            "gh api https://ghe.corp/api/v3/repos/o/r/issues -f body=x",
             "git commit -m x",
         ] {
             assert_eq!(post(command), None, "{command}");
         }
     }
 
-    fn message(fault: Fault, maybe_pr: bool, squash: Option<&str>) -> Option<String> {
+    #[test]
+    fn a_cat_substitution_is_read_as_its_file() {
+        for text in ["$(cat b.md)", "$(cat 'b.md')", "$(<b.md)", "$(< b.md )"] {
+            assert_eq!(
+                body_source(BodyArg::Inline(text.into())),
+                BodyArg::File("b.md".into()),
+                "{text}"
+            );
+        }
+        for text in [
+            "$(cat $F)",
+            "$(cat a b)",
+            "x $(cat b.md)",
+            "$(cat -)",
+            "$(cat <<'EOF'\nx\nEOF\n)",
+        ] {
+            let body = BodyArg::Inline(text.into());
+            assert_eq!(body_source(body.clone()), body, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_picks_its_target_is_seen() {
+        for command in [
+            "GH_HOST=ghe.corp gh pr create -b x",
+            "export GH_REPO=o/r; gh pr create -b x",
+            "gh api --hostname ghe.corp repos/o/r/issues -f body=x",
+            "gh api --hostname=ghe.corp repos/o/r/issues -f body=x",
+        ] {
+            assert!(picks_its_own_target(command), "{command}");
+        }
+        assert!(!picks_its_own_target("gh pr create -b 'set GH_REPO=o/r'"));
+    }
+
+    #[test]
+    fn origin_is_used_only_where_gh_uses_it() {
+        let origin = "remote.origin.url u";
+        for (extra, uses) in [
+            ("", true),
+            ("remote.fork.url u", true),
+            ("remote.upstream.url u", false),
+            ("remote.github.url u", false),
+            (
+                "remote.upstream.url u\nremote.origin.gh-resolved base",
+                true,
+            ),
+            (
+                "remote.upstream.url u\nremote.upstream.gh-resolved base",
+                false,
+            ),
+            ("remote.origin.gh-resolved canon/app", false),
+        ] {
+            assert_eq!(
+                gh_uses_origin(&format!("{origin}\n{extra}")),
+                uses,
+                "{extra}"
+            );
+        }
+    }
+
+    fn message(fault: Fault, is_pr: Option<bool>, squash: Option<&str>) -> Option<String> {
         judge(
             fault,
-            maybe_pr,
+            is_pr,
             || {
-                assert!(maybe_pr, "an issue never asks GitHub");
+                assert_eq!(is_pr, Some(true), "only a PR asks for the setting");
                 squash.map(String::from)
             },
             || LINES.lines().map(String::from).collect(),
@@ -493,19 +659,26 @@ mod tests {
         let hidden = format!("<!-- provenance\n{LINES}\n-->");
         for fault in [Fault::BareLines, Fault::LinearForm] {
             for squash in ["COMMIT_MESSAGES", "BLANK"] {
-                let got = message(fault, true, Some(squash)).expect("nudges");
+                let got = message(fault, Some(true), Some(squash)).expect("nudges");
                 assert!(got.contains(&hidden), "{got}");
             }
-            assert!(message(fault, false, None).unwrap().contains(&hidden));
+            assert!(message(fault, Some(false), None).unwrap().contains(&hidden));
         }
         // Bare lines are right in a PR_BODY repo, and unknown stays quiet.
-        assert_eq!(message(Fault::BareLines, true, Some("PR_BODY")), None);
-        assert_eq!(message(Fault::BareLines, true, None), None);
+        assert_eq!(message(Fault::BareLines, Some(true), Some("PR_BODY")), None);
+        assert_eq!(message(Fault::BareLines, Some(true), None), None);
+        // A number that could be either is quiet, and never told bare lines.
+        assert_eq!(message(Fault::BareLines, None, None), None);
+        assert!(
+            message(Fault::LinearForm, None, None)
+                .unwrap()
+                .contains(&hidden)
+        );
         // The Linear form is wrong everywhere; only the fix differs.
-        let got = message(Fault::LinearForm, true, Some("PR_BODY")).expect("nudges");
+        let got = message(Fault::LinearForm, Some(true), Some("PR_BODY")).expect("nudges");
         assert!(got.contains(LINES) && !got.contains("<!--"), "{got}");
         assert!(
-            message(Fault::LinearForm, true, None)
+            message(Fault::LinearForm, Some(true), None)
                 .unwrap()
                 .contains(&hidden)
         );
