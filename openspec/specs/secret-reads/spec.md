@@ -374,7 +374,7 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **THEN** the hook leaves the output unchanged
 
 #### Scenario: Id-shaped webhook setting masks, as on main
-- **WHEN** a Bash command prints `webhook: v1alpha1` or `webhook: deploy2024` (a word with a letter-and-digit group of 8+ characters), or `webhook: enabled  # see charts/values.yaml` (a comment holding a `/` or an id-shaped word)
+- **WHEN** a Bash command prints `webhook: v1alpha1` or `webhook: deploy2024` (a word with a letter-and-digit group of 8+ characters), or `webhook: enabled  # see charts/values.yaml` (a comment holding a `/`, `=` or `:`, an id-shaped word or a secret-named word)
 - **THEN** the hook masks the value, as a strong name's value is masked
 
 #### Scenario: Webhook value that is not a lone setting
