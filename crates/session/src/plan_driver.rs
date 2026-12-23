@@ -120,8 +120,8 @@ fn dropped_reasoning(from: &str, to: &str) -> Option<&'static str> {
                 Some(Family::Tier(Tier::Fable) | Family::Mythos)
             );
             (!reads).then_some(
-                " This switch drops the earlier turns' reasoning: outside Fable and Mythos, \
-                 only Opus 5.6 and Sonnet 5.6 can read Opus 5.5's.",
+                " This switch drops the earlier turns' reasoning: outside Fable and Mythos 5.1 \
+                 or later, only Opus 5.6 and Sonnet 5.6 can read Opus 5.5's.",
             )
         }
         "claude-opus-5-6" => (to != from).then_some(
