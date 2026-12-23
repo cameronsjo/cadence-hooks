@@ -68,7 +68,8 @@ produced the artifact.
 - **Known residual:** a local note that names a term can be posted by a route
   the post-time scan does not read: a copy into a repo that is then committed,
   a release upload, a script, `head`, `xargs` or a paste. The warning names the
-  common ones.
+  common ones. A brief for another vendor's agent that is saved outside a
+  `herdr-worker-*` folder also only warns.
 - No code change followed from the original ruling. The block message keeps naming the
   term.
 - **Known residual:** a script or tool other than `Write`/`Edit` that copies a

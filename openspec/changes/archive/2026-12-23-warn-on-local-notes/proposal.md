@@ -5,7 +5,8 @@ Claude can't write a working note that names a work-identifiable term, even in a
 ## What Changes
 
 - A Write or Edit of a prose draft proven local warns on a term instead of blocking.
-- A file in a `herdr-worker-*` folder keeps the block, because another vendor's agent may read it (cameronsjo/cadence-hooks#1875).
+- A file in a `herdr-worker-*` folder keeps the block, because another vendor's agent may read it (cameronsjo/cadence-hooks#1875). A brief saved elsewhere only warns.
+- A `.patch`, `.diff` or `.mbox` file keeps the block, because it is made to enter a repo.
 
 ## Capabilities
 

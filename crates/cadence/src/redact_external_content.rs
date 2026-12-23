@@ -2770,7 +2770,7 @@ fn local_note_message(hits: &[identity::IdentityHit]) -> String {
     push_identity_terms(&mut out, hits);
     out.push_str(
         "Keep this file on this machine. Take the term out before you post it, copy it into a \
-         repo or attach it to a release: a copied file, an upload, and a post made from a script, \
+         repo, attach it to a release or hand it to another vendor's agent (a Codex brief): a copied file, an upload, and a post made from a script, \
          `head` or `xargs` are not scanned.",
     );
     out
