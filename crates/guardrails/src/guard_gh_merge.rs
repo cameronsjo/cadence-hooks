@@ -39,7 +39,6 @@ use serde::Deserialize;
 
 use crate::bounded_tool::run_tool;
 use crate::verify_pr_autoclose::{MergeTarget, merge_target, parse_remote};
-use crate::warn_gh_merge_preflight::is_gh_pr_merge;
 
 /// A snapshot older than this is not read as a fact: checks may have gone
 /// green since. The poller runs every 90 seconds by default.
@@ -275,25 +274,11 @@ fn target(command: &str, cwd: &str) -> Option<Target> {
         }
     };
     if let Some(api) = api_merge(command) {
-        let slug = match api.slug {
-            Some(slug) => slug,
-            None => origin()?,
-        };
-        // Merges of two PRs are two targets, so neither is judged. The same PR
-        // again (`gh pr merge 7 || gh api …/7/merge`) is still one.
-        let same_pr = |segment: &String| {
-            merge_target(segment, "github.com", &slug.to_ascii_lowercase())
-                == MergeTarget::Number(api.number)
-        };
-        if !command_segments(command)
-            .iter()
-            .filter(|segment| is_gh_pr_merge(segment))
-            .all(same_pr)
-        {
-            return None;
-        }
         return Some(Target {
-            slug,
+            slug: match api.slug {
+                Some(slug) => slug,
+                None => origin()?,
+            },
             number: api.number,
             match_head: api.sha,
         });
@@ -618,23 +603,19 @@ mod tests {
     }
 
     #[test]
-    fn a_cli_merge_beside_a_rest_merge_names_no_one_target() {
+    fn a_rest_merge_is_judged_whatever_cli_merge_sits_beside_it() {
+        let rest = "gh api -X PUT repos/o/r/pulls/7/merge";
         for cmd in [
-            "gh pr merge 9 && gh api -X PUT repos/o/r/pulls/7/merge",
-            "gh api -X PUT repos/o/r/pulls/7/merge; gh pr merge 9 --merge",
-            "gh pr merge 7 -R x/y; gh api -X PUT repos/o/r/pulls/7/merge",
-            // A bare merge takes the branch's PR, which is not in the text.
-            "gh pr merge --merge || gh api -X PUT repos/o/r/pulls/7/merge",
+            format!("gh pr merge 7 --squash || {rest}"),
+            format!("GH_TOKEN=x gh pr merge 7 || {rest}"),
+            format!("(gh pr merge 7) || {rest}"),
+            format!("if ! gh pr merge 7 --squash; then {rest}; fi"),
+            format!("gh pr merge --squash || {rest}"),
+            format!("gh pr merge $PR || {rest}"),
+            format!("gh pr merge 9 && {rest}"),
         ] {
-            assert!(target(cmd, ".").is_none(), "{cmd}");
-        }
-        for cmd in [
-            "gh pr view 9 && gh api -X PUT repos/o/r/pulls/7/merge",
-            "gh pr merge 7 --merge || gh api -X PUT repos/o/r/pulls/7/merge",
-            "gh pr merge 7 -R o/r || gh api -X PUT repos/o/r/pulls/7/merge",
-        ] {
-            let one = target(cmd, ".").map(|t| (t.slug, t.number));
-            assert_eq!(one, Some(("o/r".into(), 7)), "{cmd}");
+            let judged = target(&cmd, ".").map(|t| (t.slug, t.number));
+            assert_eq!(judged, Some(("o/r".into(), 7)), "{cmd}");
         }
     }
 
