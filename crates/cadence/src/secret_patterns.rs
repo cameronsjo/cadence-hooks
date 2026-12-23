@@ -1558,6 +1558,10 @@ pub fn is_secret_shaped_var_name(name: &str) -> bool {
     SECRET_VAR_NAME_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
+/// The name [`scan_secret_values`] gives a private-key header. Its spec comes
+/// last, so that name means no other pattern matched.
+pub(crate) const PRIVATE_KEY_VALUE: &str = "private key (PEM)";
+
 /// High-confidence secret-*value* patterns: `(human name, regex)`.
 ///
 /// Each is deliberately provider-prefixed and length-bounded so a match means
@@ -1596,10 +1600,7 @@ const SECRET_VALUE_SPECS: &[(&str, &str)] = &[
     // Slack bot/user/legacy/refresh/app tokens.
     ("Slack token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     // PEM private-key header (RSA/EC/DSA/OPENSSH/ENCRYPTED/bare).
-    (
-        "private key (PEM)",
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
-    ),
+    (PRIVATE_KEY_VALUE, r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 ];
 
 static SECRET_VALUE_SET: LazyLock<regex::RegexSet> = LazyLock::new(|| {
