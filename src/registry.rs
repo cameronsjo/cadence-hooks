@@ -510,6 +510,15 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: true,
     },
     HookEntry {
+        name: "warn-hc-send",
+        description: "Nudge on hc send, which presses Enter: an empty text, a slash command, and once a session",
+        namespace: "guardrails",
+        events: &[HookEvent::PreToolUse],
+        // Remote: judges command text only.
+        remote: RemotePolicy::Run,
+        suppressible: true,
+    },
+    HookEntry {
         name: "warn-gh-merge-preflight",
         description: "Pre-flight checklist nudge before gh pr merge (draft, worktree, verify)",
         namespace: "guardrails",

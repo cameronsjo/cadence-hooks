@@ -455,6 +455,8 @@ enum GuardrailsCommands {
     GuardOauthToken,
     /// Nudge when rm -r deletes from the plugin cache that running sessions load hooks from
     WarnPluginCacheDelete,
+    /// Nudge on hc send, which presses Enter: an empty text, a slash command, and once a session
+    WarnHcSend,
     /// Block a sops decrypt whose plaintext is not consumed by an allowed tool
     GuardSopsDecrypt,
     /// Block an unscrubbed Write/Edit (or any Bash write) into $CADENCE_RUNBOOKS_DIR
@@ -746,6 +748,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "guard-container-rm" => GuardrailsCommands::GuardContainerRm,
             "guard-oauth-token" => GuardrailsCommands::GuardOauthToken,
             "warn-plugin-cache-delete" => GuardrailsCommands::WarnPluginCacheDelete,
+            "warn-hc-send" => GuardrailsCommands::WarnHcSend,
             "guard-sops-decrypt" => GuardrailsCommands::GuardSopsDecrypt,
             "guard-runbook-scrub" => GuardrailsCommands::GuardRunbookScrub,
             "warn-gh-merge-preflight" => GuardrailsCommands::WarnGhMergePreflight,
@@ -900,6 +903,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::GuardContainerRm => "guard-container-rm",
             GuardrailsCommands::GuardOauthToken => "guard-oauth-token",
             GuardrailsCommands::WarnPluginCacheDelete => "warn-plugin-cache-delete",
+            GuardrailsCommands::WarnHcSend => "warn-hc-send",
             GuardrailsCommands::GuardSopsDecrypt => "guard-sops-decrypt",
             GuardrailsCommands::GuardRunbookScrub => "guard-runbook-scrub",
             GuardrailsCommands::WarnGhMergePreflight => "warn-gh-merge-preflight",
@@ -1189,6 +1193,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnPluginCacheDelete => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_plugin_cache_delete::WarnPluginCacheDelete),
+                pre,
+            ),
+            GuardrailsCommands::WarnHcSend => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_hc_send::WarnHcSend),
                 pre,
             ),
             GuardrailsCommands::GuardSopsDecrypt => CheckPlan::new(
