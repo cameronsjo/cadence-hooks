@@ -160,10 +160,11 @@
 //! The one escape is [`ESCAPE_ENV`], read from the hook's environment, which
 //! allows a found secret AND records a bypass row. A warning needs no escape.
 
-use crate::credential_scan;
+use crate::credential_scan::{self, CredHit};
 use crate::secret_patterns::{
-    BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, is_blocked, is_env_family_secret_at,
-    is_key_material_name, is_safe_template, is_secret_scan_exempt, scan_secret_values,
+    BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, PRIVATE_KEY_VALUE, is_blocked,
+    is_env_family_secret_at, is_key_material_name, is_safe_template, is_secret_scan_exempt,
+    scan_secret_values,
 };
 use cadence_hooks_core::deadline::{self, BudgetState};
 use cadence_hooks_core::push::{PushInvocation, is_safe_ref, push_invocations};
@@ -175,7 +176,9 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::worktree::is_truthy;
 use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookInput};
+use regex::Regex;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// The per-invocation acknowledgement: set truthy in the hook's environment.
@@ -1135,12 +1138,110 @@ fn outbound(work_dir: &str, range: &Range) -> Result<(Vec<String>, bool), Stop> 
     }
 }
 
-/// Scan text with both corpora; the first pattern name, never the value.
+/// How far past a private-key header its body may start, in characters: room
+/// for the `Proc-Type`/`DEK-Info` lines of an encrypted key.
+const KEY_BODY_WINDOW: usize = 600;
+
+/// Shortest unbroken base64 run read as key material. A PEM body line holds
+/// 64 characters, longer than any word near a header in code or prose.
+const KEY_BODY_RUN: usize = 40;
+
+/// Does key material follow the private-key header at `offset`? A header with
+/// none is a pattern that finds keys, a parser's constant, or a doc's sample.
+fn key_body_follows(text: &str, offset: usize) -> bool {
+    // Past the header's own dashes, so the next marker is another block's.
+    let after = text.get(offset..).unwrap_or("").trim_start_matches('-');
+    let window = after
+        .char_indices()
+        .nth(KEY_BODY_WINDOW)
+        .map_or(after, |(end, _)| &after[..end]);
+    let end = ["-----END", "-----BEGIN"]
+        .iter()
+        .filter_map(|marker| window.find(marker))
+        .min()
+        .unwrap_or(window.len());
+    let mut run = 0;
+    for c in window[..end].chars() {
+        match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '=' => run += 1,
+            // JSON may write `/` as `\/`.
+            '\\' => {}
+            _ => run = 0,
+        }
+        if run >= KEY_BODY_RUN {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first line of an unencrypted private key's body: RSA (PKCS#1 and
+/// PKCS#8), EC (SEC 1 and PKCS#8, P-256, P-384, P-521 and secp256k1),
+/// Ed25519, Ed448, X25519, X448 and OpenSSH. A certificate, request or public
+/// key starts differently. A push can add this
+/// line alone, when a real key replaces the placeholder under a header that is
+/// already there.
+static KEY_BODY_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|[^A-Za-z0-9+/]|\\n)(?:MII[A-Za-z0-9+/]{3}IBA[AD]|MH[Qc]CAQEE|MIGkAgEBBD|MIHcAgEBBEI",
+        // Any EC key in PKCS#8, long and short lengths.
+        r"|MI[GH][A-Za-z0-9+/]AgEAMB[MA]GByqGSM49|M[A-H][A-Za-z0-9+/]CAQAwE[wA]YHKoZIzj0",
+        r"|M(?:C4|EY|Ec)CAQAwBQYDK2V[uvwx]|b3BlbnNzaC1rZXktdjE)",
+        r"[A-Za-z0-9+/\\]{30}"
+    ))
+    .expect("key body pattern compiles")
+});
+
+/// Does `text` hold the start of a key body ([`KEY_BODY_START`]) that is not a
+/// published test key? Go's tests label theirs `TESTING KEY` so that secret
+/// scanners pass over them.
+fn holds_bare_key_body(text: &str) -> bool {
+    KEY_BODY_START.find_iter(text).any(|m| {
+        !text[..m.end()]
+            .rsplit_once("-----")
+            .is_some_and(|(label, body)| {
+                // Only a `BEGIN` line vouches for what follows it; an `END`
+                // line is followed by something else.
+                let label = label.rsplit("-----").next().unwrap_or("");
+                label.starts_with("BEGIN ")
+                    && label.ends_with("TESTING KEY")
+                    && body
+                        .trim_start_matches(['\n', '\r', '\\', 'n', ' ', '\t'])
+                        .len()
+                        < 64
+            })
+    })
+}
+
+/// Scan text with both corpora; the first pattern name, never the value. A
+/// private-key header counts only when a key body follows it, and the start of
+/// a key body counts on its own ([`KEY_BODY_START`]).
 fn scan_text(text: &str) -> Option<String> {
-    if let Some(hit) = credential_scan::scan(text).first() {
+    let hits = credential_scan::scan(text);
+    let is_header = |hit: &CredHit| hit.kind == credential_scan::PEM_KIND;
+    let found = hits
+        .iter()
+        .find(|hit| !is_header(hit) || key_body_follows(text, hit.offset))
+        // The scan stopped at its cap, so what follows was not read.
+        .or_else(|| {
+            hits.last()
+                .filter(|_| hits.len() >= credential_scan::MAX_HITS)
+        });
+    if let Some(hit) = found {
         return Some(hit.kind.to_string());
     }
-    scan_secret_values(text).map(str::to_string)
+    // This corpus names a private key only when nothing else matched.
+    scan_secret_values(text)
+        .filter(|&kind| {
+            kind != PRIVATE_KEY_VALUE
+                || text.match_indices("-----BEGIN").any(|(offset, begin)| {
+                    let label = text[offset + begin.len()..].split("-----").next();
+                    label.is_some_and(|label| label.contains("PRIVATE"))
+                        && key_body_follows(text, offset)
+                })
+        })
+        .or_else(|| holds_bare_key_body(text).then_some(PRIVATE_KEY_VALUE))
+        .map(str::to_string)
 }
 
 /// The path git printed in a `diff --git a/P b/P` header (no-renames, forced
@@ -2538,6 +2639,125 @@ mod tests {
             let input = make_bash_with_cwd(command, self.work.to_str().unwrap());
             PreventSecretPushGuard.run_with(&input, escape, |_| false)
         }
+    }
+
+    /// A header alone is a pattern or a sample; a header with a body is a key.
+    #[test]
+    fn a_private_key_header_needs_a_body() {
+        let begin = |kind: &str| format!("-----BEGIN {kind}PRIVATE {}-----", "KEY");
+        let end = format!("-----END PRIVATE {}-----", "KEY");
+        let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        let cert = "MIIC+TCCAeGgAwIBAgIUJBKT6ItDkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAF4";
+        for text in [
+            begin(""),
+            format!("grep -r '{}' src/", begin("RSA ")),
+            format!(
+                "const HEADER: &str = \"{}\";\nfn parse() {{}}\n",
+                begin("EC ")
+            ),
+            format!("{}\n...\n{end}\n", begin("")),
+            format!("{}\nMIIE...\n{end}\n{cert}\n", begin("RSA ")),
+            format!("{}\n-----BEGIN CERTIFICATE-----\n{cert}\n", begin("")),
+        ] {
+            assert_eq!(scan_text(&text), None, "{text}");
+        }
+        for text in [
+            format!("{}\n{line}\n{end}\n", begin("")),
+            format!("{}\r\n{line}\r\n", begin("OPENSSH ")),
+            format!("KEY=\"{}\\n{line}\\n{end}\"", begin("RSA ")),
+            format!("k: |\n    {}\n    {line}\n", begin("")),
+            format!(
+                "{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,{}\n\n{line}\n",
+                begin("RSA "),
+                "0A".repeat(16)
+            ),
+            // The pattern first, a real key later in the same file.
+            format!("re = '{}'\n{}\n{line}\n", begin(""), begin("RSA ")),
+            // Another secret beside a bare header, and past the scan's cap.
+            format!("{}\n{}", begin(""), aws_key()),
+            format!("{}{}", format!("{}\n", begin("")).repeat(25), gh_token()),
+        ] {
+            assert!(scan_text(&text).is_some(), "{text}");
+        }
+    }
+
+    /// A push that swaps a placeholder for a real key adds only the body.
+    #[test]
+    fn a_key_body_alone_is_a_key() {
+        for start in [
+            "MIIEowIBAAKCAQEA",
+            "MIICdgIBADANBgkq",
+            "MHcCAQEEIAltWhl9",
+            "MIGkAgEBBDDVbHi8",
+            "MIGHAgEAMBMGByqGSM49",
+            "MIG2AgEAMBAGByqGSM49",
+            "MC4CAQAwBQYDK2VwBCIE",
+            "MIHcAgEBBEIASpEM",
+            "MIHuAgEAMBAGByqGSM49",
+            "MHQCAQEEIAklIPbc",
+            "MIGEAgEAMBAGByqGSM49",
+            "MIGTAgEAMBMGByqGSM49",
+            "MIG/AgEAMBAGByqGSM49",
+            "MEECAQAwEwYHKoZIzj0C",
+            "MC4CAQAwBQYDK2VuBCIE",
+            "MEYCAQAwBQYDK2VvBDoE",
+            "MEcCAQAwBQYDK2VxBDsE",
+            "b3BlbnNzaC1rZXktdjEA",
+        ] {
+            let body = format!("{start}{}", "aB3d".repeat(10));
+            for text in [format!("    {body}\n"), format!("k = \"x\\n{body}\"")] {
+                assert!(scan_text(&text).is_some(), "{text}");
+            }
+        }
+        // Go labels its published test keys so that scanners pass over them.
+        let key = format!("MIIEowIBAAKCAQEA{}", "aB3d".repeat(10));
+        let testing = format!(
+            "-----BEGIN RSA TESTING {0}-----\n{key}\n-----END RSA TESTING {0}-----\n",
+            "KEY"
+        );
+        assert_eq!(scan_text(&testing), None);
+        // A real key right after the test key's last line is not the test key.
+        assert!(scan_text(&format!("{testing}{key}\n")).is_some());
+        assert!(scan_text(&format!("{testing}key: {key}\n")).is_some());
+        assert!(scan_text(&format!("{testing}\nreal = \"{key}\"\n")).is_some());
+        for text in [
+            "MIIC+TCCAeGgAwIBAgIUJBKT6ItDkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAF4",
+            "MIICUTCCATkCAQAwDDEKMAgGA1UEAwwBeDCCASIwDQYJKoZIhvcNAQEBBQADggEP",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsg69dtk3J5qgaB3daB3d",
+            "MIIEowIBAAKCAQEA...",
+        ] {
+            assert_eq!(scan_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_placeholder_with_a_real_key_blocks() {
+        let fx = Fx::new("pem-placeholder");
+        let header = format!("-----BEGIN RSA PRIVATE {}-----", "KEY");
+        let file = |body: &str| format!("key: |\n  {header}\n  {body}\n");
+        fx.commit("values.yaml", &file("PASTE_KEY_HERE"), "add values");
+        assert_allows(&fx.run("git push origin main"));
+        let body = format!("MIIEowIBAAKCAQEA{}", "aB3d".repeat(12));
+        fx.commit("values.yaml", &file(&body), "set key");
+        assert_blocks(&fx.run("git push origin main"), &["values.yaml"]);
+    }
+
+    #[test]
+    fn pushing_a_key_search_pattern_is_allowed() {
+        let fx = Fx::new("pem-pattern");
+        let header = format!("-----BEGIN RSA PRIVATE {}-----", "KEY");
+        fx.commit(
+            "scan.sh",
+            &format!("grep -rn -- '{header}' .\n"),
+            "add scan",
+        );
+        assert_allows(&fx.run("git push origin main"));
+        fx.commit(
+            "k.txt",
+            &format!("{header}\n{}\n", "MIIEvQIB".repeat(8)),
+            "oops",
+        );
+        assert_blocks(&fx.run("git push origin main"), &["k.txt"]);
     }
 
     #[track_caller]

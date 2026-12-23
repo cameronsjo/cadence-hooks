@@ -39,6 +39,11 @@ pub(super) struct Creations {
     /// A link whose name could not be placed (a `$VAR`, a glob, or a relative
     /// name in a command that is not walked in order): any target may be under it.
     links_unplaced: bool,
+    /// Directories a `mkdir` or `git init` makes, and nothing inside them.
+    dirs: Vec<String>,
+    /// Directories a `git clone` or `git worktree add` fills with a checkout,
+    /// so any path inside one may exist once it ran.
+    checkouts: Vec<String>,
 }
 
 impl Creations {
@@ -46,6 +51,28 @@ impl Creations {
     /// inside one?
     pub(super) fn covers(&self, target: &str) -> bool {
         self.exempt.iter().any(|e| under(target, e))
+    }
+
+    /// Is `target` a directory this command makes, a parent made on the way to
+    /// one, or a path a new checkout may hold?
+    pub(super) fn makes(&self, target: &str) -> bool {
+        self.dirs
+            .iter()
+            .chain(&self.checkouts)
+            .any(|d| under(d, target))
+            || self.checkouts.iter().any(|d| under(target, d))
+    }
+
+    /// Note what one command creates when it runs in one of `dirs`. A relative
+    /// path is placed only when there is one directory to place it from, not
+    /// counting those the shell is in only if an earlier step fails.
+    pub(super) fn note(&mut self, argv: &[String], dirs: &[super::ShellDir]) {
+        let pwds: Vec<&str> = dirs
+            .iter()
+            .filter(|d| !d.if_failed)
+            .map(|d| d.pwd.as_str())
+            .collect();
+        note_argv(argv, &pwds, pwds.len() == 1, self);
     }
 
     /// Could `target` lie beneath a symlink this command creates? `cwd` is
@@ -86,10 +113,7 @@ pub(super) fn creations_of(
                 return;
             }
             let (argv, _, _) = plain_command(&seg.words);
-            let pwds: Vec<&str> = seg.dirs.iter().map(|d| d.pwd.as_str()).collect();
-            // Two candidate directories: which one the verb runs in is not
-            // known, so no relative path is trusted to exempt.
-            note_argv(argv, &pwds, pwds.len() == 1, &mut out);
+            out.note(argv, seg.dirs);
         });
         if walked.is_some() {
             return out;
@@ -148,13 +172,56 @@ fn note_argv(argv: &[String], pwds: &[&str], precise: bool, out: &mut Creations)
     match command_word(verb).as_ref() {
         "ln" => note_ln(&argv[1..], pwds, precise, out),
         "git" => note_git(&argv[1..], pwds, precise, out),
+        "mkdir" => note_mkdir(&argv[1..], pwds, precise, out),
         _ => {}
+    }
+}
+
+const MKDIR: Verb = Verb {
+    name: "mkdir",
+    valued: &["-m", "--mode"],
+    flags: &["-p", "--parents", "-v", "--verbose", "-pv", "-vp"],
+};
+
+fn note_mkdir(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
+    let words: Vec<String> = args.iter().map(|a| unescape_word(a).into_owned()).collect();
+    for path in MKDIR.positionals(&words).unwrap_or_default() {
+        out.dirs
+            .extend(place(&path, pwds, precise).unwrap_or_default());
     }
 }
 
 fn note_git(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) {
     let words: Vec<String> = args.iter().map(|a| unescape_word(a).into_owned()).collect();
-    let (rest, spec): (&[String], &GitVerb) = match words.first().map(String::as_str) {
+    // `git -C <dir>` runs the verb there. A dir that cannot be placed leaves
+    // only absolute operands readable.
+    let mut words = words.as_slice();
+    let mut moved: Option<Vec<String>> = None;
+    let mut precise = precise;
+    let mut hops = 0;
+    while let [flag, dir, rest @ ..] = words
+        && flag == "-C"
+    {
+        // Each hop reads the path the last one built, so a long chain is
+        // quadratic. The commit walk stops at the same count.
+        hops += 1;
+        if hops > super::MAX_DASH_C_HOPS {
+            return;
+        }
+        let from: Vec<&str> = match &moved {
+            Some(dirs) => dirs.iter().map(String::as_str).collect(),
+            None => pwds.to_vec(),
+        };
+        let placed = place(dir, &from, precise).unwrap_or_default();
+        precise = placed.len() == 1;
+        moved = Some(placed);
+        words = rest;
+    }
+    let moved: Option<Vec<&str>> = moved
+        .as_ref()
+        .map(|dirs| dirs.iter().map(String::as_str).collect());
+    let pwds = moved.as_deref().unwrap_or(pwds);
+    let (rest, spec): (&[String], &Verb) = match words.first().map(String::as_str) {
         Some("init") => (&words[1..], &INIT),
         Some("clone") => (&words[1..], &CLONE),
         Some("worktree") if words.get(1).map(String::as_str) == Some("add") => {
@@ -191,6 +258,11 @@ fn note_git(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) 
         // A `git init` with no path already carries an absolute pwd.
         if let Some(placed) = place(&path, pwds, precise) {
             for p in placed {
+                if spec.name == "init" {
+                    out.dirs.push(p.clone());
+                } else {
+                    out.checkouts.push(p.clone());
+                }
                 if !out.exempt.contains(&p) {
                     out.exempt.push(p);
                 }
@@ -199,8 +271,8 @@ fn note_git(args: &[String], pwds: &[&str], precise: bool, out: &mut Creations) 
     }
 }
 
-/// How one `git` verb's words split into options and operands.
-struct GitVerb {
+/// How one verb's words split into options and operands.
+struct Verb {
     name: &'static str,
     /// Options that take the next word as their value.
     valued: &'static [&'static str],
@@ -208,7 +280,7 @@ struct GitVerb {
     flags: &'static [&'static str],
 }
 
-impl GitVerb {
+impl Verb {
     /// The operands of `rest`, or `None` when an option is not known: an
     /// unknown option could swallow an operand, so nothing is exempted.
     fn positionals(&self, rest: &[String]) -> Option<Vec<String>> {
@@ -233,7 +305,7 @@ impl GitVerb {
     }
 }
 
-const INIT: GitVerb = GitVerb {
+const INIT: Verb = Verb {
     name: "init",
     valued: &[
         "-b",
@@ -246,7 +318,7 @@ const INIT: GitVerb = GitVerb {
     flags: &["-q", "--quiet", "--bare", "--shared"],
 };
 
-const CLONE: GitVerb = GitVerb {
+const CLONE: Verb = Verb {
     name: "clone",
     valued: &[
         "-b",
@@ -313,7 +385,7 @@ pub(crate) fn worktree_add_path(args: &[String]) -> Option<String> {
     WORKTREE_ADD.positionals(args)?.into_iter().next()
 }
 
-const WORKTREE_ADD: GitVerb = GitVerb {
+const WORKTREE_ADD: Verb = Verb {
     name: "worktree",
     valued: &["-b", "-B", "--reason"],
     flags: &[

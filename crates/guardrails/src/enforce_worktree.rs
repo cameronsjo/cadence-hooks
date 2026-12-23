@@ -816,15 +816,22 @@ fn scan_either_path(command: &str, cwd: &str, env: CdEnv<'_>, plain: Option<&Pla
             let (argv, work_tree, git_dir) = plain_command(&seg.words);
             for dir in seg.dirs {
                 detect_mutations(argv, seg.segment, &dir.pwd, &mut out.mutations);
-                out.commits.extend(commit_targets_of(
+                let mut noted = Guesses::default();
+                let targets = commit_targets_of(
                     argv,
                     &dir.pwd,
                     work_tree,
                     git_dir,
                     env,
                     &mut out.unreadable,
-                    &mut out.guesses,
-                ));
+                    &mut noted,
+                );
+                if dir.if_failed {
+                    noted.read.clear();
+                    noted.if_failed.clone_from(&targets);
+                }
+                out.guesses.merge(noted);
+                out.commits.extend(targets);
             }
         });
         if walked.is_some() {
@@ -1176,13 +1183,17 @@ struct Scan {
 }
 
 /// Commit targets the guard guessed: one built on a directory value it could
-/// not read, or the session cwd standing in for a commit whose checkout is
+/// not read, one judged from a [`ShellDir::if_failed`] directory, or the session
+/// cwd standing in for a commit whose checkout is
 /// [`Scan::unreadable`] ([`scan_prepared`]). A target any commit read is not
 /// a guess, so two spellings that fold to one path cannot hide a reading
 /// (cameronsjo/cadence-hooks#1437).
 #[derive(Default)]
 struct Guesses {
     guessed: Vec<CommitTarget>,
+    /// Reached only if an earlier step fails. Kept apart from `guessed`: the
+    /// guard read every word, so a block beside one can still be confirmed.
+    if_failed: Vec<CommitTarget>,
     read: Vec<CommitTarget>,
 }
 
@@ -1193,9 +1204,7 @@ impl Guesses {
         } else {
             &mut self.read
         };
-        if !list.contains(target) {
-            list.push(target.clone());
-        }
+        push_new(list, target);
     }
 
     fn merge(&mut self, other: Guesses) {
@@ -1205,11 +1214,21 @@ impl Guesses {
         for target in &other.read {
             self.note(target, false);
         }
+        for target in &other.if_failed {
+            push_new(&mut self.if_failed, target);
+        }
     }
 
     /// Only guessed: no commit in the command read this target.
     fn only_guessed(&self, target: &CommitTarget) -> bool {
-        self.guessed.contains(target) && !self.read.contains(target)
+        (self.guessed.contains(target) || self.if_failed.contains(target))
+            && !self.read.contains(target)
+    }
+}
+
+fn push_new(list: &mut Vec<CommitTarget>, target: &CommitTarget) {
+    if !list.contains(target) {
+        list.push(target.clone());
     }
 }
 
@@ -2473,6 +2492,10 @@ struct ShellDir {
     pwd: String,
     /// Where `cd -` goes from here (`None` before any `cd` in this walk).
     oldpwd: Option<String>,
+    /// The shell is here only if a step the guard cannot run fails: the
+    /// command before `&& cd <dir>`, or the one that makes `<dir>`. A commit
+    /// from here is a guess, not a reading.
+    if_failed: bool,
 }
 
 impl ShellDir {
@@ -2480,6 +2503,7 @@ impl ShellDir {
         ShellDir {
             pwd: pwd.to_string(),
             oldpwd: None,
+            if_failed: false,
         }
     }
 
@@ -2488,6 +2512,7 @@ impl ShellDir {
         ShellDir {
             pwd,
             oldpwd: Some(self.pwd.clone()),
+            if_failed: self.if_failed,
         }
     }
 }
@@ -2500,6 +2525,9 @@ struct CdScope<'a> {
     dirs: Vec<ShellDir>,
     fallback: Vec<ShellDir>,
     env: CdEnv<'a>,
+    /// Directories the segments so far make, so a `cd` into one that is not
+    /// on disk yet is expected to work.
+    made: commit_gaps::Creations,
 }
 
 /// One segment of a plain command, as [`walk_plain`] hands it to a visitor.
@@ -2519,6 +2547,7 @@ impl<'a> CdScope<'a> {
             dirs: vec![ShellDir::at(cwd)],
             fallback: Vec::new(),
             env,
+            made: commit_gaps::Creations::default(),
         }
     }
 
@@ -2532,6 +2561,7 @@ impl<'a> CdScope<'a> {
                 if known.oldpwd != dir.oldpwd {
                     known.oldpwd = None;
                 }
+                known.if_failed &= dir.if_failed;
                 continue;
             }
             dirs.push(dir);
@@ -2554,31 +2584,56 @@ impl<'a> CdScope<'a> {
     /// when its target is not an existing directory — it may fail, and the
     /// pre-cd directory becomes a fallback. `after_and` marks a cd reached
     /// through `&&` behind another command, which runs only if that command
-    /// succeeded, so its pre-cd directories become fallbacks too. `None` when
+    /// succeeded, so its pre-cd directories become fallbacks too. A fallback
+    /// that needs an earlier step to fail is marked [`ShellDir::if_failed`];
+    /// a `cd` to a directory nothing in the command makes is not, since it
+    /// does fail. `None` when
     /// a target cannot be read ([`cd_landing`]) or the fallbacks pass
     /// [`MAX_CD_CANDIDATES`]: the command is not plain.
-    fn apply_cd(&mut self, tokens: &[MarkedToken], cd: CdWord, after_and: bool) -> Option<()> {
+    fn apply_cd(
+        &mut self,
+        tokens: &[MarkedToken],
+        cd: CdWord,
+        after: Option<AndStep>,
+    ) -> Option<()> {
         let before = std::mem::take(&mut self.dirs);
         let mut moved = Vec::new();
         let mut failed = Vec::new();
         for here in &before {
             let (dir, exists) = cd_landing(cd_target(tokens, cd, here, self.env)?, self.env)?;
             if !exists {
-                failed.push(here.clone());
+                failed.push(ShellDir {
+                    if_failed: here.if_failed || self.made.makes(&dir),
+                    ..here.clone()
+                });
             }
             moved.push(here.moved_to(dir));
         }
-        if after_and {
-            failed.extend(before);
+        if let Some(step) = after {
+            failed.extend(before.into_iter().map(|here| ShellDir {
+                if_failed: here.if_failed || step == AndStep::MayFail,
+                ..here
+            }));
         }
         self.put(moved)?;
         for dir in failed {
-            if !self.fallback.contains(&dir) {
-                self.fallback.push(dir);
+            let same = |d: &&mut ShellDir| d.pwd == dir.pwd && d.oldpwd == dir.oldpwd;
+            match self.fallback.iter_mut().find(same) {
+                Some(known) => known.if_failed &= dir.if_failed,
+                None => self.fallback.push(dir),
             }
         }
         (self.fallback.len() <= MAX_CD_CANDIDATES).then_some(())
     }
+}
+
+/// The command before `&& cd <dir>`.
+#[derive(Clone, Copy, PartialEq)]
+enum AndStep {
+    /// Its exit status is not known.
+    MayFail,
+    /// The literal `false`: the `cd` never runs, so staying put is certain.
+    Fails,
 }
 
 /// Where a logical `cd` to the joined path `raw` lands: its lexical
@@ -2617,6 +2672,7 @@ fn walk_plain(
     let mut scope = CdScope::new(cwd, env);
     let mut prev_op: Option<&str> = None;
     let mut prev_was_cd = false;
+    let mut prev_fails = false;
     for (raw, next_op) in &plain.segments {
         let next_op = *next_op;
         let segment = raw.trim();
@@ -2626,6 +2682,11 @@ fn walk_plain(
         if cd.is_none() && !child_scripts(skip_transparent_prefixes(&words), segment).is_empty() {
             return None;
         }
+        if cd.is_none() {
+            let (argv, _, _) = plain_command(&words);
+            scope.made.note(argv, &scope.dirs);
+        }
+        let fails = words.first().is_some_and(|word| *word == "false");
         visit(PlainSeg {
             dirs: &scope.dirs,
             segment,
@@ -2634,13 +2695,19 @@ fn walk_plain(
             is_cd: cd.is_some(),
         });
         if let Some(cd) = cd {
-            scope.apply_cd(&marked, cd, prev_op == Some("&&") && !prev_was_cd)?;
+            let after = (prev_op == Some("&&") && !prev_was_cd).then_some(if prev_fails {
+                AndStep::Fails
+            } else {
+                AndStep::MayFail
+            });
+            scope.apply_cd(&marked, cd, after)?;
         }
         if !matches!(next_op, Some("&&" | "|")) {
             scope.settle()?;
         }
         prev_op = next_op;
         prev_was_cd = cd.is_some();
+        prev_fails = fails;
     }
     Some(())
 }
@@ -4915,6 +4982,19 @@ fn with_unresolved_cd_hint(mut result: CheckResult, unresolved: Option<&str>) ->
     result
 }
 
+/// Say why a commit judged from a [`ShellDir::if_failed`] directory is only a
+/// guess, and how to write the command so it cannot land there.
+fn with_failed_step_note(mut result: CheckResult) -> CheckResult {
+    if let Some(message) = result.message.as_mut() {
+        message.push_str(
+            "\nNote: the commit lands there only if a step before it fails, because a `;` or a \
+             new line runs the commit anyway. Join the steps with `&&`, so a failed step stops \
+             the commit.",
+        );
+    }
+    result
+}
+
 /// Turn a block the guard reached by guessing where a commit lands into a
 /// warning that says so (cameronsjo/cadence-hooks#1383). The guard could not
 /// follow the command's `cd`, so the commit may well land in a worktree: a
@@ -5512,6 +5592,9 @@ fn run_enforce_with(input: &HookInput, cfg: &EnvConfig, probe: &mut GitProbe) ->
                             &union_cd_dirs,
                             probe,
                         ),
+                        None if guesses.if_failed.contains(&target) => {
+                            with_failed_step_note(result)
+                        }
                         None => result,
                     };
                     guess.get_or_insert(result);
@@ -7912,6 +7995,47 @@ mod tests {
             assert_eq!(spaced.outcome, Outcome::Allow, "{:?}", spaced.message);
             assert!(snoozed(&primary), "whitespace-only retry must arm snooze");
         });
+    }
+
+    /// A step that may fail is not an unread one, so a block beside it still
+    /// passes on the identical retry.
+    #[cfg(unix)]
+    #[test]
+    fn confirm_passes_beside_a_step_that_may_fail() {
+        for (n, command) in [
+            "mkdir -p new; cd new; git commit -m x",
+            "make && cd docs; git commit -m x",
+            "git fetch && cd WT; git commit -m a; git -C PRIMARY commit -m b",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scratch = scratch(&format!("confirm-failed-step-{n}"));
+            let (primary, wt) = primary_and_worktree(&scratch);
+            std::fs::create_dir_all(primary.join("docs")).unwrap();
+            let command = command
+                .replace("WT", &sh(&wt))
+                .replace("PRIMARY", &sh(&primary));
+            let markers = tempfile::tempdir().unwrap();
+            cadence_hooks_core::test_builders::with_marker_dir(markers.path(), || {
+                let run = |call| {
+                    let mut input = make_bash(&command);
+                    input.cwd = Some(primary.to_string_lossy().into_owned());
+                    run_confirmed(
+                        &confirm_attempt(input, Some("s1"), None, call),
+                        &cfg(false, false),
+                    )
+                };
+                assert_eq!(run("t1").outcome, Outcome::Block, "{command}");
+                let second = run("t2");
+                assert_eq!(
+                    second.outcome,
+                    Outcome::Allow,
+                    "{command}: {:?}",
+                    second.message
+                );
+            });
+        }
     }
 
     #[test]
@@ -11039,6 +11163,65 @@ mod tests {
         let cmd = "(cd /wt) && cadence-hooks guardrails dismiss-enforce-worktree --for 30m \
                    && git commit -m x";
         assert!(inchain_dismissed_commits(cmd, "/cwd", false).is_empty());
+    }
+
+    /// A primary the shell is in only if an earlier step fails is a guess: it
+    /// warns. A primary the commit does reach still blocks.
+    #[cfg(unix)]
+    #[test]
+    fn a_primary_reached_only_by_a_failed_step_warns() {
+        let scratch = scratch("cd-if-failed");
+        let (primary, wt) = primary_and_worktree(&scratch);
+        let wt = wt.to_string_lossy().into_owned();
+        let fresh = scratch.path().join("fresh").to_string_lossy().into_owned();
+        let run = |cmd: &str| {
+            let mut input = make_bash(cmd);
+            input.cwd = Some(primary.to_string_lossy().into_owned());
+            run_enforce(&input, &cfg(false, false))
+        };
+        for cmd in [
+            format!("git fetch -q && cd {wt}; git commit -m x"),
+            format!("git fetch -q && cd {wt}\ngit commit -m x"),
+            format!("git worktree add {fresh} -b f\ncd {fresh}\ngit commit -m x"),
+            format!("git worktree add {fresh} -b f && cd {fresh}\ngit commit -m x"),
+            "git worktree add .claude/worktrees/f -b f; cd .claude/worktrees/f; git commit -m x"
+                .to_string(),
+            format!("mkdir -p {fresh}; cd {fresh}; git init -q; git commit -m x"),
+            "mkdir -p a/b; cd a; git init -q; git commit -m x".to_string(),
+            format!(
+                "git -C {} worktree add {fresh} -b f\ncd {fresh}\ngit commit -m x",
+                primary.display()
+            ),
+            "git -C . worktree add ../fresh -b f; cd ../fresh; git commit -m x".to_string(),
+        ] {
+            let r = run(&cmd);
+            assert_eq!(r.outcome, Outcome::Nudge, "{cmd}");
+            let msg = r.message.unwrap();
+            assert!(msg.contains("Join the steps with `&&`"), "{cmd}: {msg}");
+        }
+        for cmd in [
+            // Nothing makes the directory, so the `cd` fails for sure.
+            format!("cd {fresh}; git commit -m x"),
+            format!("git fetch -q && cd {fresh}; cd {fresh}; git commit -m x"),
+            format!("mkdir -p {fresh}x; cd {fresh}; git commit -m x"),
+            // Making a parent, or a repository around it, does not make it.
+            format!("mkdir -p {fresh}; cd {fresh}/typo; git commit -m x"),
+            "git init -q; cd typo; git commit -m x".to_string(),
+            // The commit is in the primary whatever fails.
+            format!("git worktree add {fresh} -b f\ngit commit -m x"),
+            format!(
+                "git fetch -q && cd {wt}; cd {}; git commit -m x",
+                primary.display()
+            ),
+            format!(
+                "git fetch -q && cd {wt}; git -C {} commit -m x",
+                primary.display()
+            ),
+            // `mkdir` makes no repository: this lands in the primary.
+            "mkdir -p a/b && cd a/b && git commit -m x".to_string(),
+        ] {
+            assert_eq!(run(&cmd).outcome, Outcome::Block, "{cmd}");
+        }
     }
 
     #[cfg(unix)]
