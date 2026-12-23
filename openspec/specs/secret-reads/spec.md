@@ -159,7 +159,7 @@ A `prevent-secret-leaks` hint line MUST render the literal placeholder `<path>` 
 - **THEN** the hint line names `--file <path>`
 
 ### Requirement: Environment dumps only nudge
-`prevent-secret-leaks` SHALL nudge, never block, when a Bash segment lists the environment (`env` or `printenv` with no command, `export -p`, or `set`, `export`, `declare` or `typeset` naming nothing) or reads `/proc/<pid>/environ`. A command that only mentions such a word, or runs a program through `env`, MUST be allowed silently.
+`prevent-secret-leaks` SHALL nudge, never block, when a Bash segment lists the environment (`env` or `printenv` with no command, `export -p`, or `set`, `export`, `declare` or `typeset` naming nothing, with no option but `-p` or `-x`) or reads `/proc/<pid>/environ`. A command that only mentions such a word, or runs a program through `env`, MUST be allowed silently.
 
 #### Scenario: printenv
 - **WHEN** a Bash command runs `printenv`

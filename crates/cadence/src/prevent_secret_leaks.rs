@@ -1737,8 +1737,8 @@ fn echo_or_printf_leaks_secret_var(lower: &str) -> bool {
 /// `declare -p NAME >/dev/null` (or `&>/dev/null`) is how a script asks whether
 /// a variable is set, so output sent there is not a print.
 fn named_print_leaks_secret_var(lower: &str) -> bool {
-    let segments = split_segments(lower);
-    segments.iter().enumerate().any(|(i, segment)| {
+    let segments = split_segments_with_ops(lower);
+    segments.iter().enumerate().any(|(i, (segment, op))| {
         let words = command_words(segment);
         let view: Vec<&str> = words.iter().map(String::as_str).collect();
         let names = match view.as_slice() {
@@ -1754,9 +1754,10 @@ fn named_print_leaks_secret_var(lower: &str) -> bool {
         };
         // The splitter cuts `cmd &>/dev/null` at the `&`.
         let discarded = STDOUT_DISCARDED.is_match(segment)
-            || segments.get(i + 1).is_some_and(|next| {
-                next.trim_start().starts_with('>') && next.contains("/dev/null")
-            });
+            || *op == Some("&")
+                && segments.get(i + 1).is_some_and(|(next, _)| {
+                    next.trim_start().starts_with('>') && next.contains("/dev/null")
+                });
         !discarded
             && names
                 .iter()
@@ -4955,6 +4956,7 @@ mod tests {
             "declare -p PATH API_TOKEN",
             "typeset -p API_TOKEN",
             "declare -p API_TOKEN 2>/dev/null",
+            "declare -p API_TOKEN; >/dev/null echo done",
             "declare -p API_TOKEN 2>&1 | head -1",
             "cd /x && declare -p API_TOKEN",
             "print -r -- $API_TOKEN",
