@@ -7,6 +7,10 @@
 set -uo pipefail
 
 root="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# A git hook run from a linked worktree exports these, and they outrank
+# `git -C`: the commit below would land on the caller's branch.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fails=0
@@ -85,13 +89,16 @@ check "a clean run passes" exits 0
 check "the default runs the test suite" called "cargo test --workspace --no-fail-fast"
 check "the default base is origin/main" called "check-changelog-sections.sh origin/main"
 
+want="tools fmt clippy test check-test metrics-check-test changelog-test changes-test changes changelog openspec rea-generator openspec-localize"
+check "every step runs, in order" test "$(sed -n 's/^==> //p' <<<"$out" | xargs)" = "$want"
+
 run CADENCE_DISABLE=x CADENCE_ALLOW_MAIN=1 CADENCE_BYPASS=1 --
-check "the suite runs without the guard exemptions" called "env ||"
+check "the suite runs without the guard exemptions" grep -qxF "env ||" "$calls"
 
 run -- --no-test
 check "--no-test passes" exits 0
 check "--no-test makes no cargo test call" not called "cargo test"
-check "--no-test still runs clippy" called "cargo clippy --workspace"
+check "--no-test still runs clippy" called "cargo clippy --workspace --all-targets -- -D warnings"
 check "--no-test says it skipped the suite" says "skipped (--no-test)"
 
 run -- --no-test HEAD
@@ -125,6 +132,9 @@ echo "mine" >"$ws/.claude/skills/untracked.md"
 git init -q "$ws/.claude/nested"
 run -- --no-test
 check "a localizer that changes nothing passes beside untracked work" exits 0
+
+run STUB_FAIL=openspec-localize.sh -- --no-test
+check "a localizer that fails, fails the step" eval 'exits 1 && lists_only openspec-localize'
 
 rewrites() { printf '#!/usr/bin/env bash\necho rewritten >>".claude/skills/%s"\n' "$1" >"$localize"; }
 rewrites untracked.md
