@@ -176,7 +176,8 @@ fn accepts(idx: usize, token: &str, orig: &str, offset: usize) -> bool {
 /// rest of an identifier (cameronsjo/cadence-hooks#1774)? An identifier can
 /// spell the grammar there (`REGION_ASIAPACIFICSOUTHEAST1`,
 /// `test_github_pat_rejects_expired_tokens`, the CSS-module class
-/// `Spinner_sk-fading-circle__3xK9d`), so the body must also look like one.
+/// `Spinner_sk-fading-circle__3xK9d`), so the body must also look like one. GitLab and npm bodies
+/// already pass [`random_enough`], and a PEM header has no body to judge.
 fn glued_token_is_real(idx: usize, token: &str) -> bool {
     match idx {
         0 => looks_random(&token["ghp_".len()..]),
@@ -185,11 +186,12 @@ fn glued_token_is_real(idx: usize, token: &str) -> bool {
             .split('_')
             .next()
             .is_some_and(|head| head.len() >= 22 && looks_random(head)),
-        2 => token["AKIA".len()..].contains(|c: char| c.is_ascii_digit()),
+        2 | 3 => token[4..].contains(|c: char| c.is_ascii_digit()),
         4 => looks_random(&token["sk_live_".len()..]),
         5 => token["sk-".len()..]
             .split(['-', '_'])
             .any(|run| run.len() >= 20 && looks_random(run)),
+        6 => looks_random(&token["AIza".len()..]),
         _ => true,
     }
 }
@@ -223,7 +225,7 @@ pub struct TokenSpan {
 /// leaks a secret while its false positive only costs readability:
 ///
 /// - A `_` before an `sk-` token still hides it here, while [`scan`] reads one
-///   that looks random (#1774). This is the one difference toward masking less.
+///   that looks random (#1774). This difference masks less, not more.
 /// - **No left-boundary gate** except for the `sk-` shape, whose prefix prose
 ///   can form (`task-…`, `risk-…`). A token glued to a JSON escape (`\n` +
 ///   token), an ANSI colour code or a `%3D` is still a token here.
@@ -498,6 +500,11 @@ mod tests {
                 "API key (sk- shape)",
             ),
             (["sk", "_live_"].concat() + &alnum(24), "Stripe live key"),
+            (
+                ["xo", "xb-"].concat() + "1234567890-abcdefghij",
+                "Slack token",
+            ),
+            (["AI", "za"].concat() + &alnum(35), "Google API key"),
         ];
         for (tok, kind) in cases {
             let hits = scan(&format!("X_{tok}"));
@@ -524,6 +531,8 @@ mod tests {
             "- test_github_pat_rejects_expired_tokens\n+TestPlan2",
             "MY_ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
             "STRIPE_sk_live_xxxxxxxxxxxxxxxxxxxxxxxx",
+            "SLACK_xoxb-your-token-here test_xoxb-token-is-masked",
+            "MY_AIzaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
         ] {
             assert!(kinds(name).is_empty(), "false positive: {name}");
         }

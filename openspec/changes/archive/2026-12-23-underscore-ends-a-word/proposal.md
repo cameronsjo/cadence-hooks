@@ -5,7 +5,7 @@ The identity tier and the credential tier look for a word boundary beside a matc
 ## What Changes
 
 - An underscore beside an identity term ends the word. A term whose own edge is `_` keeps the old rule.
-- An underscore before a credential token ends the word. The token there must also look real (a digit in an AWS key id, an unbroken random run in the others), because names such as `test_github_pat_rejects_expired_tokens` and `REGION_ASIAPACIFICSOUTHEAST1` spell the same shapes.
+- An underscore before a credential token ends the word. The token there must also look real (a digit in an AWS or Slack token, mixed digits and case in the others), because names such as `test_github_pat_rejects_expired_tokens` and `REGION_ASIAPACIFICSOUTHEAST1` spell the same shapes.
 - Left alone, for the owner to decide: a term joined by `.` or camelCase.
 
 ## Capabilities
