@@ -875,6 +875,7 @@ fn a_non_uuid_session_finds_its_commits_in_the_side_file() {
     let (metrics, repo) = (dir.path().join("metrics"), dir.path().join("repo"));
     let transcript = dir.path().join("transcript.jsonl");
     write_transcript(&transcript);
+    git_repo(&repo);
     std::fs::create_dir_all(&metrics).unwrap();
     std::fs::write(
         metrics.join("commits.testrows.jsonl"),
