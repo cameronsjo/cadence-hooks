@@ -82,7 +82,8 @@ print(hashlib.sha256("\n".join(v).encode()).hexdigest()[:12])' "$TARGET" 2>/dev/
 # Independent confirmation from the binary, not this script's own bookkeeping.
 # Factored out because the reentrant path needs it too: counting `[[terms]]`
 # headers proves a header exists, not that the file parses — a TOML truncated
-# mid-entry, or with a broken `mode`, has a header and is still inert.
+# mid-entry, or with a broken `mode`, has a header, scans nothing, and blocks
+# every post and commit message until it parses.
 verify_with_binary() {
   local count="$1"
   say ""
@@ -224,14 +225,14 @@ fi
 
 # PARSE the file, do not just count lines in it. Counting `[[terms]]` headers
 # proves headers exist; it says nothing about whether the TOML is valid, and a
-# file that does not parse leaves the tier completely inert. A CSV-quoting bug
+# file that does not parse scans nothing and blocks every post. A CSV-quoting bug
 # in the fetch produced exactly that — 18 headers, 18 values, and a document
 # that failed on line 1 — and every line-counting check reported success.
 if command -v python3 >/dev/null 2>&1; then
   if ! python3 -c 'import sys,tomllib; tomllib.load(open(sys.argv[1],"rb"))' "$TARGET" 2>/dev/null; then
     # tomllib is 3.11+; distinguish "cannot check" from "checked and bad".
     if python3 -c 'import tomllib' 2>/dev/null; then
-      die "$TARGET is not valid TOML — the tier would be inert. Do not trust this file."
+      die "$TARGET is not valid TOML — nothing would be scanned, and posts and commit messages are blocked until it parses. Fix or remove this file."
     fi
     warn "python3 has no tomllib (needs 3.11+) — could not validate the TOML."
   else
