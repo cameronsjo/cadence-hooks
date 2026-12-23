@@ -20,8 +20,8 @@ context: |
   spec says what the behavior is, the ADR says why.
   Run the OpenSpec CLI as scripts/openspec.sh (the pinned version), not a
   bare `openspec` or `npx`.
-  Commits and PR titles are Conventional Commits. Each PR stages its
-  CHANGELOG.md bullet under [Unreleased]; the release PR is automated.
+  Commits and PR titles are Conventional Commits. Each PR adds its
+  changelog entry as a new file in changes/ (changes/README.md); the release PR is automated.
 
 rules:
   proposal:
@@ -31,7 +31,7 @@ rules:
   specs:
     - Spec observable behavior (subcommand, event, verdict, message, files and env vars a user relies on), never internal module or type names.
   tasks:
-    - End with tasks for the CHANGELOG.md bullet under [Unreleased] and, when a hook's verdicts or wiring change, docs/hooks.md.
+    - End with tasks for the changelog entry in changes/ and, when a hook's verdicts or wiring change, docs/hooks.md.
 
 operations:
   archive:
