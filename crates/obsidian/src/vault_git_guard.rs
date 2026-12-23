@@ -746,7 +746,9 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                     }
                     text_in_quote_at = Some(stack.len());
                 }
-                Frame::Expansion => return true,
+                Frame::Expansion => {
+                    return !path_spelled || s[word_start..].starts_with('/');
+                }
                 Frame::Code { words, .. } => {
                     return !path_spelled
                         || s[word_start..].starts_with('/')
@@ -1763,6 +1765,9 @@ mod tests {
             "(ls)# git add .",
             "[ ${#files[@]} -gt 0 ] && ls # then git add .",
             "echo ${line%% #*} # then git add .",
+            // A folder named `git` in a default is text, not a call.
+            "ls ${DIR:-my notes/git stuff}",
+            "x=${T:-see Tech/git notes}",
         ] {
             assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
