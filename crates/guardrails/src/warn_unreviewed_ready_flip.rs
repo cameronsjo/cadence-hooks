@@ -1442,8 +1442,11 @@ mod tests {
     #[test]
     fn a_marker_spanning_two_lines_does_not_clear_the_gate() {
         let sha = "abc1234abcabc1234abcabc1234abcabc1234abc";
-        let body =
-            format!("<!-- cadence-review: rev\nSURPRISE head={sha} crit=0 imp=0 -->\nfindings");
+        // `pr-reviewer+` keeps the field a review seat across the newline, so
+        // the seat rule alone would count this marker.
+        let body = format!(
+            "<!-- cadence-review: pr-reviewer+\nSURPRISE head={sha} crit=0 imp=0 -->\nfindings"
+        );
 
         // The pattern on its own accepts it — the newline lands inside the
         // reviewer capture. This assertion is why the slice exists.
