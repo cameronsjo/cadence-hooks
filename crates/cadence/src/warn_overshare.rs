@@ -241,13 +241,10 @@ fn is_commit_that_spells_push(command: &str, segments: &[String]) -> bool {
 /// Returns the rule name of the first arm that holds, for the denial row
 /// (cadence-hooks#1754): `push` for (2) and (3), `post` for (1),
 /// `commit-naming-push` for (4). A command that both pushes and posts is a
-/// `push`.
+/// `push`. The word pair is asked last: a commit message or PR body that only
+/// mentions `git push` holds it too, and must not count as a push.
 fn bash_overshare_rule(command: &str) -> Option<&'static str> {
     use cadence_hooks_core::shell::command_segments;
-
-    if carries_git_push_word_pair(command) {
-        return Some("push");
-    }
 
     let segments = command_segments(command);
     if carries_parsed_git_push(&segments) {
@@ -259,6 +256,8 @@ fn bash_overshare_rule(command: &str) -> Option<&'static str> {
         Some("post")
     } else if is_commit_that_spells_push(command, &segments) {
         Some("commit-naming-push")
+    } else if carries_git_push_word_pair(command) {
+        Some("push")
     } else {
         None
     }
@@ -328,6 +327,18 @@ mod tests {
             (
                 "git commit -m 'fix the push path'",
                 Some("commit-naming-push"),
+            ),
+            (
+                "git commit -m 'fix git push hang'",
+                Some("commit-naming-push"),
+            ),
+            (
+                "git commit -m \"$(cat <<'EOF'\nfix: the git push path\nEOF\n)\"",
+                Some("commit-naming-push"),
+            ),
+            (
+                "gh issue comment 3 --body 'use git push here'",
+                Some("post"),
             ),
             ("git commit -m wip", None),
             ("git status", None),

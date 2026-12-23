@@ -475,7 +475,7 @@ Each `denials.jsonl` row has a `rule` field that says which rule of the hook pro
 | `git-safety` | `nudge` | `force-push`, `restore-paths`, `checkout-paths`, `forced-switch`, `reset`, `rebase`, `amend`, `stash-drop`, `branch-delete`, `remote-remove`, `update-ref-stdin`, `update-ref-delete`, `git-in-script` |
 | `warn-overshare` | `nudge` | `push`, `post`, `commit-naming-push`, `field-report` |
 
-A row has one rule. When a command trips several, a block's rule wins over a nudge's, and otherwise the first one the hook found is recorded. `git-in-script` is a finding that rests only on the text of a script file the command runs. Treat the names as a contract: renaming one splits its counts.
+A row has one rule. When a command trips several, a block's rule wins over a nudge's, and otherwise the first one the hook found is recorded. `commit-naming-push` is a commit whose command text contains `push`, so its message may only mention one. `git-in-script` is a finding that rests only on the text of a script file the command runs. Treat the names as a contract: renaming one splits its counts.
 
 Count them with:
 
