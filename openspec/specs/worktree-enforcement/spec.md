@@ -167,6 +167,10 @@ Both `dismiss-enforce-worktree` and `dismiss-main-branch-warn` SHALL default `--
 - **WHEN** the same session edits another file in that repo
 - **THEN** the hook exits 0 with no message
 
+#### Scenario: Submodule in a linked worktree declares allow-main
+- **WHEN** a submodule checked out inside a linked worktree is on `main` and its own `.claude/settings.json` sets `CADENCE_ALLOW_MAIN` to `true`
+- **THEN** an Edit there exits 0 with no message
+
 ### Requirement: Snoozing the main-branch nudge
 `cadence-hooks guardrails dismiss-main-branch-warn [--for DURATION] [--reason TEXT]` SHALL silence `warn-main-branch` for the current session in the current repo only, writing a session-keyed marker in the private per-user marker directory and an `armed` row in `bypasses.jsonl`. The 24h cap MUST also apply when the marker is read. It MUST exit 1 when no Claude Code session id is available. A peer session in the same checkout MUST still be nudged.
 
@@ -195,6 +199,10 @@ Both `dismiss-enforce-worktree` and `dismiss-main-branch-warn` SHALL default `--
 #### Scenario: Pushed with an open PR
 - **WHEN** the branch's upstream is the same branch on its remote and an open PR has it as head
 - **THEN** the hook exits 0 with no message
+
+#### Scenario: Submodule inside a linked worktree
+- **WHEN** a session's first Edit lands in a submodule checked out inside a linked worktree, on `feat/sub` with no upstream
+- **THEN** the hook exits 0 with a nudge naming `git push -u origin feat/sub`, since the submodule is part of that worktree's work
 
 ### Requirement: Confirmed retry snoozes enforce-worktree
 `enforce-worktree`'s primary-checkout block SHALL be in the confirm tier, keyed by the judged repo and the file (Edit, Write) or the whole command (Bash). Its confirm line MUST say the confirmed retry switches enforce-worktree off for that checkout for 30 minutes, for every session working in it, and MUST NOT say the pass counts only for this session. A confirmed retry SHALL allow and write the same snooze marker and sidecar `dismiss-enforce-worktree --for 30m` writes.

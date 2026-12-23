@@ -259,6 +259,45 @@ fn backstop_record_in_a_group_skips_a_clear() {
     assert!(marker.is_file(), "a real exit records loose ends");
 }
 
+/// The warn half: a `clear` or `compact` start leaves the marker unread and
+/// says nothing, and the next `startup` start shows it (#1928 review). Driven
+/// through the grouped hook, so a dispatch that dropped `source` goes red.
+#[test]
+fn backstop_warn_in_a_group_skips_a_clear_start() {
+    let w = world();
+    std::fs::write(w.repo.join("dirty.txt"), "x").unwrap();
+    let marker = w.repo.join(".claude").join("sessions").join(".loose-ends");
+    let end = ["group", "session/end", "session/backstop-record"];
+    let start = ["group", "session/start", "session/backstop-warn"];
+
+    run(&w, &["session", "start"], "SessionStart");
+    let ran = run_payload(
+        &w,
+        &end,
+        "SessionEnd",
+        &[],
+        &[("reason", "prompt_input_exit")],
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(marker.is_file(), "a real exit records loose ends");
+
+    for source in ["clear", "compact"] {
+        let ran = run_payload(&w, &start, "SessionStart", &[], &[("source", source)]);
+        assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+        assert!(
+            !context(&ran).contains("uncommitted"),
+            "{source}: {}",
+            ran.stdout
+        );
+        assert!(marker.is_file(), "{source} must leave the marker");
+    }
+
+    let ran = run_payload(&w, &start, "SessionStart", &[], &[("source", "startup")]);
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(context(&ran).contains("uncommitted"), "{}", ran.stdout);
+    assert!(!marker.exists(), "startup consumes the marker");
+}
+
 /// A logger outside the lifecycle set is skipped with a notice, and the rest of
 /// the group still runs.
 #[test]

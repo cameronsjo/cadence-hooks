@@ -4514,6 +4514,45 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_write_nudges_that_the_plan_was_not_persisted() {
+        // #1929 review: the other give-up path. `docs/plans` is a file, so
+        // every open fails with an error other than AlreadyExists (a
+        // read-only dir would too, but root ignores modes in CI containers).
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        let plans_dir = tmp.path().join("docs/plans");
+        fs::write(&plans_dir, "not a directory").unwrap();
+        let body = "## Goal\n\nDo the thing.";
+        let r = with_scratch_metrics_dir(|| {
+            persist_and_nudge(
+                &plans_dir,
+                "2026-08-16-x",
+                "session-id",
+                &Recognizer::with_ledger(
+                    body,
+                    tmp.path(),
+                    &Disposition::Repo,
+                    PlanLedger::default(),
+                ),
+                "document text",
+                None,
+                "2026-08-16T00:00:00Z",
+                None,
+                "session-id",
+                "digest",
+                "unknown",
+                body,
+                None,
+                &Disposition::Repo,
+            )
+        });
+        assert_eq!(r.outcome, Outcome::Nudge);
+        let msg = r.message.unwrap();
+        assert!(msg.contains("NOT persisted"), "{msg}");
+        assert!(msg.contains("write failed"), "{msg}");
+    }
+
+    #[test]
     fn nudge_omits_directive_when_tier_is_none() {
         let tmp = TempDir::new().unwrap();
         let plans_dir = tmp.path().join("docs/plans");

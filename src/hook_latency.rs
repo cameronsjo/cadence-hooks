@@ -101,23 +101,46 @@ fn cadence_subcommand(command: &str) -> Option<String> {
     Some(format!("{ns} {sub}"))
 }
 
-/// `group <member> <member>…` from the tokens after `group`: each leading token
-/// that is a `<namespace>/<hook>[=OPT]` member, with `=OPT` dropped. Stops at the
-/// first token that is not one (a `;`, `||`, a redirect). `None` with no member.
+/// `group <member> <member>…` from the tokens after `group`: each token up to
+/// the first shell separator or redirect (a token starting with `;`, `&`, `|`,
+/// `<`, `>` or a digit then `>`) must be a `<namespace>/<hook>[=OPT]` member,
+/// with `=OPT` dropped. One that is not makes the whole label `None`, so a
+/// group with an unknown member is never tallied under only its leading
+/// members, where it would merge with another group sharing that prefix.
+/// `None` with no member.
 fn group_label<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<String> {
-    let members: Vec<&str> = tokens
-        .map(|token| token.split_once('=').map_or(token, |(path, _)| path))
-        .map(|member| member.trim_end_matches('"'))
-        .take_while(|member| {
-            member
-                .split_once('/')
-                .is_some_and(|(ns, hook)| NAMESPACES.contains(&ns) && is_kebab_id(hook))
-        })
-        .collect();
+    let mut members: Vec<&str> = Vec::new();
+    for token in tokens {
+        if is_shell_separator(token) {
+            break;
+        }
+        let member = token
+            .split_once('=')
+            .map_or(token, |(path, _)| path)
+            .trim_end_matches('"');
+        let valid = member
+            .split_once('/')
+            .is_some_and(|(ns, hook)| NAMESPACES.contains(&ns) && is_kebab_id(hook));
+        if !valid {
+            return None;
+        }
+        members.push(member);
+    }
     if members.is_empty() {
         return None;
     }
     Some(format!("group {}", members.join(" ")))
+}
+
+/// A token that ends the dispatch's own arguments: a control operator or a
+/// redirect such as `;`, `&&`, `||`, `|`, `>`, `<`, `2>`.
+fn is_shell_separator(token: &str) -> bool {
+    let mut bytes = token.bytes();
+    match bytes.next() {
+        Some(b';' | b'&' | b'|' | b'<' | b'>') => true,
+        Some(b'0'..=b'9') => bytes.next() == Some(b'>'),
+        _ => false,
+    }
 }
 
 /// A hook subcommand id: lowercase letters/digits with internal dashes, no
@@ -482,6 +505,17 @@ mod tests {
             cadence_subcommand("x/run-cadence-hooks.sh group cadence/a || echo cadence/b")
                 .as_deref(),
             Some("group cadence/a")
+        );
+        // An unknown member anywhere before a separator drops the label, so
+        // it never merges with the group named by its leading members.
+        assert_eq!(
+            cadence_subcommand("x/run-cadence-hooks.sh group cadence/a nope/x"),
+            None
+        );
+        assert_eq!(
+            cadence_subcommand("x/run-cadence-hooks.sh group cadence/a cadence/b 2>/dev/null")
+                .as_deref(),
+            Some("group cadence/a cadence/b")
         );
     }
 
