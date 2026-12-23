@@ -24,7 +24,7 @@ pub struct WarnGhMergePreflight;
 /// Token- and segment-based to avoid substring false positives (hyphenated
 /// script names, prose) while recognizing shell-wrapper bodies. Only the
 /// command word folds; the `pr merge` subcommands remain case-sensitive.
-fn is_gh_pr_merge(command: &str) -> bool {
+pub(crate) fn is_gh_pr_merge(command: &str) -> bool {
     // The shared `gh pr` matcher: reserved words, transparent prefixes and
     // assignments, gh's global `-R`, and a `pr`-level `-R` are all skipped
     // (cadence-hooks#545, #778).

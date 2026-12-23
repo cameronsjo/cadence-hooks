@@ -39,6 +39,7 @@ use serde::Deserialize;
 
 use crate::bounded_tool::run_tool;
 use crate::verify_pr_autoclose::{MergeTarget, merge_target, parse_remote};
+use crate::warn_gh_merge_preflight::is_gh_pr_merge;
 
 /// A snapshot older than this is not read as a fact: checks may have gone
 /// green since. The poller runs every 90 seconds by default.
@@ -274,6 +275,10 @@ fn target(command: &str, cwd: &str) -> Option<Target> {
         }
     };
     if let Some(api) = api_merge(command) {
+        // Two merges in one command are two targets, so neither is judged.
+        if is_gh_pr_merge(command) {
+            return None;
+        }
         return Some(Target {
             slug: match api.slug {
                 Some(slug) => slug,
@@ -600,6 +605,18 @@ mod tests {
         ] {
             assert_eq!(api_merge(cmd), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn a_cli_merge_beside_a_rest_merge_names_no_one_target() {
+        for cmd in [
+            "gh pr merge 9 && gh api -X PUT repos/o/r/pulls/7/merge",
+            "gh api -X PUT repos/o/r/pulls/7/merge; gh pr merge 9 --merge",
+        ] {
+            assert!(target(cmd, ".").is_none(), "{cmd}");
+        }
+        let one = target("gh pr view 9 && gh api -X PUT repos/o/r/pulls/7/merge", ".");
+        assert_eq!(one.map(|t| (t.slug, t.number)), Some(("o/r".into(), 7)));
     }
 
     #[test]
