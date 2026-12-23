@@ -3157,7 +3157,7 @@ enum Stdout {
 
 /// Read `segment` as a [`STDOUT_PRINTERS`] stage, or as `wc` when `counter`.
 /// `None` for any other command or redirect (`>&2`, `> file`), for one told to
-/// write a file (`sort -o out`), and for a piece of a substitution that the
+/// write a file (`sort -o out`) or read a pattern file, and for a piece of a substitution that the
 /// splitter cut: in `head -n $(cat t | wc -l)`, the `wc` is not where the
 /// outer pipeline ends.
 fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
@@ -3175,6 +3175,7 @@ fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
     if !known
         || runners.iter().any(|w| command_word(w) == "xargs")
         || writes_an_output_file(&verb, argv)
+        || reads_a_pattern_file(&verb, argv)
         || cuts_a_substitution(segment)
     {
         return None;
@@ -3209,9 +3210,24 @@ fn writes_an_output_file(verb: &str, argv: &[String]) -> bool {
             w.starts_with("--o") || (w.starts_with('-') && !w.starts_with("--") && w.contains('o'))
         }),
         // `uniq INPUT OUTPUT`.
-        "uniq" => args.iter().filter(|w| !w.starts_with('-')).count() > 1,
+        "uniq" => {
+            let is_file = |w: &&String| !w.starts_with('-') || w.as_str() == "-";
+            args.iter().filter(is_file).count() > 1
+        }
         _ => false,
     }
+}
+
+/// Does a search take its patterns from a file? `rg` prints the whole file on
+/// standard error when one line is not a valid pattern, wherever standard
+/// output goes. Over-reading keeps a block.
+fn reads_a_pattern_file(verb: &str, argv: &[String]) -> bool {
+    matches!(verb, "grep" | "egrep" | "fgrep" | "zgrep" | "rg")
+        && argv.iter().skip(1).any(|w| {
+            w == "--file"
+                || w.starts_with("--file=")
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains('f'))
+        })
 }
 
 /// Does `segment` open a parenthesis or backtick it does not close, or close
@@ -7224,6 +7240,12 @@ mod tests {
                 "sort .env -uo /tmp/copy | wc -l",
                 "sort --output=/tmp/copy .env | wc -l",
                 "uniq .env /tmp/copy >/dev/null",
+                "sort .env | uniq - /tmp/copy | wc -l",
+                // A bad pattern's error prints the pattern file on stderr.
+                "rg -f .env src | wc -l",
+                "rg -nf .env src >/dev/null",
+                "grep --file=.env -r src | wc -l",
+                "cut -d= -f2- .env | rg -f - src | wc -l",
                 "base64 -i .env -o /tmp/copy >/dev/null",
                 // The `wc` or `/dev/null` belongs to the inner command.
                 "cat .env | head -n $(cat t | wc -l)",
