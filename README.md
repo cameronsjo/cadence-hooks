@@ -47,15 +47,11 @@ Upgrade later with `brew update && brew upgrade cadence-hooks`.
 ### Windows
 
 Releases ship a Windows build (`cadence-hooks-vX.Y.Z-windows-x86_64.zip`
-containing `cadence-hooks.exe`). Install via Scoop (preferred) or WinGet:
+containing `cadence-hooks.exe`). Install via Scoop:
 
 ```powershell
-# Scoop
 scoop bucket add cameronsjo https://github.com/cameronsjo/scoop-bucket
 scoop install cameronsjo/cadence-hooks
-
-# WinGet
-winget install cameronsjo.cadence-hooks
 ```
 
 For the direct `.zip`, download from [Releases](https://github.com/cameronsjo/cadence-hooks/releases)
