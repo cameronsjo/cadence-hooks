@@ -107,7 +107,7 @@ impl Prices {
     /// Read and validate an override table. The read is bounded and refuses
     /// anything that is not a regular file, so a FIFO cannot hang the caller.
     fn read_override(p: &str) -> Result<Self, String> {
-        let contents = crate::price_transcript::read_transcript(p, MAX_PRICE_TABLE_BYTES)
+        let contents = crate::price_transcript::read_document(p, MAX_PRICE_TABLE_BYTES)
             .map_err(|e| format!("cannot read price table: {e}"))?;
         let prices = serde_json::from_str::<Prices>(&contents)
             .map_err(|e| format!("cannot parse price table {p:?}: {e}"))?;

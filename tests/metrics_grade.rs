@@ -250,3 +250,22 @@ fn cadence_disable_does_not_silence_a_cli_action() {
         "still grades: {stdout}"
     );
 }
+
+/// A line that is not UTF-8 costs that line, not the whole grading (#1758).
+#[test]
+fn a_line_that_is_not_utf8_is_skipped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let grade = |name: &str, body: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).expect("write");
+        let mut cmd = cadence_hooks();
+        cmd.args(["metrics", "grade", "--transcript"]).arg(&path);
+        run(cmd)
+    };
+    let clean = grade("clean.jsonl", TRANSCRIPT.as_bytes());
+    let (first, rest) = TRANSCRIPT.split_once('\n').expect("three lines");
+    let torn = [first.as_bytes(), b"\n\xff\xfe torn\n", rest.as_bytes()].concat();
+    let torn = grade("torn.jsonl", &torn);
+    assert_eq!(torn.0, 0, "stderr: {}", torn.2);
+    assert_eq!(torn.1, clean.1, "same grading as without the bad line");
+}

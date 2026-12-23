@@ -186,3 +186,21 @@ fn a_named_price_table_that_cannot_be_read_exits_1() {
     );
     assert!(stdout.is_empty());
 }
+
+/// A line that is not UTF-8 costs that line, not the whole price (#1758).
+#[test]
+fn a_line_that_is_not_utf8_is_skipped() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let price = |path: &std::path::Path| {
+        let mut cmd = cadence_hooks();
+        cmd.args(["metrics", "price", "--transcript"]).arg(path);
+        run(cmd)
+    };
+    let clean = price(&fixture(dir.path()));
+    let torn = dir.path().join("torn.jsonl");
+    let body = [b"\xff\xfe torn\n", TRANSCRIPT.as_bytes()].concat();
+    std::fs::write(&torn, body).expect("write");
+    let torn = price(&torn);
+    assert_eq!(torn.0, 0, "stderr: {}", torn.2);
+    assert_eq!(torn.1, clean.1, "same price as without the bad line");
+}

@@ -2843,8 +2843,8 @@ pub fn run_grade(
         }
     };
 
-    let contents = match std::fs::read_to_string(&path) {
-        Ok(c) => c,
+    let contents = match std::fs::read(&path) {
+        Ok(bytes) => crate::price_transcript::drop_undecodable_lines(bytes),
         Err(e) => {
             eprintln!("metrics grade: cannot read {}: {e}", path.display());
             return 1;

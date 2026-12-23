@@ -22,11 +22,38 @@ use std::io::Read;
 /// The largest transcript `metrics price` reads.
 pub const MAX_TRANSCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Reads `path` as UTF-8, refusing anything that is not a regular file once
-/// symlinks are followed, and anything over `cap` bytes. The file is opened
-/// first (non-blocking on Unix, so a FIFO cannot block the open) and the type
-/// is checked on the open handle, so the check and the read see one file.
-pub(crate) fn read_transcript(path: &str, cap: u64) -> Result<String, String> {
+/// Reads `path` as UTF-8 through [`read_capped`]. One bad byte refuses the
+/// whole file: this is for a document that must be whole, such as a price
+/// table. A transcript goes through [`read_transcript`].
+pub(crate) fn read_document(path: &str, cap: u64) -> Result<String, String> {
+    String::from_utf8(read_capped(path, cap)?)
+        .map_err(|_| format!("cannot read {path:?}: not valid UTF-8"))
+}
+
+/// Reads a transcript through [`read_capped`], without the lines that are not
+/// UTF-8 ([`drop_undecodable_lines`]).
+fn read_transcript(path: &str, cap: u64) -> Result<String, String> {
+    read_capped(path, cap).map(drop_undecodable_lines)
+}
+
+/// Decode transcript bytes, dropping each line that is not valid UTF-8. Such a
+/// line cannot be a JSON record, and the streaming scans skip it too, so
+/// `metrics price` and `metrics grade` agree with the `sessions.jsonl` row
+/// (cameronsjo/cadence-hooks#1758).
+pub(crate) fn drop_undecodable_lines(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| {
+        e.as_bytes()
+            .split_inclusive(|&b| b == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok())
+            .collect()
+    })
+}
+
+/// Reads `path`, refusing anything that is not a regular file once symlinks
+/// are followed, and anything over `cap` bytes. The file is opened first
+/// (non-blocking on Unix, so a FIFO cannot block the open) and the type is
+/// checked on the open handle, so the check and the read see one file.
+fn read_capped(path: &str, cap: u64) -> Result<Vec<u8>, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -43,9 +70,9 @@ pub(crate) fn read_transcript(path: &str, cap: u64) -> Result<String, String> {
     if !meta.is_file() {
         return Err(format!("{path:?} is not a regular file"));
     }
-    let mut contents = String::new();
+    let mut contents = Vec::new();
     file.take(cap + 1)
-        .read_to_string(&mut contents)
+        .read_to_end(&mut contents)
         .map_err(|e| format!("cannot read {path:?}: {e}"))?;
     if contents.len() as u64 > cap {
         return Err(format!("{path:?} is over the {cap}-byte limit"));
@@ -159,6 +186,26 @@ mod tests {
         assert!(read_transcript(p, 9).unwrap_err().contains("limit"));
         let d = dir.path().to_str().unwrap();
         assert!(read_transcript(d, 10).is_err());
+    }
+
+    /// One line that is not UTF-8 costs that line, not the whole price (#1758).
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let p = path.to_str().unwrap();
+        let (first, rest) = TRANSCRIPT.split_once('\n').unwrap();
+        let mut bytes = format!("{first}\n").into_bytes();
+        bytes.extend_from_slice(b"\xff\xfe torn\n");
+        bytes.extend_from_slice(rest.as_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(read_transcript(p, 10_000).unwrap(), TRANSCRIPT);
+        // The cap counts the file's bytes, the skipped line's included.
+        let len = bytes.len() as u64;
+        assert!(read_transcript(p, len).is_ok());
+        assert!(read_transcript(p, len - 1).unwrap_err().contains("limit"));
+        // A price table is one document, so it is still refused whole.
+        assert!(read_document(p, 10_000).unwrap_err().contains("UTF-8"));
     }
 
     /// Exactly `cap` bytes is accepted, `cap + 1` refused. Removing
