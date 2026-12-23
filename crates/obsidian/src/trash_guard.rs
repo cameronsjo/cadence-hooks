@@ -1939,22 +1939,20 @@ fn with_brace_expansion(target: &str) -> Vec<String> {
     names
 }
 
-/// Judge a harness deletion primitive that named a path directly — a normalized
-/// Codex `apply_patch` `*** Delete File:`, which carries `operation: "delete"`
-/// and no command for the command scanner to read.
+/// Judge an MCP delete tool that named a path directly: `HookInput` normalizes an
+/// `mcp__*delete*`/`*remove*` call to `operation: "delete"`, and it carries no
+/// command for the command scanner to read.
 ///
-/// **`rename-source` is deliberately not routed here.** `normalized_inputs` tags
-/// the source half of `*** Update File: X` + `*** Move to: Y` (and an
-/// `mcp__*move*`/`*rename*` call) as `"rename-source"`, and a move empties `X`
-/// much as a delete does — but the block below *prescribes a move* ("Move it
-/// into <vault>/.trash/"), and under Codex that remedy is spelled as exactly
-/// such a rename, whose source is the in-vault path that just blocked. Judging
-/// renames as deletions would leave a Codex session unable to comply with the
-/// message it was just shown. `mv` is likewise outside the command scanner's
-/// verb set on the Bash route, so the two harnesses agree. Same call, same
-/// reasoning as the deleted delete guard's own path judgment
-/// (cameronsjo/cadence-ecosystem#582; the code is in tag `v0.105.0`); pinned by
-/// `normalized_patch_rename_inside_vault_is_not_a_delete`.
+/// **Only an `mcp__` tool reaches this.** A Codex `apply_patch`
+/// `*** Delete File:` normalizes to the same `operation: "delete"`, but no
+/// trash-guard matcher fires on it: the PreToolUse wiring is
+/// `^Bash$|^mcp__…` plus `Write`, with no `Edit` (cameronsjo/cadence#2449), so
+/// that leg had no caller and was removed (cameronsjo/cadence-hooks#1802).
+///
+/// **A rename or move is deliberately not judged.** The block below *prescribes
+/// a move* ("Move it into <vault>/.trash/"); judging renames as deletions would
+/// leave a session unable to comply with the message it was just shown. `mv` is
+/// likewise outside the command scanner's verb set on the Bash route.
 fn check_delete_in_vault(path: &str, cwd: &str, vault: &str) -> CheckResult {
     let vault = normalize_path(vault);
     let cwd = normalize_path(cwd);
@@ -2048,6 +2046,9 @@ impl Check for ObsidianTrashGuard {
 pub(crate) fn judge(input: &HookInput, vault: &str, meta: &dyn FileMeta) -> CheckResult {
     let cwd = input.cwd.as_deref().unwrap_or("/");
     if input.operation() == Some("delete")
+        && input
+            .tool_name()
+            .is_some_and(|name| name.starts_with("mcp__"))
         && let Some(path) = input.file_path()
     {
         let result = check_delete_in_vault(&path, cwd, vault);
@@ -4766,43 +4767,76 @@ mod tests {
         });
     }
 
-    #[test]
-    fn normalized_patch_delete_inside_vault_is_blocked() {
-        let result = check_delete_in_vault("note.md", "/vault", "/vault");
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+    fn judge_json(payload: serde_json::Value) -> Vec<cadence_hooks_core::Outcome> {
+        let input = HookInput::from_json(&payload.to_string()).expect("parse payload");
+        input
+            .normalized_inputs()
+            .expect("normalize payload")
+            .iter()
+            .map(|target| judge(target, "/vault", &FakeFs::default()).outcome)
+            .collect()
     }
 
-    /// A patch RENAME is a move, and this guard's own remedy is a move — see
-    /// `check_delete_in_vault`'s doc comment. Pinned so the exclusion is an
-    /// asserted boundary rather than an undocumented gap.
+    /// The MCP leg: an `mcp__*delete*` tool normalizes to `operation: "delete"`
+    /// and blocks on a vault path, read from `path` or `file_path`.
     #[test]
-    fn normalized_patch_rename_inside_vault_is_not_a_delete() {
-        let patch = "*** Begin Patch\n*** Update File: /vault/note.md\n\
-                     *** Move to: /vault/.trash/note.md\n@@\n-old\n+new\n*** End Patch";
-        let payload = serde_json::json!({
+    fn mcp_delete_of_a_vault_path_blocks() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        let cases = [
+            (
+                "mcp__obsidian__delete_note",
+                "path",
+                "/vault/note.md",
+                Block,
+            ),
+            ("mcp__obsidian__delete_note", "path", "note.md", Block),
+            ("mcp__fs__remove_file", "file_path", "/vault/a/b.md", Block),
+            ("mcp__obsidian__delete_note", "path", "/tmp/note.md", Allow),
+        ];
+        for (tool, key, path, expected) in cases {
+            let outcomes = judge_json(serde_json::json!({
+                "tool_name": tool,
+                "cwd": "/vault",
+                "tool_input": { key: path },
+            }));
+            assert_eq!(outcomes, vec![expected], "{tool} {key}={path}");
+        }
+    }
+
+    /// cameronsjo/cadence-hooks#1802: no trash-guard matcher fires on `Edit`
+    /// or `apply_patch` (cameronsjo/cadence#2449), so a non-MCP payload carrying
+    /// `operation: "delete"` is not judged as a harness delete.
+    #[test]
+    fn non_mcp_delete_operation_is_not_judged() {
+        use cadence_hooks_core::Outcome::Allow;
+        let patch = "*** Begin Patch\n*** Delete File: /vault/note.md\n*** End Patch";
+        let outcomes = judge_json(serde_json::json!({
             "tool_name": "apply_patch",
             "cwd": "/vault",
             "tool_input": patch,
-        })
-        .to_string();
-        let input = HookInput::from_json(&payload).expect("parse patch payload");
-        let targets = input.normalized_inputs().expect("normalize patch");
+        }));
+        assert_eq!(outcomes, vec![Allow], "apply_patch delete");
+        let outcomes = judge_json(serde_json::json!({
+            "tool_name": "Edit",
+            "cwd": "/vault",
+            "tool_input": { "file_path": "/vault/note.md", "operation": "delete" },
+        }));
+        assert_eq!(outcomes, vec![Allow], "Edit with operation delete");
+    }
 
-        // The fact the exclusion rests on: the source half is `rename-source`,
-        // so the `operation() == Some("delete")` route is never entered.
-        assert_eq!(targets[0].operation(), Some("rename-source"));
-        assert_ne!(
-            targets[0].operation(),
-            Some("delete"),
-            "a move must not be tagged as a deletion"
-        );
-
-        // Control: the delete spelling of the same vault path still blocks, so
-        // this pins a scope boundary rather than a hole in the delete route.
-        assert_eq!(
-            check_delete_in_vault("/vault/note.md", "/vault", "/vault").outcome,
-            cadence_hooks_core::Outcome::Block
-        );
+    /// A rename is a move, and this guard's own remedy is a move — see
+    /// `check_delete_in_vault`'s doc comment. Pinned so the exclusion is an
+    /// asserted boundary rather than an undocumented gap.
+    #[test]
+    fn mcp_rename_inside_vault_is_not_a_delete() {
+        use cadence_hooks_core::Outcome::Allow;
+        let outcomes = judge_json(serde_json::json!({
+            "tool_name": "mcp__obsidian__move_note",
+            "cwd": "/vault",
+            "tool_input": { "source": "/vault/note.md", "destination": "/vault/.trash/note.md" },
+        }));
+        assert!(!outcomes.is_empty());
+        assert!(outcomes.iter().all(|o| *o == Allow), "{outcomes:?}");
     }
 
     #[test]

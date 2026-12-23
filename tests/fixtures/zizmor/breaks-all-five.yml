@@ -1,0 +1,14 @@
+# Breaks each of the five rules .github/workflows/zizmor.yml enforces, so that
+# workflow can prove they still fire. Never runs: it is outside .github/workflows.
+name: breaks-all-five
+on: pull_request_target
+permissions: write-all
+jobs:
+  inject:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ github.event.pull_request.title }}"
+  inherit:
+    uses: example/example/.github/workflows/example.yml@v1
+    secrets: inherit
