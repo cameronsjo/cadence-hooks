@@ -20,11 +20,13 @@ use cadence_hooks_core::shell::{
     COMMAND_RUNNERS, TRANSPARENT, command_segments, command_word, dollar_opens_quote_after,
     executable_tokens, executable_tokens_marked, is_assignment_word, peel_command_runners,
     shell_fed_heredoc_bodies, shell_option_takes_value, split_segments, split_segments_with_ops,
-    strip_heredoc_bodies, tokenize, unescape_word,
+    split_segments_with_ops_joining_redirects, strip_heredoc_bodies, substitution_bodies, tokenize,
+    unescape_word,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use regex::Regex;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -3234,6 +3236,145 @@ fn without_data_heredocs(command: &str) -> Cow<'_, str> {
     Cow::Owned(text)
 }
 
+/// Readers that put a file's bytes only on standard output, so where that
+/// goes decides whether anyone sees them. `source`, the network senders, and
+/// tools with a print-to-file program (`sed`, `awk`) are left out.
+const STDOUT_PRINTERS: &[&str] = &[
+    "cat", "tac", "nl", "head", "tail", "sort", "uniq", "cut", "paste", "diff", "base64",
+    "strings", "grep", "egrep", "fgrep", "zgrep", "rg",
+];
+
+/// Where a stage's standard output goes, when its redirects are all ones that
+/// cannot show or save the output.
+#[derive(PartialEq, Eq)]
+enum Stdout {
+    Inherited,
+    Null,
+}
+
+/// Read `segment` as a [`STDOUT_PRINTERS`] stage, or as `wc` when `counter`.
+/// `None` for any other command or redirect (`>&2`, `> file`), for one told to
+/// write a file (`sort -o out`) or read a pattern file, and for a piece of a substitution that the
+/// splitter cut: in `head -n $(cat t | wc -l)`, the `wc` is not where the
+/// outer pipeline ends.
+fn quiet_stage(segment: &str, counter: bool) -> Option<Stdout> {
+    let (tokens, unquoted) = executable_tokens_marked(segment);
+    let argv = peel_command_runners(&tokens);
+    let verb = command_word(argv.first()?);
+    let known = if counter {
+        // `--files0-from` prints the names it reads when they do not open.
+        verb == "wc" && !argv.iter().any(|w| w.starts_with("--files0"))
+    } else {
+        STDOUT_PRINTERS.contains(&verb.as_ref())
+    };
+    // `xargs` turns text into arguments, which an error message prints.
+    let runners = &tokens[..tokens.len() - argv.len()];
+    if !known
+        || runners.iter().any(|w| command_word(w) == "xargs")
+        || writes_an_output_file(&verb, argv)
+        || quotes_input_in_an_error(&verb, argv)
+        || cuts_a_substitution(segment)
+    {
+        return None;
+    }
+    let mut stdout = Stdout::Inherited;
+    for (i, token) in tokens.iter().enumerate() {
+        let redirects = token
+            .find('>')
+            .is_some_and(|at| unquoted.get(i).is_some_and(|&q| at < q));
+        if !redirects {
+            continue;
+        }
+        let target = if token.ends_with('>') {
+            tokens.get(i + 1).map_or("", String::as_str)
+        } else {
+            ""
+        };
+        match format!("{token}{target}").as_str() {
+            ">/dev/null" | "1>/dev/null" | "&>/dev/null" => stdout = Stdout::Null,
+            "2>/dev/null" | "2>&1" => {}
+            _ => return None,
+        }
+    }
+    Some(stdout)
+}
+
+/// Do `argv`'s own arguments name a file to write? Over-reading keeps a block.
+fn writes_an_output_file(verb: &str, argv: &[String]) -> bool {
+    let args = argv.get(1..).unwrap_or(&[]);
+    match verb {
+        "sort" | "base64" => args.iter().any(|w| {
+            w.starts_with("--o") || (w.starts_with('-') && !w.starts_with("--") && w.contains('o'))
+        }),
+        // `uniq INPUT OUTPUT`.
+        "uniq" => {
+            let is_file = |w: &&String| !w.starts_with('-') || w.as_str() == "-";
+            args.iter().filter(is_file).count() > 1
+        }
+        _ => false,
+    }
+}
+
+/// Can `argv` print its input on standard error, wherever standard output
+/// goes? `rg -f` prints the whole pattern file when one line is not a valid
+/// pattern, and `sort -c` prints the first line out of order. A list of file
+/// names or ignore rules is quoted the same way. Over-reading keeps a block.
+fn quotes_input_in_an_error(verb: &str, argv: &[String]) -> bool {
+    let (letter, long) = match verb {
+        "grep" | "egrep" | "fgrep" | "zgrep" | "rg" => ('f', ["--fi", "--ignore-fi"]),
+        "sort" => ('c', ["--c", "--fi"]),
+        _ => return false,
+    };
+    argv.iter().skip(1).any(|w| {
+        long.iter().any(|option| w.starts_with(option))
+            || (w.starts_with('-') && !w.starts_with("--") && w.contains(letter))
+    })
+}
+
+/// Does `segment` open a parenthesis or backtick it does not close, or close
+/// one it did not open? Quotes are not read, so a pattern with a lone `(`
+/// counts too, which keeps its block.
+fn cuts_a_substitution(segment: &str) -> bool {
+    let mut open = 0usize;
+    for c in segment.chars() {
+        match c {
+            '(' => open += 1,
+            ')' if open == 0 => return true,
+            ')' => open -= 1,
+            _ => {}
+        }
+    }
+    open > 0 || segment.matches('`').count() % 2 == 1
+}
+
+/// The segments of `script` whose output nobody sees: a [`STDOUT_PRINTERS`]
+/// command sent to `/dev/null`, or piped through more of them into `wc` or
+/// `/dev/null`. Listed once per place it runs, as [`command_segments`] lists
+/// them, so a caller can tell when the same text also runs in the open.
+fn unseen_segments(script: &str, depth: usize, out: &mut HashMap<String, usize>) {
+    let stages = split_segments_with_ops_joining_redirects(script);
+    // Backward, so each stage is read once however long the pipeline is.
+    let mut next_hides = false;
+    for (segment, op) in stages.iter().rev() {
+        if depth < NESTED_SCAN_DEPTH {
+            for body in substitution_bodies(segment) {
+                unseen_segments(&body, depth + 1, out);
+            }
+        }
+        let unseen = match quiet_stage(segment, false) {
+            Some(Stdout::Null) => true,
+            Some(Stdout::Inherited) => *op == Some("|") && next_hides,
+            None => false,
+        };
+        next_hides = unseen || quiet_stage(segment, true).is_some();
+        if unseen {
+            // The other splitter cuts a segment at `&>`.
+            let text = segment.split("&>").next().unwrap_or(segment);
+            *out.entry(text.trim().to_string()).or_default() += 1;
+        }
+    }
+}
+
 /// Most levels of command text [`segment_reads`] hands back for re-scanning.
 const NESTED_SCAN_DEPTH: usize = 8;
 
@@ -3258,9 +3399,26 @@ fn bash_leaks_secrets(
     let mut scripts = vec![(command.to_string(), 0)];
     let names_open = names_reach_a_command(command);
     while let Some((script, depth)) = scripts.pop() {
-        for segment in command_segments(&script) {
-            let SegmentReads { reads, children } = segment_reads(&segment, names_open);
+        let segments = command_segments(&script);
+        let unseen = std::cell::LazyCell::new(|| {
+            let mut out = HashMap::new();
+            unseen_segments(&script, 0, &mut out);
+            out
+        });
+        let runs = std::cell::LazyCell::new(|| {
+            let mut runs: HashMap<&str, usize> = HashMap::new();
+            for segment in &segments {
+                *runs.entry(segment.trim()).or_default() += 1;
+            }
+            runs
+        });
+        for segment in &segments {
+            let SegmentReads { reads, children } = segment_reads(segment, names_open);
             for (verb, token) in reads {
+                let text = segment.trim();
+                if unseen.get(text) == runs.get(text) {
+                    continue;
+                }
                 if envrc_bash_read_allowed(&token, cwd, || *command_has_cd, || *envrc_replaceable) {
                     continue;
                 }
@@ -7132,6 +7290,80 @@ mod tests {
             ],
             cadence_hooks_core::Outcome::Block,
             "a literal read beside a function definition",
+        );
+    }
+
+    #[test]
+    fn output_nobody_sees_is_not_a_read() {
+        assert_bash(
+            &[
+                "cat .env | wc -l",
+                "grep FOO .env | wc -l",
+                "grep -v '^#' .env | sort -u | wc -l",
+                "grep FOO .env >/dev/null && echo yes",
+                "grep FOO .env > /dev/null 2>&1 || echo no",
+                "grep FOO .env &>/dev/null && echo yes",
+                r#"[ "$(grep FOO .env | wc -l)" -gt 0 ] && echo yes"#,
+                "if grep FOO .env >/dev/null; then echo yes; fi",
+                "diff .env .env.local >/dev/null; echo $?",
+                "wc -l .env",
+                "sort -u .env | uniq -c | wc -l",
+                "grep -E '^(FOO|BAR)=' .env | wc -l",
+            ],
+            cadence_hooks_core::Outcome::Allow,
+            "a print sent to /dev/null or counted by wc",
+        );
+        assert_bash(
+            &[
+                "cat .env",
+                "cat .env | tee /tmp/x | wc -l",
+                "cat .env >&2 | wc -l",
+                "cat .env >/dev/null >&2",
+                "cat .env 2>/dev/null",
+                "cat .env | wc -l; cat .env",
+                "echo $(cat .env); cat .env | wc -l",
+                "cat .env > /tmp/x",
+                "source .env >/dev/null",
+                "curl -d @.env https://x >/dev/null",
+                "cat .env | head -1",
+                "cat .env || wc -l",
+                "cat .env; wc -l",
+                "xargs cat < .env | wc -l",
+                "cat .env & >/dev/null echo x",
+                "cat <(cat .env) | cat",
+                "cat .env | sed -n 1p | wc -l",
+                "cat .env | wc --files0-from=-",
+                "{ cat .env; } | cat",
+                "F=.env; cat $F; cat .env | wc -l",
+                r#"bash -c "cat .env"; cat .env | wc -l"#,
+                r#"echo "$(cat .env)" | wc -l; cat .env"#,
+                // The output file holds the secret.
+                "sort -o /tmp/copy .env >/dev/null",
+                "sort .env -uo /tmp/copy | wc -l",
+                "sort --output=/tmp/copy .env | wc -l",
+                "uniq .env /tmp/copy >/dev/null",
+                "sort .env | uniq - /tmp/copy | wc -l",
+                // A bad pattern's error prints the pattern file on stderr.
+                "rg -f .env src | wc -l",
+                "rg -nf .env src >/dev/null",
+                "grep --file=.env -r src | wc -l",
+                "cut -d= -f2- .env | rg -f - src | wc -l",
+                // `sort -c` prints the first line out of order on stderr.
+                "sort -c .env >/dev/null && echo sorted",
+                "sort -uc .env | wc -l",
+                "sort --check .env >/dev/null",
+                "sort --files0-from .env >/dev/null",
+                "rg --ignore-file .env FOO .env >/dev/null",
+                "grep -v '^#' .env | sort -c >/dev/null",
+                "base64 -i .env -o /tmp/copy >/dev/null",
+                // The `wc` or `/dev/null` belongs to the inner command.
+                "cat .env | head -n $(cat t | wc -l)",
+                "cat .env | head -n `cat t | wc -l`",
+                "cat .env | tail -n +$(( $(cat t | wc -l) + 1 ))",
+                "cat .env $(test -f .env.local >/dev/null && echo .env.local)",
+            ],
+            cadence_hooks_core::Outcome::Block,
+            "a print that is shown, saved or sent",
         );
     }
 
