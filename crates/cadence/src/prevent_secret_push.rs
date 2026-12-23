@@ -176,7 +176,9 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::worktree::is_truthy;
 use cadence_hooks_core::{BypassProvenance, Check, CheckResult, HookInput};
+use regex::Regex;
 use std::process::Command;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// The per-invocation acknowledgement: set truthy in the hook's environment.
@@ -1173,8 +1175,23 @@ fn key_body_follows(text: &str, offset: usize) -> bool {
     false
 }
 
+/// The first line of an unencrypted private key's body: RSA (PKCS#1 and
+/// PKCS#8), EC (SEC 1 and PKCS#8, P-256 and P-384), Ed25519 and OpenSSH. A
+/// certificate, request or public key starts differently. A push can add this
+/// line alone, when a real key replaces the placeholder under a header that is
+/// already there.
+static KEY_BODY_START: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|[^A-Za-z0-9+/]|\\n)(?:MII[A-Za-z0-9+/]{3}IBA[AD]|MHcCAQEE|MIGkAgEBBD",
+        r"|MIGHAgEAMBMGByqGSM49|MIG2AgEAMBAGByqGSM49|MC4CAQAwBQYDK2Vw|b3BlbnNzaC1rZXktdjE)",
+        r"[A-Za-z0-9+/\\]{30}"
+    ))
+    .expect("key body pattern compiles")
+});
+
 /// Scan text with both corpora; the first pattern name, never the value. A
-/// private-key header counts only when a key body follows it.
+/// private-key header counts only when a key body follows it, and the start of
+/// a key body counts on its own ([`KEY_BODY_START`]).
 fn scan_text(text: &str) -> Option<String> {
     let hits = credential_scan::scan(text);
     let is_header = |hit: &CredHit| hit.kind == credential_scan::PEM_KIND;
@@ -1199,6 +1216,7 @@ fn scan_text(text: &str) -> Option<String> {
                         && key_body_follows(text, offset)
                 })
         })
+        .or_else(|| KEY_BODY_START.is_match(text).then_some(PRIVATE_KEY_VALUE))
         .map(str::to_string)
 }
 
@@ -2605,6 +2623,7 @@ mod tests {
         let begin = |kind: &str| format!("-----BEGIN {kind}PRIVATE {}-----", "KEY");
         let end = format!("-----END PRIVATE {}-----", "KEY");
         let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj";
+        let cert = "MIIC+TCCAeGgAwIBAgIUJBKT6ItDkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAF4";
         for text in [
             begin(""),
             format!("grep -r '{}' src/", begin("RSA ")),
@@ -2613,8 +2632,8 @@ mod tests {
                 begin("EC ")
             ),
             format!("{}\n...\n{end}\n", begin("")),
-            format!("{}\nMIIE...\n{end}\n{line}\n", begin("RSA ")),
-            format!("{}\n-----BEGIN CERTIFICATE-----\n{line}\n", begin("")),
+            format!("{}\nMIIE...\n{end}\n{cert}\n", begin("RSA ")),
+            format!("{}\n-----BEGIN CERTIFICATE-----\n{cert}\n", begin("")),
         ] {
             assert_eq!(scan_text(&text), None, "{text}");
         }
@@ -2636,6 +2655,46 @@ mod tests {
         ] {
             assert!(scan_text(&text).is_some(), "{text}");
         }
+    }
+
+    /// A push that swaps a placeholder for a real key adds only the body.
+    #[test]
+    fn a_key_body_alone_is_a_key() {
+        for start in [
+            "MIIEowIBAAKCAQEA",
+            "MIICdgIBADANBgkq",
+            "MHcCAQEEIAltWhl9",
+            "MIGkAgEBBDDVbHi8",
+            "MIGHAgEAMBMGByqGSM49",
+            "MIG2AgEAMBAGByqGSM49",
+            "MC4CAQAwBQYDK2VwBCIE",
+            "b3BlbnNzaC1rZXktdjEA",
+        ] {
+            let body = format!("{start}{}", "aB3d".repeat(10));
+            for text in [format!("    {body}\n"), format!("k = \"x\\n{body}\"")] {
+                assert!(scan_text(&text).is_some(), "{text}");
+            }
+        }
+        for text in [
+            "MIIC+TCCAeGgAwIBAgIUJBKT6ItDkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAF4",
+            "MIICUTCCATkCAQAwDDEKMAgGA1UEAwwBeDCCASIwDQYJKoZIhvcNAQEBBQADggEP",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsg69dtk3J5qgaB3daB3d",
+            "MIIEowIBAAKCAQEA...",
+        ] {
+            assert_eq!(scan_text(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn replacing_a_placeholder_with_a_real_key_blocks() {
+        let fx = Fx::new("pem-placeholder");
+        let header = format!("-----BEGIN RSA PRIVATE {}-----", "KEY");
+        let file = |body: &str| format!("key: |\n  {header}\n  {body}\n");
+        fx.commit("values.yaml", &file("PASTE_KEY_HERE"), "add values");
+        assert_allows(&fx.run("git push origin main"));
+        let body = format!("MIIEowIBAAKCAQEA{}", "aB3d".repeat(12));
+        fx.commit("values.yaml", &file(&body), "set key");
+        assert_blocks(&fx.run("git push origin main"), &["values.yaml"]);
     }
 
     #[test]
