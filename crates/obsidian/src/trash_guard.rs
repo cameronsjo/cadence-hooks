@@ -667,7 +667,6 @@ const FRESH_TEMP_COMPANIONS: &[&str] = &[
 /// `clean`, `checkout` or `stash` can.
 const FRESH_TEMP_GIT_SUBCOMMANDS: &[&str] = &[
     "add",
-    "apply",
     "archive",
     "blame",
     "branch",
@@ -720,6 +719,24 @@ fn is_fresh_temp_companion(tokens: &[String], argv: &[String], segment: &str) ->
         && redirect_targets(segment)
             .iter()
             .all(|target| target == "/dev/null" || is_fresh_temp_word(target))
+}
+
+/// Does this segment assign a `mktemp` call in front of a command
+/// (`HOME=$(mktemp -d) git status`)? The value is that command's alone, so a
+/// later `rm -rf "$HOME"` deletes the shell's own `$HOME`, but
+/// [`command_segments`] reads that variable as the fresh path too.
+fn prefixes_a_fresh_temp(segment: &str) -> bool {
+    let words = tokenize(segment);
+    let assigned = words
+        .iter()
+        .take_while(|word| is_assignment_word(word))
+        .count();
+    // A call that ends the segment can lose its `)` and be cut at its blanks
+    // (`t=$(mktemp` and `-d`), so an unclosed one has no command after it.
+    assigned < words.len()
+        && words[..assigned]
+            .iter()
+            .any(|word| word.contains("mktemp") && word.contains([')', '`']))
 }
 
 /// Can the command give a variable a value that no assignment segment shows,
@@ -957,15 +974,22 @@ fn trap_action_takes_only_variables(segment: &str) -> bool {
             let is_test = tokens.get(head).is_some_and(|t| command_word(t) == "[");
             let mut skip = std::collections::HashSet::new();
             for redirect in token_redirects(&tokens, &lens) {
+                let token = &tokens[redirect.index];
+                let at = token.find(&redirect.operator).unwrap_or(0);
+                // Only a word that is all redirect is passed over; any other
+                // (`/tmp/a>/dev/null`, a quoted `"$tmp -> gone"`) is judged
+                // as a word below.
+                if !redirect.certain || !token[..at].chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
                 let target = redirect.target.as_deref();
                 let copies = redirect.operator.ends_with('&')
                     && target.is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()));
-                if !redirect.certain || !(copies || target == Some("/dev/null")) {
-                    return false;
-                }
-                skip.insert(redirect.index);
-                if tokens[redirect.index].ends_with(['>', '<', '&', '|']) {
-                    skip.insert(redirect.index + 1);
+                if copies || target == Some("/dev/null") {
+                    skip.insert(redirect.index);
+                    if token[at..] == redirect.operator {
+                        skip.insert(redirect.index + 1);
+                    }
                 }
             }
             tokens
@@ -1219,13 +1243,16 @@ fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) 
     // is read only when it runs nothing else.
     let fresh_temps = !assigns_unseen(command, &segments) && !mktemp_call_runs_more(command);
     let mut judged = 0;
-    // A companion of a fresh path vouches for nothing else, so it and an
-    // operand that is a literal path do not mix.
+    // A companion of a fresh path vouches for nothing else, so it does not mix
+    // with an operand that is a literal path, or with a variable that may not
+    // hold the fresh path ([`prefixes_a_fresh_temp`]).
     let mut passed_a_companion = false;
     let mut deletes_a_literal = false;
+    let mut prefixed = false;
     for segment in &segments {
         let (tokens, unquoted_prefix_lens) = executable_tokens_marked(segment);
         let argv = peel_command_runners(&tokens);
+        prefixed |= prefixes_a_fresh_temp(segment);
         if !head_deletes(argv, segment_cached_is_trusted(segment, &tokens, argv)) {
             // Every other segment must be provably inert. The physical check
             // reads the disk at hook time, so a sibling that reshapes it first
@@ -1288,7 +1315,7 @@ fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) 
             i += 1;
         }
     }
-    !(passed_a_companion && deletes_a_literal)
+    !(passed_a_companion && (deletes_a_literal || prefixed))
 }
 
 /// With the shell standing inside the vault, does every deletion run in a
@@ -4158,6 +4185,10 @@ mod tests {
                 r#"t=$(mktemp); curl -fsS https://x.dev/a > "$t"; jq .a "$t"; rm -f "$t""#,
                 Allow,
             ),
+            (
+                r#"t=$(mktemp /tmp/x.XXXX); git diff > "$t"; rm -f "$t""#,
+                Allow,
+            ),
             // The same commands can move or swap what a path names, so they
             // excuse no operand but the fresh one.
             (r#"t=$(mktemp); git diff > "$t"; rm -f "$t" /tmp/a"#, Block),
@@ -4178,7 +4209,31 @@ mod tests {
                 Block,
             ),
             (r#"t=$(mktemp); git clean -fd; rm -f "$t""#, Block),
+            (
+                r#"t=$(mktemp); git diff > "$t"; git apply -R "$t"; rm "$t""#,
+                Block,
+            ),
             (r#"t=$(mktemp); git rm note.md; rm -f "$t""#, Block),
+            // An assignment in front of a command is that command's alone: the
+            // deletion gets the shell's own value.
+            (r#"HOME=$(mktemp -d) git status; rm -rf "$HOME""#, Block),
+            (
+                r#"HOME="$(mktemp -d)" curl -s https://x.dev; rm -rf "$HOME""#,
+                Block,
+            ),
+            (
+                r#"A=1 PWD=$(mktemp -d) gh auth status; rm -rf "$PWD""#,
+                Block,
+            ),
+            (
+                r#"HOME=$(mktemp -d) sh -c 'git status'; rm -rf "$HOME""#,
+                Block,
+            ),
+            (r#"env HOME=$(mktemp -d) git status; rm -rf "$HOME""#, Block),
+            (
+                r#"t=$(mktemp); GH_HOST=x.dev gh pr view 5 > "$t"; rm -f "$t""#,
+                Allow,
+            ),
             // A command that can give the variable another value, or one whose
             // words arrive on stdin.
             (r#"t=$(mktemp); ls | while read t; do rm "$t"; done"#, Block),
@@ -4207,6 +4262,18 @@ mod tests {
                 Allow,
             ),
             (r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" ]' EXIT"#, Block),
+            // A quoted `>` in a message is text, and a path glued to a null
+            // redirect is still a path.
+            (
+                r#"tmp=$(mktemp -d); trap 'echo "$tmp -> removed"; rm -rf "$tmp"' EXIT"#,
+                Allow,
+            ),
+            (
+                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp"; echo "--> cleaned"' EXIT"#,
+                Allow,
+            ),
+            ("trap 'rm -f /tmp/a>/dev/null' EXIT; rm /tmp/b", Block),
+            ("trap 'rm -f /tmp/a 2>/dev/null' EXIT; rm /tmp/b", Block),
             (
                 r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null note.md' EXIT"#,
                 Block,
