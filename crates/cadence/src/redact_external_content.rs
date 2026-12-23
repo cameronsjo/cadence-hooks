@@ -2239,7 +2239,10 @@ const LOCAL_SHELL_MCP_TOOLS: &[&str] = &["mcp__iterm__write_to_terminal"];
 /// and send their text to no tracker, chat, mail or repo, so a term in them
 /// is not a leak. The credential tier still runs on them, as on every MCP
 /// call. `herdr-bridge` `send` and `start` are left out on purpose: they type
-/// a prompt into another agent, whose model provider reads it.
+/// a prompt into another agent, whose model provider reads it. `qmd` searches
+/// an index of notes on this machine with local models; an operator can point
+/// its embedder or reranker at a remote service, and a query then goes there.
+/// That is a deliberate setup, not an accident (cadence-hooks#1896).
 ///
 /// Keyed on names, not on where the server came from: a project's MCP config
 /// that names a remote server `c3` gets the same exemption. That is outside
@@ -2248,6 +2251,7 @@ const IDENTITY_EXEMPT_MCP_TOOLS: &[(&str, &[&str])] = &[
     ("c3", &["compact", "model", "rename"]),
     ("easel", &["chart"]),
     ("herdr-bridge", &["panes", "read"]),
+    ("qmd", &["query", "get", "multi_get", "metadata", "status"]),
 ];
 
 /// The rea reverse-engineering server.
@@ -6165,6 +6169,9 @@ term = "acmecorp"
                 "mcp__easel__chart",
                 "mcp__herdr-bridge__panes",
                 "mcp__herdr-bridge__read",
+                "mcp__qmd__query",
+                "mcp__qmd__get",
+                "mcp__qmd__multi_get",
                 "mcp__rea__set_comment",
                 "mcp__rea__list_strings",
             ] {
@@ -6191,6 +6198,8 @@ term = "acmecorp"
                 "mcp__rea__cloud__post",
                 "mcp__c3__post",
                 "mcp__c3x__compact",
+                "mcp__qmd__post",
+                "mcp__qmd-cloud__query",
                 "mcp__rea-cloud__set_comment",
                 "mcp__plugin_c3_c3__compact",
                 "mcp__slack__c3",
