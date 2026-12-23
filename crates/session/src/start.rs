@@ -1410,6 +1410,9 @@ mod tests {
             None,
             "freshly fetched and up to date → silence"
         );
+        // Ahead of `origin` is 0 behind too, and here `git` does the counting.
+        git_in(&primary, &["commit", "-q", "--allow-empty", "-m", "local"]);
+        assert_eq!(checkout_staleness_line(&primary.to_string_lossy()), None);
     }
 
     /// The file read agrees with git for a loose ref, a packed ref, and a
