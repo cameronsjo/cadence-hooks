@@ -218,7 +218,7 @@ GitHub applies closing keywords only on a merge into the repository's default br
 - **THEN** `verify-pr-autoclose-wait` closes nothing and its message names PR 7, issue 3 and the unread default branch
 
 ### Requirement: Closing keyword reminder reads the PR's own body file
-`warn-pr-issue-link` SHALL read only the `--body-file`/`-F` of the `gh pr create` segment, never a `-F` of another command in the same Bash call. It SHALL resolve a relative body-file path against the payload `cwd` and any `cd` before that segment. A closing keyword typed anywhere in the command SHALL count, except one in a `git commit` segment, which counts only when the body may come from the commit (`--fill`, or a `git log`/`git show` in the command).
+`warn-pr-issue-link` SHALL read only the `--body-file`/`-F` of the `gh pr create` segment, never a `-F` of another command in the same Bash call. It SHALL resolve a relative body-file path against the payload `cwd` and any `cd` before that segment. A closing keyword typed anywhere in the command SHALL count, except one in a `git commit` segment or in a heredoc that feeds one (`git commit -F - <<EOF`, or a `cat <<EOF | git commit -F -` that writes no file), which counts only when the body may come from the commit (`--fill`, or a `git log`/`git show` in the command).
 
 #### Scenario: Commit message file before the create
 - **WHEN** the command is `git commit -F msg.txt && gh pr create --title t --body-file body.md`, `msg.txt` has no closing keyword and `body.md` says `Closes #5`
@@ -238,4 +238,8 @@ GitHub applies closing keywords only on a merge into the repository's default br
 
 #### Scenario: Commit message fed by a heredoc
 - **WHEN** the command is `git commit -F - <<'EOF'`, a body line `Fixes #3`, `EOF`, then `gh pr create --title t --body tidy`
-- **THEN** the hook exits 0 with no output, since a heredoc body is in no segment and counts like other text in the command
+- **THEN** the hook nudges that the PR body has no closing keyword
+
+#### Scenario: Heredoc that writes the body file
+- **WHEN** the command is `cat > body.md <<'EOF'`, a body line `Closes #5`, `EOF`, then `gh pr create --title t -F body.md`
+- **THEN** the hook exits 0 with no output
