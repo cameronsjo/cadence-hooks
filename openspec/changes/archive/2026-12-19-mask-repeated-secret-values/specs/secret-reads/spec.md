@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Output masking covers repeated values
-Once `redact-secret-output` masks a credential-shaped value (one word of 8+ characters, not a plain word, number, duration, identifier, type, path or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy in both streams with the same marker, stripped of an auth scheme, trailing comment, `;`, `,`, unmatched closer and one pair of quotes. It SHALL NOT match a value over 4096 bytes, spanning lines, or past the first 512 distinct values or 64 KiB.
+Once `redact-secret-output` masks a credential-shaped value (8+ characters, not a plain word, number, duration, identifier, type, path, reference, timestamp or lowercase resource name) in stdout or stderr, it SHALL mask every other whole-word copy of the secret inside it in both streams with the same marker. It SHALL NOT match a value over 4 KiB, spanning lines, holding a control byte or backslash, or past the first 512 distinct values or 64 KiB.
 
 #### Scenario: The same secret under two keys
 - **WHEN** a Bash command prints `{"api_token": "<secret>", "config": "<secret>"}`
@@ -50,6 +50,14 @@ Once `redact-secret-output` masks a credential-shaped value (one word of 8+ char
 #### Scenario: A lowercase hyphenated password
 - **WHEN** a Bash command prints `password: correct-horse-battery`, or a lowercase UUID under a secret name, and later the same value
 - **THEN** the hook masks the password and leaves the later copy readable, as it does a resource name
+
+#### Scenario: A reference, optional type or timestamp
+- **WHEN** a Bash command prints `secret: op://Private/github/token`, `secret: ghcr.io/acme/auth:v1.2.3`, `secret: AccessToken?` or `secret: 2026-12-22T10:00:00Z` and later the same text
+- **THEN** the hook leaves the later copy readable
+
+#### Scenario: A password shaped like a word and digits
+- **WHEN** a Bash command prints `secret: Summer24` and later `Summer24`
+- **THEN** the hook masks the later copy
 
 #### Scenario: Many distinct values
 - **WHEN** a Bash command prints more than 512 distinct secret-named values

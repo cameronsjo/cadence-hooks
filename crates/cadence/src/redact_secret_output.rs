@@ -576,30 +576,45 @@ fn type_or_call_shape(v: &str) -> bool {
             })
 }
 
-/// A type name as source code spells it: a dotted path of identifiers
-/// (`analysis.Pass`, `crypto.PrivateKey`) or a CamelCase name built from
-/// capitalized words, all-caps runs and at most two digits (`Uint8Array`,
-/// `Float64Array`, `Int32`). Each of those passes [`secret_like`] once a
-/// trailing `,` or `;` is trimmed. A password with a stray lowercase letter
-/// or more digits (`Hunter42xQ`) is not one.
+/// A type name as source code spells it: a CamelCase name built from
+/// capitalized words and all-caps runs (`AccessToken`, `ByteArray`), where a
+/// digit may only sit inside a known numeric type (`Uint8Array`,
+/// `Float64Array`, `Int32`); a dotted or `::` path of identifiers
+/// (`analysis.Pass`, `k256::SecretKey`); a union of those or of lowercase
+/// type words (`Uint8Array|null`); each optionally marked optional with a
+/// trailing `?` or `!` (`AccessToken?`). A password shaped like a word plus
+/// digits (`Summer24`, `Welcome1`) or an all-caps base32 secret
+/// (`JBSWY3DPEHPK3PXP`) is not one.
 fn type_name(v: &str) -> bool {
+    let v = v.trim_end_matches(['?', '!']);
     let ident = |w: &str| {
-        w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        !w.is_empty()
+            && w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && w.chars().filter(char::is_ascii_digit).count() <= 3
     };
-    if v.chars().filter(char::is_ascii_digit).count() > 2 {
-        return false;
+    if v.contains('|') {
+        return v
+            .split('|')
+            .map(str::trim)
+            .all(|p| type_name(p) || (ident(p) && p.chars().all(|c| c.is_ascii_lowercase())));
     }
-    if v.contains('.') {
-        return v.split('.').all(ident);
+    if v.contains("::") || v.contains('.') {
+        let segs: Vec<&str> = v.split("::").flat_map(|s| s.split('.')).collect();
+        return segs.len() > 1 && segs.iter().all(|s| ident(s));
     }
-    if !ident(v) || !v.starts_with(|c: char| c.is_ascii_uppercase()) {
-        return false;
-    }
-    // Every lowercase run follows an uppercase letter and is at least two
-    // letters long: `Uint8Array` is `U|int|8|A|rray`, `Hunter42xQ` ends in a
-    // lone `x` after a digit.
+    camel_type(v)
+}
+
+/// [`type_name`] for one CamelCase word: starts upper case, every lowercase
+/// run follows an upper-case letter and is at least two letters long, and
+/// digits appear only right before an upper-case letter (`Uint8Array`) or as
+/// the bit width of a numeric type (`Int32`, `Float64`, `UInt8`).
+fn camel_type(v: &str) -> bool {
     let b = v.as_bytes();
+    if b.is_empty() || !b[0].is_ascii_uppercase() || !b.iter().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
     let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_lowercase() {
@@ -610,11 +625,77 @@ fn type_name(v: &str) -> bool {
             if start == 0 || !b[start - 1].is_ascii_uppercase() || i - start < 2 {
                 return false;
             }
+        } else if b[i].is_ascii_digit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let width = &v[start..i];
+            let before = &v[..start];
+            let numeric = ["Int", "UInt", "Uint", "Float"]
+                .iter()
+                .any(|t| before.ends_with(t))
+                && ["8", "16", "32", "64", "128"].contains(&width);
+            if i - start > 3 || !numeric {
+                return false;
+            }
         } else {
             i += 1;
         }
     }
     true
+}
+
+/// A reference to a secret rather than the secret: a URL with no userinfo
+/// and no query (`op://Private/github/token`, `https://vault…/v1/secret`), an
+/// ARN, or a registry path with a tag (`ghcr.io/acme/auth:v1.2.3`).
+fn reference_shape(v: &str) -> bool {
+    if let Some((scheme, rest)) = v.split_once("://") {
+        return !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && !rest.split('/').next().unwrap_or("").contains('@')
+            && !rest.contains(['?', '#']);
+    }
+    if v.starts_with("arn:") {
+        return v.split(':').count() >= 6;
+    }
+    // `host/path:tag` with plain path segments and a plain tag.
+    v.rsplit_once(':').is_some_and(|(image, tag)| {
+        image.contains('/')
+            && !tag.is_empty()
+            && tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && image.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-' | '/')
+            })
+    })
+}
+
+/// A lowercase snake_case name with a short numeric suffix (`my_app_db_1`),
+/// or an ISO-8601 date or timestamp (`2026-12-22`, `2026-12-22T10:00:00Z`).
+fn name_or_timestamp(v: &str) -> bool {
+    let snake = v.rsplit_once('_').is_some_and(|(head, n)| {
+        (1..=3).contains(&n.len())
+            && n.chars().all(|c| c.is_ascii_digit())
+            && !head.is_empty()
+            && head
+                .split('_')
+                .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))
+    });
+    let b = v.as_bytes();
+    let date = b.len() >= 10
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && v[10..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'T' | 'Z' | ':' | '.' | '+' | '-' | ' '));
+    snake || date
 }
 
 /// Is this masked value worth looking for elsewhere? Only when it looks
@@ -632,12 +713,22 @@ fn echo_worthy(v: &str) -> bool {
     // drive-letter (`C:/`) or plain relative (`keys/deploy.pub`). A base64
     // key can hold `/` too; its `+` or `=` fails the plain test, and a long
     // segment mixing upper case, lower case and digits marks it as random.
-    let random_seg = v.split('/').any(|seg| {
-        seg.len() >= 12
-            && seg.chars().any(|c| c.is_ascii_uppercase())
-            && seg.chars().any(|c| c.is_ascii_lowercase())
-            && seg.chars().any(|c| c.is_ascii_digit())
-    });
+    // A long value of base64 characters mixing upper case, lower case and
+    // digits across the whole value is a key, whatever its segments look
+    // like (`wJalrXUtnFEMI/K7MDENG/…`).
+    let base64 = v.len() >= 32
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        && v.chars().any(|c| c.is_ascii_uppercase())
+        && v.chars().any(|c| c.is_ascii_lowercase())
+        && v.chars().any(|c| c.is_ascii_digit());
+    let random_seg = base64
+        || v.split('/').any(|seg| {
+            seg.len() >= 12
+                && seg.chars().any(|c| c.is_ascii_uppercase())
+                && seg.chars().any(|c| c.is_ascii_lowercase())
+                && seg.chars().any(|c| c.is_ascii_digit())
+        });
     let body = v
         .strip_prefix("~/")
         .or_else(|| {
@@ -655,7 +746,13 @@ fn echo_worthy(v: &str) -> bool {
         && v.starts_with(|c: char| c.is_ascii_alphanumeric())
         && v.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.'));
-    secret_like(v) && !path && !resource && !type_or_call_shape(v) && !type_name(v)
+    secret_like(v)
+        && !path
+        && !resource
+        && !type_or_call_shape(v)
+        && !type_name(v)
+        && !reference_shape(v)
+        && !name_or_timestamp(v)
 }
 
 /// The matcher [`echo_spans`] runs: one literal alternation over every value,
@@ -5613,6 +5710,42 @@ mod tests {
         let k = format!("~{}", alnum(20));
         let out = masked(&format!("secret: {k}\necho {k}\n"));
         assert!(!out.contains(&k), "{out}");
+    }
+
+    /// #1908 review at `174e58e`: optional and namespaced types, references
+    /// (`op://`, `arn:`, URLs, image tags), snake_case names with a numeric
+    /// suffix and timestamps are not looked for elsewhere; each row first
+    /// proves the name masked it. Passwords and keys that looked like those
+    /// shapes still are.
+    #[test]
+    fn references_and_optional_types_are_not_echo_masked() {
+        let m = NAMED_MARK;
+        for v in [
+            "AccessToken?",
+            "ByteArray?",
+            "k256::SecretKey",
+            "Uint8Array|null",
+            "op://Private/github/token",
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-AbCd12",
+            "https://vault.example.com/v1/secret/data/app",
+            "ghcr.io/acme/auth:v1.2.3",
+            "my_app_db_1",
+            "2026-12-22T10:00:00Z",
+        ] {
+            let out = masked(&format!("secret: {v}\nsee {v}\n"));
+            assert_eq!(out, format!("secret: {m}\nsee {v}\n"), "{v}");
+        }
+        // Still looked for: passwords and keys these rules must not swallow.
+        for v in [
+            "Summer24".to_string(),
+            "Welcome1".to_string(),
+            "JBSWY3DPEHPK3PXP".to_string(),
+            ["wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"].concat(),
+            "https://user:Zq9vKx7Wp2@db.example.com/x".to_string(),
+        ] {
+            let out = masked(&format!("secret: {v}\nsee {v}\n"));
+            assert!(!out.contains(&format!("see {v}")), "{v} -> {out}");
+        }
     }
 
     /// The echo pass leaves short values and non-values alone: a masked value
