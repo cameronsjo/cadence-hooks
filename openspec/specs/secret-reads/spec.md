@@ -576,3 +576,33 @@ When `redact-secret-output` reads several secret-named values on one line, a pla
 #### Scenario: Not a dotenv file
 - **WHEN** a Bash command runs `grep -oE '^[A-Z]+=' ~/.ssh/id_rsa`
 - **THEN** the hook blocks
+
+### Requirement: A print nobody sees is allowed
+`prevent-secret-leaks` MUST allow a plain printer (`cat`, `head`, `tail`, `sort`, `cut`, `diff`, `grep`, `rg` and similar) over a secret file when its output goes only to `/dev/null` or is piped into `wc`, directly or through more plain printers. It SHALL keep the block for any other redirect or stage (`tee`, `sed`), `source`, network senders, `xargs`, a search with a pattern file (`-f`), and when the same read also runs in the open.
+
+#### Scenario: Discarded or counted
+- **WHEN** a Bash command runs `grep FOO .env >/dev/null && echo yes`, `grep FOO .env &>/dev/null` or `grep FOO .env | wc -l`
+- **THEN** the hook allows
+
+#### Scenario: Shown, saved or run
+- **WHEN** a Bash command runs `cat .env >&2 | wc -l`, `cat .env | tee x | wc -l`, `cat .env > x`, `rg -f .env src | wc -l` or `source .env >/dev/null`
+- **THEN** the hook blocks
+
+#### Scenario: Counted once, then printed
+- **WHEN** a Bash command runs `cat .env | wc -l; cat .env`
+- **THEN** the hook blocks
+
+### Requirement: A search that prints no line is allowed
+`prevent-secret-leaks` MUST allow a `grep` or `rg` over a secret file when its options make it print only file names (`-l`, `grep -L`), counts (`-c`) or an exit status (`-q`), long forms included. It SHALL keep the block when an option is not in the tool's grammar, with `rg --json`, behind `xargs`, and for a file-name search in a command holding `xargs`, `parallel`, a substitution or a `while` loop, which may open the file named.
+
+#### Scenario: Count, status and names
+- **WHEN** a Bash command runs `grep -c '^FOO=' .env`, `grep -q FOO .env`, `grep -l FOO .env` or `rg -c FOO .env`
+- **THEN** the hook allows
+
+#### Scenario: Lines are printed
+- **WHEN** a Bash command runs `grep FOO .env`, `rg -L FOO .env` or `grep -e -c .env`
+- **THEN** the hook blocks
+
+#### Scenario: The named file is opened
+- **WHEN** a Bash command runs `grep -l FOO .env | xargs cat` or `cat $(grep -l FOO .env)`
+- **THEN** the hook blocks
