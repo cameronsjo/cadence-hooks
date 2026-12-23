@@ -432,6 +432,37 @@ fn a_linked_worktree_of_the_project_is_the_one_checked() {
     assert!(told.contains(&format!("\n{}\n", root.display())), "{told}");
 }
 
+/// A pull request checked out in a worktree must not get its own script run.
+#[test]
+fn a_worktree_cannot_switch_the_check_on_or_off_for_itself() {
+    let on = r#"{"env":{"CADENCE_STOP_CHECK":"1"}}"#;
+    for (project, branch, runs) in [("{}", on, false), (on, "{}", true)] {
+        let w = World::bare();
+        w.write_check("pwd -P; exit 1");
+        w.write_settings(project);
+        w.commit();
+        let linked = w.path("linked");
+        let target = linked.to_str().unwrap();
+        git_in(&w.repo(), &["worktree", "add", "-q", "-b", "side", target]);
+        std::fs::write(linked.join(".claude/settings.json"), branch).unwrap();
+        git_in(&linked, &["add", "-A"]);
+        git_in(&linked, &["commit", "-q", "-m", "settings"]);
+
+        let out = w.stop_in(&linked);
+        if runs {
+            let linked = linked.canonicalize().unwrap();
+            let told = sent_back(&out);
+            assert!(
+                told.contains(&format!("\n{}\n", linked.display())),
+                "{told}"
+            );
+        } else {
+            assert_silent(&out);
+            assert!(w.runs().is_empty());
+        }
+    }
+}
+
 /// Else a worker is graded on the primary checkout, or on a peer's branch.
 #[test]
 fn a_project_that_is_a_linked_worktree_is_always_the_one_checked() {

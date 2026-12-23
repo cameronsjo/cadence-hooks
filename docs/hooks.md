@@ -362,7 +362,7 @@ deregistration ceremony. Stale entries are swept on the next `session start`.
 
 ### Worker stop check
 
-`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file. A stop with a background task still in flight is a pause, so it goes through without a check. When a check was due, the record file gains a `skipped` line, because a dev server or watcher left running would otherwise hide a red branch.
+`stop-check` runs only for a session nobody is watching: `FORGECTL_DRAIN_WORKER=1`, a non-empty `FORGECTL_WORKER`, or `CLAUDE_CODE_REMOTE=true`. Any other session exits before the check touches git or a file. A stop with a background task still in flight is a pause, so it goes through without a check. When a check was due, the record file gains a `skipped` line, because a dev server or watcher left running would otherwise hide a red branch. A skip is not sent to the coordinator.
 
 The repo it checks is the session's own, named by `CLAUDE_PROJECT_DIR`. When that is the primary checkout and the worker stopped in a linked worktree of it, that worktree is checked. A project that is itself a linked worktree is always the one checked, and a clone or a second repo the worker stopped in is ignored. The message to the worker names the directory. Without an absolute `CLAUDE_PROJECT_DIR` nothing runs, and a message says so.
 
@@ -372,7 +372,7 @@ A repo opts in through its committed `.claude/settings.json`:
 { "env": { "CADENCE_STOP_CHECK": "1" } }
 ```
 
-`"1"` runs `scripts/check.sh`; `"no-test"` runs `scripts/check.sh --no-test`. The value is read from `HEAD`, so neither user settings nor an uncommitted edit turns the check on or off. The script must exist in `HEAD`, be executable, and be reached through no symlink. **The copy that runs is the one in the working tree**, uncommitted edits included, because fixing the script can be the worker's job. A repo without the script is left alone.
+`"1"` runs `scripts/check.sh`; `"no-test"` runs `scripts/check.sh --no-test`. The value is read from the project's `HEAD`, so neither user settings, an uncommitted edit nor a branch checked out in another worktree turns the check on or off. **In a repo that opted in, a pull request checked out in a linked worktree has its own `scripts/check.sh` run** when a worker stops there, with the worker's access and no sandbox. Do not opt in a repo whose workers check out branches from people you do not trust. The script must exist in `HEAD`, be executable, and be reached through no symlink. **The copy that runs is the one in the working tree**, uncommitted edits included, because fixing the script can be the worker's job. A repo without the script is left alone.
 
 - **Retries.** The third failure in a row lets the worker stop. A stop with `stop_hook_active: false` starts a new count.
 - **Skipped runs.** A commit that passed, or was given up on, with a clean tree is not checked again while the tree stays clean.

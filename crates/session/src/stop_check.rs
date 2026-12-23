@@ -12,12 +12,13 @@
 //!   does not say whether the task (a dev server, say) will ever finish.
 //! - **The session's own repo.** `CLAUDE_PROJECT_DIR` names it. The payload
 //!   `cwd` counts only when the project is the primary checkout and `cwd` is in
-//!   a linked worktree of it, so neither a clone nor another worker's worktree
-//!   is checked in the project's place.
+//!   a linked worktree of it. A clone is never checked in the project's place,
+//!   and a project that is itself a linked worktree is always the one checked.
 //! - **Opt-in per repo.** The *committed* `.claude/settings.json` sets
-//!   `env.CADENCE_STOP_CHECK` to `1` or `no-test`. It is read from `HEAD`,
-//!   never from the process environment or the working tree, so neither a
-//!   user-level value nor an uncommitted edit turns the check on or off.
+//!   `env.CADENCE_STOP_CHECK` to `1` or `no-test`. It is read from the
+//!   project's `HEAD`, never from the process environment, the working tree or
+//!   an entered worktree, so neither a user-level value, an uncommitted edit nor
+//!   a pull request checked out beside the project turns the check on or off.
 //! - **A committed script, as it is in the working tree.** `scripts/check.sh`
 //!   must exist in `HEAD`, but the copy that runs is the one on disk, with any
 //!   uncommitted edit: fixing the script can be the worker's job.
@@ -204,12 +205,20 @@ fn is_linked_worktree_of(root: &Path, common: &Path) -> bool {
     })
 }
 
-/// The worktree to check: the linked one `cwd` is in when the project is that
+/// Where the opt-in is read, and what is checked.
+struct Roots {
+    /// The session's own project. Only its `HEAD` can switch the check on, so a
+    /// branch checked out in another worktree cannot switch it on for itself.
+    project: PathBuf,
+    checked: PathBuf,
+}
+
+/// The project, and the worktree to check: the linked one `cwd` is in when the project is that
 /// repo's primary checkout (a worktree entered mid-session, which leaves
 /// `CLAUDE_PROJECT_DIR` where it was), else the project's. A project that is
 /// itself a linked worktree is always the one checked. `Ok(None)` when the
 /// project is no repo.
-fn worktree_root(project: Option<PathBuf>, cwd: Option<&str>) -> Result<Option<PathBuf>, String> {
+fn worktree_roots(project: Option<PathBuf>, cwd: Option<&str>) -> Result<Option<Roots>, String> {
     let project = project
         .filter(|dir| dir.is_absolute())
         .ok_or("CLAUDE_PROJECT_DIR is not an absolute path; the check did not run")?;
@@ -222,14 +231,21 @@ fn worktree_root(project: Option<PathBuf>, cwd: Option<&str>) -> Result<Option<P
     };
     let root = resolve(root)?;
     let Some(entered) = cwd.and_then(paths::find_git_root) else {
-        return Ok(Some(root));
+        return Ok(Some(Roots {
+            project: root.clone(),
+            checked: root,
+        }));
     };
     let entered = resolve(entered)?;
     let primary = std::fs::symlink_metadata(root.join(".git")).is_ok_and(|meta| meta.is_dir());
     let follow = primary
         && entered != root
         && common_dir(&root).is_some_and(|common| is_linked_worktree_of(&entered, &common));
-    Ok(Some(if follow { entered } else { root }))
+    let checked = if follow { entered } else { root.clone() };
+    Ok(Some(Roots {
+        project: root,
+        checked,
+    }))
 }
 
 /// Whether `relative` is in the worktree at `root`. `Err` when it is there but
@@ -804,22 +820,32 @@ impl StopCheck {
     /// `Err` is a reason the stop goes through without a verdict.
     fn decide(&self, input: &HookInput) -> Result<CheckResult, String> {
         let project = std::env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from);
-        let Some(root) = worktree_root(project, input.cwd.as_deref())? else {
+        let Some(Roots {
+            project,
+            checked: root,
+        }) = worktree_roots(project, input.cwd.as_deref())?
+        else {
             return Ok(CheckResult::allow());
         };
-        let git_root = shell::strip_verbatim_prefix(&root.to_string_lossy());
+        let project_root = shell::strip_verbatim_prefix(&project.to_string_lossy());
 
-        let (settings, script) = committed_files(&git_root)?;
+        let (settings, script) = committed_files(&project_root)?;
         let Some(settings) = settings else {
             return Ok(CheckResult::allow());
         };
         let GitOutput::Ok(settings) =
-            git_output_detailed(&git_root, &["cat-file", "blob", &settings])
+            git_output_detailed(&project_root, &["cat-file", "blob", &settings])
         else {
             return Err(format!("git could not read the committed {SETTINGS}"));
         };
         let Some(mode) = parse_opt_in(&settings)? else {
             return Ok(CheckResult::allow());
+        };
+        let git_root = shell::strip_verbatim_prefix(&root.to_string_lossy());
+        let script = if root == project {
+            script
+        } else {
+            committed_files(&git_root)?.1
         };
         match (script, plain_file_in(&root, SCRIPT)?) {
             (Some(_), true) => {}

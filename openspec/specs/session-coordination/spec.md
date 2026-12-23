@@ -318,7 +318,7 @@ While the payload lists a background task, `session stop-check` SHALL run nothin
 - **THEN** the check runs at the project's top level
 
 ### Requirement: Worker stop check opt-in
-`session stop-check` SHALL run only when `.claude/settings.json` in the worktree's `HEAD` sets `env.CADENCE_STOP_CHECK` to `1`, which runs `scripts/check.sh`, or `no-test`, which adds `--no-test`. It MUST NOT read the value from the process environment or the working tree. Any other value MUST run nothing and exit 0 with a message naming the value.
+`session stop-check` SHALL run only when `.claude/settings.json` in the `HEAD` of the project `CLAUDE_PROJECT_DIR` names sets `env.CADENCE_STOP_CHECK` to `1`, which runs `scripts/check.sh`, or `no-test`, which adds `--no-test`. It MUST NOT read the value from the process environment, the working tree or an entered worktree. Any other value MUST run nothing and exit 0 with a message naming the value.
 
 #### Scenario: Opt-in from user settings
 - **WHEN** `CADENCE_STOP_CHECK=1` is in the process environment and the repo's settings file does not set it
@@ -327,6 +327,10 @@ While the payload lists a background task, `session stop-check` SHALL run nothin
 #### Scenario: Uncommitted edit
 - **WHEN** the working-tree settings file sets or drops the value and `HEAD` does not agree
 - **THEN** `HEAD` decides
+
+#### Scenario: Branch that opts itself in
+- **WHEN** the worker stops in a linked worktree whose `HEAD` sets the value and the project's `HEAD` does not
+- **THEN** the hook exits 0 with no output and runs nothing
 
 #### Scenario: Unknown value
 - **WHEN** the committed settings file sets `CADENCE_STOP_CHECK` to `always`
