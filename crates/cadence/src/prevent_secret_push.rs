@@ -1184,7 +1184,8 @@ fn key_body_follows(text: &str, offset: usize) -> bool {
 static KEY_BODY_START: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:^|[^A-Za-z0-9+/]|\\n)(?:MII[A-Za-z0-9+/]{3}IBA[AD]|MH[Qc]CAQEE|MIGkAgEBBD|MIHcAgEBBEI",
-        r"|MIGHAgEAMBMGByqGSM49|MI(?:G2|GE|Hu)AgEAMBAGByqGSM49",
+        // Any EC key in PKCS#8, long and short lengths.
+        r"|MI[GH][A-Za-z0-9+/]AgEAMB[MA]GByqGSM49|M[A-H][A-Za-z0-9+/]CAQAwE[wA]YHKoZIzj0",
         r"|M(?:C4|EY|Ec)CAQAwBQYDK2V[uvwx]|b3BlbnNzaC1rZXktdjE)",
         r"[A-Za-z0-9+/\\]{30}"
     ))
@@ -1199,7 +1200,11 @@ fn holds_bare_key_body(text: &str) -> bool {
         !text[..m.end()]
             .rsplit_once("-----")
             .is_some_and(|(label, body)| {
-                label.ends_with("TESTING KEY")
+                // Only a `BEGIN` line vouches for what follows it; an `END`
+                // line is followed by something else.
+                let label = label.rsplit("-----").next().unwrap_or("");
+                label.starts_with("BEGIN ")
+                    && label.ends_with("TESTING KEY")
                     && body
                         .trim_start_matches(['\n', '\r', '\\', 'n', ' ', '\t'])
                         .len()
@@ -2691,6 +2696,9 @@ mod tests {
             "MIHuAgEAMBAGByqGSM49",
             "MHQCAQEEIAklIPbc",
             "MIGEAgEAMBAGByqGSM49",
+            "MIGTAgEAMBMGByqGSM49",
+            "MIG/AgEAMBAGByqGSM49",
+            "MEECAQAwEwYHKoZIzj0C",
             "MC4CAQAwBQYDK2VuBCIE",
             "MEYCAQAwBQYDK2VvBDoE",
             "MEcCAQAwBQYDK2VxBDsE",
@@ -2703,8 +2711,14 @@ mod tests {
         }
         // Go labels its published test keys so that scanners pass over them.
         let key = format!("MIIEowIBAAKCAQEA{}", "aB3d".repeat(10));
-        let testing = format!("-----BEGIN RSA TESTING {}-----\n{key}\n", "KEY");
+        let testing = format!(
+            "-----BEGIN RSA TESTING {0}-----\n{key}\n-----END RSA TESTING {0}-----\n",
+            "KEY"
+        );
         assert_eq!(scan_text(&testing), None);
+        // A real key right after the test key's last line is not the test key.
+        assert!(scan_text(&format!("{testing}{key}\n")).is_some());
+        assert!(scan_text(&format!("{testing}key: {key}\n")).is_some());
         assert!(scan_text(&format!("{testing}\nreal = \"{key}\"\n")).is_some());
         for text in [
             "MIIC+TCCAeGgAwIBAgIUJBKT6ItDkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAF4",
