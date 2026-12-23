@@ -245,8 +245,8 @@ fn argv_names_write(segment: &str) -> bool {
 ///
 /// So are the Actions run and cache writes, `gh pr revert` and `gh repo
 /// unarchive` (cameronsjo/cadence-hooks#1527). `gh issue pin`, `gh pr
-/// update-branch` and `gh repo sync` are left out on purpose: each is easy to
-/// undo.
+/// update-branch` and `gh repo sync` are left out by the owner's decision
+/// there. `--help` runs none of these six.
 fn argv_write_path(argv: &[String]) -> Option<[&str; 2]> {
     let path = gh_command_path(argv, 3);
     let [group, verb, ..] = path[..] else {
@@ -265,7 +265,8 @@ fn argv_write_path(argv: &[String]) -> Option<[&str; 2]> {
             | ("cache", "delete")
             | ("pr", "revert")
             | ("repo", "unarchive")
-    ) {
+    ) && !argv.iter().any(|word| word == "--help" || word == "-h")
+    {
         return Some([group, verb]);
     }
     let canonical = format!("gh {group} {verb}");
@@ -1350,6 +1351,20 @@ fn resolve_unflagged_target(
 ) -> Option<RepoResolution> {
     // 2. gh repo <subcommand> <owner/repo> (positional arg)
     if let Some((subcommand, spec_host, first_arg)) = gh_repo_positional_target(command) {
+        // gh reads `unarchive`'s argument as it reads a `-R` value, URL forms
+        // included, and gives a bare name the logged-in user as its owner
+        // (`pkg/cmd/repo/unarchive`), so the checkout is never its target
+        // (cameronsjo/cadence-hooks#1527). A value gh would not split is
+        // unread, as for `-R`. The older verbs keep their stricter reading.
+        if subcommand == "unarchive" && (first_arg.contains(':') || !first_arg.contains('/')) {
+            return Some(match parse_gh_repo_value(&first_arg) {
+                Some(spec) => RepoResolution::Resolved {
+                    host: spec.host.unwrap_or_else(|| dh.to_string()),
+                    repo: format!("{}/{}", spec.owner, spec.name),
+                },
+                None => RepoResolution::Unresolvable,
+            });
+        }
         if first_arg.contains('/') {
             return Some(RepoResolution::Resolved {
                 // A `HOST/OWNER/REPO` positional names its own host, and it is
@@ -5600,12 +5615,15 @@ mod tests {
                 "run rerun 5 --failed",
                 "run rerun 5 -d",
                 "run rerun --job 7",
+                "run rerun -j7",
                 "cache delete --all",
                 "cache delete -a --succeed-on-no-caches",
                 "cache delete key --ref refs/heads/x",
+                "cache delete key -rrefs/heads/x",
                 "pr revert 5",
                 "pr revert 5 --title t --body b",
                 "pr revert 5 --draft",
+                "pr revert 5 -dtTitle",
             ] {
                 check(&format!("gh {write} -R evil/x"), &owned, true);
                 check(&format!("gh -R evil/x {write}"), &owned, true);
@@ -5626,6 +5644,35 @@ mod tests {
                 ("gh repo unarchive -y", &unowned, true),
                 ("gh repo unarchive cameronsjo/x --yes", &unowned, false),
                 ("gh repo unarchive --yes", &owned, false),
+                // gh reads a URL here, and a bare name is the user's own repo.
+                (
+                    "gh repo unarchive https://github.com/cameronsjo/x --yes",
+                    &unowned,
+                    false,
+                ),
+                (
+                    "gh repo unarchive git@github.com:cameronsjo/x.git --yes",
+                    &unowned,
+                    false,
+                ),
+                ("gh repo unarchive x --yes", &unowned, false),
+                ("gh repo unarchive \"$r\" --yes", &unowned, false),
+                (
+                    "for r in cameronsjo/a; do gh repo unarchive $r -y; done",
+                    &unowned,
+                    false,
+                ),
+                ("gh repo unarchive --help", &unowned, false),
+                ("gh run rerun -h", &unowned, false),
+                ("gh run delete 5 --help -R cameronsjo/x", &unowned, false),
+                ("gh repo unarchive https://github.com/evil/x", &owned, true),
+                ("gh repo unarchive git@github.com:evil/x.git", &owned, true),
+                (
+                    "gh repo unarchive https://evil.example/cameronsjo/x",
+                    &owned,
+                    true,
+                ),
+                ("gh repo unarchive evil.example/cameronsjo/x", &owned, true),
                 // gh reads a PR URL before `-R` and the checkout.
                 (
                     "gh pr revert https://github.com/evil/x/pull/1",

@@ -6,7 +6,7 @@
 
 - `gh run delete`, `gh run cancel`, `gh run rerun`, `gh cache delete`, `gh pr revert` and `gh repo unarchive` are judged on their target like every other gh write.
 - The fix for `gh repo unarchive` names its argument, because the verb has no `-R` flag.
-- `gh issue pin`, `gh pr update-branch` and `gh repo sync` stay outside the write set: each is easy to undo.
+- `gh issue pin`, `gh pr update-branch` and `gh repo sync` stay outside the write set, by the owner's decision on the issue.
 
 ## Capabilities
 
