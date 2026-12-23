@@ -301,7 +301,6 @@ fn the_third_failure_in_a_row_is_recorded_and_lets_the_worker_stop() {
     assert_eq!(mode(&w.record_path()), 0o600);
 }
 
-/// Otherwise every later stop would run it three more times and report again.
 /// The worker cannot install a tool the machine lacks, so it is not sent back.
 #[test]
 fn a_check_missing_a_tool_is_recorded_and_lets_the_worker_stop() {
@@ -323,6 +322,7 @@ fn a_check_missing_a_tool_is_recorded_and_lets_the_worker_stop() {
     );
 }
 
+/// Otherwise every later stop would run it three more times and report again.
 #[test]
 fn a_commit_given_up_on_is_not_checked_again() {
     let w = World::new("exit 1");

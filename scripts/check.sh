@@ -2,12 +2,15 @@
 # Run the fast local subset of CI (.github/workflows/ci.yml) and list what failed.
 #
 # CI stays the authority, with its own pinned toolchain. This is the subset a
-# laptop can run before pushing. Every step runs even after one fails, so one
-# run lists every failure. The full cargo test suite takes over an hour on a
-# loaded machine; --no-test skips it for a fast check (fmt, clippy, scripts).
+# laptop can run before pushing. Every step whose tools are present runs, even
+# after one fails, so one run lists every failure. The full cargo test suite
+# takes over an hour on a loaded machine; --no-test skips it for a fast check
+# (fmt, clippy, scripts).
+#
+# Needs cargo, rustfmt, clippy, git, python3, node and npm. It names a missing
+# one and does not run the steps that use it.
 #
 # Runs (ci.yml job in brackets):
-#   tools           cargo, rustfmt, clippy, git, python3, node, npm present
 #   fmt             cargo fmt --all -- --check                      [check]
 #   clippy          cargo clippy --workspace --all-targets -- -D warnings  [check]
 #   test            cargo test --workspace --no-fail-fast (not with --no-test)  [check]
@@ -29,9 +32,9 @@
 #
 # Usage: scripts/check.sh [--no-test] [BASE]
 #   BASE is the changelog check's base ref, default origin/main.
-# Exit 0 when every step passed, 1 when any failed, 69 when a required tool is
-# missing. 69 stops before the other steps: `session stop-check` reads it as "this
-# machine cannot run the check" and does not send a worker back for it.
+# Exit 0 when every step passed, 1 when any failed, 69 when none failed but a
+# missing tool kept some from running. `session stop-check` reads 69 as "this
+# machine cannot run the check" and lets the worker stop.
 set -uo pipefail
 
 run_test_suite=1
@@ -59,6 +62,9 @@ cd "$root" || exit 1
 PATH="${HOME:-}/.cargo/bin:${PATH}"
 
 failed=()
+# Tools that are not installed, and the steps that did not run for want of one.
+missing=()
+not_run=()
 
 # step <name> <command...>: run one check, record its name when it fails.
 step() {
@@ -76,18 +82,33 @@ step() {
   fi
 }
 
-check_tools() {
-  local missing=() tool
+# step_with "<tools>" <name> <command...>: a step that needs those tools.
+step_with() {
+  local tools=" $1 " tool
+  shift
+  for tool in ${missing[@]+"${missing[@]}"}; do
+    if [[ "$tools" == *" $tool "* ]]; then
+      printf '==> %s\n    NOT RUN: %s is missing\n' "$1" "$tool"
+      not_run+=("$1")
+      return
+    fi
+  done
+  step "$@"
+}
+
+find_missing_tools() {
+  local tool
   for tool in cargo git python3 node npm; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if command -v cargo >/dev/null 2>&1; then
-    cargo fmt --version >/dev/null 2>&1 || missing+=("rustfmt (rustup component add rustfmt)")
-    cargo clippy --version >/dev/null 2>&1 || missing+=("clippy (rustup component add clippy)")
+    # From /, so a broken .cargo/config.toml here fails its steps instead of
+    # reading as a missing component.
+    (cd / && cargo fmt --version) >/dev/null 2>&1 || missing+=(rustfmt)
+    (cd / && cargo clippy --version) >/dev/null 2>&1 || missing+=(clippy)
   fi
   if [[ ${#missing[@]} -gt 0 ]]; then
-    printf '    missing tool: %s\n' "${missing[@]}"
-    return 1
+    printf 'missing tool: %s\n' "${missing[@]}"
   fi
 }
 
@@ -128,31 +149,34 @@ check_openspec_localize() {
   fi
 }
 
-step tools check_tools
-if [[ ${#failed[@]} -gt 0 ]]; then
-  echo "check.sh: not run, a required tool is missing"
-  exit 69
-fi
-step fmt cargo fmt --all -- --check
-step clippy cargo clippy --workspace --all-targets -- -D warnings
+find_missing_tools
+step_with "cargo rustfmt" fmt cargo fmt --all -- --check
+step_with "cargo clippy" clippy cargo clippy --workspace --all-targets -- -D warnings
 if [[ $run_test_suite -eq 1 ]]; then
-  step test run_tests
+  step_with "cargo git python3" test run_tests
 else
   printf '==> test\n    skipped (--no-test)\n'
 fi
-step metrics-check-test bash scripts/test-check-metrics-isolation.sh
-step changelog-test bash scripts/test-check-changelog-sections.sh
-step changes-test bash scripts/test-prepare-release.sh
-step changes python3 scripts/fold-changes.py --check
-step changelog check_changelog
-step openspec bash scripts/openspec.sh validate --all --strict --no-interactive
-step rea-generator python3 -I scripts/test_generate_rea_local_tools.py
-step openspec-localize check_openspec_localize
+step_with "git" metrics-check-test bash scripts/test-check-metrics-isolation.sh
+step_with "git" changelog-test bash scripts/test-check-changelog-sections.sh
+step_with "git python3" changes-test bash scripts/test-prepare-release.sh
+step_with "git python3" changes python3 scripts/fold-changes.py --check
+step_with "git" changelog check_changelog
+step_with "node npm" openspec bash scripts/openspec.sh validate --all --strict --no-interactive
+step_with "python3" rea-generator python3 -I scripts/test_generate_rea_local_tools.py
+step_with "git" openspec-localize check_openspec_localize
 
 echo
+if [[ ${#not_run[@]} -gt 0 ]]; then
+  echo "check.sh: ${#not_run[@]} not run for want of a tool:"
+  printf '  - %s\n' "${not_run[@]}"
+fi
 if [[ ${#failed[@]} -gt 0 ]]; then
   echo "check.sh: ${#failed[@]} failed:"
   printf '  - %s\n' "${failed[@]}"
   exit 1
+fi
+if [[ ${#not_run[@]} -gt 0 ]]; then
+  exit 69
 fi
 echo "check.sh: all steps passed"
