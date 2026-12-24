@@ -1,5 +1,6 @@
 {
   "env": {
-    "CADENCE_PLANS_DIR": ".claude/plans"
+    "CADENCE_PLANS_DIR": ".claude/plans",
+    "CADENCE_STOP_CHECK": "no-test"
   }
 }
