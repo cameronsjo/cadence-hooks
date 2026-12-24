@@ -9,15 +9,20 @@
 //! - `billed`: the ids of the messages the session's commit rows counted
 //!   tokens for, one per line, appended per commit. A message with lines on
 //!   both sides of a commit is then billed once (cameronsjo/cadence-hooks#1786).
+//! - `offset`: where `last`'s newest line starts in the transcript, with its id.
+//!
+//! `billed` and `offset` need no `count` and outlive `SessionEnd`, because a
+//! resumed session has neither.
 //!
 //! `log-session-start` creates an empty `count` when a session starts fresh
 //! (`source` `startup` or `clear`), so a session that never commits reads as
 //! zero without a ledger read. Any other session (started before this state
 //! existed, a resume after its SessionEnd, a `compact`, no `source`) has no
 //! `count`; `record` never creates one, and its readers fall back to the
-//! bounded ledger read. `log-session` removes the directory at `SessionEnd`, after
-//! reading it. Every step is fail-open (ADR-0001): a write that fails leaves
-//! the fallback in charge.
+//! bounded ledger read. `log-session` clears the directory at `SessionEnd`, after
+//! reading it, and leaves only `billed` and `offset`, which are swept once
+//! untouched for 7 days. Every step is fail-open (ADR-0001): a write that fails
+//! leaves the fallback in charge.
 
 use crate::common;
 use std::collections::HashSet;
@@ -61,6 +66,10 @@ pub fn record(state_dir: &Path, session_id: &str, last_message_id: Option<&str>)
 /// that message's line in the transcript so subsequent commits can seek
 /// directly to the tail instead of re-scanning from byte 0.
 ///
+/// The offset is kept for a session with no counter too. `billed` may not know
+/// what its earlier rows billed (they predate that file, or it was swept), and
+/// a scan resuming at the offset never reads those lines again.
+///
 /// The offset is stored in a sibling `offset` file (`"<offset>\n<id>"`) so
 /// `last` stays a plain message id (100% backward-compatible with existing
 /// state files and tests).
@@ -73,6 +82,7 @@ pub fn record_with_offset(
     let Some(dir) = session_dir(state_dir, session_id) else {
         return;
     };
+    write_offset(&dir, last_message_id, byte_offset);
     let Ok(mut file) = open_count(&dir.join(COUNT_FILE), false) else {
         return;
     };
@@ -80,7 +90,6 @@ pub fn record_with_offset(
         return;
     }
     let last = dir.join(LAST_FILE);
-    let offset_path = dir.join(OFFSET_FILE);
     match last_message_id {
         Some(id) => {
             // Write a temp file and rename it over `last`, so a concurrent
@@ -92,30 +101,34 @@ pub fn record_with_offset(
             if written.is_err() || std::fs::rename(&tmp, &last).is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
-            match byte_offset {
-                Some(offset) => {
-                    let payload = format!("{offset}\n{id}");
-                    let offset_tmp = dir.join(format!("{OFFSET_FILE}.{}.tmp", std::process::id()));
-                    let written = common::open_state_marker(&offset_tmp, false)
-                        .and_then(|mut file| file.write_all(payload.as_bytes()));
-                    if written.is_err() || std::fs::rename(&offset_tmp, &offset_path).is_err() {
-                        let _ = std::fs::remove_file(&offset_tmp);
-                    }
-                }
-                None => {
-                    let _ = std::fs::remove_file(&offset_path);
-                }
-            }
         }
         None => {
             let _ = std::fs::remove_file(&last);
-            let _ = std::fs::remove_file(&offset_path);
         }
     }
 }
 
-/// Remember the messages a commit row counted tokens for. Like [`record`], only
-/// for a session whose counter [`start`] created.
+/// Replace `offset`, or remove it when there is no offset to keep.
+fn write_offset(dir: &Path, last_message_id: Option<&str>, byte_offset: Option<u64>) {
+    let path = dir.join(OFFSET_FILE);
+    let (Some(id), Some(offset)) = (last_message_id, byte_offset) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    if common::create_private_dir(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("{OFFSET_FILE}.{}.tmp", std::process::id()));
+    let written = common::open_state_marker(&tmp, false)
+        .and_then(|mut file| file.write_all(format!("{offset}\n{id}").as_bytes()));
+    if written.is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Remember the messages a commit row counted tokens for. Unlike [`record`],
+/// also for a session with no counter: a resumed one bills commits too, and
+/// `billed` alone creates no counter, so the ledger fallback still applies.
 pub fn record_billed(state_dir: &Path, session_id: &str, ids: &[String]) {
     let Some(dir) = session_dir(state_dir, session_id) else {
         return;
@@ -126,7 +139,7 @@ pub fn record_billed(state_dir: &Path, session_id: &str, ids: &[String]) {
         .filter(|id| !id.is_empty() && !id.contains(['\n', '\r']))
         .map(|id| format!("{id}\n"))
         .collect();
-    if lines.is_empty() || count(state_dir, session_id).is_none() {
+    if lines.is_empty() || common::create_private_dir(&dir).is_err() {
         return;
     }
     if let Ok(mut file) = open_count(&dir.join(BILLED_FILE), true) {
@@ -141,6 +154,33 @@ pub fn billed_ids(state_dir: &Path, session_id: &str) -> HashSet<String> {
         .and_then(|dir| read_tail_nofollow(&dir.join(BILLED_FILE), BILLED_READ_BYTES).ok())
         .map(|text| text.lines().map(String::from).collect())
         .unwrap_or_default()
+}
+
+/// Clear the session's commit state at `SessionEnd`, all but `billed` and
+/// `offset`: a resume of the session must not bill those messages again. With
+/// neither file the whole directory goes.
+pub fn end(state_dir: &Path, session_id: &str) {
+    let Some(dir) = session_dir(state_dir, session_id) else {
+        return;
+    };
+    // `symlink_metadata`, so a symlink is removed and never cleared through.
+    let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+    let kept = [BILLED_FILE, OFFSET_FILE];
+    let any_kept = kept
+        .iter()
+        .any(|file| std::fs::symlink_metadata(dir.join(file)).is_ok_and(|m| m.is_file()));
+    if !(is_dir && any_kept) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !kept.iter().any(|file| entry.file_name() == *file) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Read the cached transcript byte offset for `expected_message_id`, if one
@@ -291,19 +331,60 @@ mod tests {
     }
 
     #[test]
-    fn billed_ids_accumulate_and_need_a_counter() {
+    fn billed_ids_accumulate_and_create_no_counter() {
         let tmp = tempfile::tempdir().unwrap();
         let ids = |ids: &[&str]| ids.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        record_billed(tmp.path(), "s1", &ids(&["m0"]));
-        assert!(!tmp.path().join("commits").exists(), "no counter, no state");
+        record_billed(tmp.path(), "s1", &[]);
+        assert!(!tmp.path().join("commits").exists(), "no ids, no state");
         assert!(billed_ids(tmp.path(), "s1").is_empty());
 
-        start(tmp.path(), "s1");
         record_billed(tmp.path(), "s1", &ids(&["m1", "", "bad\nid"]));
         record_billed(tmp.path(), "s1", &ids(&["m2"]));
+        assert_eq!(count(tmp.path(), "s1"), None);
+        assert_eq!(last_message_id(tmp.path(), "s1"), LastMessage::Unknown);
         let want: HashSet<String> = ids(&["m1", "m2"]).into_iter().collect();
         assert_eq!(billed_ids(tmp.path(), "s1"), want);
         assert!(billed_ids(tmp.path(), "../s1").is_empty());
+    }
+
+    #[test]
+    fn the_end_keeps_only_the_billed_ids_and_the_offset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let billed = ["m1".to_string()];
+        for session in ["s1", "s2"] {
+            start(tmp.path(), session);
+            record_with_offset(tmp.path(), session, Some("m1"), Some(9));
+            record_billed(tmp.path(), session, &billed);
+        }
+        end(tmp.path(), "s1");
+        let mut left: Vec<_> = std::fs::read_dir(tmp.path().join("commits/s1"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, [BILLED_FILE, OFFSET_FILE]);
+        assert_eq!(last_offset(tmp.path(), "s1", "m1"), Some(9));
+        assert_eq!(billed_ids(tmp.path(), "s1"), HashSet::from(billed));
+        assert_eq!(last_message_id(tmp.path(), "s1"), LastMessage::Unknown);
+        assert_eq!(count(tmp.path(), "s2"), Some(1), "another session is left");
+
+        start(tmp.path(), "s3");
+        end(tmp.path(), "s3");
+        assert!(!tmp.path().join("commits/s3").exists(), "nothing billed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_end_does_not_clear_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for file in [BILLED_FILE, "keep"] {
+            std::fs::write(other.path().join(file), "x").unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join("commits")).unwrap();
+        std::os::unix::fs::symlink(other.path(), tmp.path().join("commits/s1")).unwrap();
+        end(tmp.path(), "s1");
+        assert!(other.path().join("keep").exists());
     }
 
     #[test]

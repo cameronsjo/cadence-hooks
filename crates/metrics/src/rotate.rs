@@ -75,7 +75,8 @@ pub const STALE_SESSION_STATE_DAYS: u64 = 7;
 /// The `state/` parents whose per-session dirs the sweep may remove:
 /// `subagents/<session>/` (`log-subagent` Start markers), `bypass/<session>/`
 /// (once-per-session bypass claims), `commits/<session>/` (the per-session
-/// commit counter, cameronsjo/cadence-hooks#1599), and `outcomes/<session>/`
+/// commit counter, cameronsjo/cadence-hooks#1599, and the billed ids and offset
+/// an ended session keeps for a resume, cameronsjo/cadence-hooks#1786), and `outcomes/<session>/`
 /// (guard fires waiting for the next call, cameronsjo/cadence-hooks#1602).
 pub const SESSION_STATE_PARENTS: [&str; 4] =
     ["subagents", "bypass", "commits", crate::guard_outcome::KIND];
@@ -1268,8 +1269,8 @@ fn newest_mtime(path: &Path, depth: usize) -> Option<SystemTime> {
 }
 
 /// Remove `state/<parent>/<session>/` dirs whose newest entry is older than
-/// [`STALE_SESSION_STATE_DAYS`]: sessions that never reached SessionEnd. Only
-/// real directories (never a symlink) whose names pass
+/// [`STALE_SESSION_STATE_DAYS`]: sessions that never reached SessionEnd, and
+/// the commit state an ended one keeps for a resume. Only real directories (never a symlink) whose names pass
 /// [`common::is_safe_session_id`], under real parent directories.
 pub(crate) fn sweep_session_state(state: &Path, now: i64) -> (usize, Vec<String>) {
     let cutoff =
