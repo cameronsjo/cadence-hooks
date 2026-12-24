@@ -18,11 +18,11 @@ In `warn-unreviewed-ready-flip`, a clean marker SHALL count only when the accoun
 ## ADDED Requirements
 
 ### Requirement: Open findings in review markers
-`warn-unreviewed-ready-flip` SHALL NOT count a clean marker while any reviewer's newest marker by the signed-in account, at any head, has `crit` or `imp` above 0. A joined marker is the newest marker of each seat it names, and a plugin prefix or `-generic` suffix names the same seat. A marker for an earlier head SHALL replace a seat's marker at the current head only when it has findings and that one is clean.
+`warn-unreviewed-ready-flip` SHALL NOT count a clean marker while a marker by the signed-in account, at any head, has `crit` or `imp` above 0 and its reviewer has not answered it. A reviewer's later marker SHALL answer an earlier one only when it names the same head or the current head. A joined marker speaks for each seat it names, and a plugin prefix or `-generic` suffix names the same seat.
 
 #### Scenario: Another reviewer's finding
 - **WHEN** PR 5's head has a clean `pr-reviewer` marker and a `security-reviewer` marker with `crit=0 imp=1`
-- **THEN** the hook nudges that a reviewer's newest marker still reports `crit=0 imp=1`
+- **THEN** the hook nudges that a reviewer's marker still reports `crit=0 imp=1`
 
 #### Scenario: Finding from before a push
 - **WHEN** the newest `security-reviewer` marker names an earlier head with `imp=1` and the current head has only a clean `pr-reviewer` marker
@@ -34,6 +34,10 @@ In `warn-unreviewed-ready-flip`, a clean marker SHALL count only when the accoun
 
 #### Scenario: Late clean marker for an earlier head
 - **WHEN** a `security-reviewer` marker with `imp=1` at the current head is followed by a clean `security-reviewer` marker naming an earlier head
+- **THEN** the hook nudges
+
+#### Scenario: Late clean marker for a head before the finding's
+- **WHEN** a push follows a `security-reviewer` marker with `imp=1`, and that reviewer's later clean marker names neither the finding's head nor the current one
 - **THEN** the hook nudges
 
 ### Requirement: Open findings nudge text

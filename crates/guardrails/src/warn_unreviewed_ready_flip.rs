@@ -7,7 +7,7 @@
 //! —`<!-- cadence-review: <reviewer> head=<40-char SHA> crit=<n> imp=<n> -->` — and
 //! "reviewed" means that marker reads `crit=0 imp=0` on the current head,
 //! names a code or security reviewer ([`names_review_seat`]), and no
-//! reviewer's newest marker still reports findings ([`open_findings`]), or
+//! reviewer's marker still reports open findings ([`open_findings`]), or
 //! a non-author human review is APPROVED on it — and no reviewer's latest
 //! decisive review is `CHANGES_REQUESTED`
 //! (`cadence-forge:review-loop` § What "reviewed" means). Only markers posted
@@ -192,41 +192,40 @@ struct OpenFinding {
     review_seat: bool,
 }
 
-/// Every marker by the signed-in account that is still some seat's newest one
-/// and is not clean.
+/// Every marker by the signed-in account that reports findings its seat has
+/// not answered.
 ///
 /// Markers at any head are read, because a push does not fix a finding: it
-/// stays open until the seat that made it reviews again. A joined marker is
-/// the newest word of each seat it names. A seat's later marker at the same
-/// head replaces its earlier one, which is how a re-review or a dismissal the
-/// operator agreed to is recorded. A review started before a push can post after
-/// the one that followed it, so a marker for an earlier `head` replaces one at
-/// `head` only to add a finding to a clean one.
+/// stays open until the seat that made it reviews again. A joined marker speaks
+/// for each seat it names. A seat's later marker at the same head replaces its
+/// earlier one, which is how a re-review or a dismissal the operator agreed to
+/// is recorded, and one at `head` replaces all of its earlier ones. A review
+/// started before a push can post after the one that followed it, so a marker
+/// for any other head answers only the findings at that head.
 ///
 /// Only the newest 100 reviews are read ([`PR_STATE_QUERY`]), so a finding
 /// older than that is not seen.
 fn open_findings(reviews: &[ParsedReview], head: &str) -> Vec<OpenFinding> {
     // Reviews arrive oldest first, so a later one replaces the earlier.
-    let mut newest: BTreeMap<String, usize> = BTreeMap::new();
+    let mut standing: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, review) in reviews.iter().enumerate() {
         let Some(marker) = own_marker(review) else {
             continue;
         };
-        let earlier = &marker["head"] != head;
+        let answers = |j: usize| {
+            &marker["head"] == head
+                || own_marker(&reviews[j]).is_some_and(|m| m["head"] == marker["head"])
+        };
         for seat in marker["reviewer"].split('+') {
-            let seat = base_seat(seat).to_string();
-            let stands = newest
-                .get(&seat)
-                .and_then(|&j| own_marker(&reviews[j]))
-                .is_some_and(|m| &m["head"] == head && (is_clean(&marker) || !is_clean(&m)));
-            if !(earlier && stands) {
-                newest.insert(seat, i);
-            }
+            let markers = standing.entry(base_seat(seat).to_string()).or_default();
+            markers.retain(|&j| !answers(j));
+            markers.push(i);
         }
     }
     let count = |digits: &str| digits.parse().unwrap_or(u32::MAX);
-    newest
+    standing
         .into_values()
+        .flatten()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter_map(|i| own_marker(&reviews[i]))
@@ -693,9 +692,9 @@ fn open_findings_sentence(findings: &[OpenFinding], head: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        " A reviewer's newest `cadence-review` marker still reports findings: {listed}. Another \
+        " A reviewer's `cadence-review` marker still reports findings: {listed}. Another \
          reviewer's clean marker or a new push does not clear them. Fix them, have the same \
-         reviewer check again, and post its new marker. If the operator agreed to dismiss a \
+         reviewer check this SHA, and post its new marker. If the operator agreed to dismiss a \
          finding, post that reviewer's marker again without it."
     )
 }
@@ -3028,6 +3027,24 @@ mod tests {
             (OPERATOR, "pr-reviewer", EARLIER, 0, 1),
         ]);
         assert!(eval("gh pr merge 5", &gh).is_some());
+    }
+
+    #[test]
+    fn a_clean_marker_clears_only_findings_at_its_head_or_the_current_one() {
+        const OLDER: &str = "dddddddddddddddddddddddddddddddddddddddd";
+        let by = |head, imp| (OPERATOR, "security-reviewer", head, 0, imp);
+        let flip = |rows: &[(&'static str, &'static str, &'static str, u32, u32)]| {
+            let reviewed = [(OPERATOR, "pr-reviewer", NOW, 0, 0)];
+            eval("gh pr ready 5", &marked(&[&reviewed[..], rows].concat()))
+        };
+        for late in [vec![by(OLDER, 0)], vec![by(OLDER, 1), by(OLDER, 0)]] {
+            let rows = [&[by(EARLIER, 1)][..], &late[..]].concat();
+            let msg = flip(&rows).expect("open finding");
+            assert!(msg.contains("earlier head eeeeeee"), "{late:?}: {msg}");
+        }
+        for clean_at in [EARLIER, NOW] {
+            assert_eq!(flip(&[by(EARLIER, 1), by(clean_at, 0)]), None, "{clean_at}");
+        }
     }
 
     #[test]
