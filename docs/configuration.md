@@ -467,3 +467,21 @@ Every guard bypass — a `dismiss-*` snooze being **armed**, and an operation la
 Each line carries `event` (`armed` | `used`), the `hook` (guard) and `mechanism` (`dismiss-enforce-worktree`, `CADENCE_ALLOW_MAIN`, `confirm-retry`, …), the `kind` (`dismissal` | `env_switch` | `confirmed`), the `sessionId`, the repo **basename**, the user-authored `reason`, and the expiry. Following the denial log's **privacy-by-construction** contract, it never records a command, file path, or edited content — only which guard was bypassed, how, and why.
 
 Writes are fully fail-open (ADR-0001): an unwritable metrics dir degrades to a no-op and never perturbs the operation or its exit code. The log lives under the metrics directory (`CADENCE_METRICS_DIR`, else `<config_dir>/metrics`).
+
+## Rule names in the denial log
+
+Each `denials.jsonl` row has a `rule` field that says which rule of the hook produced its `decision`. The name is a fixed string in the hook's source, never taken from the command, and is unique within the hook, so read it together with `hook`. A hook that names no rules yet writes null; `git-safety` and `warn-overshare` name theirs. Rows older than the field do not have it.
+
+| Hook | Decision | Rules |
+|---|---|---|
+| `git-safety` | `deny` | `force-push-protected`, `mirror-push`, `delete-protected-remote`, `delete-protected-local`, `repoint-protected`, `rewrite-history`, `reset-hard`, `checkout-all`, `restore-all`, `clean-force`, `reflog-expire`, `gc-prune-now` |
+| `git-safety` | `nudge` | `force-push`, `restore-paths`, `checkout-paths`, `forced-switch`, `reset`, `rebase`, `amend`, `stash-drop`, `branch-delete`, `remote-remove`, `update-ref-stdin`, `update-ref-delete`, `git-in-script` |
+| `warn-overshare` | `nudge` | `push`, `post`, `commit-naming-push`, `field-report` |
+
+A row has one rule. When a command trips several, a block's rule wins over a nudge's, and otherwise the first one the hook found is recorded. `commit-naming-push` is a commit whose command text contains `push`, so its message may only mention one. `git-in-script` is a finding that rests only on the text of a script file the command runs. Treat the names as a contract: renaming one splits its counts.
+
+Count them with:
+
+```bash
+cadence-hooks metrics cat denials | jq -r '[.hook, .decision, .rule // "-"] | @tsv' | sort | uniq -c | sort -rn
+```

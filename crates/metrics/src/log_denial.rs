@@ -46,7 +46,17 @@ use serde_json::{Value, json};
 /// per-decision tally alongside the winning `decision`. `targets` stays the
 /// number *judged*, which is deliberately not recoverable from the tally: an
 /// `Allow` target is judged and never tallied.
-pub fn log_denial(hook: &str, event: HookEvent, input: &HookInput, outcomes: &[Outcome]) {
+///
+/// `rule` names which rule of the hook decided the winning outcome
+/// ([`cadence_hooks_core::CheckResult::rule`]), or is `None` for a hook that
+/// names none.
+pub fn log_denial(
+    hook: &str,
+    event: HookEvent,
+    input: &HookInput,
+    outcomes: &[Outcome],
+    rule: Option<&'static str>,
+) {
     let winner = strictest(outcomes);
     if winner == Outcome::Allow {
         return;
@@ -56,7 +66,7 @@ pub fn log_denial(hook: &str, event: HookEvent, input: &HookInput, outcomes: &[O
         return;
     };
 
-    let record = build_denial_record(hook, event, input, decision, outcomes, nudges_on);
+    let record = build_denial_record(hook, event, input, decision, outcomes, nudges_on, rule);
 
     let dir = common::metrics_dir();
     common::append_row(&dir, "denials.jsonl", &record);
@@ -107,6 +117,7 @@ fn build_denial_record(
     decision: &str,
     outcomes: &[Outcome],
     nudges_on: bool,
+    rule: Option<&'static str>,
 ) -> Value {
     json!({
         "ts": common::utc_timestamp(),
@@ -114,6 +125,9 @@ fn build_denial_record(
         "event": event.name(),
         // The strictest decision across targets — what the tool call got.
         "decision": decision,
+        // The rule behind that decision: a fixed string in the hook's source,
+        // never built from the payload. Null when the hook names none.
+        "rule": rule,
         "tool": input.tool_name(),
         "repo": common::repo_basename(input.cwd.as_deref()),
         "sessionId": input.session_id(),
@@ -184,6 +198,23 @@ mod tests {
         }
     }
 
+    /// A hook that names no rule still writes the key, so a reader can tell
+    /// "no rule named" from a row older than the field.
+    #[test]
+    fn a_row_without_a_rule_records_null() {
+        let rec = build_denial_record(
+            "terminology",
+            HookEvent::PreToolUse,
+            &edit_input(),
+            "nudge",
+            &[Outcome::Nudge],
+            true,
+            None,
+        );
+        assert!(rec.as_object().unwrap().contains_key("rule"));
+        assert!(rec["rule"].is_null());
+    }
+
     // --- decision_for ---
 
     #[test]
@@ -223,6 +254,7 @@ mod tests {
             "deny",
             &[Outcome::Block],
             true,
+            None,
         );
         assert_eq!(rec["hook"], "terminology");
         assert_eq!(rec["event"], "PreToolUse");
@@ -245,6 +277,7 @@ mod tests {
             "deny",
             &[Outcome::Block],
             true,
+            None,
         );
         let obj = rec.as_object().expect("record is an object");
         for forbidden in ["command", "file_path", "filePath", "content", "new_string"] {
@@ -284,6 +317,7 @@ mod tests {
             "deny",
             &[Outcome::Block],
             true,
+            None,
         );
         assert!(rec["agentId"].is_null());
     }
@@ -334,10 +368,12 @@ mod tests {
                 HookEvent::PreToolUse,
                 &edit_input(),
                 &[Outcome::Block],
+                Some("a-rule"),
             );
         });
         let rows = read_lines(tmp.path());
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["rule"], "a-rule");
         assert_eq!(rows[0]["decision"], "deny");
         assert_eq!(rows[0]["hook"], "terminology");
     }
@@ -353,6 +389,7 @@ mod tests {
             "deny",
             &[Outcome::Block; 37],
             true,
+            None,
         );
         assert_eq!(rec["targets"], 37);
         // A count, not a path list — the privacy contract is unchanged.
@@ -375,6 +412,7 @@ mod tests {
             "deny",
             &outcomes,
             true,
+            None,
         );
 
         assert_eq!(rec["decision"], "deny", "the tool call was blocked");
@@ -394,6 +432,7 @@ mod tests {
             "deny",
             &outcomes,
             true,
+            None,
         );
         assert_eq!(rec["decisions"], json!({"deny": 1}));
         assert_eq!(rec["targets"], 3);
@@ -437,6 +476,7 @@ mod tests {
                 HookEvent::PreToolUse,
                 &edit_input(),
                 &[Outcome::Block; 500],
+                None,
             );
         });
         let rows = read_lines(tmp.path());
@@ -453,6 +493,7 @@ mod tests {
                 HookEvent::PreToolUse,
                 &edit_input(),
                 &[Outcome::Allow],
+                None,
             );
         });
         assert!(
@@ -472,6 +513,7 @@ mod tests {
                 HookEvent::PreToolUse,
                 &edit_input(),
                 &[Outcome::Nudge],
+                None,
             );
         });
         let rows = read_lines(tmp.path());
@@ -490,6 +532,7 @@ mod tests {
                 HookEvent::PreToolUse,
                 &edit_input(),
                 &[Outcome::Nudge],
+                None,
             );
         });
         assert_eq!(read_lines(tmp.path()).len(), 2);
@@ -505,6 +548,7 @@ mod tests {
                     HookEvent::PreToolUse,
                     &edit_input(),
                     &[Outcome::Nudge],
+                    None,
                 );
             });
         }
@@ -519,6 +563,7 @@ mod tests {
                 HookEvent::PreToolUse,
                 &edit_input(),
                 &[Outcome::Block],
+                None,
             );
         });
         let rows = read_lines(tmp.path());

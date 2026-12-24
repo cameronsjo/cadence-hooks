@@ -493,6 +493,7 @@ fn append_concurrently(dir: &Path, during: impl FnOnce()) -> Vec<String> {
                         HookEvent::PreToolUse,
                         &input,
                         &[Outcome::Block],
+                        None,
                     );
                     n += 1;
                     written.fetch_add(1, Ordering::SeqCst);

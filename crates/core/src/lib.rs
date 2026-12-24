@@ -2155,6 +2155,13 @@ pub struct CheckResult {
     /// what happens. A `group` does not render it; no hook that sets it can
     /// join one.
     pub system_message: Option<String>,
+    /// Which rule of the hook decided, recorded in the `rule` field of its
+    /// `denials.jsonl` row (cameronsjo/cadence-hooks#1754). A short kebab-case
+    /// name, unique within the hook: readers count by it, so renaming one
+    /// splits its history. `&'static str` keeps it a string in the source; it
+    /// must never be built from the payload, which the ledger does not record.
+    /// `None` for an allow, and for a hook that names no rules yet.
+    pub rule: Option<&'static str>,
 }
 
 impl CheckResult {
@@ -2166,6 +2173,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2177,6 +2185,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2188,6 +2197,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2202,6 +2212,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2217,6 +2228,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2232,6 +2244,7 @@ impl CheckResult {
             bypass: Some(bypass),
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2271,6 +2284,13 @@ impl CheckResult {
 
     pub fn with_bypass(mut self, bypass: BypassProvenance) -> Self {
         self.bypass = Some(bypass);
+        self
+    }
+
+    /// Name the rule of this hook that decided, for the `denials.jsonl` row
+    /// (cameronsjo/cadence-hooks#1754). See [`CheckResult::rule`].
+    pub fn with_rule(mut self, rule: &'static str) -> Self {
+        self.rule = Some(rule);
         self
     }
 }
