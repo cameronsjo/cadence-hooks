@@ -66,18 +66,12 @@
 //!   name. A file `sops` can decrypt holds secrets whatever it is called, a
 //!   name-shape gate is another enumeration of someone else's surface, and a
 //!   rename or a symlink would walk straight past it.
-//! - A **script file** the command runs by a literal path (`bash F`, `./F`,
-//!   `source F`) is read too (cadence-hooks#1639), by a narrower rule: it blocks
-//!   only on a decrypt whose output certainly reaches the transcript
-//!   ([`printed_segments`]). That is a bare decrypt, one piped to a command that
-//!   prints its input ([`prints_its_input`]), or one a function or substitution
-//!   hands to such a command. The typed form refuses every unknown consumer; a
-//!   script passes there, because deploy scripts pipe secrets to `kubectl apply`
-//!   or a file all day and print nothing.
-//!   What the script later does with a stored value is not followed, nor is a
-//!   branch that may not run or a script it runs. A file that cannot be read, or
-//!   that the same command writes before running it, is not judged, and a script
-//!   on its own repo's committed list passes.
+//! - Only a decrypt in the **Bash command text** blocks. One inside a script
+//!   file the command runs (`bash scripts/foo.sh`) never does: following a
+//!   script's functions, branches and redirects is guesswork, and most scripts
+//!   store the secret or hand it on. The plain case, a top-level decrypt that
+//!   nothing takes off stdout, gets a nudge ([`script_nudge`],
+//!   cadence-hooks#1639); every other script passes in silence.
 //! - A decrypt piped to an allowed consumer *and* also carrying a redirect
 //!   (`sops -d f > /tmp/x | <allowed>`) is allowed. stdout goes to the file and
 //!   the consumer receives nothing, so the plaintext lands on disk unjudged.
@@ -102,13 +96,11 @@ use cadence_hooks_core::shell::{
     MAX_WRAPPER_DEPTH, UNRESOLVABLE_DIR, basename, brace_expansion_overflows, child_scripts,
     command_segments, command_segments_with_dirs, command_word, peel_command_runners,
     resolved_readings, shell_option_takes_value, skip_transparent_prefixes,
-    split_segments_with_ops, split_segments_with_ops_joining_redirects, strip_comments,
-    strip_group_wrappers, substitution_bodies, tokenize,
+    split_segments_with_ops, split_segments_with_ops_joining_redirects, strip_group_wrappers,
+    tokenize,
 };
 use cadence_hooks_core::worktree::is_truthy;
 use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookInput};
-use regex::Regex;
-use std::sync::LazyLock;
 
 /// The returnable escape: set truthy to let a decrypt through deliberately.
 /// Named per-guard (not a blanket switch) so the bypass row says which control
@@ -148,7 +140,7 @@ fn parse_repo_consumers(text: &str) -> Vec<String> {
 }
 
 /// What the guard may vouch for in this repo, decided from committed state.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Vouch {
     /// Exact repo-relative script paths from the committed list.
     list: Vec<String>,
@@ -174,29 +166,6 @@ impl Vouch {
             return false;
         }
         script_is_committed_and_clean(&self.root, path)
-    }
-
-    /// True when the script at `path`, already resolved against the directory
-    /// it runs in, is a listed script that is tracked and clean.
-    fn vouches_for_file(&self, path: &std::path::Path) -> bool {
-        if self.list.is_empty() {
-            return false;
-        }
-        let (Ok(file), Ok(root)) = (
-            path.canonicalize(),
-            std::path::Path::new(&self.root).canonicalize(),
-        ) else {
-            return false;
-        };
-        let Some(relative) = file
-            .strip_prefix(&root)
-            .ok()
-            .and_then(std::path::Path::to_str)
-        else {
-            return false;
-        };
-        let relative = relative.replace('\\', "/");
-        self.list.contains(&relative) && script_is_committed_and_clean(&self.root, &relative)
     }
 }
 
@@ -274,11 +243,6 @@ const SHELL_WRAPPERS: &[&str] = &["sh", "bash", "zsh", "dash"];
 /// Blocks a `sops` decrypt whose plaintext is not consumed by an allowed tool.
 pub struct SopsDecryptGuard;
 
-/// The fix for a decrypt inside a script file, ahead of the general message's.
-const SCRIPT_FIX: &str = "In a script: store the value (`x=$(sops -d …)`) and hand it to its \
-     consumer without printing it. A script reviewed as never printing the secret can be listed in \
-     the repo's committed `.cadence/sops-consumers`.\n   ";
-
 fn block_message(found: &str, ignored_list: bool) -> String {
     let ignored = if ignored_list {
         "Note: uncommitted changes to .cadence/sops-consumers are ignored; only the committed list counts.\n   "
@@ -294,8 +258,7 @@ fn block_message(found: &str, ignored_list: bool) -> String {
          `.cadence/sops-consumers`); nothing composes, so `sed`/`grep`/a new script name \
          will not pass however it redacts. If your task needs a credentialed check the \
          allowlist cannot express, run it from the operator's own terminal instead of \
-         working around this guard. A script file the command runs is read too, and blocks \
-         when it prints the decrypt.\n   \
+         working around this guard.\n   \
          What happens: `sops -d` writes the secret VALUES to stdout, and anything \
          that prints them — grep, cat, head, jq, a redirect — puts a live credential \
          into this session's transcript, where it must then be rotated.\n   \
@@ -394,144 +357,174 @@ const MAX_SCRIPT_BYTES: u64 = 64 << 10;
 /// Most script files one command has read.
 const MAX_SCRIPTS: usize = 4;
 
-/// Shells whose first operand is a script file they run.
-const SCRIPT_SHELLS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh"];
+/// A shell text's commands, each with the operator after it.
+type Segments = [(String, Option<&'static str>)];
 
-/// The first script file `command` runs that certainly prints a decrypt,
-/// described for the block message: the path as typed and the
-/// line. Script text is never quoted, so a script cannot speak through the
-/// message.
-fn unsafe_script_run(command: &str, cwd: &str) -> Option<String> {
-    let segments = command_segments_with_dirs(command, cwd);
-    // `T=$(./get-token.sh)` and `./render.sh | kubectl apply -f -` keep a
-    // script's output off the transcript, so only what this command prints
-    // counts.
-    let printed = printed_segments(command, &[], 0, true);
-    let printed_scripts: std::collections::HashSet<String> = printed
-        .iter()
-        .filter_map(|segment| script_operand(&segment.outer))
-        .collect();
-    // For a function this command sources and then calls.
-    let printed_calls: Vec<String> = printed
-        .iter()
-        .filter_map(|s| s.argv.first().cloned())
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    segments
-        .iter()
-        .enumerate()
-        .filter_map(|(index, (segment, dir))| {
-            let operand = script_operand(segment)?;
-            if !printed_scripts.contains(&operand) {
-                return None;
-            }
-            // The file on disk is not what will run if this command rewrites
-            // it first.
-            let rewritten = segments[..index]
-                .iter()
-                .any(|(earlier, _)| may_rewrite(earlier, &operand));
-            (!rewritten).then(|| (operand, dir.clone()))
-        })
-        .filter(|run| seen.insert(run.clone()))
-        .take(MAX_SCRIPTS)
-        .find_map(|(operand, dir)| {
-            let path = script_path(&operand, &dir)?;
-            let text = read_script(&path)?;
-            if !text.contains("sops") {
-                return None;
-            }
-            let found = printed_segments(&text, &printed_calls, 0, false)
-                .into_iter()
-                .find(|segment| certainly_decrypts_to_stdout(&segment.argv))?;
-            // The list that counts is the one in the script's own repo, which
-            // need not be the session's (a worktree, a `cd`).
-            let own_repo = load_vouch(path.parent().and_then(std::path::Path::to_str), "");
-            if own_repo.vouches_for_file(&path) {
-                return None;
-            }
-            let line =
-                line_of(&text, &found.text).map_or(String::new(), |n| format!(" at line {n}"));
-            Some(format!("a sops decrypt in the script {operand}{line}"))
-        })
+/// The nudge for the first script file `command` runs that prints a decrypt in
+/// a plain way. It names the script and line and never quotes the script, so a
+/// script cannot speak through it.
+fn script_nudge(command: &str, cwd: &str, vouched: &Vouch) -> Option<String> {
+    let typed = split_segments_with_ops_joining_redirects(command);
+    let mut runs = printed_commands(&typed)
+        .into_iter()
+        .filter_map(|index| Some((index, script_operand(&typed[index].0)?)))
+        .take(MAX_SCRIPTS);
+    runs.find_map(|(index, operand)| {
+        // A command that names the script before running it may be writing it,
+        // and then the file on disk is not what runs.
+        let name = basename(&operand);
+        let may_be_rewritten = typed[..index].iter().any(|(earlier, _)| {
+            earlier.contains(name) && !earlier.trim_start().starts_with("chmod ")
+        });
+        if may_be_rewritten || vouched.vouches(&operand) {
+            return None;
+        }
+        // The directory this run starts in, after any `cd` before it. A
+        // heredoc's body is already gone, so its opener must go too.
+        let mut before: String = typed[..index]
+            .iter()
+            .filter(|(earlier, _)| !earlier.contains("<<"))
+            .flat_map(|(earlier, op)| [earlier.as_str(), op.unwrap_or("")])
+            .collect();
+        before.push_str("true");
+        let (_, dir) = command_segments_with_dirs(&before, cwd).pop()?;
+        if &*dir == UNRESOLVABLE_DIR {
+            return None;
+        }
+        let text = read_script(&std::path::Path::new(&*dir).join(&operand))?;
+        if !text.contains("sops") {
+            return None;
+        }
+        let script = split_segments_with_ops_joining_redirects(&text);
+        let decrypt = printed_commands(&script)
+            .into_iter()
+            .map(|at| script[at].0.trim())
+            .find(|segment| decrypts_to_stdout(peel_command_runners(&tokenize(segment))))?;
+        let line = line_of(&text, decrypt).map_or(String::new(), |n| format!(" line {n}"));
+        Some(format!(
+            "guard-sops-decrypt: {operand}{line} runs a sops decrypt that can print secret \
+             values into this session's transcript. The command was not blocked. To keep them \
+             out, store the value in the script (`x=$(sops -d …)`) and hand it to its consumer \
+             without printing it, or send the script's output to a file. If a value was \
+             printed, tell the operator so it can be rotated."
+        ))
+    })
 }
 
-/// Whether `segment` looks like it writes the script `operand`: a redirect, or
-/// a command that replaces files, naming the same file name.
-fn may_rewrite(segment: &str, operand: &str) -> bool {
-    let name = basename(operand);
-    let redirected = segment.split('>').skip(1).any(|target| {
-        let word = target.split_whitespace().next().unwrap_or("");
-        basename(word.trim_matches(['"', '\''])) == name
-    });
-    if redirected {
-        return true;
+/// The indexes of the plain top-level commands whose stdout stays on the
+/// text's own stdout. Left out: a command that is redirected, piped to
+/// anything but [`prints_its_input`], or inside a function, group,
+/// substitution, loop or branch, and everything after an unconditional
+/// `exit`, `return` or `exec`. Leaving one out only costs a nudge.
+fn printed_commands(segments: &Segments) -> Vec<usize> {
+    // Read from the end, so each stage already knows whether the next prints.
+    let mut kept = vec![false; segments.len()];
+    for index in (0..segments.len()).rev() {
+        let (segment, op) = &segments[index];
+        kept[index] = !segment
+            .replace("2>&1", "")
+            .replace("2>/dev/null", "")
+            .contains('>')
+            && (*op != Some("|")
+                || segments
+                    .get(index + 1)
+                    .is_some_and(|(next, _)| prints_its_input(next))
+                    && kept[index + 1]);
     }
-    let tokens = tokenize(strip_group_wrappers(segment));
+    let mut found = Vec::new();
+    let mut open = Vec::new();
+    for (index, (segment, _)) in segments.iter().enumerate() {
+        let nested = !open.is_empty();
+        track_nesting(segment, &mut open);
+        if nested || !open.is_empty() || segment.contains(['(', '`']) {
+            continue;
+        }
+        let word = segment.split_whitespace().next().unwrap_or("");
+        let conditional = index > 0 && matches!(segments[index - 1].1, Some("&&" | "||" | "|"));
+        if !conditional && matches!(word, "exit" | "return" | "exec") {
+            break;
+        }
+        if kept[index] {
+            found.push(index);
+        }
+    }
+    found
+}
+
+/// Update `open`, the brackets and compound commands (`w`) still open, with
+/// `segment`. A closer that does not match the innermost one, such as a `case`
+/// label's `)`, closes nothing.
+fn track_nesting(segment: &str, open: &mut Vec<char>) {
+    let close = |opener: char, open: &mut Vec<char>| {
+        if open.last() == Some(&opener) {
+            open.pop();
+        }
+    };
+    for word in segment.split_whitespace() {
+        match word.trim_end_matches(')') {
+            "if" | "for" | "while" | "until" | "case" | "select" => open.push('w'),
+            "fi" | "done" | "esac" => close('w', open),
+            "then" | "do" | "else" | "elif" | "!" | "{" => continue,
+            // `f() for …`: a function whose body is the loop itself.
+            header if header.ends_with('(') => continue,
+            _ => {}
+        }
+        break;
+    }
+    for c in segment.chars() {
+        match c {
+            '(' | '{' => open.push(c),
+            ')' => close('(', open),
+            '}' => close('{', open),
+            _ => {}
+        }
+    }
+}
+
+/// Whether this pipeline stage plainly prints what it reads. An unknown
+/// command is a no: the reverse of [`consumer_is_allowed`], because a script
+/// that pipes a secret to `kubectl apply` prints nothing and earns no nudge.
+fn prints_its_input(segment: &str) -> bool {
+    let tokens = tokenize(segment);
     let argv = peel_command_runners(&tokens);
     let Some(first) = argv.first() else {
         return false;
     };
-    let writes = match command_word(first).as_ref() {
-        // Only the last operand is written, or a file of the same name in it.
-        "cp" | "mv" | "install" | "ln" => {
-            let into_directory = argv.last().is_some_and(|w| w == "." || w.ends_with('/'));
-            return if into_directory {
-                argv[1..].iter().any(|w| basename(w) == name)
-            } else {
-                argv.last().is_some_and(|w| basename(w) == name)
-            };
-        }
-        "tee" | "curl" | "wget" => true,
-        "sed" | "perl" => argv[1..]
+    match command_word(first).as_ref() {
+        "bat" | "cat" | "head" | "less" | "more" | "tail" | "tee" => true,
+        // Not when an option may print a count, a file name or a part.
+        "grep" | "egrep" | "rg" => !argv[1..].iter().any(|word| {
+            word.starts_with("--")
+                || (word.starts_with('-') && word.contains(['c', 'l', 'L', 'o', 'q', 'r']))
+        }),
+        // Only a program that is a bare path (`.`, `.db.password`) prints values.
+        "jq" | "yq" => argv[1..]
             .iter()
-            .any(|w| w.starts_with("-i") || w.starts_with("-pi")),
-        "git" => argv[1..].iter().any(|w| w == "checkout" || w == "restore"),
+            .find(|word| !word.starts_with('-'))
+            .is_some_and(|program| {
+                program.starts_with('.')
+                    && program
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-[]\"".contains(c))
+            }),
         _ => false,
-    };
-    writes && argv[1..].iter().any(|w| basename(w) == name)
+    }
 }
 
-/// Words that can stand in front of a command without being one.
-const SHELL_KEYWORDS: &[&str] = &["if", "elif", "while", "until", "then", "else", "do", "!"];
-
-/// `tokens` from the command word on: past keywords, a case label (`show)`),
-/// assignments and runners.
-fn command_argv(tokens: &[String]) -> &[String] {
-    // `case W in label) cmd`, all on one line.
-    let tokens = match tokens.iter().position(|t| t == "in") {
-        Some(at) if tokens[0] == "case" => &tokens[at + 1..],
-        _ => tokens,
-    };
-    let start = tokens
-        .iter()
-        .position(|t| {
-            let label = t.ends_with(')') && !t.contains('(');
-            !label && !SHELL_KEYWORDS.contains(&t.as_str())
-        })
-        .unwrap_or(tokens.len());
-    peel_command_runners(&tokens[start..])
-}
-
-/// The script file a segment runs, when it is spelled literally: `bash F` (and
-/// the other [`SCRIPT_SHELLS`]), `source F`, `. F`, or a command word holding a
-/// `/`. `None` for `-c` (its script is already in the command text), stdin, and
-/// a path carrying an expansion.
-///
-// debt: git-safety's `script_operand`/`read_script` do nearly the same job and
-// are private to their crate. Share one reader in core once a third guard
-// reads script files.
+/// The script file a segment runs, when spelled literally: `bash F`,
+/// `source F`, `. F`, or a command word holding a `/`.
 fn script_operand(segment: &str) -> Option<String> {
-    let tokens = tokenize(strip_group_wrappers(segment));
-    let argv = command_argv(&tokens);
+    let tokens = tokenize(segment);
+    let argv = peel_command_runners(&tokens);
     let first = argv.first()?;
     let word = command_word(first);
-    let operand = if SCRIPT_SHELLS.contains(&word.as_ref()) {
+    let operand = if SHELL_WRAPPERS.contains(&word.as_ref()) {
         let operand = shell_first_operand(&word, &argv[1..])?;
         // `-c` takes its script inline, and `-n` only checks the syntax.
-        let runs_no_file = argv[1..].iter().take_while(|w| *w != operand).any(|w| {
-            matches!(w.as_str(), "noexec" | "--help" | "--version")
-                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['c', 'n']))
-        });
+        let runs_no_file = argv[1..]
+            .iter()
+            .take_while(|w| *w != operand)
+            .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(['c', 'n']));
         if runs_no_file {
             return None;
         }
@@ -543,33 +536,16 @@ fn script_operand(segment: &str) -> Option<String> {
     } else {
         return None;
     };
-    // `bash F>out`: the redirect is glued to the path.
-    let operand = operand.split('>').next().unwrap_or(operand);
-    let literal = !operand.is_empty()
-        && !operand.contains(['$', '`', '*', '?', '[', '<'])
-        && !operand.starts_with('~');
-    literal.then(|| operand.to_string())
-}
-
-/// Where a script operand points when run from `dir`; `None` when that
-/// directory is not known.
-fn script_path(operand: &str, dir: &str) -> Option<std::path::PathBuf> {
-    let path = std::path::Path::new(operand);
-    if path.is_absolute() {
-        return Some(path.to_path_buf());
-    }
-    (dir != UNRESOLVABLE_DIR && !dir.is_empty()).then(|| std::path::Path::new(dir).join(path))
+    (!operand.contains(['$', '`', '*', '?', '[', '<', '~'])).then(|| operand.clone())
 }
 
 /// The text of a script file. `None` when it is missing, not regular, too
 /// large, not UTF-8, or opens with a shebang for something other than a shell.
 fn read_script(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SCRIPT_BYTES {
+    if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    // Bounded by the read too: a file can grow after the size check.
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
@@ -580,478 +556,27 @@ fn read_script(path: &std::path::Path) -> Option<String> {
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
-    let other_language = text
-        .lines()
-        .next()
-        .and_then(|line| line.strip_prefix("#!"))
-        .is_some_and(|shebang| {
-            !shebang
-                .split_whitespace()
-                .any(|word| SCRIPT_SHELLS.contains(&basename(word)))
-        });
-    (!other_language).then_some(text)
-}
-
-/// A function's header, up to the `{` or `(` that opens its body (group 3) or
-/// the end of the line.
-static FUNCTION_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^(?:function\s+([\w:.-]+)\s*(?:\(\s*\))?|([\w:.-]+)\s*\(\s*\))\s*(\{(?:\s|$)|\(|$)",
-    )
-    .expect("valid regex")
-});
-
-/// A jq or yq program that is only a path (`.`, `.db.password`, `.a[0]`), so
-/// its output is the value itself. Any other program may print key names only.
-static VALUE_PATH: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^\.[\w.\[\]"-]*$"#).expect("valid regex"));
-
-/// Commands that copy their input to stdout.
-const COPIERS: &[&str] = &[
-    "bat", "cat", "head", "less", "more", "nl", "sort", "tac", "tail", "tee", "uniq",
-];
-
-/// Whether this command certainly prints what it reads. An unknown command, or
-/// one that prints a count, a match or a computed value, is a no: the script
-/// reader refuses only output it can follow to the transcript, so this is the
-/// reverse of [`consumer_is_allowed`].
-fn prints_its_input(argv: &[String]) -> bool {
-    let Some(first) = argv.first() else {
-        return false;
+    let is_shell = match text.lines().next().and_then(|line| line.strip_prefix("#!")) {
+        Some(shebang) => shebang
+            .split_whitespace()
+            .any(|word| SHELL_WRAPPERS.contains(&basename(word))),
+        None => true,
     };
-    let options = || argv[1..].iter().filter(|w| w.starts_with('-'));
-    match command_word(first).as_ref() {
-        "sort" if options().any(|w| w.starts_with("-o") || w.starts_with("--output")) => false,
-        "grep" | "egrep" | "fgrep" | "rg" => !options().any(|w| match w.strip_prefix("--") {
-            Some(long) => [
-                "count",
-                "files",
-                "only-matching",
-                "quiet",
-                "replace",
-                "silent",
-            ]
-            .iter()
-            .any(|quiet| long.starts_with(quiet)),
-            // `-r` replaces the match in `rg`, and makes `grep` read files.
-            None => w.contains(['c', 'l', 'L', 'o', 'q', 'r']),
-        }),
-        "jq" | "yq" => argv[1..].iter().any(|w| VALUE_PATH.is_match(w)),
-        word => COPIERS.contains(&word),
-    }
+    is_shell.then_some(text)
 }
 
-/// One command of a script. A substitution stays whole inside its segment.
-struct Segment {
-    /// As written.
-    text: String,
-    /// `text` without the bodies of its unquoted substitutions and arrays, so
-    /// `x=$(sudo sops -d f)` does not read as a `sops` command.
-    outer: String,
-    /// `text` with quoted and substituted characters blanked.
-    bare: String,
-    op: Option<&'static str>,
-    argv: Vec<String>,
-    /// Its stdout goes to a file or another descriptor.
-    redirected: bool,
-}
-
-/// An open quote or bracket while [`segments_of`] reads: its closer, whether a
-/// backslash escapes in it, and its open `case`s, whose labels end in a `)`
-/// that closes nothing.
-struct Open {
-    closer: char,
-    escapes: bool,
-    cases: usize,
-}
-
-/// `script`'s commands. The shared splitter cuts inside an unquoted `$( … )`;
-/// those pieces are joined again here.
-fn segments_of(script: &str) -> Vec<Segment> {
-    let mut segments = Vec::new();
-    let mut open: Vec<Open> = Vec::new();
-    let (mut text, mut outer, mut bare) = (String::new(), String::new(), String::new());
-    for (piece, op) in split_segments_with_ops_joining_redirects(&strip_comments(script)) {
-        // The joining operator is read with the piece: it ends a word.
-        let own = piece.len();
-        let piece = piece + op.unwrap_or("");
-        let mut previous = '\n';
-        let mut word = String::new();
-        let mut chars = piece.char_indices();
-        while let Some((index, c)) = chars.next() {
-            if index >= own && open.is_empty() {
-                break;
-            }
-            let quoted =
-                |open: &[Open]| matches!(open.last(), Some(o) if matches!(o.closer, '"' | '\''));
-            let kept = open.first().is_none_or(|o| matches!(o.closer, '"' | '\''));
-            let was_open = !open.is_empty();
-            let mut taken = String::from(c);
-            if c == '\\' && open.last().is_none_or(|o| o.escapes) {
-                taken.extend(chars.next().map(|(_, next)| next));
-                bare.push_str("xx");
-            } else {
-                if c.is_ascii_alphanumeric() {
-                    word.push(c);
-                } else {
-                    if let Some(o) = open.last_mut() {
-                        match word.as_str() {
-                            "case" => o.cases += 1,
-                            "esac" => o.cases = o.cases.saturating_sub(1),
-                            _ => {}
-                        }
-                    }
-                    word.clear();
-                }
-                let push = |open: &mut Vec<Open>, closer, escapes| {
-                    open.push(Open {
-                        closer,
-                        escapes,
-                        cases: 0,
-                    });
-                };
-                match (open.last(), c) {
-                    (Some(o), _) if c == o.closer => {
-                        if c != ')' || o.cases == 0 {
-                            open.pop();
-                        }
-                    }
-                    (Some(o), _) if o.closer == '\'' => {}
-                    (_, '`') => push(&mut open, '`', true),
-                    (_, '{') if previous == '$' => push(&mut open, '}', true),
-                    (_, '(') if previous == '$' => push(&mut open, ')', true),
-                    _ if quoted(&open) => {}
-                    (Some(o), '(') if o.closer != '}' => push(&mut open, ')', true),
-                    // `<(…)`, `a=(…)` and extended globs. Any other `(` groups
-                    // commands, which `groups` reads.
-                    (None, '(') if matches!(previous, '<' | '>' | '=' | '@' | '?' | '*' | '+') => {
-                        push(&mut open, ')', true);
-                    }
-                    (_, '"') => push(&mut open, '"', true),
-                    (_, '\'') => push(&mut open, '\'', previous == '$'),
-                    _ => {}
-                }
-                bare.push(if was_open || !open.is_empty() { 'x' } else { c });
-            }
-            if kept || open.is_empty() {
-                outer.push_str(&taken);
-            }
-            text.push_str(&taken);
-            previous = c;
-        }
-        // A quote still open where the splitter saw it closed: the two
-        // disagree, so nothing is claimed about this command.
-        let unread = open.last().is_some_and(|o| matches!(o.closer, '"' | '\''));
-        if open.is_empty() || unread {
-            if unread {
-                outer.clear();
-                bare.clear();
-                open.clear();
-            }
-            segments.push(Segment {
-                argv: command_argv(&tokenize(strip_group_wrappers(&outer))).to_vec(),
-                redirected: redirects_stdout(&bare),
-                text: std::mem::take(&mut text),
-                outer: std::mem::take(&mut outer),
-                bare: std::mem::take(&mut bare),
-                op,
-            });
-        }
-    }
-    segments
-}
-
-/// Whether the command whose [`Segment::bare`] text this is sends its stdout
-/// away. `2>err`, `2>&1` and `>&2` do not.
-fn redirects_stdout(bare: &str) -> bool {
-    bare.match_indices('>').any(|(at, _)| {
-        let before = &bare[..at];
-        if before.ends_with('>') {
-            return false;
-        }
-        let word = before.trim_end_matches(|c: char| c.is_ascii_digit());
-        // The `2` of `s2>f` belongs to the file name.
-        let descriptor = &before[word.len()..];
-        let alone = word.is_empty() || word.ends_with(|c: char| c.is_whitespace());
-        if alone && !matches!(descriptor, "" | "1") {
-            return false;
-        }
-        let target = bare[at..].trim_start_matches(['>', '|']).trim_start();
-        !["&1", "&2", "/dev/stdout", "/dev/stderr"]
-            .iter()
-            .any(|shown| target.starts_with(shown))
-    })
-}
-
-/// A function body or compound command that spans segments.
-struct Group {
-    parent: Option<usize>,
-    /// The word that ends it: `}`, `)`, `fi`, `done` or `esac`.
-    end: &'static str,
-    /// Open parentheses, for a `( … )` group.
-    parens: isize,
-    /// The function whose body this is.
-    function: Option<String>,
-    /// The segment that ends it, whose redirect or pipe takes its output.
-    closer: Option<usize>,
-    /// It holds commands that may not run: a `case` arm, or past a `then`.
-    maybe: bool,
-}
-
-/// The groups of a script, and for each segment the innermost group holding it
-/// and whether it may not run. In a `typed` command, `cd x && bash f.sh` is taken
-/// to run; in a script file, nothing after `&&` is.
-fn groups(segments: &[Segment], typed: bool) -> (Vec<Group>, Vec<(Option<usize>, bool)>) {
-    let mut all: Vec<Group> = Vec::new();
-    let mut places: Vec<(Option<usize>, bool)> = Vec::with_capacity(segments.len());
-    let mut current: Option<usize> = None;
-    // A function header whose body opens on a later line.
-    let mut header: Option<String> = None;
-    let mut guarded = false;
-    for (index, segment) in segments.iter().enumerate() {
-        // `command -v x && sops -d f` and `run || sops -d f` may not run, nor
-        // may the later stages of a pipe that starts there.
-        let before = index.checked_sub(1).map(|at| &segments[at]);
-        guarded = before.is_some_and(|before| match before.op {
-            Some("||") => true,
-            Some("&&") => {
-                let word = before.argv.first().map_or("", String::as_str);
-                !typed || guarded || matches!(word, "[" | "[[" | "test")
-            }
-            Some("|") => guarded,
-            _ => false,
-        });
-        let open = |all: &mut Vec<Group>, parent: Option<usize>, end, function: Option<String>| {
-            let inherited = function.is_none() && parent.is_some_and(|p| all[p].maybe);
-            all.push(Group {
-                parent,
-                end,
-                parens: 0,
-                closer: None,
-                maybe: end == "esac" || (function.is_none() && guarded) || inherited,
-                function,
-            });
-            Some(all.len() - 1)
-        };
-        let mut balance = paren_balance(&segment.bare);
-        let mut rest = segment.bare.trim();
-        // Of the parentheses from `rest` on, those this segment leaves open.
-        let mut unclosed = balance;
-        loop {
-            rest = rest.trim_start();
-            if let Some(found) = FUNCTION_HEADER.captures(rest) {
-                let name = found.get(1).or_else(|| found.get(2));
-                header = name.map(|n| n.as_str().to_string());
-                rest = &rest[found.get(3).map_or(rest.len(), |body| body.start())..];
-                continue;
-            }
-            if rest.starts_with("((") {
-                break;
-            }
-            if let Some(after) = rest.strip_prefix('(') {
-                let function = header.take();
-                if function.is_some() || unclosed > 0 {
-                    current = open(&mut all, current, ")", function);
-                }
-                unclosed -= 1;
-                rest = after;
-                continue;
-            }
-            let word = rest.split_whitespace().next().unwrap_or("");
-            if word.is_empty() {
-                break;
-            }
-            let function = header.take();
-            let after = &rest[word.len()..];
-            let ends = current.map(|at| all[at].end);
-            match word {
-                "{" => current = open(&mut all, current, "}", function),
-                "if" => current = open(&mut all, current, "fi", None),
-                "while" | "until" => current = open(&mut all, current, "done", None),
-                "for" | "select" => {
-                    current = open(&mut all, current, "done", None);
-                    break;
-                }
-                "case" => {
-                    current = open(&mut all, current, "esac", None);
-                    rest = after.split_once(" in").map_or("", |(_, arms)| arms);
-                    continue;
-                }
-                "then" => {
-                    if let Some(at) = current.filter(|_| ends == Some("fi")) {
-                        all[at].maybe = true;
-                    }
-                }
-                "else" | "elif" | "do" | "!" => {}
-                _ if ends == Some("esac") && word.ends_with(')') && !word.contains('(') => {}
-                _ => {
-                    if let Some(at) = current
-                        && word.trim_end_matches(')') == all[at].end
-                    {
-                        all[at].closer = Some(index);
-                        current = all[at].parent;
-                    }
-                    break;
-                }
-            }
-            rest = after;
-        }
-        let mut place = current;
-        while let Some(at) = current.filter(|&at| all[at].end == ")") {
-            all[at].parens += balance;
-            if all[at].parens > 0 {
-                break;
-            }
-            // Its last command: any redirect or pipe here is the group's too.
-            all[at].closer = Some(index);
-            balance = all[at].parens;
-            current = all[at].parent;
-            if all[at].function.is_none() {
-                place = current;
-            }
-            if balance == 0 {
-                break;
-            }
-        }
-        places.push((place, guarded || place.is_some_and(|at| all[at].maybe)));
-    }
-    (all, places)
-}
-
-/// Unclosed `(` in a [`Segment::bare`] text.
-fn paren_balance(bare: &str) -> isize {
-    bare.chars()
-        .map(|c| match c {
-            '(' => 1,
-            ')' => -1,
-            _ => 0,
+/// The 1-based line of `script` that `segment` starts, or else sits in.
+fn line_of(script: &str, segment: &str) -> Option<usize> {
+    let first = segment.lines().next()?;
+    script
+        .lines()
+        .position(|line| line.trim_start().starts_with(first))
+        .or_else(|| {
+            script
+                .lines()
+                .position(|line| !line.trim_start().starts_with('#') && line.contains(first))
         })
-        .sum()
-}
-
-/// Most passes [`printed_segments`] makes over one script. Each follows calls
-/// to a function defined later; a longer chain is not followed.
-const MAX_CALL_PASSES: usize = 32;
-
-/// The commands of `script` whose stdout certainly reaches the transcript when
-/// the script's own does: not redirected or piped to a command that may not
-/// print it, not in a branch that may not run, and in a function only when a
-/// call to it prints. A substitution is followed only through a command that
-/// prints it (`echo "$(…)"`, `cat <(…)`), so a stored `x=$(…)` is not here.
-/// Everything the reading is unsure of is left out (ADR-0046 rule 3).
-/// `called` names functions the script's caller runs and prints. `typed` marks
-/// the Bash command itself, for [`groups`].
-fn printed_segments(script: &str, called: &[String], depth: usize, typed: bool) -> Vec<Segment> {
-    let mut segments = segments_of(script);
-    // `exec > log` moves everything after it, also in `(exec > log; …)`.
-    if segments.iter().any(|s| {
-        s.redirected
-            && s.bare
-                .split_whitespace()
-                .any(|w| w.trim_start_matches('(') == "exec")
-    }) {
-        return Vec::new();
-    }
-    let (groups, places) = groups(&segments, typed);
-    let mut called: std::collections::HashSet<String> = called.iter().cloned().collect();
-    let mut prints = vec![false; segments.len()];
-    let mut inner: Vec<Segment> = Vec::new();
-    // Each pass can find calls that print, and so functions whose bodies do.
-    for _ in 0..MAX_CALL_PASSES {
-        let before = called.len();
-        for index in (0..segments.len()).rev() {
-            let segment = &segments[index];
-            let (place, maybe) = places[index];
-            if prints[index] || segment.redirected || maybe {
-                continue;
-            }
-            // Every index read here is later than this one, so already known.
-            let reaches = if segment.op == Some("|") {
-                segments
-                    .get(index + 1)
-                    .is_some_and(|next| prints_its_input(&next.argv) && prints[index + 1])
-            } else {
-                place.is_none_or(|at| match &groups[at].function {
-                    // `f() { …; } > out` sends every call's output to `out`.
-                    Some(name) => {
-                        called.contains(name)
-                            && groups[at]
-                                .closer
-                                .is_some_and(|closer| !segments[closer].redirected)
-                    }
-                    None => groups[at].closer.is_some_and(|closer| prints[closer]),
-                })
-            };
-            if !reaches {
-                continue;
-            }
-            prints[index] = true;
-            called.extend(segment.argv.first().cloned());
-            if depth < MAX_WRAPPER_DEPTH {
-                for child in printed_children(&segments[index..]) {
-                    for found in printed_segments(&child, &[], depth + 1, typed) {
-                        called.extend(found.argv.first().cloned());
-                        inner.push(found);
-                    }
-                }
-            }
-        }
-        if called.len() == before {
-            break;
-        }
-    }
-    let mut kept = prints.into_iter();
-    segments.retain(|_| kept.next().unwrap_or(false));
-    segments.extend(inner);
-    segments
-}
-
-/// The scripts inside the first of `segments` whose output it prints: a
-/// `bash -c` script, a substitution `echo` or `printf` is given, or one fed to
-/// a command that prints its input.
-fn printed_children(segments: &[Segment]) -> Vec<String> {
-    let Some(segment) = segments.first() else {
-        return Vec::new();
-    };
-    let (argv, text) = (&segment.argv, segment.text.as_str());
-    // With no segment text, only the wrapped scripts come back.
-    let mut children = child_scripts(argv, "");
-    match argv.first().map_or("", String::as_str) {
-        "echo" => children.extend(substitution_bodies(text)),
-        "printf" if !argv.get(1).is_some_and(|w| w.starts_with("-v")) => {
-            children.extend(substitution_bodies(text));
-        }
-        _ if prints_its_input(argv) => {
-            if let Some(at) = ["<(", "<<<"].iter().filter_map(|op| text.find(op)).min() {
-                children.extend(substitution_bodies(&text[at..]));
-            }
-            if segment.bare.contains("<<") {
-                // The splitter leaves a heredoc body's substitutions as
-                // commands of their own after the line that opens it.
-                let line = segments.iter().position(|s| s.op == Some("\n"));
-                children.extend(
-                    segments[line.map_or(segments.len(), |end| end + 1)..]
-                        .iter()
-                        .take_while(|s| s.outer == "$()" || s.outer == "``")
-                        .flat_map(|s| substitution_bodies(&s.text)),
-                );
-            }
-        }
-        _ => {}
-    }
-    children
-}
-
-/// The 1-based line of `script` holding the segment `found` starts with, when
-/// exactly one line outside comments does.
-fn line_of(script: &str, found: &str) -> Option<usize> {
-    let segment = found.split(" | ").next()?.lines().next()?.trim();
-    let mut lines = script
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim_start().starts_with('#') && line.contains(segment));
-    let (index, _) = lines.next()?;
-    lines.next().is_none().then_some(index + 1)
+        .map(|index| index + 1)
 }
 
 /// This invocation writes decrypted plaintext to **stdout**.
@@ -1087,15 +612,6 @@ fn decrypts_to_stdout(argv: &[String]) -> bool {
             .iter()
             .find(|token| !token.starts_with('-'))
             .is_some_and(|word| word == "decrypt")
-}
-
-/// [`decrypts_to_stdout`], unless a `"$@"` or an array among the arguments
-/// could hold `--output`.
-fn certainly_decrypts_to_stdout(argv: &[String]) -> bool {
-    decrypts_to_stdout(argv)
-        && !argv
-            .iter()
-            .any(|w| w.contains("[@]") || w.contains("[*]") || w == "$@" || w == "$*")
 }
 
 /// A decrypt sits somewhere AFTER the command word — behind a prefix or runner
@@ -1240,11 +756,13 @@ impl SopsDecryptGuard {
                 "a brace expansion too large to model, which can hide a decrypt".to_string()
             })
         });
-        let in_script = found.is_none();
-        let found =
-            found.or_else(|| unsafe_script_run(command, input.cwd.as_deref().unwrap_or("")));
         let Some(found) = found else {
-            return CheckResult::allow();
+            // A script's decrypt only nudges, so the escape just silences it.
+            let cwd = input.cwd.as_deref().unwrap_or("");
+            return match script_nudge(command, cwd, &vouched) {
+                Some(message) if !is_truthy(escape) => CheckResult::nudge(message),
+                _ => CheckResult::allow(),
+            };
         };
 
         // The escape is evaluated only once the guard WOULD have blocked, so an
@@ -1254,11 +772,7 @@ impl SopsDecryptGuard {
             return CheckResult::allow_bypassed(env_switch(ESCAPE_ENV));
         }
 
-        let mut message = block_message(&found, vouched.ignored_uncommitted_list);
-        if in_script {
-            message = message.replacen("Fix: ", &format!("{SCRIPT_FIX}Fix: "), 1);
-        }
-        CheckResult::block(message)
+        CheckResult::block(block_message(&found, vouched.ignored_uncommitted_list))
     }
 }
 
@@ -2209,16 +1723,11 @@ mod tests {
         dir
     }
 
-    fn script_outcome(body: &str) -> Outcome {
-        verdict(&script_dir(body), "bash probe.sh").0
-    }
-
-    const LEAKY: &str = "#!/usr/bin/env bash\nset -euo pipefail\n# look for the key\nsops -d s.yaml | grep -n 'ruleset'\n";
+    const LEAKY: &str = "#!/usr/bin/env bash\nset -euo pipefail\n# sops -d s.yaml\nsops -d s.yaml | grep -n 'ruleset'\n";
 
     #[test]
-    fn a_decrypt_in_a_script_file_gets_the_typed_verdict() {
+    fn a_script_run_that_prints_a_decrypt_nudges_with_script_and_line() {
         let dir = script_dir(LEAKY);
-        std::fs::write(dir.path().join("probe"), LEAKY).unwrap();
         let abs = dir
             .path()
             .join("probe.sh")
@@ -2226,245 +1735,59 @@ mod tests {
             .replace('\\', "/");
         for command in [
             "bash probe.sh".to_string(),
-            "sh probe.sh".to_string(),
-            "zsh ./probe.sh arg".to_string(),
             "bash -euo pipefail probe.sh".to_string(),
             "./probe.sh".to_string(),
-            "./probe".to_string(),
             "source probe.sh".to_string(),
             ". ./probe.sh".to_string(),
             "FOO=1 timeout 60 bash probe.sh 2>&1 | tail -5".to_string(),
-            "git status && bash probe.sh".to_string(),
             "chmod +x probe.sh && ./probe.sh".to_string(),
-            "cp probe.sh old.sh; bash probe.sh".to_string(),
-            "echo start > probe.sh.log; bash probe.sh".to_string(),
-            "if ! ./probe.sh; then echo no; fi".to_string(),
-            "for i in 1 2; do bash probe.sh; done".to_string(),
+            "cat > other <<'EOF'\nhi\nEOF\nbash probe.sh".to_string(),
             format!("cd / && bash {abs}"),
         ] {
             let (outcome, message) = verdict(&dir, &command);
-            assert_eq!(outcome, Outcome::Block, "{command}");
-            assert!(message.contains("probe"), "{command}: {message}");
-            assert!(message.contains("at line 4"), "{command}: {message}");
-            assert!(message.contains(SCRIPT_FIX.trim()), "{command}: {message}");
+            assert_eq!(outcome, Outcome::Nudge, "{command}");
+            assert!(message.contains("probe.sh line 4"), "{command}: {message}");
             // The script's own text is not quoted.
             assert!(!message.contains("ruleset"), "{command}: {message}");
         }
     }
 
     #[test]
-    fn a_script_that_prints_the_plaintext_blocks() {
+    fn a_plain_printed_decrypt_in_a_script_nudges() {
         for body in [
             "sops -d s.yaml\n",
-            "sops -d s.yaml | grep token\n",
-            "sops -d s.yaml \\\n  | jq .\n",
-            "sops -d s.yaml | yq '.db.password' | head -1\n",
+            "sops -d \"${FILE}\" 2>/dev/null || true\n",
+            "sops -d s.yaml \\\n  | jq -r .token\n",
             "sops -d s.yaml | tee out.yaml\n",
-            "sops -d s.yaml 2>/dev/null || true\n",
-            "sops -d s.yaml >&2\n",
-            "sudo -E sops -d s.yaml\n",
-            "bash -c 'sops -d s.yaml'\n",
-            "echo \"$(sops -d s.yaml)\"\n",
-            "echo $(sops -d s.yaml | jq .)\n",
-            "echo $'it\\'s' \"$(sops -d s.yaml)\"\n",
-            "printf '%s\\n' \"$(sops -d s.yaml)\"\n",
-            "cat <(sops -d s.yaml)\n",
-            "cat <<< \"$(sops -d s.yaml)\"\n",
-            "echo x=$(sops -d s.yaml)\n",
-            "x=$(date | tr -d a)\nsops -d s.yaml | jq .\n",
-            "if sops -d s.yaml; then echo ok; fi\n",
-            "for f in a b; do\n  sops -d \"$f\"\ndone\n",
-            "{ echo start; sops -d s.yaml; }\n",
-            "( cd x; sops -d s.yaml )\n",
-            // What follows a captured `( … )` body is still judged.
-            "root() ( cd .. && pwd )\nR=$(root)\nsops -d s.yaml | grep url\n",
-            "root() (\n  cd ..\n  pwd\n)\nR=$(root)\nsops -d s.yaml | grep url\n",
-            "show() ( cd x; sops -d s.yaml )\nshow\n",
-            "cat <<-EOF\n\tDB=\"$(sops -d s)\"\n\tEOF\n",
-            "cat <<'A'\nx\nA\nsops -d s | head\n",
-            "get() {\n  sops -d \"$1\"\n}\nT=$(get a)\nFOO=1 get b\n",
-            "get() {\n  sops -d \"$1\"\n}\nmain() {\n  get a | head\n}\nmain\n",
-            "get() {\n  sops -d s\n}\ntrap get EXIT\n",
-            "get() {\n  sops -d s\n} 2>/dev/null\nget\n",
-            "sops -d s.yaml && echo ok\n",
-            // Captured once and also called directly, or only in a comment.
-            "get() {\n  sops -d \"$1\"\n}\nT=$(get a)\nget b | grep url\n",
-            "# x=$(main)\nmain() {\n  sops -d s | grep url\n}\nmain\n",
-            "main() {\n  sops -d s.yaml | head\n}\nmain \"$@\"\n",
-            "show() {\n  sops -d s.yaml\n}\nx=$(date)\nshow\n",
-            // Captured by a command that prints the capture.
-            "get() { sops -d s.yaml; }\necho \"$(get)\"\n",
-            "get() { sops -d s.yaml; }\necho \"token: $(get | head -1)\"\n",
-            "get() { sops -d s.yaml; }\ncat <(get)\n",
-            "get() { sops -d s.yaml; }\nshow() { echo \"$(get)\"; }\nshow\n",
+            "[ -t 1 ] || exit 1\nsudo sops -d s.yaml | head -3\n",
+            "get() { sops -d a; }\nx=$(get)\nsops -d s.yaml\n",
         ] {
-            assert_eq!(script_outcome(body), Outcome::Block, "{body:?}");
-            // A script is never judged more strictly than its text typed.
-            assert_eq!(outcome(body), Outcome::Block, "typed: {body:?}");
+            let (outcome, _) = verdict(&script_dir(body), "bash probe.sh");
+            assert_eq!(outcome, Outcome::Nudge, "{body:?}");
         }
     }
 
-    /// Main allows all of these, and none certainly prints the secret, so each
-    /// keeps that verdict: the deploy scripts below print nothing, and the
-    /// rest are shapes the reader cannot follow.
     #[test]
-    fn a_script_whose_decrypt_does_not_certainly_print_is_allowed() {
+    fn a_script_whose_decrypt_is_not_plainly_printed_is_silent() {
         for body in [
+            "x=$(sops -d s.yaml)\n",
+            "x=$(\n  sops -d s.yaml | jq -r .t\n)\n",
+            "x=$(cd a; sops -d s.yaml)\n",
+            "m=$((1 << bits))\nx=$(sops -d s.yaml)\n",
+            "sops -d s.yaml > out.env\n",
             "sops -d s.yaml | kubectl apply -f -\n",
-            "sops -d s.yaml | jq -r .p | docker login -u u --password-stdin reg\n",
-            "sops -d s.yaml | ssh host 'bash probe.sh'\n",
-            "sops -d s.yaml > /dev/null\n",
-            "sops -d s.yaml &>/dev/null && echo ok\n",
-            "if sops -d s.yaml >/dev/null 2>&1; then echo ok; fi\n",
-            "sops -d s.yaml > \"$tmp\"\n",
-            "sops -d s.yaml >> out.env\n",
-            "sops -d s.v2>out.env\n",
-            "sops -d s.yaml | grep token > out.env\n",
-            "sops -d s.yaml | sort -o out.env\n",
             "sops -d s.yaml | grep -q token\n",
-            "sops -d s.yaml | grep -c token\n",
-            "sops -d s.yaml | jq 'keys'\n",
-            "sops -d s.yaml | sed 's/:.*//'\n",
-            "sops -d s.yaml | sha256sum\n",
-            "echo \"$(sops -d s.yaml | sha256sum)\"\n",
-            "source <(sops -d s.yaml)\n",
-            "eval \"$(sops -d s.yaml)\"\n",
-            "ansible-playbook -e @<(sops -d s.yaml) p.yml\n",
-            "[ -n \"$(sops -d s.yaml)\" ]\n",
-            "docker run -e T=\"$(sops -d s.yaml)\" img\n",
-            "echo \"$(sops -d s.yaml)\" | docker login --password-stdin\n",
-            "echo \"T=$(sops -d s.yaml)\" >> .env\n",
-            "printf -v T '%s' \"$(sops -d s.yaml)\"\n",
-            "cat <<EOF | kubectl apply -f -\nt: $(sops -d s)\nEOF\n",
-            "cat > .env <<EOF\nTOKEN=$(sops -d s)\nEOF\n",
-            "echo \"USER=x\nPASS=$(sops -d s)\nHOST=y\" > .env\n",
-            "make deploy \\\n  TOKEN=$(sops -d s)\n",
-            "while read -r l; do n=$l; done < <(sops -d s)\n",
-            // The redirect or pipe is on the group, the call or the shell.
-            "{ sops -d a; sops -d b; } > out.env\n",
-            "( cd x\n  sops -d a\n) | kubectl apply -f -\n",
-            "( cd x; sops -d a ) > out.env\n",
-            "for f in a b; do\n  echo ---\n  sops -d \"$f\"\ndone | kubectl apply -f -\n",
-            "if true; then :; fi\nwhile true; do sops -d a; done > out\n",
-            "render() { sops -d s; }\nrender | kubectl apply -f -\nrender > out\n",
-            "render() ( cd x; sops -d s )\nrender | kubectl apply -f -\nT=$(render)\n",
-            "exec > log 2>&1\nsops -d s.yaml\n",
-            "(exec > log; sops -d s.yaml)\n",
-            "render() { sops -d s.yaml; } > out.yaml\nrender\n",
-            "render() {\n  sops -d s.yaml\n} >> log 2>&1\nrender\n",
-            "render() ( cd x; sops -d s.yaml ) > out.yaml\nrender\n",
-            "render() { if true; then :; fi; sops -d s; } > out\necho \"$(render)\"\n",
-            "sops -d s.yaml | rg '(token):.*' -r '$1'\n",
-            "get() { sops -d s; }\necho \"$(get)\" > out\n",
-            "get() { sops -d s; }\ndiff <(get) other\n",
-            // A branch that may not run.
-            "case $1 in\n  show) sops -d s.yaml ;;\n  up) ./up ;;\nesac\n",
-            "if [ \"$1\" = show ]; then\n  sops -d s.yaml\nfi\n",
-            "[ \"$1\" = show ] && sops -d s.yaml\n",
-            "command -v x && sops -d s.yaml\n",
-            "[ -f s.yaml ] && cat s.yaml | sops -d /dev/stdin\n",
-            "./up || sops -d s.yaml\n",
-            "[[ $1 == show ]] && { cd x; sops -d s.yaml; }\n",
-            // Its arguments could name an output file, or it is only words.
-            "dec() { sops \"$@\"; }\nsops -d \"${args[@]}\"\nsops -d \"$@\"\n",
-            "echo run sops -d s.yaml by hand\n",
-            // Substitutions the splitter cuts, and runners inside them.
-            "x=$(cd a; sops -d s)\ny=$(sudo sops -d s)\nz=$(FOO=1 sops -d s | cat)\n",
-            "x=$(case $1 in a) sops -d a ;; b) sops -d b ;; esac)\n",
-            "x=`cd a; sops -d s`\n",
-        ] {
-            let (outcome, message) = verdict(&script_dir(body), "bash probe.sh");
-            assert_eq!(outcome, Outcome::Allow, "{body:?}: {message}");
-        }
-    }
-
-    /// `<<` in arithmetic opens no heredoc, and `\'` in `$'…'` closes nothing:
-    /// the store after either is still a store, and a print still a print.
-    #[test]
-    fn a_shift_or_an_escaped_quote_does_not_hide_what_follows() {
-        for before in [
-            "m=$((1 << bits))",
-            "m=$(( x << z ))",
-            "((m = 1 << bits))",
-            "(( m <<= 2 ))",
-            "echo $'it\\'s'",
-            "m=$'it\\'s'",
-            "m=\"$((1 << bits))\"",
-        ] {
-            for store in [
-                "x=$(sops -d s.yaml)",
-                "export X=\"$(sops -d s.yaml | jq .t)\"",
-            ] {
-                let body = format!("{before}\n{store}\necho done\n");
-                let (outcome, message) = verdict(&script_dir(&body), "bash probe.sh");
-                assert_eq!(outcome, Outcome::Allow, "{body:?}: {message}");
-            }
-            let body = format!("{before}\nsops -d s.yaml | grep k\n");
-            assert_eq!(script_outcome(&body), Outcome::Block, "{body:?}");
-        }
-    }
-
-    /// The command can keep a script's output off the transcript too.
-    #[test]
-    fn a_script_run_whose_output_is_not_printed_is_allowed() {
-        let dir = script_dir(LEAKY);
-        for command in [
-            "bash probe.sh>out.log",
-            "bash probe.sh > /dev/null 2>&1",
-            "./probe.sh &> out.log",
-            "./probe.sh | kubectl apply -f -",
-            "T=$(./probe.sh)",
-            "T=$(cd . && bash probe.sh | tail -1)",
-            "bash probe.sh | grep -q ruleset && echo found",
-        ] {
-            let (outcome, message) = verdict(&dir, command);
-            assert_eq!(outcome, Outcome::Allow, "{command}: {message}");
-        }
-        for command in ["echo \"$(./probe.sh)\"", "bash -c './probe.sh'"] {
-            assert_eq!(verdict(&dir, command).0, Outcome::Block, "{command}");
-        }
-    }
-
-    #[test]
-    fn a_script_that_keeps_the_plaintext_off_stdout_is_allowed() {
-        for body in [
-            "token=$(sops -d --extract '[\"t\"]' s.yaml)\ncurl -H \"Bearer $token\" https://x\n",
-            "export TOKEN=\"$(sops -d s.yaml | yq .token)\"\n./run\n",
-            "token=$(sops -d s.yaml | yq .t)\ncurl -H \"Bearer $token\" https://x\n",
-            "local x=$(sops -d s.yaml |\n  jq -r '.a | .b' | tr -d ')')\necho done\n",
-            "T=\"${TOKEN:-$(sops -d s.yaml)}\"\n: \"${T:=$(sops -d s.yaml)}\"\n",
-            "AUTH=\"$(sops -d a):$(sops -d b)\"\nU=\"postgres://$USER:$(sops -d a)@host/db\"\n",
-            "export A=\"$(sops -d a)\" B=\"$(sops -d b)\"\n",
-            "x=$(sops -d s) 2>\"$err\"\nlocal a b=$(sops -d s)\nx=(\"$(sops -d a)\")\n",
-            "T=$(sops -d s) \\\n  || exit 1\nexport \"T=$(sops -d s)\"\n",
-            "IFS=: read -r a b < <(sops -d s)\nIFS= read -r a <<< \"$(sops -d s)\"\n",
-            "n=$((1 << 3))\nT=$(sops -d s)\n",
-            "echo \"use <<EOF\"\nT=$(sops -d s)\n",
-            "cat <<\"END-X\"\nit's\nEND-X\nT=$(sops -d s)\n",
-            "kubectl get pods\nget() {\n  sops -d s\n}\nT=$(get)\n",
-            "read -r x < <(sops -d a)\nmapfile -t y < <(sops -d a)\n",
-            // Defined and never called as a command, or only through a capture.
-            "get_secret() {\n  sops -d \"$1\"\n}\n",
-            "dec() {\n  sops -d \"$1\"\n}\nfield() {\n  dec a | yq \"$1\"\n}\nT=$(field .x)\n",
-            "T=$(\n  sops -d s.yaml \\\n    | jq -r .token\n)\necho ok\n",
-            "x=$(sops -d s | python3 -c 'import sys\nprint(1)')\n",
-            "load() { T=\"$(sops -d s)\"; export T; }\nload\n",
-            "load() { x=$(sops -d s) || return 1; }\nload\n",
-            "case $1 in\n  prod) x=$(sops -d s.yaml) ;;\nesac\n",
-            "( x=$(sops -d s); ./run )\n",
-            "x=$(sops -d s) 2> /dev/null\n",
-            "x=$(sops -d s) 2>err.log\nm[a]=$(sops -d s)\n",
-            "x=`sops -d s`\nA=\"Bearer $(sops -d s)\"\n",
-            "s::get() { sops -d s; }\nt=$(FOO=1 s::get)\n",
-            "if ! token=$(sops -d s.yaml 2>/dev/null); then\n  exit 1\nfi\n",
-            "f() {\n  local t\n  t=$(sops -d s.yaml) || return 1\n}\nf\n",
-            "get() {\n  sops -d --extract \"$1\" s.yaml\n}\nt=$(get '[\"t\"]')\n",
-            "get()\n{\n  if true; then { :; }; fi\n  sops -d s.yaml\n}\nt=\"$(get)\"\n",
-            "get() { sops -d s.yaml; }\nt=$(get)\n",
-            "sops -d s.yaml | bash scripts/secret-keys.sh\n",
-            "sops -d s.yaml | curl --config - https://x\n",
-            "sops -d -i s.yaml\nsops s.yaml\n",
-            "# sops -d s.yaml | cat\ncat <<'EOF'\nusage: sops -d s.yaml | cat\nEOF\necho 'try sops -d s.yaml'\n",
+            "sops -d s.yaml | jq --arg k .a 'has($k)'\n",
+            "sops -d s.yaml | cat > out.env\n",
+            "sops -d -i s.yaml\n",
+            // Nested code may be redirected, captured or never run.
+            "get() {\n  case $1 in\n    a) x=1 ;;\n  esac\n  sops -d \"$1\"\n}\nT=$(get a)\n",
+            "f() for i in 1; do\n  sops -d s\ndone > out\nf\n",
+            "for f in a b; do\n  sops -d \"$f\"\ndone > out\n",
+            "{ echo a\n  sops -d s\n} > out\n",
+            "exit 0\nsops -d s.yaml\n",
+            "exec ./run\nsops -d s.yaml\n",
+            "cat <<'EOF'\nsops -d s.yaml\nEOF\n",
             "#!/usr/bin/env python3\nsops -d s.yaml\n",
         ] {
             let (outcome, message) = verdict(&script_dir(body), "bash probe.sh");
@@ -2472,74 +1795,60 @@ mod tests {
         }
     }
 
-    /// A captured function's end is found, so what follows it is still judged.
     #[test]
-    fn a_decrypt_after_a_captured_function_blocks() {
-        let body = "get() {\n  sops -d a.yaml\n}\nt=$(get)\nsops -d b.yaml | grep k\n";
-        let (outcome, message) = verdict(&script_dir(body), "bash probe.sh");
-        assert_eq!(outcome, Outcome::Block);
-        assert!(message.contains("at line 5"), "{message}");
-    }
-
-    #[test]
-    fn a_script_that_is_not_run_or_not_readable_is_not_judged() {
+    fn a_script_that_does_not_run_to_the_transcript_is_silent() {
         let dir = script_dir(LEAKY);
-        std::fs::write(
-            dir.path().join("big.sh"),
-            format!("sops -d s\n{}", "#".repeat(MAX_SCRIPT_BYTES as usize)),
-        )
-        .unwrap();
-        std::fs::write(dir.path().join("outer.sh"), "bash probe.sh\n").unwrap();
+        let big = format!("sops -d s\n{}", "#".repeat(MAX_SCRIPT_BYTES as usize));
+        std::fs::write(dir.path().join("big.sh"), big).unwrap();
         for command in [
             "cat probe.sh",
-            "bash missing.sh",
             "bash -n probe.sh",
-            "bash -x -n probe.sh && echo ok",
-            "bash -o noexec probe.sh",
-            // Rewritten by this command before it runs.
-            "cat > probe.sh <<'EOF'\necho hi\nEOF\nbash probe.sh",
-            "sed -i '/sops/d' probe.sh && bash probe.sh",
-            "printf 'echo hi' > probe.sh 2>/dev/null; bash probe.sh",
-            "cp /tmp/n/probe.sh . && bash probe.sh",
-            "git checkout probe.sh && ./probe.sh",
-            "bash \"$SCRIPT\"",
-            "bash -s < probe.sh",
             "bash -c 'echo hi' probe.sh",
+            "bash missing.sh",
             "bash big.sh",
-            "bash outer.sh",
-            "chmod +x probe.sh",
+            "bash \"$SCRIPT\"",
+            "T=$(./probe.sh)",
+            "./probe.sh > out.log",
+            "./probe.sh | kubectl apply -f -",
+            // Written by this command before it runs.
+            "cat > probe.sh <<'EOF'\necho hi\nEOF\nbash probe.sh",
         ] {
             let (outcome, message) = verdict(&dir, command);
             assert_eq!(outcome, Outcome::Allow, "{command}: {message}");
         }
     }
 
+    /// Two scripts of one name are told apart by the directory each runs in.
     #[test]
-    fn a_script_on_the_committed_list_is_not_read() {
-        let listed = repo(Some("scripts/check.sh\n"), true);
-        let path = listed.path().join("scripts/check.sh");
-        std::fs::write(&path, LEAKY).unwrap();
-        let run = "bash scripts/check.sh";
-        // An uncommitted edit to a listed script loses the vouch.
-        assert_eq!(verdict(&listed, run).0, Outcome::Block);
-        git(listed.path(), &["commit", "-qam", "probe"]);
-        assert_eq!(verdict(&listed, run).0, Outcome::Allow);
-        let root = listed.path().to_string_lossy().replace('\\', "/");
-        for run in [
-            format!("bash {root}/scripts/check.sh"),
-            format!("cd {root} && ./scripts/check.sh"),
-            "cd scripts && bash check.sh".to_string(),
-        ] {
-            assert_eq!(verdict(&listed, &run).0, Outcome::Allow, "{run}");
+    fn a_script_run_is_read_from_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for (sub, body) in [("a", LEAKY), ("b", "echo ok\n")] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            std::fs::write(dir.path().join(sub).join("deploy.sh"), body).unwrap();
         }
-        // The list is the script's own repo's, wherever the session sits.
-        let elsewhere = tempfile::tempdir().unwrap();
-        let run = format!("cd {root} && bash scripts/check.sh");
-        assert_eq!(verdict(&elsewhere, &run).0, Outcome::Allow);
+        let quiet = "cd a && ./deploy.sh > log; cd ../b && ./deploy.sh";
+        assert_eq!(verdict(&dir, quiet).0, Outcome::Allow);
+        assert_eq!(verdict(&dir, "cd b && ./deploy.sh").0, Outcome::Allow);
+        assert_eq!(verdict(&dir, "cd a && ./deploy.sh").0, Outcome::Nudge);
     }
 
     #[test]
-    fn the_escape_covers_a_script_file() {
+    fn a_typed_decrypt_still_blocks_beside_a_script_run() {
+        let (outcome, message) = verdict(&script_dir(LEAKY), "bash probe.sh; sops -d s.yaml");
+        assert_eq!(outcome, Outcome::Block);
+        assert!(!message.contains("probe.sh"), "{message}");
+    }
+
+    #[test]
+    fn a_listed_script_or_the_escape_silences_the_nudge() {
+        let listed = repo(Some("scripts/check.sh\n"), true);
+        std::fs::write(listed.path().join("scripts/check.sh"), LEAKY).unwrap();
+        let run = "bash scripts/check.sh";
+        // An uncommitted edit to a listed script loses the vouch.
+        assert_eq!(verdict(&listed, run).0, Outcome::Nudge);
+        git(listed.path(), &["commit", "-qam", "probe"]);
+        assert_eq!(verdict(&listed, run).0, Outcome::Allow);
+
         let dir = script_dir(LEAKY);
         let input = cadence_hooks_core::test_builders::make_bash_with_cwd(
             "bash probe.sh",
@@ -2547,54 +1856,6 @@ mod tests {
         );
         let r = SopsDecryptGuard.run_with_escape(&input, Some("1"));
         assert_eq!(r.outcome, Outcome::Allow);
-        assert!(r.bypass.is_some());
-    }
-
-    #[test]
-    fn a_sourced_function_is_judged_by_how_the_command_calls_it() {
-        let dir = script_dir("get() {\n  sops -d \"$1\"\n}\n");
-        for (command, expected) in [
-            ("source probe.sh && get a", Outcome::Block),
-            (". ./probe.sh; get a | jq .", Outcome::Block),
-            ("source probe.sh && T=$(get a)", Outcome::Allow),
-            ("source probe.sh && echo \"$(get a)\"", Outcome::Block),
-            ("source probe.sh && get a > out", Outcome::Allow),
-        ] {
-            assert_eq!(verdict(&dir, command).0, expected, "{command}");
-        }
-    }
-
-    /// An embedded one-line JSON document holds thousands of `{` and `}`.
-    #[test]
-    fn a_long_json_literal_does_not_slow_the_read() {
-        let json = "{\"k\":{\"a\":[0,1,2]}},".repeat(2500);
-        let dir = script_dir(&format!("J='[{json}]'\nT=$(sops -d s)\nsops -d s\n"));
-        let start = std::time::Instant::now();
-        assert_eq!(verdict(&dir, "bash probe.sh").0, Outcome::Block);
-        let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
-    }
-
-    #[test]
-    fn a_run_of_open_parentheses_does_not_slow_the_read() {
-        let dir = script_dir(&format!("{}\nsops -d s\n", "( ".repeat(32_000)));
-        let start = std::time::Instant::now();
-        assert_eq!(verdict(&dir, "bash probe.sh").0, Outcome::Allow);
-        let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
-    }
-
-    #[test]
-    fn a_full_size_script_is_judged_well_inside_the_hook_deadline() {
-        let mut body = String::from("f() {\n");
-        while body.len() < MAX_SCRIPT_BYTES as usize - 200 {
-            body.push_str("  x=$(date); echo \"$x ${HOME}\" | grep sops\n");
-        }
-        body.push_str("}\nsops -d s.yaml\n");
-        let dir = script_dir(&body);
-        let start = std::time::Instant::now();
-        assert_eq!(verdict(&dir, "bash probe.sh").0, Outcome::Block);
-        let took = start.elapsed();
-        assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+        assert!(r.bypass.is_none());
     }
 }

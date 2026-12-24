@@ -1,48 +1,32 @@
 ## ADDED Requirements
 
-### Requirement: Block a sops decrypt inside a run script file
-`guard-sops-decrypt` SHALL read a shell script a Bash command runs by a literal path (`bash F`, `source F`, `./F`) and block only a decrypt whose output certainly reaches the transcript; its block names the script, not its text. When that is not certain (a store, a redirect, an unknown consumer, a branch that may not run), the script is on its repo's committed consumer list, or the file is not readable shell of at most 64 KiB, it MUST NOT block. Nested scripts are not followed.
+### Requirement: Nudge on a sops decrypt inside a run script file
+When a Bash command runs a shell script by a literal path (`bash F`, `source F`, `./F`), its output stays on the transcript, and a plain top-level command in the script prints a decrypt (bare, or piped only to commands that print their input, such as `grep`), `guard-sops-decrypt` SHALL nudge, naming the script and line and not its text. A decrypt inside a script file MUST NOT block, and any less plain script or run MUST get no nudge.
 
-#### Scenario: Same pipe moved into a script
+#### Scenario: Printing pipe inside a script
 - **WHEN** `probe.sh` holds `sops -d s.yaml | grep token` and a Bash command runs `bash probe.sh`
-- **THEN** the hook exits 2 and stderr names `probe.sh` and the line
+- **THEN** the hook exits 0 with a nudge naming `probe.sh` and the line
 
-#### Scenario: Deploy script that prints nothing
-- **WHEN** the script pipes `sops -d s.yaml` to `kubectl apply -f -`, `docker login --password-stdin` or `ssh host`, or redirects it to a file or `/dev/null`
-- **THEN** the hook allows
+#### Scenario: The same pipe typed
+- **WHEN** a Bash command runs `sops -d s.yaml | grep token`, alone or beside `bash probe.sh`
+- **THEN** the hook exits 2
+
+#### Scenario: Script that stores the value or hands it on
+- **WHEN** the script holds `token=$(sops -d s.yaml)`, or pipes the decrypt to `kubectl apply -f -`, or redirects it to a file
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Decrypt that is nested or may not run
+- **WHEN** the decrypt sits in a function, group, substitution, loop or branch of the script, or after an unconditional `exit`, `return` or `exec`
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Script that is not judged
+- **WHEN** the script is on the repo's committed consumer list, is named by an earlier part of the command other than `chmod`, is over 64 KiB or is not readable shell, or `CADENCE_ALLOW_SOPS_DECRYPT` is set
+- **THEN** the hook allows without a nudge
 
 #### Scenario: Script output kept off the transcript
 - **WHEN** a Bash command runs `T=$(./probe.sh)` or `./probe.sh > out`
-- **THEN** the hook allows
+- **THEN** the hook allows without a nudge
 
-#### Scenario: Script stores the value
-- **WHEN** the script holds `token=$(sops -d s.yaml)` and later passes `$token` to `curl`
-- **THEN** the hook allows
-
-#### Scenario: Heredoc that prints a decrypt
-- **WHEN** the script runs `cat <<EOF` with a body line `TOKEN=$(sops -d s.yaml)`
-- **THEN** the hook exits 2, and with `cat > .env <<EOF` it allows
-
-#### Scenario: Captured function printed
-- **WHEN** `get` holds a bare `sops -d` and the script runs `echo "$(get)"` or `cat <(get)`
-- **THEN** the hook exits 2, and with only `t=$(get)` it allows
-
-#### Scenario: Function captured and also called directly
-- **WHEN** the script calls `get` as `$(get a)` and also as a plain `get b`, and `get` holds a bare `sops -d`
-- **THEN** the hook exits 2
-
-#### Scenario: Decrypt after another command in the script
-- **WHEN** the script runs `command -v x && sops -d s.yaml` or `./up || sops -d s.yaml`
-- **THEN** the hook allows, because the decrypt may not run
-
-#### Scenario: Function whose body is redirected
-- **WHEN** the script defines `render() { sops -d s.yaml; } > out.yaml` and calls `render`
-- **THEN** the hook allows
-
-#### Scenario: Script written by the same command
-- **WHEN** a Bash command writes `probe.sh` through a redirect and then runs `bash probe.sh`
-- **THEN** the hook does not judge the older file on disk
-
-#### Scenario: Script is only read or syntax-checked
-- **WHEN** a Bash command runs `cat probe.sh`, `chmod +x probe.sh` or `bash -n probe.sh`
-- **THEN** the hook allows
+#### Scenario: Two scripts of one name
+- **WHEN** a Bash command runs `cd a && ./deploy.sh > log; cd ../b && ./deploy.sh` and only `a/deploy.sh` prints a decrypt
+- **THEN** the hook allows without a nudge
