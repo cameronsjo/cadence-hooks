@@ -156,8 +156,9 @@ pub(crate) fn listing_hint(name: &str) -> String {
     if listable(&name, &name) && !bare_env_stem(&name) {
         format!(
             "\nIf this file holds only public values (versions, digests), add its \
-             repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. A listed file can \
-             be edited, and read while it matches the pushed copy; after a local edit, push it first."
+             repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. An existing \
+             listed file can be edited with plain values, and read while it matches the pushed \
+             copy (after a local edit, push it first). After a `cd`, name it by absolute path."
         )
     } else {
         String::new()

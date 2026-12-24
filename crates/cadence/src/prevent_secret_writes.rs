@@ -11,7 +11,7 @@ use crate::forgectl_hint::{HintKind, with_forgectl_hint};
 use crate::prevent_secret_leaks::{
     argv_program_opens, command_changes_directory, raw_file_path, unquoted_substitution_bodies,
 };
-use crate::secret_name_exceptions::{listed_for_edit, listing_hint, resolve};
+use crate::secret_name_exceptions::{has_secret_stem, listed_for_edit, listing_hint, resolve};
 use crate::secret_patterns::{
     Filename, ProgramOpen, curl_write_targets, envrc_carveout_allows, is_ambiguous, is_blocked,
     is_dangerous_secret_token_at, is_safe_template, is_secret_scan_exempt, scan_secret_values,
@@ -24,7 +24,10 @@ use cadence_hooks_core::shell::{
     tokenize, unescape_word,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
+use regex::Regex;
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
@@ -638,41 +641,95 @@ fn bash_targets_env_file(command: &str) -> bool {
 /// used only for that classification; it is never echoed into the message,
 /// because it comes out of the agent's own command text.
 ///
-/// A target the repository's published exceptions list names is passed over
-/// ([`listed_write_allowed`]).
+/// A plain edit ([`is_plain_edit`]) of a file the repository's published
+/// exceptions list names is passed over (#1905), unless it adds a secret. A
+/// relative target after a `cd` in the same command is not resolved, so it
+/// keeps blocking, as for reads (#308).
 fn matched_secret_write_target(command: &str, cwd: Option<&str>) -> Option<String> {
     let has_cd = std::cell::LazyCell::new(|| command_changes_directory(command));
+    let adds_secret = std::cell::LazyCell::new(|| adds_a_secret(command));
+    // Each word is resolved with git, so once per command.
+    let seen = std::cell::RefCell::new(HashMap::<String, bool>::new());
+    let listed = |word: &str| {
+        if !word.to_ascii_lowercase().ends_with(".env") {
+            return false;
+        }
+        if let Some(known) = seen.borrow().get(word) {
+            return *known;
+        }
+        let answer = resolve(word, cwd).is_some_and(|path| listed_for_edit(&path))
+            && (Path::new(word).is_absolute() || !*has_cd);
+        seen.borrow_mut().insert(word.to_string(), answer);
+        answer
+    };
     matched_secret_write_target_at(command, 0, &|segment, target| {
-        listed_write_allowed(segment, target, cwd, || *has_cd)
+        listed(target) && is_plain_edit(segment, &listed) && !*adds_secret
     })
 }
 
-/// May this segment write `target` because the repository's published
-/// exceptions list names it (#1905)?
+/// Commands whose write to a listed file is a plain edit: what they put there
+/// is in the command text, or comes from a file they name.
 ///
-/// A relative target after a `cd` in the same command is not resolved, so it
-/// keeps blocking, as for reads (#308). So does a segment that names another
-/// secret file: `cp .env deploy/pins.env` would put the secret in a file a
-/// push then publishes.
-fn listed_write_allowed(
-    segment: &str,
-    target: &str,
-    cwd: Option<&str>,
-    command_has_cd: impl Fn() -> bool,
-) -> bool {
-    let listed = |word: &str| {
-        word.to_ascii_lowercase().ends_with(".env")
-            && resolve(word, cwd).is_some_and(|path| listed_for_edit(&path))
-            && (Path::new(word).is_absolute() || !command_has_cd())
+/// Left out on purpose, so their writes keep blocking: `find` (its `-name` is
+/// a pattern that also matches unlisted files), `git` (`-C` moves its
+/// operands to another folder), deletes and moves (not edits), and programs
+/// whose output the command text does not show (`sops -d`, `printenv`).
+const PLAIN_EDITORS: &[&str] = &["echo", "printf", "cat", "tee", "sed", "perl", "cp"];
+
+/// Is this segment a plain edit of files the published exceptions list names
+/// (#1905)?
+///
+/// Not when it names another secret file: `cp .env deploy/pins.env` would put
+/// the secret in a file a push then publishes. Nor when `cp -t DIR` makes the
+/// listed name a source rather than the file written.
+fn is_plain_edit(segment: &str, listed: &dyn Fn(&str) -> bool) -> bool {
+    let argv = segment_command_argv(segment);
+    let Some((first, args)) = argv.split_first() else {
+        return false;
     };
-    listed(target)
+    let verb = command_word(first);
+    let into_folder = |arg: &String| {
+        arg.starts_with("--t")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('t'))
+    };
+    PLAIN_EDITORS.contains(&verb.as_ref())
+        && !(verb == "cp" && args.iter().any(into_folder))
         && tokenize(segment)
             .iter()
             // `>x.env` and `A>x.env` are one word here; the file follows the
             // last operator.
             .filter_map(|word| word.rsplit(['>', '<']).next())
             .filter(|word| is_dangerous_secret_token_at(word, Filename::Known))
-            .all(|word| word == target || listed(word))
+            .all(listed)
+}
+
+/// Would this text, added to a listed file, put a secret in it? True for a
+/// live credential value, a login inside a URL, and a setting or variable
+/// named like a secret (`DB_PASSWORD=`, `$API_KEY`). A listed file is meant to
+/// hold public values, and the push scan knows only token shapes, so a
+/// password would go out with the next push.
+fn adds_a_secret(text: &str) -> bool {
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*=|\$\{?([A-Za-z_][A-Za-z0-9_]*)").unwrap()
+    });
+    static URL_LOGIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/\s@]+@").unwrap());
+    // `KEYCLOAK_VERSION` and `CERT_MANAGER_SHA256` are pins, not secrets.
+    const PIN_ENDINGS: &[&str] = &[
+        "version", "digest", "sha", "sha256", "sha512", "tag", "commit", "ref", "rev", "image",
+        "chart", "repo",
+    ];
+    scan_secret_values(text).is_some()
+        || URL_LOGIN.is_match(text)
+        || NAMED.captures_iter(text).any(|c| {
+            c.get(1).or_else(|| c.get(2)).is_some_and(|name| {
+                let name = name.as_str().to_lowercase();
+                has_secret_stem(&name)
+                    && !name
+                        .rsplit('_')
+                        .next()
+                        .is_some_and(|w| PIN_ENDINGS.contains(&w))
+            })
+        })
 }
 
 /// [`matched_secret_write_target`] at a program-command nesting depth.
@@ -788,11 +845,13 @@ impl Check for SecretWritesGuard {
                     if envrc_carveout_allows(filename, input.effective_content().as_deref()) {
                         return CheckResult::allow();
                     }
-                    // The content scan above has already run, so a live
-                    // credential blocks in a listed file too.
-                    if raw_file_path(input)
-                        .and_then(|raw| resolve(raw, input.cwd.as_deref()))
-                        .is_some_and(|file| listed_for_edit(&file))
+                    let plain = input.edit_fragments().is_some_and(|fragments| {
+                        !fragments.iter().any(|(added, _)| adds_a_secret(added))
+                    });
+                    if plain
+                        && raw_file_path(input)
+                            .and_then(|raw| resolve(raw, input.cwd.as_deref()))
+                            .is_some_and(|file| listed_for_edit(&file))
                     {
                         return CheckResult::allow();
                     }
@@ -909,7 +968,8 @@ mod tests {
                     format!("sed -i 's/1.0.0/1.1.0/' {PINS}"),
                     format!("echo A=2 > {PINS}"),
                     format!("echo A=2 >>{PINS}"),
-                    format!("cp {PINS} {PINS}"),
+                    format!("cp new-pins.txt {PINS}"),
+                    format!("cat <<'EOF' > {PINS}\nKEYCLOAK_VERSION=26.0\nEOF"),
                     format!("echo A=2 | tee {abs}"),
                     format!("cd /tmp && echo A=2 > {abs}"),
                 ] {
@@ -951,6 +1011,43 @@ mod tests {
                     Outcome::Block,
                     "{cmd}"
                 );
+            }
+            // Not a plain edit, or it adds a secret.
+            for cmd in [
+                format!("rm {PINS}"),
+                format!("mv new.txt {PINS}"),
+                format!("cp -t other {PINS}"),
+                format!("git -C sub rm -f {PINS}"),
+                "find . -name pins.env -delete".to_string(),
+                "find . -name pins.env -exec rm {} +".to_string(),
+                format!("sops -d s.yaml > {PINS}"),
+                format!("printenv > {PINS}"),
+                format!("echo DB_PASSWORD=hunter2 >> {PINS}"),
+                format!("echo \"V=$API_KEY\" >> {PINS}"),
+                format!("sed -i 's/^PG_PASS=.*/PG_PASS=x/' {PINS}"),
+                format!("echo DB=postgres://u:pw@db/x >> {PINS}"),
+                format!(
+                    "echo GH=ghp_{} >> {PINS}",
+                    "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+                ),
+            ] {
+                // From the repo root and from the file's own folder.
+                let deploy = fx.work.join("deploy");
+                for (dir, cmd) in [
+                    (cwd, cmd.clone()),
+                    (deploy.to_str().unwrap(), cmd.replace(PINS, "pins.env")),
+                ] {
+                    assert_eq!(
+                        outcome(&make_bash_with_cwd(&cmd, dir)),
+                        Outcome::Block,
+                        "{dir}: {cmd}"
+                    );
+                }
+            }
+            for added in ["DB_PASSWORD=hunter2\n", "DB=postgres://u:pw@db/x\n"] {
+                let path = fx.work.join(PINS);
+                let edit = make_edit(path.to_str().unwrap(), "A=1", added);
+                assert_eq!(outcome(&edit), Outcome::Block, "{added}");
             }
             for name in [".env", "production.env", "other.env"] {
                 let path = fx.work.join(name);
