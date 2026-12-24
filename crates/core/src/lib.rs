@@ -512,6 +512,8 @@ const FILE_OPERATION_KEYS: &[&str] = &[
     "new_string",
     "old_string",
     "edits",
+    "notebook_path",
+    "new_source",
     "tool_input",
 ];
 
@@ -558,6 +560,19 @@ pub struct ToolInput {
     pub replace_all: Option<bool>,
     /// MultiEdit tool: sequence of edit operations applied in order.
     pub edits: Option<Vec<EditOperation>>,
+    /// NotebookEdit tool: the notebook it writes. Read it through
+    /// [`HookInput::notebook_path`]; [`HookInput::file_path`] does not see it.
+    pub notebook_path: Option<String>,
+    /// NotebookEdit tool: the cell's whole new source.
+    pub new_source: Option<String>,
+    /// NotebookEdit tool: the cell to change, or to insert after. Lenient: it
+    /// only finds the text being replaced, so a mistyped one never blocks.
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub cell_id: Option<String>,
+    /// NotebookEdit tool: `replace` (the default), `insert` or `delete`.
+    /// Lenient: an unreadable mode reads as `replace`, which is still scanned.
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub edit_mode: Option<String>,
     /// AskUserQuestion tool: the questions being asked, each with its options.
     pub questions: Option<Vec<AskQuestion>>,
     /// Agent/Task tool: which subagent type the dispatch spawns. Absent for a
@@ -646,6 +661,27 @@ pub struct AskQuestion {
 pub struct AskOption {
     pub label: Option<String>,
     pub description: Option<String>,
+}
+
+/// The parts of an `.ipynb` file [`HookInput::notebook_replaced_source`]
+/// reads. Outputs and metadata are skipped, not kept.
+#[derive(Deserialize)]
+struct Notebook {
+    cells: Vec<NotebookCell>,
+}
+
+#[derive(Deserialize)]
+struct NotebookCell {
+    id: Option<String>,
+    source: Option<CellSource>,
+}
+
+/// A cell's source: one string, or a list of lines that keep their newlines.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CellSource {
+    Text(String),
+    Lines(Vec<String>),
 }
 
 /// Apply a single old→new replacement to a document.
@@ -866,6 +902,8 @@ const TOOL_INPUT_KEYS: &[&str] = &[
     "old_string",
     "replace_all",
     "edits",
+    "notebook_path",
+    "new_source",
     "questions",
     "subagent_type",
     "isolation",
@@ -1666,6 +1704,57 @@ impl HookInput {
         }
 
         None
+    }
+
+    /// The `tool_input` of a NotebookEdit call, `None` for any other tool.
+    fn notebook_input(&self) -> Option<&ToolInput> {
+        (self.normalized_tool_name() == Some("NotebookEdit"))
+            .then_some(self.tool_input.as_ref())
+            .flatten()
+    }
+
+    /// The notebook a NotebookEdit call writes, exactly as the harness sent it.
+    ///
+    /// Kept apart from [`Self::file_path`] so only a guard that asks for
+    /// notebooks judges them.
+    pub fn notebook_path(&self) -> Option<&str> {
+        self.notebook_input()?.notebook_path.as_deref()
+    }
+
+    /// The cell text a NotebookEdit call writes. `None` for a `delete`, which
+    /// writes none of its `new_source`.
+    pub fn notebook_new_source(&self) -> Option<&str> {
+        let ti = self.notebook_input()?;
+        if ti.edit_mode.as_deref() == Some("delete") {
+            return None;
+        }
+        ti.new_source.as_deref()
+    }
+
+    /// The on-disk source of the cell a NotebookEdit call replaces, so a guard
+    /// can tell introduced text from text the cell already held. The payload
+    /// carries only the new source.
+    ///
+    /// The cell is found by its `id`, else by the `cell-<index>` name Claude
+    /// Code gives a cell without one. `None` for an insert or a delete, and
+    /// when the notebook or the cell cannot be read.
+    pub fn notebook_replaced_source(&self) -> Option<String> {
+        let ti = self.notebook_input()?;
+        if matches!(ti.edit_mode.as_deref(), Some("insert" | "delete")) {
+            return None;
+        }
+        let cell_id = ti.cell_id.as_deref()?;
+        let raw = std::fs::read_to_string(ti.notebook_path.as_deref()?).ok()?;
+        let mut cells = serde_json::from_str::<Notebook>(&raw).ok()?.cells;
+        let index = cells
+            .iter()
+            .position(|cell| cell.id.as_deref() == Some(cell_id))
+            .or_else(|| cell_id.strip_prefix("cell-")?.parse().ok())
+            .filter(|index| *index < cells.len())?;
+        Some(match cells.swap_remove(index).source? {
+            CellSource::Text(text) => text,
+            CellSource::Lines(lines) => lines.concat(),
+        })
     }
 
     /// The full document the tool call will produce.
@@ -4000,6 +4089,66 @@ mod tests {
                 ("n1".to_string(), "o1".to_string()),
                 ("n2".to_string(), "o2".to_string()),
             ])
+        );
+    }
+
+    #[test]
+    fn notebook_accessors_read_only_a_notebook_edit() {
+        use crate::test_builders::make_notebook_edit;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        std::fs::write(
+            &path,
+            r#"{"cells":[{"id":"c1","source":["a\n","b"]},{"source":"c"},{"metadata":{}}]}"#,
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        let replaced =
+            |cell, mode| make_notebook_edit(path, cell, mode, "x").notebook_replaced_source();
+        assert_eq!(replaced(Some("c1"), "replace").as_deref(), Some("a\nb"));
+        assert_eq!(replaced(Some("cell-1"), "replace").as_deref(), Some("c"));
+        for cell in [None, Some("cell-2"), Some("cell-9"), Some("nope")] {
+            assert_eq!(replaced(cell, "replace"), None, "{cell:?}");
+        }
+        assert_eq!(replaced(Some("c1"), "insert"), None);
+        assert_eq!(
+            make_notebook_edit("/nonexistent/a.ipynb", Some("c1"), "replace", "x")
+                .notebook_replaced_source(),
+            None
+        );
+
+        let edit = make_notebook_edit(path, Some("c1"), "replace", "x");
+        assert_eq!(edit.notebook_path(), Some(path));
+        assert_eq!(edit.notebook_new_source(), Some("x"));
+        assert_eq!(edit.file_path(), None);
+        assert_eq!(
+            make_notebook_edit(path, Some("c1"), "delete", "x").notebook_new_source(),
+            None
+        );
+
+        let mut other = edit;
+        other.tool_name = Some("mcp__jupyter__edit_cell".into());
+        assert_eq!(other.notebook_path(), None);
+        assert_eq!(other.notebook_new_source(), None);
+    }
+
+    #[test]
+    fn mistyped_notebook_fields_are_unreadable_only_where_judged() {
+        let unreadable = |field: &str| {
+            HookInput::from_json(&format!(
+                r#"{{"tool_name":"NotebookEdit","tool_input":{{"notebook_path":"/a.ipynb","new_source":"x",{field}}}}}"#
+            ))
+            .unwrap()
+            .unreadable_operation_fields()
+        };
+        // A mistyped cell or mode still leaves the text judgeable.
+        assert!(unreadable(r#""cell_id":3,"edit_mode":3"#).is_empty());
+        let source = r#"{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"/a.ipynb","new_source":["x"]}}"#;
+        assert_eq!(
+            HookInput::from_json(source)
+                .unwrap()
+                .unreadable_operation_fields(),
+            ["new_source"]
         );
     }
 

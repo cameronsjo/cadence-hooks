@@ -1719,17 +1719,17 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
     // wiring this runs on every tool call, and a file read plus TOML parse
     // per no-op call is pure waste (#580).
     let command = input.command();
-    if command.is_none() && input.edit_fragments().is_none() {
+    if command.is_none()
+        && input.edit_fragments().is_none()
+        && input.notebook_new_source().is_none()
+    {
         return CheckResult::allow();
     }
 
     // Phase 1 — route by surface. Only Bash carries a postable command; a
     // Write/Edit runs the identity pass ONLY (see `run_edit`).
     let Some(command) = command else {
-        let file_path = input
-            .tool_input
-            .as_ref()
-            .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
+        let file_path = written_path(input);
         // An agent edit to the term source blocks (#1627, ADR-0046 rule 2: an
         // agent edit to a guard's own deny or allow source). Adding a term or
         // an `allow` entry changes what this guard lets through, so the
@@ -2127,6 +2127,12 @@ fn is_local_code_or_config(file_path: Option<&str>) -> bool {
     code_or_config && context::is_provably_local(file_path)
 }
 
+/// The file a Write, Edit, MultiEdit or NotebookEdit writes, as the harness
+/// sent it.
+fn written_path(input: &HookInput) -> Option<&str> {
+    input.literal_file_path().or_else(|| input.notebook_path())
+}
+
 /// The Write/Edit surface: the identity pass **only**, over introduced
 /// fragments.
 ///
@@ -2159,13 +2165,7 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     if !identity_list.is_armed() {
         return CheckResult::allow();
     }
-    let Some(fragments) = input.edit_fragments() else {
-        return CheckResult::allow();
-    };
-    let file_path = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
+    let file_path = written_path(input);
 
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
@@ -2179,6 +2179,18 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     if is_local_code_or_config(file_path) {
         return CheckResult::allow();
     }
+
+    // A notebook payload carries no old text, so the replaced cell is read
+    // from disk. When that fails, everything in the new cell counts as added.
+    let Some(fragments) = input.edit_fragments().or_else(|| {
+        let new = input.notebook_new_source()?.to_string();
+        Some(vec![(
+            new,
+            input.notebook_replaced_source().unwrap_or_default(),
+        )])
+    }) else {
+        return CheckResult::allow();
+    };
 
     // A draft in the harness's per-user scratch tree carries no project
     // segment in its path, so the term source's `scratch_cwd` allows judge it
@@ -2213,7 +2225,8 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
 }
 
 /// The identity hits each `(new, old)` pair introduces: each term's matches in
-/// `new` beyond that term's matches in `old`.
+/// `new` beyond that term's matches in `old`, where a dotted spelling in `old`
+/// (`acme.widget`) offsets only dotted ones.
 ///
 /// Scan only what the edit introduces. A term already present in `old` is
 /// pre-existing: it is not this edit's doing, and blocking on it would make
@@ -2234,7 +2247,7 @@ fn introduced_identity_hits<'a>(
     let mut identity_hits: Vec<identity::IdentityHit> = Vec::new();
     for (new, old) in fragments {
         let mut by_term: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
-        for hit in identity::scan_identity_in(new, identity_list, file_path, None, scratch_cwd) {
+        for hit in identity::scan_every_term_in(new, identity_list, file_path, None, scratch_cwd) {
             by_term.entry(hit.id.clone()).or_default().push(hit);
         }
         if by_term.is_empty() {
@@ -2243,18 +2256,33 @@ fn introduced_identity_hits<'a>(
         // Count `old` with the same term matcher, so a carried-through term
         // whose case or spelling variant changed is not "introduced" (the
         // matcher is case-insensitive; a literal substring count is not).
-        let mut already: HashMap<String, usize> = HashMap::new();
+        // A dotted spelling (`acme.widget`) in `old` covers only dotted ones in
+        // `new`: rewriting it as `acme widget` introduces the plain spelling.
+        // A plain one covers either. That exchange counts every term's hit on
+        // both sides: a literal `\n` on one side merges the hits of nested
+        // terms under one id there, and only there. Plain against plain keeps
+        // the merged count.
+        let mut already: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
         if !old.is_empty() {
-            for hit in identity::scan_identity_in(old, identity_list, file_path, None, scratch_cwd)
+            for hit in
+                identity::scan_every_term_in(old, identity_list, file_path, None, scratch_cwd)
             {
-                *already.entry(hit.id).or_default() += 1;
+                already.entry(hit.id.clone()).or_default().push(hit);
             }
         }
         for (id, found) in by_term {
             // Report only the surplus — the occurrences this edit added beyond
             // what was already there.
-            let skip = already.get(&id).copied().unwrap_or(0);
-            identity_hits.extend(found.into_iter().skip(skip));
+            let (old_dotted, old_plain): (Vec<_>, Vec<_>) = already
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|h| h.dotted);
+            let (dotted, plain): (Vec<_>, Vec<_>) = found.into_iter().partition(|h| h.dotted);
+            let spare = old_plain.len().saturating_sub(plain.len());
+            let old_merged = old_plain.iter().filter(|h| !h.repeat).count();
+            identity_hits.extend(plain.into_iter().filter(|h| !h.repeat).skip(old_merged));
+            identity_hits.extend(dotted.into_iter().skip(old_dotted.len() + spare));
         }
     }
     identity_hits
@@ -2329,12 +2357,13 @@ const REA_SERVER: &str = "rea";
 /// exactly and case-sensitively, so a case variant is scanned too.
 ///
 /// Refresh against a newer rea: run
-/// `scripts/generate-rea-local-tools.py <rea>/src/contracts/toolEffects.ts`
-/// and paste its output here (it prints the list sorted), or pass
+/// `node scripts/print-rea-tool-effects.mjs <rea-agents package dir>` and pipe
+/// it to `scripts/generate-rea-local-tools.py -`. Paste the output here (it
+/// prints the list sorted), or pass
 /// `--check crates/cadence/src/redact_external_content.rs` to see the
-/// difference. Update the rea commit above, and move any tool that left the
-/// list into the scanned rows of `rea_local_tools_are_its_closed_world_tools`.
-/// The check is manual: rea's source is in another repo, so CI cannot run
+/// difference. Replace the rea commit above with the `rea-agents` version you
+/// read, and move any tool that left the list into the scanned rows of `rea_local_tools_are_its_closed_world_tools`.
+/// The check is manual: rea is another project's package, so CI does not run
 /// it. Whoever adopts a newer rea runs it.
 const REA_LOCAL_TOOLS: &[&str] = &[
     "address_name",
@@ -5982,6 +6011,81 @@ term = "acmecorp"
     }
 
     #[test]
+    fn an_edit_counts_dotted_spellings_of_a_term_apart() {
+        let terms = "version = 1\n[[terms]]\nid = \"T1\"\nterm = \"acme widget\"\n";
+        with_terms(terms, || {
+            for (old, new, want) in [
+                ("x acme.widget", "y acme.widget", Outcome::Allow),
+                ("acme.widget", "a client", Outcome::Allow),
+                ("acme widget", "acme.widget", Outcome::Allow),
+                (
+                    "acme widget acme.widget",
+                    "acme.widget acme.widget",
+                    Outcome::Allow,
+                ),
+                ("a client", "acme.widget", Outcome::Block),
+                ("acme.widget", "acme.widget acme.widget", Outcome::Block),
+                ("acme widget", "acme widget acme.widget", Outcome::Block),
+                // Blocked before a dotted spelling matched at all, and still.
+                ("acme.widget", "acme widget", Outcome::Block),
+            ] {
+                let r = run_mcp_call(
+                    "mcp__fs__edit_file",
+                    serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                );
+                assert_eq!(r.outcome, want, "{old:?} -> {new:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn dotted_matches_do_not_disturb_the_plain_count_of_an_edit() {
+        // Two spellings under one id, in both orders, and a term whose first
+        // and last words repeat. `\n` is a literal escape, which adds the
+        // rendered view on that side only.
+        for (terms, cases) in [
+            (
+                &["acme corp", "acme"][..],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
+                ][..],
+            ),
+            (
+                &["acme", "acme corp"],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
+                ],
+            ),
+            (&["go go"], &[("go.go x", "go.go go", Outcome::Block)]),
+        ] {
+            let source = terms.iter().fold("version = 1\n".to_string(), |s, t| {
+                s + &format!("[[terms]]\nid = \"T1\"\nterm = \"{t}\"\n")
+            });
+            with_terms(&source, || {
+                for (old, new, want) in cases {
+                    let r = run_mcp_call(
+                        "mcp__fs__edit_file",
+                        serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                    );
+                    assert_eq!(r.outcome, *want, "{terms:?}: {old:?} -> {new:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn mcp_old_side_text_excuses_only_its_new_side_pair() {
         // A published sibling of an edit (a commit message, a comment) is
         // scanned in full; only `new_string` is counted against `old_string`.
@@ -7591,6 +7695,8 @@ term = "acmecorp"
             id: "T\u{1b}1".to_string(),
             snippet: "acme\u{1b}[2J\u{9b}corp\r\u{7}".to_string(),
             offset: 0,
+            dotted: false,
+            repeat: false,
         }];
         let msg = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         let hit_line = msg.lines().nth(1).expect("one hit line");
@@ -7610,6 +7716,8 @@ term = "acmecorp"
             id: "T1".to_string(),
             snippet: "acmecorp".to_string(),
             offset: 0,
+            dotted: false,
+            repeat: false,
         }];
         let batch = "Other tool calls sent in the same message";
         let block = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
@@ -7646,6 +7754,8 @@ term = "acmecorp"
             id: "T1".to_string(),
             snippet: "acmecorp".to_string(),
             offset,
+            dotted: false,
+            repeat: false,
         }];
         let lines = identity_scan_lines(text, &hits, identity::Mode::Enforce, false);
         assert_eq!(lines.len(), 2, "one header plus one hit: {lines:?}");
@@ -7692,6 +7802,8 @@ term = "acmecorp"
                 id: id.to_string(),
                 snippet: snippet.clone(),
                 offset: 0,
+                dotted: false,
+                repeat: false,
             }];
             let lines = identity_scan_lines("x", &hits, identity::Mode::Enforce, false);
             assert_eq!(lines[1], want, "id={id:?} snippet={snippet:?}");
@@ -7929,6 +8041,114 @@ term = "acmecorp"
                 assert!(!msg.contains("add an `allow` entry beside it"), "{msg}");
             }
         });
+    }
+
+    #[test]
+    fn notebook_edit_scans_the_cell_source() {
+        use cadence_hooks_core::test_builders::make_notebook_edit;
+        let terms = tempfile::tempdir().unwrap();
+        let source = terms.path().join("redaction.toml");
+        std::fs::write(&source, FIXTURE).unwrap();
+        let _guard = lock_terms_env();
+        let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+        // Serialized by TERMS_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", &source) };
+
+        // A notebook in a work tree whose first cell already holds a term.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let nb = repo.path().join("a.ipynb");
+        std::fs::write(
+            &nb,
+            r##"{"cells":[
+                {"id":"c1","cell_type":"markdown","source":["# acmecorp\n","plan"]},
+                {"cell_type":"code","source":"x = 1","outputs":[{"data":{}}]}
+            ],"nbformat":4}"##,
+        )
+        .unwrap();
+        let nb = nb.to_str().unwrap();
+        let run = |cell: Option<&str>, mode: &str, text: &str| {
+            RedactExternalContent
+                .run(&make_notebook_edit(nb, cell, mode, text))
+                .outcome
+        };
+
+        for (why, cell, mode, text, want) in [
+            (
+                "a term in a new cell",
+                None,
+                "insert",
+                "# acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "a term new to its cell",
+                Some("cell-1"),
+                "replace",
+                "# acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "a second occurrence",
+                Some("c1"),
+                "replace",
+                "acmecorp and acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "inserting after a cell that has it",
+                Some("c1"),
+                "insert",
+                "acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "the term the cell already had",
+                Some("c1"),
+                "replace",
+                "# acmecorp\nplans",
+                Outcome::Allow,
+            ),
+            (
+                "the same cell by position",
+                Some("cell-0"),
+                "replace",
+                "# acmecorp\nplans",
+                Outcome::Allow,
+            ),
+            (
+                "removing the term",
+                Some("c1"),
+                "replace",
+                "# plan",
+                Outcome::Allow,
+            ),
+            (
+                "deleting a cell",
+                Some("c1"),
+                "delete",
+                "acmecorp",
+                Outcome::Allow,
+            ),
+            (
+                "an ordinary cell",
+                Some("cell-1"),
+                "replace",
+                "x = 2",
+                Outcome::Allow,
+            ),
+        ] {
+            assert_eq!(run(cell, mode, text), want, "{why}");
+        }
+
+        // The term source is refused by its path here too.
+        let r = RedactExternalContent.run(&make_notebook_edit(
+            source.to_str().unwrap(),
+            None,
+            "insert",
+            "x",
+        ));
+        assert_eq!(r.outcome, Outcome::Block);
     }
 
     #[test]

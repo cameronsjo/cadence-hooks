@@ -1057,7 +1057,8 @@ fn substitution_span_closes(open: char, rest: &mut impl Iterator<Item = char>) -
 /// a `$HOME` expansion, never cause one.
 ///
 /// **Over the bound, the word is left whole** — see [`brace_expansion_overflows`],
-/// which the security guards consult so that residual refuses instead of passing.
+/// which the security guards consult to refuse that residual beside a sign of what
+/// they guard.
 fn push_expanded_token(
     tokens: &mut Vec<MarkedToken>,
     text: String,
@@ -1183,8 +1184,8 @@ enum BraceExpansion {
     /// The words bash produces, in bash's order, empty words dropped.
     Expanded(Vec<String>),
     /// The word expands, but past [`MAX_BRACE_WORDS`], [`MAX_BRACE_GROUPS`] or
-    /// the call's [`BraceBudget`]. Not modelled; callers that decide safety
-    /// refuse.
+    /// the call's [`BraceBudget`]. Not modelled; see
+    /// [`brace_expansion_overflows`] for what callers do with it.
     Overflow,
 }
 
@@ -1601,9 +1602,9 @@ fn append_to_all(
 /// [`BraceBudget`])?
 ///
 /// Such a word reaches every walk as written, unexpanded — so the command it
-/// names is invisible. A guard that decides safety refuses on this rather than
-/// judging a command it cannot see (cadence-hooks#1096). No real command line
-/// comes near the bounds.
+/// names is invisible (cadence-hooks#1096). Ordinary commands do pass the bounds
+/// (`./x.sh {1..5000}`), so overflow alone is no reason to refuse: each caller
+/// also looks for a sign of what it guards, such as the tool's name.
 ///
 /// Heredoc bodies are data, not words, and are left out: a minified JSON
 /// document in `cat > x.json <<'EOF'` carries more groups than the cap and is
