@@ -298,7 +298,7 @@ pub fn daily_allows(
 /// total calls is zero.
 pub fn fire_rate(fires: u64, allows: u64) -> Option<f64> {
     let total = fires.saturating_add(allows);
-    (total > 0).then(|| fires as f64 / total as f64)
+    (total > 0).then_some(fires as f64 / total as f64)
 }
 
 #[cfg(test)]
