@@ -4,12 +4,13 @@
 //! Blocks Bash commands that redirect to a `.env`-family file or hand one to
 //! a writer verb (`tee`, `cp`/`mv`/`install`/`ln`, `dd`, `truncate`, `touch`,
 //! `rm`/`shred`/`unlink`) (#76, #816), behind any command runner core peels.
-//! Safe templates (.env.example, .env.test) are always allowed, and so is a
-//! `<stem>.env` the published `.cadence/secret-name-exceptions` lists (#1905).
+//! Safe templates (.env.example, .env.test) are always allowed. The Write and
+//! Edit tools may also change a `<stem>.env` the published
+//! `.cadence/secret-name-exceptions` lists (#1905).
 
 use crate::forgectl_hint::{HintKind, with_forgectl_hint};
 use crate::prevent_secret_leaks::{
-    argv_program_opens, command_changes_directory, raw_file_path, unquoted_substitution_bodies,
+    argv_program_opens, raw_file_path, unquoted_substitution_bodies,
 };
 use crate::secret_name_exceptions::{listed_for_edit, listing_hint, resolve};
 use crate::secret_patterns::{
@@ -26,7 +27,6 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use regex::Regex;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -624,90 +624,27 @@ fn find_writes(args: &[String]) -> bool {
     })
 }
 
-/// Check if a bash command targets .env files destructively.
+/// May this Write or Edit change its file because the repository's published
+/// exceptions list names it (#1905)? Not when the change adds a secret.
 ///
-/// The boolean face of [`matched_secret_write_target`], kept for the test
-/// suite that reads as a predicate table; production takes the matched token.
-#[cfg(test)]
-fn bash_targets_env_file(command: &str) -> bool {
-    matched_secret_write_target(command, None).is_some()
-}
-
-/// The first deny-set file this command would write or delete, or `None`.
-///
-/// The predicate [`bash_targets_env_file`] is built on, kept as its own
-/// function so the block arm can ask the shape question — *is this an env file
-/// `forgectl env` could manage?* — about the token the guard actually matched,
-/// without a second parse that could disagree with the first. The token is
-/// used only for that classification; it is never echoed into the message,
-/// because it comes out of the agent's own command text.
-///
-/// A plain edit ([`is_plain_edit`]) of a file the repository's published
-/// exceptions list names is passed over (#1905), unless it adds a secret. A
-/// relative target after a `cd` in the same command is not resolved, so it
-/// keeps blocking, as for reads (#308).
-fn matched_secret_write_target(command: &str, cwd: Option<&str>) -> Option<String> {
-    let has_cd = std::cell::LazyCell::new(|| command_changes_directory(command));
-    let adds_secret = std::cell::LazyCell::new(|| adds_a_secret(command));
-    // Each word is resolved with git, so once per command.
-    let seen = std::cell::RefCell::new(HashMap::<String, bool>::new());
-    let listed = |word: &str| {
-        if !word.to_ascii_lowercase().ends_with(".env") {
-            return false;
-        }
-        if let Some(known) = seen.borrow().get(word) {
-            return *known;
-        }
-        let answer = resolve(word, cwd).is_some_and(|path| listed_for_edit(&path))
-            && (Path::new(word).is_absolute() || !*has_cd);
-        seen.borrow_mut().insert(word.to_string(), answer);
-        answer
-    };
-    matched_secret_write_target_at(command, 0, &|segment, target| {
-        listed(target) && is_plain_edit(command, segment, &listed) && !*adds_secret
-    })
-}
-
-/// Is this segment a plain edit of files the published exceptions list names
-/// (#1905)? Yes only when the command spells out the new text: `echo` and
-/// `printf`, `cat` and `tee` fed by a heredoc, and in-place `sed` and `perl`.
-/// Then [`adds_a_secret`] can judge it.
-///
-/// Every other writer keeps blocking, because what it puts there is not in the
-/// command (`sops -d s.yaml | tee x.env`, `cp a x.env`), its operand is not a
-/// path from here (`find -name`, `git -C`), or it is no edit (`rm`, `mv`). So
-/// does a `$(…)`, and a segment that names another secret file.
-fn is_plain_edit(command: &str, segment: &str, listed: &dyn Fn(&str) -> bool) -> bool {
-    let argv = segment_command_argv(segment);
-    let Some((first, args)) = argv.split_first() else {
+/// Only these two tools: they carry the exact new text. A shell command often
+/// does not (`sops -d s.yaml | tee x.env`), so it keeps blocking.
+fn listed_edit_allowed(input: &HookInput) -> bool {
+    let Some(file) = raw_file_path(input).and_then(|raw| resolve(raw, input.cwd.as_deref())) else {
         return false;
     };
-    let heredoc = segment.contains("<<");
-    let in_place = args.iter().any(|arg| {
-        arg.starts_with("--in-place")
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('i'))
-    });
-    let spelled_out = match command_word(first).as_ref() {
-        "echo" | "printf" => true,
-        "cat" | "tee" => heredoc,
-        "sed" | "gsed" | "perl" => in_place,
-        _ => false,
+    // The whole resulting document shows the name of a setting whose value
+    // alone was edited. The fragments cover an edit that does not match the
+    // file as it is now.
+    let (Some(document), Some(fragments)) = (input.effective_content(), input.edit_fragments())
+    else {
+        return false;
     };
-    // A heredoc's body, and the assignment a `$VAR` came from, can sit outside
-    // the segment.
-    let scope = if heredoc || segment.contains('$') {
-        command
-    } else {
-        segment
-    };
-    spelled_out
-        && !["$(", "`", "<("].iter().any(|mark| scope.contains(mark))
-        && tokenize(segment)
+    listed_for_edit(&file)
+        && !adds_a_secret(&new_lines(&document, &file))
+        && !fragments
             .iter()
-            // `>x.env` and `A>x.env` are one word here.
-            .flat_map(|word| word.split(['>', '<']))
-            .filter(|word| is_dangerous_secret_token_at(word, Filename::Known))
-            .all(listed)
+            .any(|(added, _)| adds_a_secret(&new_lines(added, &file)))
 }
 
 /// Would this text, added to a listed file, put a secret in it? True for a
@@ -731,47 +668,56 @@ fn adds_a_secret(text: &str) -> bool {
 }
 
 /// Is this setting named for a secret? Whole words count, not parts of them:
-/// `CERT_MANAGER` and `AUTHENTIK_PORT` are pins, and so is any name with a
-/// version or digest word in it (`KEYCLOAK_VERSION`, `TOKEN_SHA256`).
+/// `CERT_MANAGER` and `AUTHENTIK_PORT` are pins, and so is any name that ends
+/// in a version or digest word (`KEY_VERSION`, `TOKEN_SHA256`).
 fn is_secret_setting(name: &str) -> bool {
     const SECRET: &[&str] = &[
-        "key",
-        "keys",
         "auth",
-        "pass",
         "pw",
         "pwd",
         "pat",
         "cred",
         "creds",
-        "secrets",
-        "tokens",
-        "passwords",
-        "credentials",
-        "passphrase",
         "salt",
         "cookie",
         "webhook",
         "dsn",
+        "jwt",
+        "passcode",
+        "passphrase",
+        "keys",
+        "tokens",
+        "passwords",
+        "credentials",
     ];
-    // Often joined to the end of another word (`PGPASSWORD`).
+    // Often joined to the end of another word (`PGPASSWORD`, `accessKey`).
     const SECRET_ENDINGS: &[&str] = &[
+        "key",
+        "pass",
         "password",
         "passwd",
         "secret",
         "token",
-        "apikey",
         "credential",
     ];
-    const PIN: &[&str] = &[
+    const NOT_SECRET: &[&str] = &["bypass", "compass"];
+    // As the last word only: `IMAGE_PULL_SECRET` is a secret.
+    const PIN_ENDINGS: &[&str] = &[
         "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
         "rev", "image", "chart", "repo",
     ];
     let name = name.to_lowercase();
-    !name.split('_').any(|w| PIN.contains(&w))
+    !name
+        .rsplit('_')
+        .next()
+        .is_some_and(|w| PIN_ENDINGS.contains(&w))
         && name
             .split('_')
-            .any(|w| SECRET.contains(&w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+            .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
+            .any(|w| {
+                !NOT_SECRET.contains(&w)
+                    && (SECRET.contains(&w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+            })
 }
 
 /// The lines of `added` that `file` does not hold yet. A Write repeats the
@@ -786,12 +732,29 @@ fn new_lines(added: &str, file: &Path) -> String {
         .join("\n")
 }
 
+/// Check if a bash command targets .env files destructively.
+///
+/// The boolean face of [`matched_secret_write_target`], kept for the test
+/// suite that reads as a predicate table; production takes the matched token.
+#[cfg(test)]
+fn bash_targets_env_file(command: &str) -> bool {
+    matched_secret_write_target(command).is_some()
+}
+
+/// The first deny-set file this command would write or delete, or `None`.
+///
+/// The predicate [`bash_targets_env_file`] is built on, kept as its own
+/// function so the block arm can ask the shape question — *is this an env file
+/// `forgectl env` could manage?* — about the token the guard actually matched,
+/// without a second parse that could disagree with the first. The token is
+/// used only for that classification; it is never echoed into the message,
+/// because it comes out of the agent's own command text.
+fn matched_secret_write_target(command: &str) -> Option<String> {
+    matched_secret_write_target_at(command, 0)
+}
+
 /// [`matched_secret_write_target`] at a program-command nesting depth.
-fn matched_secret_write_target_at(
-    command: &str,
-    depth: usize,
-    listed: &dyn Fn(&str, &str) -> bool,
-) -> Option<String> {
+fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String> {
     // No raw-substring prefilter here, deliberately (#655). A quote-split
     // target (`.en''v`) resolves to `.env` only AFTER tokenizing, so any gate
     // that reads the raw command text vetoes the resolver that would have
@@ -811,14 +774,14 @@ fn matched_secret_write_target_at(
             // Every token here is a redirection target or a writer verb's
             // operand, so the shell has already told us it names a file — the
             // `<name>.env` shape applies without further qualification.
-            .find(|t| is_dangerous_secret_token_at(t, Filename::Known) && !listed(&segment, t))
+            .find(|t| is_dangerous_secret_token_at(t, Filename::Known))
         {
             return Some(target);
         }
         if depth < PROGRAM_COMMAND_DEPTH
             && let Some(target) = program_commands(&segment)
                 .iter()
-                .find_map(|inner| matched_secret_write_target_at(inner, depth + 1, listed))
+                .find_map(|inner| matched_secret_write_target_at(inner, depth + 1))
         {
             return Some(target);
         }
@@ -899,14 +862,7 @@ impl Check for SecretWritesGuard {
                     if envrc_carveout_allows(filename, input.effective_content().as_deref()) {
                         return CheckResult::allow();
                     }
-                    if let Some(fragments) = input.edit_fragments()
-                        && let Some(file) =
-                            raw_file_path(input).and_then(|raw| resolve(raw, input.cwd.as_deref()))
-                        && listed_for_edit(&file)
-                        && !fragments
-                            .iter()
-                            .any(|(added, _)| adds_a_secret(&new_lines(added, &file)))
-                    {
+                    if listed_edit_allowed(input) {
                         return CheckResult::allow();
                     }
 
@@ -940,7 +896,7 @@ impl Check for SecretWritesGuard {
                     return CheckResult::allow();
                 };
 
-                if let Some(target) = matched_secret_write_target(command, input.cwd.as_deref()) {
+                if let Some(target) = matched_secret_write_target(command) {
                     // The matched target classifies the shape; it is never
                     // rendered. The hint's path is the literal `<path>`
                     // placeholder, so nothing derived from the command text
@@ -997,8 +953,6 @@ mod tests {
     use super::*;
     use cadence_hooks_core::test_builders::make_bash;
 
-    // #1905: a pins file the repository's published exceptions list names can
-    // be edited; nothing else changes.
     mod listed_pins {
         use super::*;
         use crate::secret_name_exceptions::EXCEPTIONS_FILE;
@@ -1013,38 +967,37 @@ mod tests {
         #[test]
         fn a_listed_pins_file_can_be_edited_again_and_again() {
             let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
-            let cwd = fx.work.to_str().unwrap();
             let abs = fx.work.join(PINS).to_string_lossy().replace('\\', "/");
-            for _ in 0..2 {
-                assert_eq!(outcome(&make_edit(&abs, "1.0.0", "1.1.0")), Outcome::Allow);
+            for (old, new) in [("1.0.0", "1.1.0"), ("1.1.0", "1.2.0")] {
+                assert_eq!(outcome(&make_edit(&abs, old, new)), Outcome::Allow);
                 assert_eq!(outcome(&make_write(&abs, "A=2\n")), Outcome::Allow);
-                for cmd in [
-                    format!("sed -i 's/1.0.0/1.1.0/' {PINS}"),
-                    format!("echo A=2 > {PINS}"),
-                    format!("echo A=2 >>{PINS}"),
-                    format!("sed -i 's/^CERT_MANAGER=.*/CERT_MANAGER=v1.14/' {PINS}"),
-                    format!("sed -i 's/a/b/' {PINS} && git commit -m \"$(cat m.txt)\""),
-                    format!("tee {PINS} <<EOF\nIMG=docker://alpine:3@sha256:abc\nEOF"),
-                    format!("NEW=1.2; echo \"V=$NEW\" > {PINS}"),
-                    format!("cat <<'EOF' > {PINS}\nKEYCLOAK_VERSION=26.0\nEOF"),
-                    format!("printf 'A=2\\n' > {abs}"),
-                    format!("cd /tmp && echo A=2 > {abs}"),
-                ] {
-                    assert_eq!(
-                        outcome(&make_bash_with_cwd(&cmd, cwd)),
-                        Outcome::Allow,
-                        "{cmd}"
-                    );
-                }
-                // The second round sees a file that no longer matches its
-                // pushed copy.
-                write(&fx.work, &[(PINS, "CHART_VERSION=1.1.0\n")]);
+                // Next round the file no longer matches its pushed copy.
+                write(&fx.work, &[(PINS, &format!("CHART_VERSION={new}\n"))]);
             }
         }
 
         #[test]
-        fn everything_else_still_blocks() {
-            let listed = format!("{PINS}\n.env\nproduction.env\n");
+        fn a_shell_write_to_a_listed_file_still_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let cwd = fx.work.to_str().unwrap();
+            for cmd in [
+                format!("sed -i 's/1.0.0/1.1.0/' {PINS}"),
+                format!("echo A=2 > {PINS}"),
+                format!("sops -d s.yaml | tee {PINS}"),
+                format!("cp .env {PINS}"),
+                format!("rm {PINS}"),
+                "find . -name pins.env -delete".to_string(),
+            ] {
+                let result =
+                    SecretWritesGuard { detect: || false }.run(&make_bash_with_cwd(&cmd, cwd));
+                assert_eq!(result.outcome, Outcome::Block, "{cmd}");
+                assert!(result.message.unwrap().contains("Edit tool"), "{cmd}");
+            }
+        }
+
+        #[test]
+        fn other_files_still_block() {
+            let listed = format!("{PINS}\n.env\nproduction.env\ndeploy/new.env\n");
             let fx = fixture(&[
                 (PINS, PINS_BODY),
                 (".env", "A=1\n"),
@@ -1052,113 +1005,75 @@ mod tests {
                 ("other.env", "A=1\n"),
                 (EXCEPTIONS_FILE, &listed),
             ]);
-            let cwd = fx.work.to_str().unwrap();
-            for cmd in [
-                "echo A=2 > .env".to_string(),
-                "echo A=2 > production.env".to_string(),
-                "echo A=2 > other.env".to_string(),
-                "echo A=2 > deploy/new.env".to_string(),
-                format!("cp .env {PINS}"),
-                format!("echo A=2 | tee {PINS} other.env"),
-                format!("echo A=2 > {PINS}; rm .env"),
-                format!("cd deploy && echo A=2 > ../{PINS}"),
-            ] {
+            for name in [".env", "production.env", "other.env", "deploy/new.env"] {
+                let path = fx.work.join(name);
+                let path = path.to_str().unwrap();
                 assert_eq!(
-                    outcome(&make_bash_with_cwd(&cmd, cwd)),
+                    outcome(&make_edit(path, "A=1", "A=2")),
                     Outcome::Block,
-                    "{cmd}"
+                    "{name}"
+                );
+                assert_eq!(
+                    outcome(&make_write(path, "A=2\n")),
+                    Outcome::Block,
+                    "{name}"
                 );
             }
-            // Not a plain edit, or it adds a secret.
-            for cmd in [
-                format!("rm {PINS}"),
-                format!("mv new.txt {PINS}"),
-                format!("cp -t other {PINS}"),
-                format!("git -C sub rm -f {PINS}"),
-                "find . -name pins.env -delete".to_string(),
-                "find . -name pins.env -exec rm {} +".to_string(),
-                format!("sops -d s.yaml > {PINS}"),
-                format!("sops -d s.yaml | tee {PINS}"),
-                format!("sops -d s.yaml | cat > {PINS}"),
-                format!("cat <(sops -d s.yaml) > {PINS}"),
-                format!("echo \"V=$(sops -d s.yaml)\" > {PINS}"),
-                format!("X=$(sops -d s.yaml); echo \"V=$X\" > {PINS}"),
-                format!("cat <<EOF > {PINS}\nV=$(sops -d s.yaml)\nEOF"),
-                format!("cat <<EOF > {PINS}\nDB_PASSWORD=hunter2\nEOF"),
-                format!("printenv | tee -a {PINS}"),
-                format!("sed 's/: /=/' s.yaml > {PINS}"),
-                format!("cp secrets.yaml {PINS}"),
-                format!("cat .env>{PINS}"),
-                format!("sed -i -E 's/^(DB_PASSWORD)=.*/\\1=hunter2/' {PINS}"),
-                format!("perl -pi -e 's/X/$ENV{{DB_PASSWORD}}/' {PINS}"),
-                format!("echo GH_PAT=abc >> {PINS}"),
-                format!("printenv > {PINS}"),
-                format!("echo DB_PASSWORD=hunter2 >> {PINS}"),
-                format!("echo \"V=$API_KEY\" >> {PINS}"),
-                format!("sed -i 's/^PG_PASS=.*/PG_PASS=x/' {PINS}"),
-                format!("echo DB=postgres://u:pw@db/x >> {PINS}"),
-                format!(
-                    "echo GH=ghp_{} >> {PINS}",
-                    "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"
+        }
+
+        #[test]
+        fn a_secret_added_to_a_listed_file_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            let path = path.to_str().unwrap();
+            write(&fx.work, &[(PINS, "DB_PASSWORD=changeme\nA=1\n")]);
+            for (old, new) in [
+                ("A=1", "A=1\nAPI_KEY=hunter2"),
+                ("A=1", "DB=postgres://u:pw@db/x"),
+                (
+                    "A=1",
+                    concat!("GH=gh", "p_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"),
                 ),
+                // Only the value is in the edit.
+                ("changeme", "hunter2"),
+                // The file does not hold the old text yet.
+                ("A=9", "API_KEY=hunter2"),
             ] {
-                // From the repo root and from the file's own folder.
-                let deploy = fx.work.join("deploy");
-                for (dir, cmd) in [
-                    (cwd, cmd.clone()),
-                    (deploy.to_str().unwrap(), cmd.replace(PINS, "pins.env")),
-                ] {
-                    assert_eq!(
-                        outcome(&make_bash_with_cwd(&cmd, dir)),
-                        Outcome::Block,
-                        "{dir}: {cmd}"
-                    );
-                }
-            }
-            for added in ["DB_PASSWORD=hunter2\n", "DB=postgres://u:pw@db/x\n"] {
-                let path = fx.work.join(PINS);
-                let edit = make_edit(path.to_str().unwrap(), "A=1", added);
-                assert_eq!(outcome(&edit), Outcome::Block, "{added}");
+                assert_eq!(outcome(&make_edit(path, old, new)), Outcome::Block, "{new}");
             }
             // A line the file already holds is not added.
-            let path = fx.work.join(PINS);
-            write(&fx.work, &[(PINS, "PUBLIC_KEY=abc\nA=1\n")]);
-            let whole = make_write(path.to_str().unwrap(), "PUBLIC_KEY=abc\nA=2\n");
+            let whole = make_write(path, "DB_PASSWORD=changeme\nA=2\n");
             assert_eq!(outcome(&whole), Outcome::Allow);
-            let changed = make_write(path.to_str().unwrap(), "PUBLIC_KEY=abd\nA=2\n");
-            assert_eq!(outcome(&changed), Outcome::Block);
-            for name in [".env", "production.env", "other.env"] {
-                let path = fx.work.join(name);
-                let edit = make_edit(path.to_str().unwrap(), "A=1", "A=2");
-                assert_eq!(outcome(&edit), Outcome::Block, "{name}");
-            }
-            // A live credential blocks in a listed file too.
-            let token = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
-            let path = fx.work.join(PINS);
-            let edit = make_edit(path.to_str().unwrap(), "A=1", &format!("GH={token}"));
-            assert_eq!(outcome(&edit), Outcome::Block);
         }
 
         #[test]
         fn pins_are_not_secret_settings() {
             for pin in [
-                "KEYCLOAK_VERSION",
-                "KEYCLOAK_SHA256_AMD64",
-                "KEYCLOAK",
-                "CERT_MANAGER",
-                "OAUTH2_PROXY",
-                "AUTHENTIK_PORT",
-                "TOKENIZERS",
-                "COMPASS",
+                "KEYCLOAK_VERSION=1",
+                "KEYCLOAK_SHA256_AMD64=1",
+                "KEYCLOAK=1",
+                "CERT_MANAGER=1",
+                "OAUTH2_PROXY=1",
+                "AUTHENTIK_PORT=1",
+                "TOKENIZERS=1",
+                "COMPASS=1",
+                "EXTERNAL_SECRETS=1",
+                "IMG=docker://alpine:3@sha256:abc",
+                "# bump the token",
             ] {
-                assert!(!adds_a_secret(&format!("{pin}=1")), "{pin}");
+                assert!(!adds_a_secret(pin), "{pin}");
             }
             for secret in [
                 "PGPASSWORD",
-                "dbPassword",
-                "API_KEY",
+                "DBPASS",
+                "accessKey",
+                "API_KEY1",
+                "PASSWORD2",
                 "AUTH_TOKEN",
-                "PG_PASS",
+                "JWT",
+                "HELM_REPO_PASSWORD",
+                "IMAGE_PULL_SECRET",
+                "GH_PAT",
             ] {
                 assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
             }

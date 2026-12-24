@@ -1127,7 +1127,7 @@ fn peel_env<'a>(tokens: &'a [&'a str]) -> Option<EnvPeel<'a>> {
 /// - `env -S 'cd /x; …'`, which the `-S` posture stops the walk on — measured,
 ///   it does not chdir on macOS anyway.
 ///
-pub(crate) fn command_changes_directory(command: &str) -> bool {
+fn command_changes_directory(command: &str) -> bool {
     // The runner search reads the RAW segments first, before wrapper
     // expansion: `su - root -c 'cat .envrc'` and `sudo -D /x sh -c '…'` hand
     // the read to a `-c` string that expansion splits into a segment of its

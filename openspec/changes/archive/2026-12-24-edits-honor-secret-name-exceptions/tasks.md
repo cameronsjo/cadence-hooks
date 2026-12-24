@@ -1,8 +1,8 @@
 ## 1. Behavior
 
-- [x] 1.1 Honor the published entry in the Write, Edit and Bash arms
+- [x] 1.1 Honor the published entry for the Write and Edit tools
 - [x] 1.2 Name the list in the block message for a listable name
-- [x] 1.3 Pin: repeated edits allow; unlisted, unlistable, unpushed, `cp .env`, `cd` then relative, deletes, `find`, `git -C`, and added secrets keep blocking
+- [x] 1.3 Pin: repeated edits allow; unlisted, unlistable, unpushed and missing files, added secrets, and every Bash write keep blocking
 
 ## 2. Docs
 
