@@ -251,11 +251,15 @@ The template copy exemption SHALL apply only to a plain `cp` with no runner, exa
 - **THEN** the hook blocks
 
 ### Requirement: Other steps around a template copy
-The template copy exemption MUST NOT apply when an earlier `mv`, `cp`, `ln` or `install` in the command, other than an exempt copy, names a file called like the target. An `echo` or `printf` that names the template, with no redirect and no pipe in the command, SHALL NOT cancel the exemption.
+The template copy exemption SHALL apply only when every earlier step of the command is one that cannot create the target: a `test`, `[` or `[[` check, an `echo` or `printf` with no redirect, a `cd` to a literal directory, `ls`, `pwd`, `true`, `mkdir`, or another exempt copy to a different target. Such a step MUST NOT redirect output to a file other than `/dev/null`. An `echo` or `printf` that names the template, with no redirect and no pipe in the command, SHALL NOT cancel the exemption.
 
 #### Scenario: A file placed on the target first
-- **WHEN** a Bash command runs `mv ../other/.env . && cp .env.example .env` or `ln -s ../other/.env . && cp .env.example .env`, and `.env` does not exist before it
+- **WHEN** a Bash command runs `mv ../other/.env . && cp .env.example .env`, `mv ../other/.env* . ; cp .env.example .env`, `rsync -a ../other/ . && cp .env.example .env` or `git stash pop && cp .env.example .env`, and `.env` does not exist before it
 - **THEN** the hook blocks
+
+#### Scenario: Harmless steps first
+- **WHEN** a Bash command runs `[ -f .env ] || cp .env.example .env` or `mkdir -p data && cp .env.example .env` and `.env` does not exist
+- **THEN** the hook allows
 
 #### Scenario: A message that names the template
 - **WHEN** a Bash command runs `[ ! -f .env ] && cp .env.example .env && echo 'created .env from .env.example'` and `.env` does not exist

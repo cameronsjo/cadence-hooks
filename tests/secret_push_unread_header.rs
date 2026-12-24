@@ -29,7 +29,7 @@ fn git(dir: &Path, args: &[&str]) {
 }
 
 /// A repository with one unpublished commit adding `x.txt` holding `body`, and
-/// a `bin/git` that garbles the diff headers of `git log`.
+/// a `bin/git` that garbles the diff header of `x.txt` in `git log`.
 fn scratch(body: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     let (repo, bin) = (tmp.path().join("repo"), tmp.path().join("bin"));
@@ -48,7 +48,7 @@ fn scratch(body: &str) -> tempfile::TempDir {
     std::fs::write(
         &shim,
         "#!/bin/sh\nPATH=\"${PATH#*:}\"\ncase \" $* \" in\n\
-         *\" log \"*) git \"$@\" | sed 's/^diff --git .*/diff --git garbled/' ;;\n\
+         *\" log \"*) git \"$@\" | sed 's/^diff --git a.x.txt .*/diff --git garbled/' ;;\n\
          *) exec git \"$@\" ;;\nesac\n",
     )
     .unwrap();
@@ -103,4 +103,25 @@ fn a_secret_under_an_unreadable_header_still_blocks() {
     let tmp = scratch(&format!("{}{}\n", "AKIA", "IOSFODNN7EXAMPLE"));
     let out = push(tmp.path());
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[test]
+fn a_question_about_a_listed_file_also_names_the_unreadable_header() {
+    let tmp = scratch("hello\n");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(repo.join(".cadence")).unwrap();
+    std::fs::write(
+        repo.join(".cadence/secret-name-exceptions"),
+        "deploy-pins.env\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("deploy-pins.env"), "CHART_VERSION=1.2.3\n").unwrap();
+    git(&repo, &["add", "-f", "."]);
+    git(&repo, &["commit", "-q", "-m", "pins"]);
+    let out = push(tmp.path());
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(r#""permissionDecision":"ask""#), "{stdout}");
+    assert!(stdout.contains("deploy-pins.env"), "{stdout}");
+    assert!(stdout.contains("header in commit"), "{stdout}");
 }

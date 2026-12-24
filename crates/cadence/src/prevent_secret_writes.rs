@@ -726,19 +726,30 @@ fn hides_a_directory_change<'a>(
         })
 }
 
-/// The file name of every word given to an `mv`, `cp`, `ln` or `install` in
-/// this segment or a script nested in it: the files it may put somewhere.
-/// `mv ../other/.env .` leaves a `.env` that a later copy would overwrite.
-fn placed_file_names(segment: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for segment in command_segments(segment) {
-        if let Some((verb, args)) = segment_command_argv(&segment).split_first()
-            && ["mv", "cp", "ln", "install"].contains(&command_word(verb).as_ref())
-        {
-            names.extend(args.iter().map(|arg| file_name(&unescape_word(arg))));
-        }
+/// Is this segment on the short list of commands that cannot create a file: a
+/// test, an `echo` or `printf` with no redirect, a `cd` to a literal directory,
+/// `ls`, `pwd`, `true`, `mkdir`, or only a word that closes a compound command?
+/// Output sent to `/dev/null` creates nothing either.
+///
+/// An allowlist on purpose. A list of the commands that can put a file in
+/// place missed one more at each review of cadence-hooks#1761 (a glob,
+/// `rsync`, `git stash pop`).
+fn cannot_create_a_file(segment: &str) -> bool {
+    let redirects = redirect_targets(segment);
+    if redirects.iter().any(|target| target != "/dev/null") {
+        return false;
     }
-    names
+    let tokens = executable_tokens(segment);
+    let Some((first, args)) = tokens.split_first() else {
+        return true;
+    };
+    match first.as_str() {
+        "[" | "[[" | "test" | "ls" | "pwd" | "true" | "mkdir" => true,
+        "echo" | "printf" => redirects.is_empty(),
+        "cd" => is_plain_command(segment) && matches!(args, [dir] if !dir.starts_with(['-', '~'])),
+        "then" | "else" | "fi" => args.is_empty(),
+        _ => false,
+    }
 }
 
 /// The last component of `path`, lowercase.
@@ -757,9 +768,10 @@ fn file_name(path: &str) -> String {
 /// even a dangling one, because `cp` would write through it. A template the
 /// same command writes does not count: its content may be a value typed into
 /// the command. Neither does a copy that also appears in a nested script,
-/// which can run in a directory this does not follow. Neither does a copy that
-/// an earlier `mv`, `cp`, `ln` or `install` may have put a file in front of
-/// ([`placed_file_names`]): the target is looked up before the command runs.
+/// which can run in a directory this does not follow. The target is looked up
+/// before the command runs, so every earlier segment has to be one that cannot
+/// put a file there: on the short list in [`cannot_create_a_file`], or another
+/// such copy to a different target.
 ///
 /// The directory walk only ever adds a verdict for its other callers, while
 /// here it removes one, so a command holding a shape the walk does not follow
@@ -789,14 +801,14 @@ fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
             stale.insert(raw.to_string());
         }
     }
-    // An earlier template copy is no loss to copy over, so it does not count.
-    let mut placed = HashSet::new();
+    let mut harmless_so_far = true;
+    let mut copied = HashSet::new();
     for segment in &located {
         let raw = segment.raw.trim();
         if !fresh.contains(raw) {
-            placed.extend(placed_file_names(raw));
-        } else if template_copy_operands(raw)
-            .is_some_and(|(_, target)| placed.contains(&file_name(&target)))
+            harmless_so_far &= cannot_create_a_file(raw);
+        } else if let Some((_, target)) = template_copy_operands(raw)
+            && !(copied.insert(Path::new(&*segment.dir).join(target)) && harmless_so_far)
         {
             stale.insert(raw.to_string());
         }
@@ -3725,7 +3737,8 @@ mod tests {
             "cp '.env.example' \".env\"",
             "[ -f .env ] || cp .env.example .env",
             "[ -f .env.example ] && cp .env.example .env",
-            "cat .env.example && cp .env.example .env",
+            "test -f .env || cp .env.example .env",
+            "[[ -f .env ]] || cp .env.example .env",
             "if [ ! -f .env ]; then cp .env.example .env; fi",
             "cp .env.example .env && cp .env.example .env.local && npm install",
             "cd ../app && cp .env.example .env",
@@ -3735,10 +3748,15 @@ mod tests {
             "[ ! -f .env ] && cp .env.example .env && echo 'created .env from .env.example'",
             "cp .env.example .env && printf 'copied %s\\n' '.env.example'",
             "if [ -f .env ]; then echo 'kept .env'; else cp .env.example .env; echo 'from .env.example!'; fi",
-            // Neither moves a file into the target's way.
-            "cp .env.example .env && cp .env.example .env.local && cp ./.env.example ./.env",
-            "mv notes.txt old.txt && cp .env.example .env",
+            // No earlier step can create the target.
+            "ls .env >/dev/null 2>&1 || cp .env.example .env",
+            "pwd; ls -la; true; cp .env.example .env",
+            "echo 'setting up'; mkdir -p data && cp .env.example .env",
+            "if [ -d data ]; then ls data; fi; cp .env.example .env",
+            "if [ -d data ]\nthen\nls data\nelse\npwd\nfi\ncp .env.example .env",
+            // What runs after the copy is not looked at here.
             "cp .env.example .env && cp .env ../backup",
+            "cp .env.example .env && mv notes.txt old.txt && npm install",
         ] {
             assert_eq!(outcome_in(&app, command), Outcome::Allow, "{command}");
         }
@@ -3794,8 +3812,31 @@ mod tests {
             "sudo mv ../other/.env . && cp .env.example .env",
             "sh -c 'mv ../other/.env .' && cp .env.example .env",
             "if [ -f ../other/.env ]; then mv ../other/.env .; fi; cp .env.example .env",
+            // The file name is not in the command.
+            "mv ../other/.env* . ; cp .env.example .env",
+            "mv ../other/.[!.]* . && cp .env.example .env",
+            "rsync -a ../other/ . && cp .env.example .env",
+            "scp host:app/.env . && cp .env.example .env",
+            "git stash pop && cp .env.example .env",
+            // Not on the list of steps that cannot create a file.
+            "cat .env.example && cp .env.example .env",
+            "mv notes.txt old.txt && cp .env.example .env",
+            "ls ../other > $F; cp .env.example .env",
+            "echo hi > /dev/null; cp .env.example .env",
+            "cp .env.example .env.local; ./setup.sh; cp .env.example .env",
+            // The same copy twice, with a step between that brings a file in.
+            "cp .env.example .env; mv ../other/.env* . ; cp .env.example .env",
+            // Not a different target.
+            "cp .env.example .env && cp ./.env.example ./.env",
         ] {
             assert_eq!(outcome_in(&app, command), Outcome::Block, "{command}");
+        }
+        if cfg!(unix) {
+            // Not a literal directory, though the copy does not depend on it.
+            for cd in ["cd \"$D\"", "cd -", "cd ~/x"] {
+                let command = format!("{cd}; cp {0}/.env.example {0}/.env", app.display());
+                assert_eq!(outcome_in(&app, &command), Outcome::Block, "{command}");
+            }
         }
     }
 

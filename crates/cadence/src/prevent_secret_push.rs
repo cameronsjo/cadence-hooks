@@ -1993,8 +1993,15 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> (Vec<Stop>, bool) {
             ));
             continue;
         }
-        let Err(stop) = judge_invocation(&inv, &hints, writer.as_deref(), exempt, &mut spared)
-        else {
+        let mut beside = None;
+        let Err(stop) = judge_invocation(
+            &inv,
+            &hints,
+            writer.as_deref(),
+            exempt,
+            &mut spared,
+            &mut beside,
+        ) else {
             continue;
         };
         stops.push(match stop {
@@ -2010,6 +2017,7 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> (Vec<Stop>, bool) {
             }
             stop => stop,
         });
+        stops.extend(beside);
     }
     (stops, spared)
 }
@@ -2228,13 +2236,15 @@ fn explain_unresolved_range(
 }
 
 /// [`judge`] for one push that is neither a dry run nor unresolved.
-/// `writer` is [`ref_writer_before_push`] of the whole command.
+/// `writer` is [`ref_writer_before_push`] of the whole command. `beside` gets
+/// the reason part of the push was not scanned when it also has findings.
 fn judge_invocation(
     inv: &PushInvocation,
     hints: &CommandHints,
     writer: Option<&str>,
     exempt: Exempt,
     spared: &mut bool,
+    beside: &mut Option<Stop>,
 ) -> Result<(), Stop> {
     let Some(mut range) = range_of(inv, hints)? else {
         return Ok(());
@@ -2327,6 +2337,7 @@ fn judge_invocation(
         keep(scan_refs_and_tags(&inv.work_dir, &range), &mut hits);
     }
     if !hits.is_empty() {
+        *beside = unscanned;
         return Err(Stop::Found(hits));
     }
     if let Some(stop) = unscanned {
@@ -2386,8 +2397,9 @@ fn render_found(hits: &[Hit]) -> String {
 }
 
 /// The question for a push whose only findings are listed environment-named
-/// files: the operator confirms each holds no secret.
-fn render_ask(hits: &[Hit]) -> String {
+/// files: the operator confirms each holds no secret. `unscanned` is the part
+/// of the push that could not be read, so the question names it too.
+fn render_ask(hits: &[Hit], unscanned: Option<&Stop>) -> String {
     let mut out = format!(
         "prevent-secret-push: this push carries a secret-named file that `{EXCEPTIONS_FILE}` \
          lists as holding no secret, and the entry is new to every remote or the name is only \
@@ -2406,6 +2418,9 @@ fn render_ask(hits: &[Hit]) -> String {
          only an environment (`production.env`); a name that says what the file holds \
          (`deploy-pins.env`) stops that question.",
     );
+    if let Some(Stop::Refused(why) | Stop::Advised { why, .. }) = unscanned {
+        out.push_str(&format!("\nPart of this push was also not checked: {why}."));
+    }
     out
 }
 
@@ -2488,7 +2503,7 @@ impl PreventSecretPushGuard {
             return CheckResult::allow_bypassed(BypassProvenance::env_switch(ESCAPE_ENV));
         }
         if hits.is_empty() {
-            return CheckResult::ask(render_ask(&asks));
+            return CheckResult::ask(render_ask(&asks, unscanned.as_ref()));
         }
         CheckResult::block(render_found(&hits))
     }
