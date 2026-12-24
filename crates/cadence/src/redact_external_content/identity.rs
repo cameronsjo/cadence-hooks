@@ -309,6 +309,9 @@ pub(crate) struct IdentityHit {
     pub snippet: String,
     #[allow(dead_code)]
     pub offset: usize,
+    /// A dot joins two of the term's words here (`acme.widget`). An edit's old
+    /// side counts these apart from the other spellings.
+    pub dotted: bool,
 }
 
 /// Why the tier is not scanning, when it is not.
@@ -610,14 +613,18 @@ pub(crate) fn validate(list: &IdentityList) -> Vec<String> {
 /// (an unconditional `\b` around a term starting with `.` or `/` would never
 /// match). Multi-word terms match across any run of whitespace, hyphens, and
 /// underscores, because that is how the same name is spelled in prose (wrapped
-/// or not), in a hostname, and in a slug.
+/// or not), in a hostname, and in a slug. One dot directly between two words
+/// joins them too (`acme.widget`, a hostname or a package name); a dot with a
+/// space or another dot beside it is a sentence break or an ellipsis. Words
+/// with nothing between them (`AcmeWidget`) need their own term
+/// (cameronsjo/cadence-hooks#1774).
 ///
 /// An underscore outside the term ends a word too, so `acme` matches in
 /// `ACME_TOKEN` and `my_acme` (cameronsjo/cadence-hooks#1774): `\b` alone never
 /// fires there, because the regex engine counts `_` as a word character. A side
 /// where the term's own edge is `_` keeps the plain `\b`. The pattern can
 /// consume that outer `_`, so the term itself is capture group 1 and callers
-/// iterate with [`term_matches`].
+/// iterate with [`term_matches`]. Each later group is a joining dot.
 fn term_pattern(term: &str) -> Option<String> {
     let t = term.trim();
     if t.is_empty() {
@@ -626,7 +633,7 @@ fn term_pattern(term: &str) -> Option<String> {
     // `regex::escape` leaves spaces untouched (they are not regex metachars),
     // so a single replace on the bare space is the whole job — an earlier
     // version also replaced `"\\ "`, which never matched anything.
-    let body = regex::escape(t).replace(' ', r"[\s_-]+");
+    let body = regex::escape(t).replace(' ', r"(?:[\s_-]+|(\.))");
     let edge = |c: Option<char>| match c {
         Some('_') => r"\b",
         Some(c) if c.is_alphanumeric() => r"(?:\b|_)",
@@ -640,15 +647,16 @@ fn term_pattern(term: &str) -> Option<String> {
 }
 
 /// Every occurrence of a [`term_pattern`] term in `text`, without the `_` the
-/// pattern may consume beside it. Each search restarts at the end of the term,
-/// not of the whole match, so the one `_` in `acme_acme` can close the first
-/// occurrence and open the second.
-fn term_matches<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> {
+/// pattern may consume beside it, and whether a dot joins two of its words.
+/// Each search restarts at the end of the term, not of the whole match, so the
+/// one `_` in `acme_acme` can close the first occurrence and open the second.
+fn term_matches<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = (regex::Match<'t>, bool)> {
     let mut from = 0;
     std::iter::from_fn(move || {
-        let term = re.captures_at(text, from)?.get(1)?;
+        let caps = re.captures_at(text, from)?;
+        let term = caps.get(1)?;
         from = term.end();
-        Some(term)
+        Some((term, caps.iter().skip(2).flatten().next().is_some()))
     })
 }
 
@@ -949,7 +957,7 @@ fn scan_terms(
                 view_allow_spans.extend(allow_re.find_iter(text).map(|m| (m.start(), m.end())));
             }
         }
-        for m in term_matches(re, text) {
+        for (m, dotted) in term_matches(re, text) {
             let excused = match map {
                 Some(map) => {
                     is_covered((m.start(), m.end()), &view_allow_spans)
@@ -969,6 +977,7 @@ fn scan_terms(
                 id: term.id.clone(),
                 snippet: m.as_str().to_string(),
                 offset,
+                dotted,
             });
         }
     };
@@ -1096,6 +1105,43 @@ mod tests {
                 scan_identity(spelling, &l, None, None).len(),
                 1,
                 "should match: {spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_dot_joins_the_words_of_a_term() {
+        let l = list_of(&[("T9", "acme widget"), ("T3", "acme widget co")]);
+        for (text, ids) in [
+            ("acme.widget", &["T9"][..]),
+            ("com.Acme.Widget.internal", &["T9"]),
+            ("https://acme.widget/x", &["T9"]),
+            ("ACME.WIDGET_URL", &["T9"]),
+            ("acme.widget-co", &["T9", "T3"]),
+        ] {
+            let mut got: Vec<_> = scan_identity(text, &l, None, None)
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+            got.sort_by_key(|id| std::cmp::Reverse(id.clone()));
+            assert_eq!(got, ids, "{text:?}");
+        }
+        // A sentence break, an ellipsis, a longer word and a camelCase join are
+        // not the term.
+        for text in [
+            "We met Acme. Widget sales rose.",
+            "We met Acme.\nWidget sales rose.",
+            "acme .widget",
+            "acme..widget",
+            "acme...widget",
+            "acme_.widget",
+            "acme.widgets",
+            "myacme.widget",
+            "AcmeWidget",
+        ] {
+            assert!(
+                scan_identity(text, &l, None, None).is_empty(),
+                "should not match: {text:?}"
             );
         }
     }
