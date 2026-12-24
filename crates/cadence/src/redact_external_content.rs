@@ -1718,17 +1718,17 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
     // wiring this runs on every tool call, and a file read plus TOML parse
     // per no-op call is pure waste (#580).
     let command = input.command();
-    if command.is_none() && input.edit_fragments().is_none() {
+    if command.is_none()
+        && input.edit_fragments().is_none()
+        && input.notebook_new_source().is_none()
+    {
         return CheckResult::allow();
     }
 
     // Phase 1 — route by surface. Only Bash carries a postable command; a
     // Write/Edit runs the identity pass ONLY (see `run_edit`).
     let Some(command) = command else {
-        let file_path = input
-            .tool_input
-            .as_ref()
-            .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
+        let file_path = written_path(input);
         // An agent edit to the term source blocks (#1627, ADR-0046 rule 2: an
         // agent edit to a guard's own deny or allow source). Adding a term or
         // an `allow` entry changes what this guard lets through, so the
@@ -2126,6 +2126,12 @@ fn is_local_code_or_config(file_path: Option<&str>) -> bool {
     code_or_config && context::is_provably_local(file_path)
 }
 
+/// The file a Write, Edit, MultiEdit or NotebookEdit writes, as the harness
+/// sent it.
+fn written_path(input: &HookInput) -> Option<&str> {
+    input.literal_file_path().or_else(|| input.notebook_path())
+}
+
 /// The Write/Edit surface: the identity pass **only**, over introduced
 /// fragments.
 ///
@@ -2158,13 +2164,7 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     if !identity_list.is_armed() {
         return CheckResult::allow();
     }
-    let Some(fragments) = input.edit_fragments() else {
-        return CheckResult::allow();
-    };
-    let file_path = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
+    let file_path = written_path(input);
 
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
@@ -2178,6 +2178,18 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     if is_local_code_or_config(file_path) {
         return CheckResult::allow();
     }
+
+    // A notebook payload carries no old text, so the replaced cell is read
+    // from disk. When that fails, everything in the new cell counts as added.
+    let Some(fragments) = input.edit_fragments().or_else(|| {
+        let new = input.notebook_new_source()?.to_string();
+        Some(vec![(
+            new,
+            input.notebook_replaced_source().unwrap_or_default(),
+        )])
+    }) else {
+        return CheckResult::allow();
+    };
 
     // A draft in the harness's per-user scratch tree carries no project
     // segment in its path, so the term source's `scratch_cwd` allows judge it
@@ -7921,6 +7933,114 @@ term = "acmecorp"
                 assert!(!msg.contains("add an `allow` entry beside it"), "{msg}");
             }
         });
+    }
+
+    #[test]
+    fn notebook_edit_scans_the_cell_source() {
+        use cadence_hooks_core::test_builders::make_notebook_edit;
+        let terms = tempfile::tempdir().unwrap();
+        let source = terms.path().join("redaction.toml");
+        std::fs::write(&source, FIXTURE).unwrap();
+        let _guard = lock_terms_env();
+        let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+        // Serialized by TERMS_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", &source) };
+
+        // A notebook in a work tree whose first cell already holds a term.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let nb = repo.path().join("a.ipynb");
+        std::fs::write(
+            &nb,
+            r##"{"cells":[
+                {"id":"c1","cell_type":"markdown","source":["# acmecorp\n","plan"]},
+                {"cell_type":"code","source":"x = 1","outputs":[{"data":{}}]}
+            ],"nbformat":4}"##,
+        )
+        .unwrap();
+        let nb = nb.to_str().unwrap();
+        let run = |cell: Option<&str>, mode: &str, text: &str| {
+            RedactExternalContent
+                .run(&make_notebook_edit(nb, cell, mode, text))
+                .outcome
+        };
+
+        for (why, cell, mode, text, want) in [
+            (
+                "a term in a new cell",
+                None,
+                "insert",
+                "# acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "a term new to its cell",
+                Some("cell-1"),
+                "replace",
+                "# acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "a second occurrence",
+                Some("c1"),
+                "replace",
+                "acmecorp and acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "inserting after a cell that has it",
+                Some("c1"),
+                "insert",
+                "acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "the term the cell already had",
+                Some("c1"),
+                "replace",
+                "# acmecorp\nplans",
+                Outcome::Allow,
+            ),
+            (
+                "the same cell by position",
+                Some("cell-0"),
+                "replace",
+                "# acmecorp\nplans",
+                Outcome::Allow,
+            ),
+            (
+                "removing the term",
+                Some("c1"),
+                "replace",
+                "# plan",
+                Outcome::Allow,
+            ),
+            (
+                "deleting a cell",
+                Some("c1"),
+                "delete",
+                "acmecorp",
+                Outcome::Allow,
+            ),
+            (
+                "an ordinary cell",
+                Some("cell-1"),
+                "replace",
+                "x = 2",
+                Outcome::Allow,
+            ),
+        ] {
+            assert_eq!(run(cell, mode, text), want, "{why}");
+        }
+
+        // The term source is refused by its path here too.
+        let r = RedactExternalContent.run(&make_notebook_edit(
+            source.to_str().unwrap(),
+            None,
+            "insert",
+            "x",
+        ));
+        assert_eq!(r.outcome, Outcome::Block);
     }
 
     #[test]

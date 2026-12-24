@@ -1,6 +1,6 @@
 //! Prevent writing or deleting secret files.
 //!
-//! Blocks Write/Edit on .env files, credentials, private keys, and keystores.
+//! Blocks Write, Edit, MultiEdit and NotebookEdit on .env files, credentials, private keys, and keystores.
 //! Blocks Bash commands that redirect to a `.env`-family file or hand one to
 //! a writer verb (`tee`, `cp`/`mv`/`install`/`ln`, `dd`, `truncate`, `touch`,
 //! `rm`/`shred`/`unlink`) (#76, #816), behind any command runner core peels.
@@ -19,7 +19,7 @@ use cadence_hooks_core::shell::{
     redirect_operator_span, redirect_targets, skip_git_global_options, strip_group_wrappers,
     tokenize, unescape_word,
 };
-use cadence_hooks_core::{Check, CheckResult, HookInput};
+use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
 
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
@@ -673,7 +673,8 @@ fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String>
     None
 }
 
-/// Blocks writing, editing, or deleting secret files via Write, Edit, or Bash.
+/// Blocks writing, editing, or deleting secret files via Write, Edit, MultiEdit,
+/// NotebookEdit, or Bash.
 pub struct SecretWritesGuard {
     /// Is `forgectl` installed? Injected rather than called directly so unit
     /// tests pin both answers without touching the process `PATH` — the
@@ -699,8 +700,11 @@ impl Check for SecretWritesGuard {
         let tool = input.normalized_tool_name().unwrap_or("");
 
         match tool {
-            "Write" | "Edit" => {
-                let Some(path) = input.file_path() else {
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+                let Some(path) = input
+                    .file_path()
+                    .or_else(|| input.notebook_path().map(normalize_path))
+                else {
                     return CheckResult::allow();
                 };
 
@@ -711,10 +715,13 @@ impl Check for SecretWritesGuard {
                 // a secret — or editing elsewhere in a file that already holds
                 // one — is never blocked. Skips this repo's own fixtures only
                 // (see is_secret_scan_exempt). The matched value is never echoed.
-                if !is_secret_scan_exempt(&path)
-                    && let Some(fragments) = input.edit_fragments()
-                {
-                    for (introduced, _removed) in &fragments {
+                if !is_secret_scan_exempt(&path) {
+                    let edits = input.edit_fragments().unwrap_or_default();
+                    let introduced = edits
+                        .iter()
+                        .map(|(introduced, _removed)| introduced.as_str())
+                        .chain(input.notebook_new_source());
+                    for introduced in introduced {
                         if let Some(kind) = scan_secret_values(introduced) {
                             return CheckResult::block(format!(
                                 "🚫 BLOCKED: prevent-secret-writes: the content introduces what looks \
@@ -827,7 +834,106 @@ impl Check for SecretWritesGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cadence_hooks_core::test_builders::make_bash;
+    use cadence_hooks_core::Outcome;
+    use cadence_hooks_core::test_builders::{make_bash, make_multi_edit, make_notebook_edit};
+
+    /// The guard's verdict and message for one call, `forgectl` absent.
+    fn verdict(input: &HookInput) -> (Outcome, String) {
+        let r = SecretWritesGuard { detect: || false }.run(input);
+        (r.outcome, r.message.unwrap_or_default())
+    }
+
+    /// A GitHub-token-shaped value, built so this file holds none.
+    fn token() -> String {
+        format!("ghp_{}", "a".repeat(36))
+    }
+
+    #[test]
+    fn multi_edit_is_judged_like_edit() {
+        let live = format!("token = {}", token());
+        for (why, input, want) in [
+            (
+                "a token in the second edit",
+                make_multi_edit("/p/notes.md", &[("a", "b"), ("c", &live)]),
+                Outcome::Block,
+            ),
+            (
+                "a protected file",
+                make_multi_edit("/p/.env", &[("A=1", "A=2")]),
+                Outcome::Block,
+            ),
+            (
+                "an ambiguous key file",
+                make_multi_edit("/p/server.pem", &[("a", "b")]),
+                Outcome::Nudge,
+            ),
+            (
+                "an ordinary edit",
+                make_multi_edit("/p/src/lib.rs", &[("a", "b"), ("c", "d")]),
+                Outcome::Allow,
+            ),
+            (
+                "removing a token",
+                make_multi_edit("/p/notes.md", &[(&live, "token = $TOKEN")]),
+                Outcome::Allow,
+            ),
+            (
+                "a safe template",
+                make_multi_edit("/p/.env.example", &[("A=", "A=changeme")]),
+                Outcome::Allow,
+            ),
+        ] {
+            let (outcome, message) = verdict(&input);
+            assert_eq!(outcome, want, "{why}: {message}");
+            assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
+
+    #[test]
+    fn notebook_edit_is_judged_like_write() {
+        let live = format!("token = '{}'", token());
+        for (why, input, want) in [
+            (
+                "a token in a replaced cell",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "replace", &live),
+                Outcome::Block,
+            ),
+            (
+                "a token in a new cell",
+                make_notebook_edit("/p/a.ipynb", None, "insert", &live),
+                Outcome::Block,
+            ),
+            (
+                "a notebook with a protected name",
+                make_notebook_edit("/p/.env.ipynb", Some("c1"), "replace", "x = 1"),
+                Outcome::Block,
+            ),
+            (
+                "an ordinary cell",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "replace", "x = 1"),
+                Outcome::Allow,
+            ),
+            (
+                "a cell reading the token from the environment",
+                make_notebook_edit(
+                    "/p/a.ipynb",
+                    Some("c1"),
+                    "replace",
+                    "token = os.environ['GITHUB_TOKEN']",
+                ),
+                Outcome::Allow,
+            ),
+            (
+                "deleting a cell, whose new_source is not written",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "delete", &live),
+                Outcome::Allow,
+            ),
+        ] {
+            let (outcome, message) = verdict(&input);
+            assert_eq!(outcome, want, "{why}: {message}");
+            assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
 
     #[test]
     fn env_files_blocked() {
