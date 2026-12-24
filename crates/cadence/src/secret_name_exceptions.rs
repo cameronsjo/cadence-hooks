@@ -220,7 +220,14 @@ fn published_entry(path: &Path) -> Option<Listed> {
     let commit = default_branch_commit(&root)?;
     let list = match git_output_detailed(
         &root,
-        &["cat-file", "blob", &format!("{commit}:{EXCEPTIONS_FILE}")],
+        // A local replace ref (`refs/replace/*`) must not stand in for what was
+        // pushed.
+        &[
+            "--no-replace-objects",
+            "cat-file",
+            "blob",
+            &format!("{commit}:{EXCEPTIONS_FILE}"),
+        ],
     ) {
         GitOutput::Ok(body) if body.len() <= MAX_EXCEPTIONS_BYTES => body,
         _ => return None,
@@ -262,19 +269,25 @@ pub(crate) fn published_listing(path: &Path) -> bool {
 
 /// Does the file on disk hold its published blob, line endings aside?
 fn matches_published_blob(listed: &Listed) -> bool {
-    if !std::fs::metadata(&listed.real).is_ok_and(|m| m.len() <= MAX_LISTED_FILE_BYTES) {
+    // Only a regular file: opening a FIFO waits for a writer.
+    if !std::fs::metadata(&listed.real)
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_LISTED_FILE_BYTES)
+    {
         return false;
     }
     let Ok(local) = std::fs::read(&listed.real) else {
         return false;
     };
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(&listed.root)
-        .args(["cat-file", "blob", &listed.blob]);
+    cmd.arg("-C").arg(&listed.root).args([
+        "--no-replace-objects",
+        "cat-file",
+        "blob",
+        &listed.blob,
+    ]);
     match run_git_bounded(&mut cmd) {
         GitSpawn::Completed(out) if out.status.success() => {
-            local == out.stdout || crlf_to_lf(&local) == out.stdout
+            local == out.stdout || crlf_to_lf(&local) == crlf_to_lf(&out.stdout)
         }
         _ => false,
     }
@@ -410,6 +423,38 @@ mod tests {
         // A bare CR is content, not a line ending.
         write(&fx.work, &[(PINS, &format!("{PINS_BODY}\r"))]);
         assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn a_file_published_with_windows_line_endings_matches_a_plain_checkout() {
+        let crlf = PINS_BODY.replace('\n', "\r\n");
+        let fx = fixture(&[(PINS, &crlf), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        write(&fx.work, &[(PINS, PINS_BODY)]);
+        assert!(published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn a_local_replace_ref_does_not_stand_in_for_the_published_copy() {
+        let fx = fixture(&[
+            (PINS, PINS_BODY),
+            ("local.txt", "DB_PASSWORD=hunter2\n"),
+            (EXCEPTIONS_FILE, &format!("{PINS}\n")),
+        ]);
+        let published = format!("HEAD:{PINS}");
+        git(&fx.work, &["replace", &published, "HEAD:local.txt"]);
+        write(&fx.work, &[(PINS, "DB_PASSWORD=hunter2\n")]);
+        assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_the_file_is_not_opened() {
+        let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        let pins = fx.work.join(PINS);
+        std::fs::remove_file(&pins).unwrap();
+        let made = Command::new("mkfifo").arg(&pins).status().unwrap();
+        assert!(made.success());
+        assert!(!published_listing(&pins));
     }
 
     #[test]

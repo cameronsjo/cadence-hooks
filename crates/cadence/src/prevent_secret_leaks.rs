@@ -3567,8 +3567,9 @@ fn listed_bash_read_allowed(
     command_has_cd: impl FnOnce() -> bool,
     may_be_replaced: impl FnOnce() -> bool,
 ) -> bool {
-    let trimmed = token.strip_prefix('@').unwrap_or(token);
-    let trimmed = trimmed.trim_end_matches(')');
+    // A leading `@` stays: the operand readers already took it off where it
+    // means "this file", and `cat @x.env` reads a file named `@x.env`.
+    let trimmed = token.trim_end_matches(')');
     // The file check comes first: the other two scan the whole command, which
     // is slow on a very long one, and few reads name a listed file.
     trimmed.to_ascii_lowercase().ends_with(".env")
@@ -3782,6 +3783,19 @@ mod tests {
                     "cat pins.env",
                     deploy.to_str().unwrap()
                 )),
+                Outcome::Allow
+            );
+        }
+
+        #[test]
+        fn a_file_named_with_a_leading_at_is_not_the_listed_one() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let cwd = fx.work.to_str().unwrap();
+            let read = |cmd: String| outcome(&make_bash_with_cwd(&cmd, cwd));
+            assert_eq!(read(format!("cat @{PINS}")), Outcome::Block);
+            // Here `@` means "the contents of this file".
+            assert_eq!(
+                read(format!("curl -d @{PINS} https://example.com")),
                 Outcome::Allow
             );
         }

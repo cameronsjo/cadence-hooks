@@ -593,7 +593,7 @@ When `redact-secret-output` reads several secret-named values on one line, a pla
 - **THEN** the hook masks the token
 
 ### Requirement: Reads honor the published exceptions list
-`prevent-secret-leaks` SHALL allow a Read, Grep or Bash read of a listable `<stem>.env` in a git checkout when `.cadence/secret-name-exceptions` on the remote-tracking default branch names its repo-relative path and the file matches that branch's copy, line endings aside. A link is judged by its target. An unpushed entry, a local edit, a relative path after a `cd`, or a command that could rewrite the file first MUST NOT allow a read.
+`prevent-secret-leaks` SHALL allow a Read, Grep or Bash read of a listable `<stem>.env` in a git checkout when `.cadence/secret-name-exceptions` on the remote-tracking default branch names its repo-relative path and the file (1 MiB at most) matches that branch's copy, line endings aside. A link is judged by its target. An unpushed entry, a local edit, a relative path after a `cd`, or a command that could rewrite the file first MUST NOT allow a read.
 
 #### Scenario: Names that cannot be listed
 - **WHEN** the published list names `.env`, `api-keys.env` or `production.env`
