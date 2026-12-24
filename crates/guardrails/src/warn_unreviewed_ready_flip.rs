@@ -193,39 +193,49 @@ struct OpenFinding {
 }
 
 /// Every marker by the signed-in account that reports findings its seat has
-/// not answered.
+/// not cleared.
 ///
-/// Markers at any head are read, because a push does not fix a finding: it
-/// stays open until the seat that made it reviews again. A joined marker speaks
-/// for each seat it names. A seat's later marker at the same head replaces its
-/// earlier one, which is how a re-review or a dismissal the operator agreed to
-/// is recorded, and one at `head` replaces all of its earlier ones. A review
-/// started before a push can post after the one that followed it, so a marker
-/// for any other head answers only the findings at that head.
+/// One rule decides, for each seat: rank its markers by where their head sits
+/// in the PR's commits, and by post time only between markers at the same head.
+/// The seat has an open finding exactly when its top-ranked marker reports one.
+/// So a push does not clear a finding, a review of a later head replaces one of
+/// an earlier head, and a review that posts late cannot replace one of a later
+/// head. A joined marker speaks for each seat it names.
 ///
-/// Only the newest 100 reviews are read ([`PR_STATE_QUERY`]), so a finding
-/// older than that is not seen.
-fn open_findings(reviews: &[ParsedReview], head: &str) -> Vec<OpenFinding> {
-    // Reviews arrive oldest first, so a later one replaces the earlier.
-    let mut standing: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+/// A head that is not in the PR's commits (after a force push) ranks lowest.
+/// Two such heads have no order between them, so while a seat has no marker at
+/// a known head, its newest marker at each unknown one stands.
+///
+/// Only the newest 100 reviews and 100 commits are read ([`PR_STATE_QUERY`]):
+/// a finding in an older review is not seen, and an older commit is unknown.
+fn open_findings(state: &PrState) -> Vec<OpenFinding> {
+    let reviews = &state.reviews;
+    // Seat, then (rank, head), to that seat's newest marker there.
+    // An unknown head's rank is `None`, which sorts below every `Some`.
+    let mut standing: BTreeMap<String, BTreeMap<(Option<usize>, String), usize>> = BTreeMap::new();
     for (i, review) in reviews.iter().enumerate() {
         let Some(marker) = own_marker(review) else {
             continue;
         };
-        let answers = |j: usize| {
-            &marker["head"] == head
-                || own_marker(&reviews[j]).is_some_and(|m| m["head"] == marker["head"])
-        };
+        let head = marker["head"].to_string();
+        let rank = state.commits.iter().position(|c| *c == head);
         for seat in marker["reviewer"].split('+') {
-            let markers = standing.entry(base_seat(seat).to_string()).or_default();
-            markers.retain(|&j| !answers(j));
-            markers.push(i);
+            // Reviews arrive oldest first, so a later one replaces the earlier.
+            standing
+                .entry(base_seat(seat).to_string())
+                .or_default()
+                .insert((rank, head.clone()), i);
         }
     }
+    let top_ranked = |heads: BTreeMap<(Option<usize>, String), usize>| match heads.last_key_value()
+    {
+        Some(((Some(_), _), &i)) => vec![i],
+        _ => heads.into_values().collect(),
+    };
     let count = |digits: &str| digits.parse().unwrap_or(u32::MAX);
     standing
         .into_values()
-        .flatten()
+        .flat_map(top_ranked)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter_map(|i| own_marker(&reviews[i]))
@@ -503,7 +513,9 @@ struct ParsedReview {
     mine: bool,
 }
 
-/// The PR's head, author, and its newest reviews in one GraphQL request.
+/// The PR's head, author, newest commits and newest reviews in one GraphQL
+/// request. The commits, oldest first, rank the heads that markers name
+/// ([`open_findings`]).
 ///
 /// `last: 100`, not the REST reviews list: that list is oldest-first and
 /// returns 30 per page, so on a PR with more than 30 reviews the newest ones —
@@ -516,6 +528,7 @@ struct ParsedReview {
 const PR_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
     repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
     headRefOid author { login } \
+    commits(last: 100) { nodes { commit { oid } } } \
     reviews(last: 100) { nodes { databaseId \
     author { login ... on User { databaseId } ... on Bot { databaseId } } \
     state commit { oid } body viewerDidAuthor } } \
@@ -525,6 +538,8 @@ const PR_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: In
 struct PrState {
     head: String,
     author: String,
+    /// The PR's commit SHAs, oldest first, so the head is last.
+    commits: Vec<String>,
     reviews: Vec<ParsedReview>,
     /// Issue-comment bodies, oldest first. Empty when the response has none.
     comments: Vec<String>,
@@ -550,6 +565,13 @@ fn parse_pr_state(json: &str) -> Option<PrState> {
     }
     let pr = value.get("data")?.get("repository")?.get("pullRequest")?;
     let head = pr.get("headRefOid")?.as_str()?.to_string();
+    let commits = pr
+        .get("commits")?
+        .get("nodes")?
+        .as_array()?
+        .iter()
+        .map(|c| str_at(c, &["commit", "oid"]))
+        .collect();
     // `viewerDidAuthor` is never null in GitHub's schema. An answer without it
     // cannot say whose marker a review carries, so it fails open like `errors`.
     let reviews = pr
@@ -592,18 +614,19 @@ fn parse_pr_state(json: &str) -> Option<PrState> {
     Some(PrState {
         head,
         author: str_at(pr, &["author", "login"]),
+        commits,
         reviews,
         comments,
     })
 }
 
-/// Is the PR reviewed at `head`, per `cadence-forge:review-loop` § What
+/// Is the PR reviewed at its head, per `cadence-forge:review-loop` § What
 /// "reviewed" means? Both halves of that contract must hold
-/// (cadence-hooks#978): an approval signal on `head`
+/// (cadence-hooks#978): an approval signal on the head
 /// ([`has_approval_signal`]), and no outstanding `CHANGES_REQUESTED`
 /// ([`outstanding_changes_requested`]).
-fn is_reviewed(reviews: &[ParsedReview], head: &str, author: &str) -> bool {
-    has_approval_signal(reviews, head, author) && outstanding_changes_requested(reviews).is_empty()
+fn is_reviewed(state: &PrState) -> bool {
+    has_approval_signal(state) && outstanding_changes_requested(&state.reviews).is_empty()
 }
 
 /// The contract's second half, as `poll-prs.sh`'s
@@ -645,23 +668,23 @@ fn outstanding_changes_requested(reviews: &[ParsedReview]) -> Vec<&ParsedReview>
         .collect()
 }
 
-/// Does `reviews` carry a signal that counts as an approval for `head`,
-/// authored by anyone other than `author`?
+/// Does the PR carry a signal that counts as an approval for its head?
 ///
 /// Two independent signals, either sufficient: a non-author human review
-/// APPROVED on `head`, or the signed-in account's cadence-review markers: one
-/// from a code or security seat clean at `head`, and none of a seat's newest
-/// reporting findings ([`open_findings`]). A marker or approval on a stale
+/// APPROVED on the head, or the signed-in account's cadence-review markers: one
+/// from a code or security seat clean at the head, and no seat with open
+/// findings ([`open_findings`]). A marker or approval on a stale
 /// head (a push since the review) does not count.
-fn has_approval_signal(reviews: &[ParsedReview], head: &str, author: &str) -> bool {
+fn has_approval_signal(state: &PrState) -> bool {
     // The non-author restriction applies only to a formal human APPROVED
     // review (self-approval proves nothing). A marker is posted by the
     // operator's own account, often the PR author's too.
-    let formal_approved = reviews
+    let formal_approved = state
+        .reviews
         .iter()
-        .any(|r| r.login != author && r.state == "APPROVED" && r.commit_id == head);
+        .any(|r| r.login != state.author && r.state == "APPROVED" && r.commit_id == state.head);
     formal_approved
-        || (has_clean_review_marker(reviews, head) && open_findings(reviews, head).is_empty())
+        || (has_clean_review_marker(&state.reviews, &state.head) && open_findings(state).is_empty())
 }
 
 /// Did the signed-in account post a clean marker at `head` from a code or
@@ -699,7 +722,7 @@ fn open_findings_sentence(findings: &[OpenFinding], head: &str) -> String {
     )
 }
 
-/// Is a marker at `head` that reports findings still its reviewer's newest?
+/// Does a reviewer still have an open finding at `head` ([`open_findings`])?
 ///
 /// For `guard-gh-merge`, whose snapshot counted findings at `head`. `None`
 /// when gh does not answer, the PR is no longer at `head`, or no marker there
@@ -716,11 +739,7 @@ pub(crate) fn findings_are_open(
         .iter()
         .filter_map(own_marker)
         .any(|m| &m["head"] == head && !is_clean(&m));
-    (state.head == head && seen).then(|| {
-        open_findings(&state.reviews, head)
-            .iter()
-            .any(|f| f.head == head)
-    })
+    (state.head == head && seen).then(|| open_findings(&state).iter().any(|f| f.head == head))
 }
 
 /// The opening every well-formed marker starts with, as [`MARKER_RE`] spells it.
@@ -1055,11 +1074,11 @@ pub fn evaluate(
 
     let state = fetch_pr_state(gh, &query_repo, pr_num)?;
 
-    if is_reviewed(&state.reviews, &state.head, &state.author) {
+    if is_reviewed(&state) {
         return None;
     }
     // Which half of the contract failed decides what the nudge says.
-    let approved = has_approval_signal(&state.reviews, &state.head, &state.author);
+    let approved = has_approval_signal(&state);
     let blockers = outstanding_changes_requested(&state.reviews);
     let head = state.head.as_str();
     // `chars`, not a byte slice: `headRefOid` comes from `gh` and a non-hex
@@ -1069,7 +1088,7 @@ pub fn evaluate(
     let mut msg =
         format!("warn-unreviewed-ready-flip: PR #{pr_num} is not reviewed at head {short_head}.");
     if !approved {
-        let findings = open_findings(&state.reviews, head);
+        let findings = open_findings(&state);
         if !findings.is_empty() {
             msg.push_str(&open_findings_sentence(&findings, head));
         }
@@ -1787,6 +1806,7 @@ mod tests {
                     serde_json::json!({"data": {"repository": {"pullRequest": {
                         "headRefOid": head,
                         "author": {"login": author},
+                        "commits": {"nodes": [{"commit": {"oid": head}}]},
                         "reviews": {"nodes": nodes},
                     }}}})
                     .to_string(),
@@ -1795,6 +1815,20 @@ mod tests {
                 calls: std::cell::RefCell::new(Vec::new()),
                 graphql_args: std::cell::RefCell::new(Vec::new()),
             }
+        }
+
+        /// Make these the PR's commits, oldest first.
+        fn with_commits(mut self, shas: &[&str]) -> Self {
+            let mut state: serde_json::Value =
+                serde_json::from_str(self.state_json.as_deref().unwrap()).unwrap();
+            let nodes: Vec<serde_json::Value> = shas
+                .iter()
+                .map(|sha| serde_json::json!({"commit": {"oid": sha}}))
+                .collect();
+            state["data"]["repository"]["pullRequest"]["commits"] =
+                serde_json::json!({ "nodes": nodes });
+            self.state_json = Some(state.to_string());
+            self
         }
 
         /// Add issue comments with these bodies to the GraphQL response.
@@ -1969,6 +2003,7 @@ mod tests {
                 serde_json::json!({"data": {"repository": {"pullRequest": {
                     "headRefOid": HEAD,
                     "author": {"login": author},
+                    "commits": {"nodes": [{"commit": {"oid": HEAD}}]},
                     "reviews": {"nodes": [{
                         "databaseId": 101,
                         "author": {"login": reviewer, "databaseId": 7},
@@ -2019,7 +2054,7 @@ mod tests {
         );
         gh.state_json = Some(
             r#"{"data":{"repository":{"pullRequest":{"headRefOid":"abc1234abcabc1234abcabc1234abcabc1234abc",
-                "author":{"login":"cameronsjo"},"reviews":{"nodes":[]}}}},
+                "author":{"login":"cameronsjo"},"commits":{"nodes":[]},"reviews":{"nodes":[]}}}},
                 "errors":[{"message":"rate limited"}]}"#
                 .to_string(),
         );
@@ -2029,7 +2064,7 @@ mod tests {
     #[test]
     fn deleted_author_and_commitless_review_parse_as_empty() {
         let state = parse_pr_state(
-            r#"{"data":{"repository":{"pullRequest":{"headRefOid":"h","author":null,
+            r#"{"data":{"repository":{"pullRequest":{"headRefOid":"h","author":null,"commits":{"nodes":[]},
                 "reviews":{"nodes":[{"author":null,"state":"COMMENTED","commit":null,"body":"x"}]}}}}}"#,
         )
         .unwrap();
@@ -2869,11 +2904,12 @@ mod tests {
 
     // --- whose markers count, and open findings ---
 
+    const OLDER: &str = "dddddddddddddddddddddddddddddddddddddddd";
     const EARLIER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const NOW: &str = "abc1234abcabc1234abcabc1234abcabc1234abc";
 
-    /// A PR at [`NOW`] with these markers, oldest first: login, seat, head,
-    /// `crit`, `imp`.
+    /// A PR with commits [`OLDER`], [`EARLIER`] and [`NOW`], its head, and these
+    /// markers, oldest first: login, seat, head, `crit`, `imp`.
     fn marked(markers: &[(&str, &str, &str, u32, u32)]) -> FakeGh {
         let reviews: Vec<serde_json::Value> = markers
             .iter()
@@ -2889,6 +2925,7 @@ mod tests {
             })
             .collect();
         FakeGh::new(NOW, OPERATOR, serde_json::Value::Array(reviews))
+            .with_commits(&[OLDER, EARLIER, NOW])
     }
 
     #[test]
@@ -3021,30 +3058,85 @@ mod tests {
                 "{late:?}"
             );
         }
-        // A late finding still counts against a clean marker here.
-        let gh = marked(&[
-            (OPERATOR, "pr-reviewer", NOW, 0, 0),
-            (OPERATOR, "pr-reviewer", EARLIER, 0, 1),
-        ]);
-        assert!(eval("gh pr merge 5", &gh).is_some());
+    }
+
+    /// The flip nudge for a PR `pr-reviewer` cleared at the head, with these
+    /// `security-reviewer` markers, oldest first: head, `imp`.
+    fn flip_with_security(markers: &[(&str, u32)]) -> Option<String> {
+        let mut rows = vec![(OPERATOR, "pr-reviewer", NOW, 0, 0)];
+        rows.extend(
+            markers
+                .iter()
+                .map(|&(head, imp)| (OPERATOR, "security-reviewer", head, 0, imp)),
+        );
+        eval("gh pr ready 5", &marked(&rows))
     }
 
     #[test]
-    fn a_clean_marker_clears_only_findings_at_its_head_or_the_current_one() {
-        const OLDER: &str = "dddddddddddddddddddddddddddddddddddddddd";
-        let by = |head, imp| (OPERATOR, "security-reviewer", head, 0, imp);
-        let flip = |rows: &[(&'static str, &'static str, &'static str, u32, u32)]| {
-            let reviewed = [(OPERATOR, "pr-reviewer", NOW, 0, 0)];
-            eval("gh pr ready 5", &marked(&[&reviewed[..], rows].concat()))
-        };
-        for late in [vec![by(OLDER, 0)], vec![by(OLDER, 1), by(OLDER, 0)]] {
-            let rows = [&[by(EARLIER, 1)][..], &late[..]].concat();
-            let msg = flip(&rows).expect("open finding");
-            assert!(msg.contains("earlier head eeeeeee"), "{late:?}: {msg}");
+    fn a_finding_cleared_at_a_later_head_stays_clear_after_a_push() {
+        assert_eq!(flip_with_security(&[(OLDER, 1), (EARLIER, 0)]), None);
+    }
+
+    #[test]
+    fn a_late_clean_marker_for_an_older_head_does_not_clear_a_newer_finding() {
+        for markers in [
+            &[(EARLIER, 1), (OLDER, 0)][..],
+            &[(EARLIER, 1), (OLDER, 1), (OLDER, 0)],
+        ] {
+            let msg = flip_with_security(markers).expect("open finding");
+            assert!(msg.contains("earlier head eeeeeee"), "{markers:?}: {msg}");
         }
+    }
+
+    #[test]
+    fn a_late_finding_for_an_older_head_does_not_reopen_a_cleared_one() {
         for clean_at in [EARLIER, NOW] {
-            assert_eq!(flip(&[by(EARLIER, 1), by(clean_at, 0)]), None, "{clean_at}");
+            assert_eq!(
+                flip_with_security(&[(clean_at, 0), (OLDER, 1)]),
+                None,
+                "{clean_at}"
+            );
         }
+    }
+
+    #[test]
+    fn two_markers_at_one_head_use_the_newer() {
+        for head in [EARLIER, NOW] {
+            assert_eq!(flip_with_security(&[(head, 1), (head, 0)]), None, "{head}");
+            assert!(
+                flip_with_security(&[(head, 0), (head, 1)]).is_some(),
+                "{head}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_head_a_force_push_removed_ranks_below_every_known_one() {
+        const GONE: &str = "1111111111111111111111111111111111111111";
+        const ALSO_GONE: &str = "2222222222222222222222222222222222222222";
+        // Nothing at a known head: the finding stays open, and only the same
+        // head's newer marker answers it.
+        for open in [
+            &[(GONE, 1)][..],
+            &[(GONE, 1), (ALSO_GONE, 0)],
+            &[(ALSO_GONE, 0), (GONE, 1)],
+        ] {
+            let msg = flip_with_security(open).expect("open finding");
+            assert!(msg.contains("earlier head 1111111"), "{open:?}: {msg}");
+        }
+        assert_eq!(flip_with_security(&[(GONE, 1), (GONE, 0)]), None);
+        // Any marker at a known head outranks it, whichever posted first.
+        assert_eq!(flip_with_security(&[(GONE, 1), (OLDER, 0)]), None);
+        assert_eq!(flip_with_security(&[(OLDER, 0), (GONE, 1)]), None);
+        let msg = flip_with_security(&[(OLDER, 1), (GONE, 0)]).expect("open finding");
+        assert!(msg.contains("earlier head ddddddd"), "{msg}");
+    }
+
+    #[test]
+    fn a_response_without_the_commits_is_silent() {
+        let mut gh = marked(&[(OPERATOR, "pr-reviewer", NOW, 1, 0)]);
+        gh.state_json = gh.state_json.map(|s| s.replace("commits", "somethingElse"));
+        assert_eq!(eval("gh pr merge 5", &gh), None);
     }
 
     #[test]

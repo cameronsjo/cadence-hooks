@@ -17,7 +17,7 @@ None.
 
 ### Modified Capabilities
 
-- `pr-workflow`: one requirement modified, three added.
+- `pr-workflow`: one requirement modified, four added.
 
 ## Impact
 

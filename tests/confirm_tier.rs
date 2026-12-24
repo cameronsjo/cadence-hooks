@@ -432,7 +432,9 @@ fn an_important_finding_blocks_a_merge_until_its_reviewer_clears_it() {
         let script = match &reviews {
             Some(nodes) => {
                 let answer = serde_json::json!({"data": {"repository": {"pullRequest": {
-                    "headRefOid": head, "author": {"login": "op"}, "reviews": {"nodes": nodes},
+                    "headRefOid": head, "author": {"login": "op"},
+                    "commits": {"nodes": [{"commit": {"oid": head}}]},
+                    "reviews": {"nodes": nodes},
                 }}}});
                 format!("#!/bin/sh\ncat <<'JSON'\n{answer}\nJSON\n")
             }
