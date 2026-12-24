@@ -181,7 +181,7 @@ step_with "git python3" changes-test bash scripts/test-prepare-release.sh
 step_with "git python3" changes python3 scripts/fold-changes.py --check
 step_with "git" changelog check_changelog
 step_with "node npm" openspec bash scripts/openspec.sh validate --all --strict --no-interactive
-step_with "python3" rea-generator python3 -I scripts/test_generate_rea_local_tools.py
+step_with "python3 node" rea-generator python3 -I scripts/test_generate_rea_local_tools.py
 step_with "git shasum" openspec-localize check_openspec_localize
 
 echo

@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.148.0] - 2026-12-24
+
+### Added
+
+- **`cadence-hooks antigravity` runs the hooks in Google Antigravity.** It takes Antigravity's hook payload on stdin, runs the hooks you name, and prints the answer Antigravity expects, so the guards give the same verdicts there as in Claude Code. `docs/antigravity.md` has the wiring and the limits (#1691).
+- **The metrics record what happened after a guard fired.** Each deny, ask or nudge on a tool call gets a `guard-outcomes.jsonl` row that says what the session's next call seen by a cadence hook was: the same command again, a changed one, another tool, or none. Rows hold tool names, never a command (#1602).
+
+### Fixed
+
+- **Commit rows after a resume no longer bill a message twice.** A resumed session forgot which messages its earlier commits had billed, and did not remember new ones, so its `commits.jsonl` rows could still add up to more than its `sessions.jsonl` row, or leave a message out. `log-session` now keeps the billed message ids for a resume within 7 days (#1786).
+- **`guard-gh-write` catches three writes it missed.** It now judges a write directly after a parenthesis (`(gh issue create -R them/x)`), a write under an `export GH_REPO=` inside `bash -c '…'`, and an untargeted write in a checkout whose remote named `github` belongs to someone else, because gh prefers that remote to `origin` (#1642).
+- **One `guard-outcomes.jsonl` row per guard fire on Windows.** When several hooks ran at once for the next tool call, more than one could write a row for the same fire. Now only the hook that locks the fire's marker writes it, and the lock is never waited for.
+- **`log-commit` writes one row per commit on macOS.** When two `log-commit` processes ran for the same commit, both could write a row to `commits.jsonl`. Now only the process that locks the `.before` marker writes it, and the lock is never waited for.
+- **`redact-external-content` no longer calls a local file edit "outgoing content".** When it blocks a Write or Edit, the message now says the term is in a file write, that the call posts nothing, and why file writes are checked. What blocks does not change (#1673).
+- **`guard-sops-decrypt` nudges on a script file that prints a decrypt.** `sops -d s.yaml | grep token` blocks when typed but passed in silence as `bash probe.sh`. Running such a script by a literal path (`bash F`, `./F`, `source F`) now gets a nudge that names the script and line, and the command still runs. Only plain top-level commands in the script are read, and a decrypt inside a script never blocks. The nudge waits on a filter change in the plugin: until then the hook starts only when the typed command contains `sops` (#1639).
+- **`redact-secret-output` masks an unquoted webhook setting whose comment names a secret.** `WEBHOOK=enabled # password hunter2` printed the password, because a short plain word does not look like a credential. A `#` comment that holds a word such as `password`, `token` or `credentials` now masks along with the setting, even in ordinary prose (`# token rotation is manual`). A very long line of tab-separated webhook fields no longer slows the filter down. (#2009)
+
 ## [0.147.0] - 2026-12-24
 
 ### Added
