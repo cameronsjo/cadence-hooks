@@ -2234,7 +2234,7 @@ fn introduced_identity_hits<'a>(
     let mut identity_hits: Vec<identity::IdentityHit> = Vec::new();
     for (new, old) in fragments {
         let mut by_term: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
-        for hit in identity::scan_identity_in(new, identity_list, file_path, None, scratch_cwd) {
+        for hit in identity::scan_every_term_in(new, identity_list, file_path, None, scratch_cwd) {
             by_term.entry(hit.id.clone()).or_default().push(hit);
         }
         if by_term.is_empty() {
@@ -2245,23 +2245,31 @@ fn introduced_identity_hits<'a>(
         // matcher is case-insensitive; a literal substring count is not).
         // A dotted spelling (`acme.widget`) in `old` covers only dotted ones in
         // `new`: rewriting it as `acme widget` introduces the plain spelling.
-        // A plain one covers either.
-        let mut already: HashMap<String, (usize, usize)> = HashMap::new();
+        // A plain one covers either. That exchange counts every term's hit on
+        // both sides: a literal `\n` on one side merges the hits of nested
+        // terms under one id there, and only there. Plain against plain keeps
+        // the merged count.
+        let mut already: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
         if !old.is_empty() {
-            for hit in identity::scan_identity_in(old, identity_list, file_path, None, scratch_cwd)
+            for hit in
+                identity::scan_every_term_in(old, identity_list, file_path, None, scratch_cwd)
             {
-                let (plain, dotted) = already.entry(hit.id).or_default();
-                *(if hit.dotted { dotted } else { plain }) += 1;
+                already.entry(hit.id.clone()).or_default().push(hit);
             }
         }
         for (id, found) in by_term {
             // Report only the surplus — the occurrences this edit added beyond
             // what was already there.
-            let (old_plain, old_dotted) = already.get(&id).copied().unwrap_or_default();
+            let (old_dotted, old_plain): (Vec<_>, Vec<_>) = already
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|h| h.dotted);
             let (dotted, plain): (Vec<_>, Vec<_>) = found.into_iter().partition(|h| h.dotted);
-            let spare = old_plain.saturating_sub(plain.len());
-            identity_hits.extend(plain.into_iter().skip(old_plain));
-            identity_hits.extend(dotted.into_iter().skip(old_dotted + spare));
+            let spare = old_plain.len().saturating_sub(plain.len());
+            let old_merged = old_plain.iter().filter(|h| !h.repeat).count();
+            identity_hits.extend(plain.into_iter().filter(|h| !h.repeat).skip(old_merged));
+            identity_hits.extend(dotted.into_iter().skip(old_dotted.len() + spare));
         }
     }
     identity_hits
@@ -6021,6 +6029,10 @@ term = "acmecorp"
                     ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
                     (r"acme.corp\n", "acme.corp", Outcome::Allow),
                     (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
                 ][..],
             ),
             (
@@ -6029,6 +6041,10 @@ term = "acmecorp"
                     ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
                     (r"acme.corp\n", "acme.corp", Outcome::Allow),
                     (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
                 ],
             ),
             (&["go go"], &[("go.go x", "go.go go", Outcome::Block)]),
@@ -7659,6 +7675,7 @@ term = "acmecorp"
             snippet: "acme\u{1b}[2J\u{9b}corp\r\u{7}".to_string(),
             offset: 0,
             dotted: false,
+            repeat: false,
         }];
         let msg = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         let hit_line = msg.lines().nth(1).expect("one hit line");
@@ -7679,6 +7696,7 @@ term = "acmecorp"
             snippet: "acmecorp".to_string(),
             offset: 0,
             dotted: false,
+            repeat: false,
         }];
         let batch = "Other tool calls sent in the same message";
         let block = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
@@ -7716,6 +7734,7 @@ term = "acmecorp"
             snippet: "acmecorp".to_string(),
             offset,
             dotted: false,
+            repeat: false,
         }];
         let lines = identity_scan_lines(text, &hits, identity::Mode::Enforce, false);
         assert_eq!(lines.len(), 2, "one header plus one hit: {lines:?}");
@@ -7763,6 +7782,7 @@ term = "acmecorp"
                 snippet: snippet.clone(),
                 offset: 0,
                 dotted: false,
+                repeat: false,
             }];
             let lines = identity_scan_lines("x", &hits, identity::Mode::Enforce, false);
             assert_eq!(lines[1], want, "id={id:?} snippet={snippet:?}");

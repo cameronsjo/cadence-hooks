@@ -319,6 +319,9 @@ pub(crate) struct IdentityHit {
     /// A dot joins two of the term's words here (`acme.widget`). An edit's old
     /// side counts these apart from the other spellings.
     pub dotted: bool,
+    /// Another term of the same id already hit this offset, in a text that
+    /// also has a rendered view. Only [`scan_every_term_in`] returns these.
+    pub repeat: bool,
 }
 
 /// Why the tier is not scanning, when it is not.
@@ -905,6 +908,21 @@ pub(crate) fn scan_identity_in(
     destination: Option<&str>,
     scratch_cwd: Option<&Path>,
 ) -> Vec<IdentityHit> {
+    let mut hits = scan_every_term_in(text, list, file_path, destination, scratch_cwd);
+    hits.retain(|h| !h.repeat);
+    hits
+}
+
+/// [`scan_identity_in`], keeping the hits it drops as [`IdentityHit::repeat`].
+/// With them, nested terms under one id (`acme` and `acme corp`) count the same
+/// whether or not the text has a rendered view.
+pub(crate) fn scan_every_term_in(
+    text: &str,
+    list: &IdentityList,
+    file_path: Option<&str>,
+    destination: Option<&str>,
+    scratch_cwd: Option<&Path>,
+) -> Vec<IdentityHit> {
     if !list.is_armed() {
         return Vec::new();
     }
@@ -916,11 +934,15 @@ pub(crate) fn scan_identity_in(
     let mut hits = scan_terms(text, None, list, &scope);
     if let Some((view, map)) = crate::text_view::scan_view(text) {
         hits.extend(scan_terms(text, Some((&view, &map)), list, &scope));
-        let mut seen = std::collections::HashSet::new();
-        hits.retain(|h| seen.insert((h.id.clone(), h.offset, h.dotted)));
+        let mut seen_id = std::collections::HashSet::new();
+        let mut seen_term = std::collections::HashSet::new();
+        hits.retain_mut(|(term, h)| {
+            h.repeat = !seen_id.insert((h.id.clone(), h.offset, h.dotted));
+            seen_term.insert((*term, h.offset, h.dotted))
+        });
     }
-    hits.sort_by_key(|h| h.offset);
-    hits
+    hits.sort_by_key(|(_, h)| h.offset);
+    hits.into_iter().map(|(_, h)| h).collect()
 }
 
 /// What a scan knows about where its text sits and goes, for the allows.
@@ -938,12 +960,13 @@ struct Scope<'a> {
 /// a match is excused when covered in the view or (mapped back to `raw`) in
 /// `raw`, so an allow written against the text as posted keeps covering that
 /// occurrence without excusing unrelated occurrences elsewhere in the body.
+/// Each hit comes with the index of its term in `list`.
 fn scan_terms(
     raw: &str,
     view: Option<(&str, &[usize])>,
     list: &IdentityList,
     scope: &Scope<'_>,
-) -> Vec<IdentityHit> {
+) -> Vec<(usize, IdentityHit)> {
     let Scope {
         file_path,
         destination,
@@ -952,7 +975,7 @@ fn scan_terms(
     let text = view.map_or(raw, |(v, _)| v);
     let map = view.map(|(_, m)| m);
     let compiled = list.compiled();
-    let mut hits: Vec<IdentityHit> = Vec::new();
+    let mut hits: Vec<(usize, IdentityHit)> = Vec::new();
     let mut check_term = |i: usize| {
         let term = &list.terms[i];
         let Some(re) = compiled.terms[i].as_ref() else {
@@ -1004,12 +1027,16 @@ fn scan_terms(
                 Some(map) => map.get(m.start()).copied().unwrap_or(m.start()),
                 None => m.start(),
             };
-            hits.push(IdentityHit {
-                id: term.id.clone(),
-                snippet: m.as_str().to_string(),
-                offset,
-                dotted,
-            });
+            hits.push((
+                i,
+                IdentityHit {
+                    id: term.id.clone(),
+                    snippet: m.as_str().to_string(),
+                    offset,
+                    dotted,
+                    repeat: false,
+                },
+            ));
         }
     };
     if let Some(set) = compiled.term_set.as_ref() {
