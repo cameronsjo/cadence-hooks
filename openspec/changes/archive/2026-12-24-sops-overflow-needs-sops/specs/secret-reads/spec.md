@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Refuse an oversized brace expansion only beside sops
-A brace expansion past the tokenizer's limits (about 4,096 words) is not expanded, so a decrypt it builds cannot be seen. `guard-sops-decrypt` SHALL block such a command when its text contains `sops` in any letter case, and MUST NOT block it for the expansion otherwise. A script the command runs is still read for the nudge.
+A brace expansion past the tokenizer's limits (4,096 words from one word, 64 brace groups in one word, or 16,384 words in the whole command) is not expanded, so a decrypt it builds cannot be seen. `guard-sops-decrypt` SHALL block such a command when its text contains `sops` in any letter case, and MUST NOT block it for the expansion otherwise. A script the command runs is still read for the nudge.
 
 #### Scenario: Large range with no sops
 - **WHEN** a Bash command runs `./x.sh {1..5000}` or `touch {a..z}{a..z}{0..9}.sh`

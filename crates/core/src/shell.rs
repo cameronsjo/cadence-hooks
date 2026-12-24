@@ -1601,9 +1601,9 @@ fn append_to_all(
 /// [`BraceBudget`])?
 ///
 /// Such a word reaches every walk as written, unexpanded — so the command it
-/// names is invisible. A guard that decides safety refuses on this rather than
-/// judging a command it cannot see (cadence-hooks#1096). No real command line
-/// comes near the bounds.
+/// names is invisible (cadence-hooks#1096). Ordinary commands do pass the bounds
+/// (`./x.sh {1..5000}`), so a guard refuses on this only when the command also
+/// names the tool it guards.
 ///
 /// Heredoc bodies are data, not words, and are left out: a minified JSON
 /// document in `cat > x.json <<'EOF'` carries more groups than the cap and is
