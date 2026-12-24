@@ -649,12 +649,13 @@ fn term_pattern(term: &str) -> Option<String> {
 /// It is a second pattern, not a wider first one, so that a dotted match can
 /// never use up text that a plain match needs (`go.go go` for the term `go go`).
 fn dotted_pattern(term: &str) -> Option<String> {
-    let words: Vec<String> = term
+    let t = term.trim();
+    let words: Vec<String> = t
         .split(' ')
         .filter(|w| !w.is_empty())
         .map(regex::escape)
         .collect();
-    (words.len() > 1).then(|| bounded(term.trim(), &words.join(r"(?:[\s_-]+|(\.))")))
+    (words.len() > 1).then(|| bounded(t, &words.join(r"(?:[\s_-]+|(\.))")))
 }
 
 /// `body` as capture group 1, between the word boundaries `term`'s edges need.
@@ -1178,6 +1179,23 @@ mod tests {
         let l = list_of(&[("T9", "acme  widget")]);
         assert_eq!(scan_identity("acme.widget", &l, None, None).len(), 1);
         assert!(scan_identity("Acme. Widget", &l, None, None).is_empty());
+    }
+
+    #[test]
+    fn whitespace_at_a_terms_edge_is_ignored() {
+        // A TOML multi-line string leaves a newline at the end of the term.
+        for term in ["acme widget\n", "\tacme widget", "acme widget\u{a0}"] {
+            let l = list_of(&[("T9", term)]);
+            for text in ["the acme widget today", "the acme.widget today"] {
+                assert_eq!(
+                    scan_identity(text, &l, None, None).len(),
+                    1,
+                    "{term:?} in {text:?}"
+                );
+            }
+        }
+        let l = list_of(&[("T1", "acme \n")]);
+        assert_eq!(scan_identity("the acme tool", &l, None, None).len(), 1);
     }
 
     #[test]
