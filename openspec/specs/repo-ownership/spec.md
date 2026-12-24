@@ -532,7 +532,7 @@ When `guard-gh-write` fills a `gh api` `repos/{owner}/…` placeholder from `GH_
 - **THEN** the hook allows
 
 ### Requirement: gh write in a subshell
-`guard-gh-write` and `inject-gh-write-context` SHALL read a `gh` write directly after a subshell's opening parenthesis, `(gh …)`, as they read it after a blank, and SHALL NOT read the closing parenthesis as part of its last word.
+`guard-gh-write` and `inject-gh-write-context` SHALL read a `gh` write directly after a subshell's opening parenthesis, `(gh …)`, as they read it after a blank, also behind `do`, `then`, `else`, `elif`, `while`, `until`, `if`, `!`, `time` or `{`, and SHALL NOT read the closing parenthesis as part of its last word.
 
 #### Scenario: Unowned write glued to the paren
 - **WHEN** the command is `(gh issue create -R evil/x --title t)`
@@ -554,7 +554,7 @@ When `guard-gh-write` fills a `gh api` `repos/{owner}/…` placeholder from `GH_
 - **THEN** the hook allows, an accepted gap: an `export` in a parenthesized group is not read
 
 ### Requirement: Remote named github
-In a checkout with no `upstream` remote, `guard-gh-write` SHALL judge an untargeted write on a remote named `github` as well as on `origin`, because gh ranks its remotes `upstream`, `github`, `origin`. The write MUST be owned on both, and a block SHALL name each remote. When git config has `remote.origin.gh-resolved=base` (`gh repo set-default` picked `origin`), only `origin` SHALL be judged.
+In a checkout with no `upstream` remote, `guard-gh-write` SHALL judge an untargeted write on a remote named `github` as well as on `origin`, because gh ranks its remotes `upstream`, `github`, `origin`. The write MUST be owned on both, and a block SHALL name each remote. When git config has a `remote.<name>.gh-resolved` value (`gh repo set-default`) and `github`'s is not `base`, the `github` remote SHALL NOT be judged.
 
 #### Scenario: Unowned github remote beside an owned origin
 - **WHEN** the command is `gh issue create --title t`, in a checkout whose `origin` is `cameronsjo/x` and whose `github` remote is `evil/x`

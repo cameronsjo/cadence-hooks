@@ -1550,7 +1550,7 @@ fn resolve_from_git_remotes(work_dir: &str) -> RepoResolution {
     }
 
     // With no `upstream`, gh takes a remote named `github` before `origin`,
-    // unless `gh repo set-default` picked origin.
+    // unless `gh repo set-default` picked another repository.
     let github_url = match git_command_detailed(work_dir, &["remote", "get-url", "github"]) {
         GitQuery::Value(url) => Some(url),
         GitQuery::Failed => None,
@@ -1558,17 +1558,23 @@ fn resolve_from_git_remotes(work_dir: &str) -> RepoResolution {
     };
     if let Some((upstream_host, upstream)) = github_url.as_deref().and_then(host_and_repo_from_url)
     {
-        let Some(origin_url) = &origin_url else {
-            return RepoResolution::Resolved {
-                host: upstream_host,
-                repo: upstream,
-            };
-        };
-        let picked = &["config", "--get", "remote.origin.gh-resolved"];
-        match git_command_detailed(work_dir, picked) {
-            GitQuery::Value(value) if value == "base" => {}
+        let picks = ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"];
+        let github_is_taken = match git_command_detailed(work_dir, &picks) {
+            GitQuery::Value(picked) => picked
+                .lines()
+                .any(|line| line == "remote.github.gh-resolved base"),
+            GitQuery::Failed => true,
             GitQuery::TimedOut => return RepoResolution::TimedOut,
-            _ => {
+        };
+        match &origin_url {
+            _ if !github_is_taken => {}
+            None => {
+                return RepoResolution::Resolved {
+                    host: upstream_host,
+                    repo: upstream,
+                };
+            }
+            Some(origin_url) => {
                 let (origin_host, origin) = host_and_repo_from_url(origin_url).unwrap_or_default();
                 return RepoResolution::Fork {
                     origin_host,
@@ -1787,13 +1793,26 @@ fn gh_command_tokens(segment: &str) -> Option<(Vec<String>, usize)> {
     gh_command_tokens_depth(segment, 0)
 }
 
-/// [`tokenize`], past a subshell's opening paren: `(gh pr create)` is one
-/// `(gh` word otherwise, which no `gh` test matches
-/// (cameronsjo/cadence-hooks#1642). A segment that opens no subshell is
-/// tokenized as written.
+/// Words that may stand in front of a subshell: `do (gh …)`, `if (gh …)`,
+/// `! (gh …)`, `{ (gh …); }`.
+const BEFORE_SUBSHELL: &[&str] = &[
+    "do", "then", "else", "elif", "while", "until", "if", "!", "time", "{",
+];
+
+/// [`tokenize`], past a subshell's opening paren: `(gh pr create)` starts with
+/// the word `(gh` otherwise, which no `gh` test matches
+/// (cameronsjo/cadence-hooks#1642). The words in [`BEFORE_SUBSHELL`] are
+/// skipped to find the paren; a segment that opens no subshell is tokenized as
+/// written.
 fn subshell_tokens(segment: &str) -> Vec<String> {
-    if segment.trim_start().starts_with('(') {
-        tokenize(strip_group_wrappers(segment))
+    let mut rest = segment.trim_start();
+    while let Some((word, after)) = rest.split_once(char::is_whitespace)
+        && BEFORE_SUBSHELL.contains(&word)
+    {
+        rest = after.trim_start();
+    }
+    if rest.starts_with('(') {
+        tokenize(strip_group_wrappers(rest))
     } else {
         tokenize(segment)
     }
@@ -5732,6 +5751,20 @@ mod tests {
                 ("(gh api -X POST repos/evil/x/issues -f t=x)", &owned, true),
                 ("(gh repo deploy-key add k -R evil/x)", &owned, true),
                 ("(gh issue create --body $(cat f) -R evil/x)", &owned, true),
+                (
+                    "for i in 1 2; do (gh issue close $i -R evil/x); done",
+                    &owned,
+                    true,
+                ),
+                ("if (gh pr merge 5 -R evil/x); then ls; fi", &owned, true),
+                ("! (gh pr merge 5 -R evil/x)", &owned, true),
+                ("time (gh pr merge 5 -R evil/x)", &owned, true),
+                ("{ (gh pr merge 5 -R evil/x); }", &owned, true),
+                (
+                    "for i in 1 2; do (gh issue close $i -R cameronsjo/x); done",
+                    &unowned,
+                    false,
+                ),
                 ("(gh issue create --title t)", &unowned, true),
                 ("(gh issue create --title t)", &owned, false),
                 ("(gh pr merge 5 -R cameronsjo/x)", &unowned, false),
@@ -5839,13 +5872,11 @@ mod tests {
         // it cannot prompt (cli/cli `context/remote.go`, `context/context.go`).
         const OWNED: &str = "https://github.com/cameronsjo/x.git";
         const UNOWNED: &str = "https://github.com/evil/x.git";
-        let check = |remotes: &[(&str, &str)], resolved: Option<&str>, want: bool| {
+        let check = |remotes: &[(&str, &str)], resolved: Option<(&str, &str)>, want: bool| {
             let repo = crate::repo_with_remotes(remotes);
-            if let Some(value) = resolved {
-                cadence_hooks_core::git_fixtures::git_in(
-                    repo.path(),
-                    &["config", "remote.origin.gh-resolved", value],
-                );
+            if let Some((remote, value)) = resolved {
+                let key = format!("remote.{remote}.gh-resolved");
+                cadence_hooks_core::git_fixtures::git_in(repo.path(), &["config", &key, value]);
             }
             let cwd = repo.path().to_str().expect("utf-8 path");
             with_env(&owners_env(), || {
@@ -5877,10 +5908,15 @@ mod tests {
             None,
             false,
         );
-        // `gh repo set-default` picked origin.
+        // `gh repo set-default` picked a repository: gh takes that one.
+        let both = [("origin", OWNED), ("github", UNOWNED)];
+        check(&both, Some(("origin", "base")), false);
+        check(&both, Some(("origin", "cameronsjo/x")), false);
+        check(&both, Some(("github", "cameronsjo/x")), false);
+        check(&both, Some(("github", "base")), true);
         check(
-            &[("origin", OWNED), ("github", UNOWNED)],
-            Some("base"),
+            &[("origin", OWNED), ("github", UNOWNED), ("mine", OWNED)],
+            Some(("mine", "base")),
             false,
         );
 

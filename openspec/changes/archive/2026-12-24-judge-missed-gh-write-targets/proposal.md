@@ -10,7 +10,7 @@ Three ordinary spellings let a `gh` write to someone else's repository pass `gua
 
 - A write directly after a subshell's `(` is judged like any other.
 - A literal `export GH_REPO=` in a child shell's script applies to the `gh` writes in that script.
-- With no `upstream` remote, a remote named `github` is judged beside `origin`, unless `gh repo set-default` picked `origin`.
+- With no `upstream` remote, a remote named `github` is judged beside `origin`, unless `gh repo set-default` picked another repository.
 
 ## Capabilities
 
@@ -19,4 +19,4 @@ Three ordinary spellings let a `gh` write to someone else's repository pass `gua
 
 ## Impact
 
-`crates/guardrails/src/guard_gh_write.rs`. Its shared argv reader also serves `inject-gh-write-context`, which now nudges on `(gh pr create)`. One more `git remote` probe runs for an untargeted write in a checkout with no `upstream`.
+`crates/guardrails/src/guard_gh_write.rs`. Its shared argv reader also serves `inject-gh-write-context`, which now nudges on `(gh pr create)`. One more `git remote` probe runs for an untargeted write in a checkout with no `upstream`, and a `git config` probe when it has a `github` remote.
