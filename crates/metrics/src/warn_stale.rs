@@ -43,6 +43,11 @@ const FUTURE_SLACK: Duration = Duration::from_secs(300);
 /// so a multi-day gap in one of them while the rest of the subsystem is live
 /// means that collector died.
 ///
+/// `commits.jsonl` has one known quiet cause: a commit made inside a script is
+/// never logged, because the hook reads only the Bash command's own text. It
+/// stays in the list, and [`verdict_summary`] says so when it is named
+/// (cameronsjo/cadence-hooks#1767).
+///
 /// Deliberately **excluded** are the event-sparse streams — `denials.jsonl`,
 /// `bypasses.jsonl`, `sweeps.jsonl`, `askuserquestion.jsonl`, `failopen.jsonl`,
 /// and the threshold-gated `hooks.jsonl` (slow-hook samples only). Silence
@@ -65,11 +70,13 @@ const FUTURE_SLACK: Duration = Duration::from_secs(300);
 /// A collector that never wrote once is the `doctor` plugin-enablement check's
 /// job (#397), not this one's.
 const CONTINUOUS_STREAMS: &[&str] = &[
-    "commits.jsonl",
+    COMMITS_LEDGER,
     "sessions.jsonl",
     "skills.jsonl",
     "subagents.jsonl",
 ];
+
+const COMMITS_LEDGER: &str = "commits.jsonl";
 
 /// Ceiling, in characters, on a ledger basename before it is surfaced.
 /// Every real stream name is under 25 characters; this leaves generous room
@@ -336,10 +343,20 @@ pub fn verdict_summary(verdict: &Verdict) -> String {
                 .map(|(name, days)| format!("{name} ({days}d)"))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let quiet_commits = if report
+                .streams
+                .iter()
+                .any(|(name, _)| name == COMMITS_LEDGER)
+            {
+                " Commits made by a script are not logged, so a quiet commits.jsonl can be \
+                 normal."
+            } else {
+                ""
+            };
             format!(
                 "cadence-metrics telemetry has partially flatlined: {stopped} stopped \
                  writing while {} wrote {}d ago, so a directory-grain check reads this \
-                 as healthy.",
+                 as healthy.{quiet_commits}",
                 report.liveness_proof, report.liveness_age_days
             )
         }
@@ -931,6 +948,23 @@ mod tests {
             summary.contains("evil.jsonl"),
             "the visible text still names the file so the operator can find it: {summary}"
         );
+    }
+
+    // 17c-0. A quiet commits ledger can be normal, and only that ledger: the
+    //        hook never sees a commit a script makes (#1767).
+    #[test]
+    fn only_a_commits_flatline_says_script_commits_are_not_logged() {
+        let note = "Commits made by a script are not logged";
+        for (stopped, want) in [("commits.jsonl", true), ("skills.jsonl", false)] {
+            let tmp = TempDir::new().unwrap();
+            write_jsonl_aged(tmp.path(), stopped, 10);
+            write_jsonl_aged(tmp.path(), "sessions.jsonl", 0);
+            let verdict =
+                telemetry_verdict(tmp.path(), NO_EXTRA, FOUR_DAYS, SystemTime::now()).unwrap();
+            let summary = verdict_summary(&verdict);
+            assert!(summary.contains(&format!("{stopped} (10d)")), "{summary}");
+            assert_eq!(summary.contains(note), want, "{summary}");
+        }
     }
 
     // 17c-bis. The two doors a Cc/Cf DENYLIST structurally cannot close, and an

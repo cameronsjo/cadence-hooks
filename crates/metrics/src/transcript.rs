@@ -9,6 +9,7 @@ use crate::prices::Prices;
 use crate::scan_tokens::{ScanResult, scan_tokens, scan_tokens_file_capped};
 use cadence_hooks_core::transcript::TRANSCRIPT_SCAN_MAX_BYTES;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// A successful usage scan.
@@ -129,27 +130,33 @@ pub struct TranscriptFileScan {
     /// The file ran past [`TRANSCRIPT_SCAN_MAX_BYTES`]; `scan` covers only
     /// the whole lines read before the cap.
     pub partial: bool,
+    /// Ids of the messages `scan` counts tokens for.
+    pub counted_ids: Vec<String>,
 }
 
 /// Stream a transcript file from disk, optionally seeking to `hint_offset`
 /// when `marker` is known, reading at most [`TRANSCRIPT_SCAN_MAX_BYTES`].
-/// An error when the path is not a regular file or cannot be read.
+/// Messages in `billed` add no tokens. An error when the path is not a regular file or cannot be read.
 pub fn scan_transcript_file(
     path: &Path,
     marker: Option<&str>,
     hint_offset: Option<u64>,
+    billed: &HashSet<String>,
 ) -> std::io::Result<TranscriptFileScan> {
-    let file = scan_tokens_file_capped(path, marker, hint_offset, TRANSCRIPT_SCAN_MAX_BYTES)?;
+    let file =
+        scan_tokens_file_capped(path, marker, hint_offset, billed, TRANSCRIPT_SCAN_MAX_BYTES)?;
     Ok(match file.result {
         Some((scan, offset)) => TranscriptFileScan {
             scan: from_scan_result(Some(scan)),
             last_offset: Some(offset),
             partial: file.partial,
+            counted_ids: file.counted_ids,
         },
         None => TranscriptFileScan {
             scan: TranscriptScan::Empty,
             last_offset: None,
             partial: file.partial,
+            counted_ids: file.counted_ids,
         },
     })
 }

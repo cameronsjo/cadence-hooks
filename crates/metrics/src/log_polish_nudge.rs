@@ -159,7 +159,6 @@ fn build_polish_nudge_record(
         "markerPresent": marker.present,
         "markerTarget": marker.target,
         "agentId": input.agent_id,
-        "parentSessionId": input.parent_session_id,
         "harness": common::harness(),
         "machineId": common::machine_id(),
     })
@@ -211,8 +210,8 @@ mod tests {
         assert_eq!(rec["markerPresent"], false);
         assert_eq!(rec["markerTarget"], "local");
         assert_eq!(rec["agentId"], "a1");
-        // Main-thread field absent → null, not omitted.
-        assert!(rec["parentSessionId"].is_null());
+        // No hook payload carries a parent id, so the row has no key for one.
+        assert!(rec.get("parentSessionId").is_none());
     }
 
     #[test]

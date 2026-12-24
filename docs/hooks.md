@@ -264,8 +264,8 @@ exit 0. They never block a tool call (see
 
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
-| `snapshot` | PreToolUse (Bash, `git commit`) | Snapshot HEAD before a commit, so `log-commit` can tell whether it landed | self-disable |
-| `log-commit` | PostToolUse (Bash, `git commit`) | Scan the transcript for tokens since the last commit, compute cost, append to `commits.jsonl` with `machineId` | self-disable |
+| `snapshot` | PreToolUse (Bash, `git commit` or `git -C <dir> commit`) | Snapshot HEAD before a commit, so `log-commit` can tell whether it landed. Follows a leading `cd` or `-C` only into the session's repo or one inside its tree | self-disable |
+| `log-commit` | PostToolUse (Bash, `git commit` or `git -C <dir> commit`) | Scan the transcript for tokens since the last commit, compute cost, append to `commits.jsonl` with `machineId`. Commits made by a script are not logged. The session's `sessions.jsonl` row is the authoritative cost | self-disable |
 | `log-subagent` | SubagentStart / SubagentStop | Append a subagent lifecycle record to `subagents.jsonl`; a Stop row adds cost and the agent's turn-1 usage (`startupTokens`) | self-disable |
 | `log-session` | SessionEnd | Scan the whole session log at session end, compute per-model cost, record `codeMode` (Code Mode session or not) and `outcomes` (tool calls that tried a push, PR open or merge, or issue, and distinct paths given to write tools), the PR links it made, how often the operator interrupted it, `machineId` (`CADENCE_MACHINE_ID`, else the machine digest), the time split (`assistantExecMs`, `humanSteeringMs`), turn 1's usage (`startupTokens`), and every hook's time this session (`hookTime`; off with `CADENCE_HOOK_TIMING_ROLLUP=0`), append to `sessions.jsonl` | self-disable |
 | `log-session-start` | SessionStart | Stamp the session start timestamp, so `log-session` can compute `durationMs` at `SessionEnd`; the first SessionStart of each UTC day also runs `metrics rotate` for up to 2 s, failing open | self-disable |

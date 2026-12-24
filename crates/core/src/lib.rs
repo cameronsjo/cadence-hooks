@@ -1908,9 +1908,6 @@ pub struct MetricsInput {
     pub tool_input: Option<ToolInput>,
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
-    pub parent_session_id: Option<String>,
-    pub parent_agent_id: Option<String>,
-    pub source_agent_id: Option<String>,
     pub duration_ms: Option<u64>,
     /// SessionEnd exit reason (e.g. `other`, `prompt_input_exit`, `resume`),
     /// when the payload carries it. Recorded on the `sessions.jsonl` row so a
@@ -4448,9 +4445,6 @@ mod tests {
             "tool_input": {"command": "git commit -m x"},
             "agent_id": "a1",
             "agent_type": "Explore",
-            "parent_session_id": "ps1",
-            "parent_agent_id": "pa1",
-            "source_agent_id": "src1",
             "duration_ms": 1234
         }"#;
         let input = MetricsInput::from_json(json).unwrap();

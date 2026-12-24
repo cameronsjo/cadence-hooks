@@ -866,6 +866,70 @@ fn hook_runs_roll_up_onto_the_session_row() {
     );
 }
 
+/// cameronsjo/cadence-hooks#1786: a message with lines on both sides of a
+/// commit is billed once, so the commit rows add up to the session row. The
+/// second range repeats `m1`, which is not its marker (`m2` is).
+#[test]
+fn a_message_split_by_a_commit_is_billed_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (metrics, repo) = (dir.path().join("metrics"), dir.path().join("repo"));
+    let transcript = dir.path().join("transcript.jsonl");
+    git_repo(&repo);
+    let start = with_source(
+        &session_payload(
+            "00000000-0000-4000-8000-000000000020",
+            "SessionStart",
+            &transcript,
+            None,
+        ),
+        "startup",
+    );
+    run_metrics(&metrics, "log-session-start", &start);
+
+    let line = |id: &str| {
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"{id}","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":1000000,"output_tokens":0}}}}}}"#
+        ) + "\n"
+    };
+    let mut text = String::new();
+    // The third range repeats its marker `m3` after the new `m4`. The last holds
+    // only repeats: it keeps its row, at zero cost.
+    for range in [["m1", "m2"], ["m1", "m3"], ["m4", "m3"], ["m2", "m1"]] {
+        text.extend(range.map(line));
+        std::fs::write(&transcript, &text).unwrap();
+        commit_and_log(
+            &metrics,
+            &repo,
+            "00000000-0000-4000-8000-000000000020",
+            &transcript,
+        );
+    }
+    let rows = commit_rows(&metrics);
+    let tokens: Vec<_> = rows.iter().map(|r| r["tokens"]["input"].clone()).collect();
+    assert_eq!(tokens, [2_000_000, 1_000_000, 1_000_000, 0], "{rows:?}");
+
+    let end = session_payload(
+        "00000000-0000-4000-8000-000000000020",
+        "SessionEnd",
+        &transcript,
+        Some("other"),
+    );
+    run_metrics(&metrics, "log-session", &end);
+    let session: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(metrics.join("sessions.jsonl"))
+            .expect("session row")
+            .trim(),
+    )
+    .expect("parse");
+    let commits: f64 = rows.iter().map(|r| r["costUsd"].as_f64().unwrap()).sum();
+    let session_cost = session["costUsd"].as_f64().unwrap();
+    assert!(session_cost > 0.0);
+    assert!(
+        (commits - session_cost).abs() < 1e-9,
+        "commits {commits} against session {session_cost}"
+    );
+}
+
 /// A session whose id is not a UUID has its rows in the side files
 /// (cameronsjo/cadence-hooks#1751), and with no counter it must still find its
 /// own commits there: each is priced from the one before, and all are counted.
