@@ -4,8 +4,8 @@
 
 ## What Changes
 
-- `log-commit` records billed message ids with or without a counter.
-- `log-session` keeps those ids at `SessionEnd` and clears the rest of the session's commit state. The existing 7-day sweep removes them.
+- `log-commit` records billed message ids and the last transcript offset with or without a counter.
+- `log-session` keeps both at `SessionEnd` and clears the rest of the session's commit state. The existing 7-day sweep removes them, and runs from `log-session` where `metrics rotate` does not run.
 
 ## Capabilities
 
@@ -14,4 +14,4 @@
 
 ## Impact
 
-`crates/metrics/src/session_commits.rs`, `crates/metrics/src/log_session.rs`. No row format changes.
+`crates/metrics/src/session_commits.rs`, `crates/metrics/src/log_session.rs`, comments in `crates/metrics/src/rotate.rs`, `docs/configuration.md`. No row format changes.

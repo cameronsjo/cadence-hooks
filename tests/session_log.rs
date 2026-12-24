@@ -574,13 +574,14 @@ fn log_commit_without_a_counter_uses_the_ledger_and_creates_none() {
     let rows = commit_rows(&metrics);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["sinceMarker"], "m1");
-    // Only the billed ids are kept, so a later commit still reads the ledger.
+    // No `count` or `last`, so a later commit still reads the ledger.
     let state = metrics.join("state/commits/00000000-0000-4000-8000-000000000010");
-    let left: Vec<_> = std::fs::read_dir(state)
+    let mut left: Vec<_> = std::fs::read_dir(state)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, ["billed"]);
+    left.sort();
+    assert_eq!(left, ["billed", "offset"]);
 }
 
 /// A row that fails to write leaves the counter where it was.
@@ -884,6 +885,40 @@ fn a_message_split_by_a_commit_is_billed_once_after_a_resume() {
     split_messages_are_billed_once("00000000-0000-4000-8000-000000000022", &[1, 3]);
 }
 
+/// A session whose `billed` file does not reach back to its earlier rows (an
+/// older binary wrote them, or the state was swept). The second commit bills
+/// `m1` again, but the third must not go back past it and bill `m2` again.
+#[test]
+fn a_partly_known_session_does_not_bill_older_messages_again() {
+    let session = "00000000-0000-4000-8000-000000000023";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (metrics, repo) = (dir.path().join("metrics"), dir.path().join("repo"));
+    let transcript = dir.path().join("transcript.jsonl");
+    git_repo(&repo);
+    let mut text = String::new();
+    for (i, range) in [&["m1", "m2"][..], &["m1"], &["m3"]]
+        .into_iter()
+        .enumerate()
+    {
+        text.extend(range.iter().map(|id| million_token_line(id)));
+        std::fs::write(&transcript, &text).unwrap();
+        commit_and_log(&metrics, &repo, session, &transcript);
+        if i == 0 {
+            std::fs::remove_dir_all(metrics.join("state/commits").join(session)).unwrap();
+        }
+    }
+    let rows = commit_rows(&metrics);
+    let tokens: Vec<_> = rows.iter().map(|r| r["tokens"]["input"].clone()).collect();
+    assert_eq!(tokens, [2_000_000, 1_000_000, 1_000_000], "{rows:?}");
+}
+
+/// One transcript line of message `id`, with a million input tokens.
+fn million_token_line(id: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"id":"{id}","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":1000000,"output_tokens":0}}}}}}"#
+    ) + "\n"
+}
+
 /// Commit after each of four ranges, ending and resuming the session before
 /// the ranges in `resume_before`, and compare the rows with the session's.
 fn split_messages_are_billed_once(session: &str, resume_before: &[usize]) {
@@ -905,11 +940,6 @@ fn split_messages_are_billed_once(session: &str, resume_before: &[usize]) {
     };
     start("startup");
 
-    let line = |id: &str| {
-        format!(
-            r#"{{"type":"assistant","message":{{"id":"{id}","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":1000000,"output_tokens":0}}}}}}"#
-        ) + "\n"
-    };
     let mut text = String::new();
     // The third range repeats its marker `m3` after the new `m4`. The last holds
     // only repeats: it keeps its row, at zero cost.
@@ -919,7 +949,7 @@ fn split_messages_are_billed_once(session: &str, resume_before: &[usize]) {
             end();
             start("resume");
         }
-        text.extend(range.map(line));
+        text.extend(range.map(million_token_line));
         std::fs::write(&transcript, &text).unwrap();
         commit_and_log(&metrics, &repo, session, &transcript);
     }
