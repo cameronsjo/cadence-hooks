@@ -11,12 +11,13 @@ use crate::forgectl_hint::{HintKind, with_forgectl_hint};
 use crate::prevent_secret_leaks::{
     argv_program_opens, command_changes_directory, raw_file_path, unquoted_substitution_bodies,
 };
-use crate::secret_name_exceptions::{has_secret_stem, listed_for_edit, listing_hint, resolve};
+use crate::secret_name_exceptions::{listed_for_edit, listing_hint, resolve};
 use crate::secret_patterns::{
     Filename, ProgramOpen, curl_write_targets, envrc_carveout_allows, is_ambiguous, is_blocked,
     is_dangerous_secret_token_at, is_safe_template, is_secret_scan_exempt, scan_secret_values,
     unresolved_parameter_cause, wget_write_targets,
 };
+use cadence_hooks_core::paths::read_untrusted_config;
 use cadence_hooks_core::shell::{
     carries_substitution, command_segments, command_word, executable_tokens,
     git_rm_exemption_is_trusted, git_rm_is_dry_run, git_rm_keeps_the_tree, peel_command_runners,
@@ -663,42 +664,48 @@ fn matched_secret_write_target(command: &str, cwd: Option<&str>) -> Option<Strin
         answer
     };
     matched_secret_write_target_at(command, 0, &|segment, target| {
-        listed(target) && is_plain_edit(segment, &listed) && !*adds_secret
+        listed(target) && is_plain_edit(command, segment, &listed) && !*adds_secret
     })
 }
 
-/// Commands whose write to a listed file is a plain edit: what they put there
-/// is in the command text, or comes from a file they name.
-///
-/// Left out on purpose, so their writes keep blocking: `find` (its `-name` is
-/// a pattern that also matches unlisted files), `git` (`-C` moves its
-/// operands to another folder), deletes and moves (not edits), and programs
-/// whose output the command text does not show (`sops -d`, `printenv`).
-const PLAIN_EDITORS: &[&str] = &["echo", "printf", "cat", "tee", "sed", "perl", "cp"];
-
 /// Is this segment a plain edit of files the published exceptions list names
-/// (#1905)?
+/// (#1905)? Yes only when the command spells out the new text: `echo` and
+/// `printf`, `cat` and `tee` fed by a heredoc, and in-place `sed` and `perl`.
+/// Then [`adds_a_secret`] can judge it.
 ///
-/// Not when it names another secret file: `cp .env deploy/pins.env` would put
-/// the secret in a file a push then publishes. Nor when `cp -t DIR` makes the
-/// listed name a source rather than the file written.
-fn is_plain_edit(segment: &str, listed: &dyn Fn(&str) -> bool) -> bool {
+/// Every other writer keeps blocking, because what it puts there is not in the
+/// command (`sops -d s.yaml | tee x.env`, `cp a x.env`), its operand is not a
+/// path from here (`find -name`, `git -C`), or it is no edit (`rm`, `mv`). So
+/// does a `$(…)`, and a segment that names another secret file.
+fn is_plain_edit(command: &str, segment: &str, listed: &dyn Fn(&str) -> bool) -> bool {
     let argv = segment_command_argv(segment);
     let Some((first, args)) = argv.split_first() else {
         return false;
     };
-    let verb = command_word(first);
-    let into_folder = |arg: &String| {
-        arg.starts_with("--t")
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('t'))
+    let heredoc = segment.contains("<<");
+    let in_place = args.iter().any(|arg| {
+        arg.starts_with("--in-place")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('i'))
+    });
+    let spelled_out = match command_word(first).as_ref() {
+        "echo" | "printf" => true,
+        "cat" | "tee" => heredoc,
+        "sed" | "gsed" | "perl" => in_place,
+        _ => false,
     };
-    PLAIN_EDITORS.contains(&verb.as_ref())
-        && !(verb == "cp" && args.iter().any(into_folder))
+    // A heredoc's body, and the assignment a `$VAR` came from, can sit outside
+    // the segment.
+    let scope = if heredoc || segment.contains('$') {
+        command
+    } else {
+        segment
+    };
+    spelled_out
+        && !["$(", "`", "<("].iter().any(|mark| scope.contains(mark))
         && tokenize(segment)
             .iter()
-            // `>x.env` and `A>x.env` are one word here; the file follows the
-            // last operator.
-            .filter_map(|word| word.rsplit(['>', '<']).next())
+            // `>x.env` and `A>x.env` are one word here.
+            .flat_map(|word| word.split(['>', '<']))
             .filter(|word| is_dangerous_secret_token_at(word, Filename::Known))
             .all(listed)
 }
@@ -709,27 +716,74 @@ fn is_plain_edit(segment: &str, listed: &dyn Fn(&str) -> bool) -> bool {
 /// hold public values, and the push scan knows only token shapes, so a
 /// password would go out with the next push.
 fn adds_a_secret(text: &str) -> bool {
-    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*=|\$\{?([A-Za-z_][A-Za-z0-9_]*)").unwrap()
-    });
-    static URL_LOGIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/\s@]+@").unwrap());
-    // `KEYCLOAK_VERSION` and `CERT_MANAGER_SHA256` are pins, not secrets.
-    const PIN_ENDINGS: &[&str] = &[
-        "version", "digest", "sha", "sha256", "sha512", "tag", "commit", "ref", "rev", "image",
-        "chart", "repo",
-    ];
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\$\{?)?([A-Za-z_][A-Za-z0-9_]*)(\s*=)?").unwrap());
+    static URL_LOGIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"://[^/\s@]+@(sha\d+:)?").unwrap());
     scan_secret_values(text).is_some()
-        || URL_LOGIN.is_match(text)
-        || NAMED.captures_iter(text).any(|c| {
-            c.get(1).or_else(|| c.get(2)).is_some_and(|name| {
-                let name = name.as_str().to_lowercase();
-                has_secret_stem(&name)
-                    && !name
-                        .rsplit('_')
-                        .next()
-                        .is_some_and(|w| PIN_ENDINGS.contains(&w))
-            })
+        // `docker://alpine@sha256:…` is an image digest.
+        || URL_LOGIN.captures_iter(text).any(|c| c.get(1).is_none())
+        || NAME.captures_iter(text).any(|c| {
+            // A lone word (`token`) is prose unless it is set or expanded.
+            (c.get(1).is_some() || c.get(3).is_some() || c[2].contains('_'))
+                && is_secret_setting(&c[2])
         })
+}
+
+/// Is this setting named for a secret? Whole words count, not parts of them:
+/// `CERT_MANAGER` and `AUTHENTIK_PORT` are pins, and so is any name with a
+/// version or digest word in it (`KEYCLOAK_VERSION`, `TOKEN_SHA256`).
+fn is_secret_setting(name: &str) -> bool {
+    const SECRET: &[&str] = &[
+        "key",
+        "keys",
+        "auth",
+        "pass",
+        "pw",
+        "pwd",
+        "pat",
+        "cred",
+        "creds",
+        "secrets",
+        "tokens",
+        "passwords",
+        "credentials",
+        "passphrase",
+        "salt",
+        "cookie",
+        "webhook",
+        "dsn",
+    ];
+    // Often joined to the end of another word (`PGPASSWORD`).
+    const SECRET_ENDINGS: &[&str] = &[
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "credential",
+    ];
+    const PIN: &[&str] = &[
+        "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
+        "rev", "image", "chart", "repo",
+    ];
+    let name = name.to_lowercase();
+    !name.split('_').any(|w| PIN.contains(&w))
+        && name
+            .split('_')
+            .any(|w| SECRET.contains(&w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+}
+
+/// The lines of `added` that `file` does not hold yet. A Write repeats the
+/// whole file and an Edit its context, and those lines add nothing.
+fn new_lines(added: &str, file: &Path) -> String {
+    let current = read_untrusted_config(file).unwrap_or_default();
+    let held: std::collections::HashSet<&str> = current.lines().collect();
+    added
+        .lines()
+        .filter(|line| !held.contains(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// [`matched_secret_write_target`] at a program-command nesting depth.
@@ -845,13 +899,13 @@ impl Check for SecretWritesGuard {
                     if envrc_carveout_allows(filename, input.effective_content().as_deref()) {
                         return CheckResult::allow();
                     }
-                    let plain = input.edit_fragments().is_some_and(|fragments| {
-                        !fragments.iter().any(|(added, _)| adds_a_secret(added))
-                    });
-                    if plain
-                        && raw_file_path(input)
-                            .and_then(|raw| resolve(raw, input.cwd.as_deref()))
-                            .is_some_and(|file| listed_for_edit(&file))
+                    if let Some(fragments) = input.edit_fragments()
+                        && let Some(file) =
+                            raw_file_path(input).and_then(|raw| resolve(raw, input.cwd.as_deref()))
+                        && listed_for_edit(&file)
+                        && !fragments
+                            .iter()
+                            .any(|(added, _)| adds_a_secret(&new_lines(added, &file)))
                     {
                         return CheckResult::allow();
                     }
@@ -968,9 +1022,12 @@ mod tests {
                     format!("sed -i 's/1.0.0/1.1.0/' {PINS}"),
                     format!("echo A=2 > {PINS}"),
                     format!("echo A=2 >>{PINS}"),
-                    format!("cp new-pins.txt {PINS}"),
+                    format!("sed -i 's/^CERT_MANAGER=.*/CERT_MANAGER=v1.14/' {PINS}"),
+                    format!("sed -i 's/a/b/' {PINS} && git commit -m \"$(cat m.txt)\""),
+                    format!("tee {PINS} <<EOF\nIMG=docker://alpine:3@sha256:abc\nEOF"),
+                    format!("NEW=1.2; echo \"V=$NEW\" > {PINS}"),
                     format!("cat <<'EOF' > {PINS}\nKEYCLOAK_VERSION=26.0\nEOF"),
-                    format!("echo A=2 | tee {abs}"),
+                    format!("printf 'A=2\\n' > {abs}"),
                     format!("cd /tmp && echo A=2 > {abs}"),
                 ] {
                     assert_eq!(
@@ -1021,6 +1078,20 @@ mod tests {
                 "find . -name pins.env -delete".to_string(),
                 "find . -name pins.env -exec rm {} +".to_string(),
                 format!("sops -d s.yaml > {PINS}"),
+                format!("sops -d s.yaml | tee {PINS}"),
+                format!("sops -d s.yaml | cat > {PINS}"),
+                format!("cat <(sops -d s.yaml) > {PINS}"),
+                format!("echo \"V=$(sops -d s.yaml)\" > {PINS}"),
+                format!("X=$(sops -d s.yaml); echo \"V=$X\" > {PINS}"),
+                format!("cat <<EOF > {PINS}\nV=$(sops -d s.yaml)\nEOF"),
+                format!("cat <<EOF > {PINS}\nDB_PASSWORD=hunter2\nEOF"),
+                format!("printenv | tee -a {PINS}"),
+                format!("sed 's/: /=/' s.yaml > {PINS}"),
+                format!("cp secrets.yaml {PINS}"),
+                format!("cat .env>{PINS}"),
+                format!("sed -i -E 's/^(DB_PASSWORD)=.*/\\1=hunter2/' {PINS}"),
+                format!("perl -pi -e 's/X/$ENV{{DB_PASSWORD}}/' {PINS}"),
+                format!("echo GH_PAT=abc >> {PINS}"),
                 format!("printenv > {PINS}"),
                 format!("echo DB_PASSWORD=hunter2 >> {PINS}"),
                 format!("echo \"V=$API_KEY\" >> {PINS}"),
@@ -1049,6 +1120,13 @@ mod tests {
                 let edit = make_edit(path.to_str().unwrap(), "A=1", added);
                 assert_eq!(outcome(&edit), Outcome::Block, "{added}");
             }
+            // A line the file already holds is not added.
+            let path = fx.work.join(PINS);
+            write(&fx.work, &[(PINS, "PUBLIC_KEY=abc\nA=1\n")]);
+            let whole = make_write(path.to_str().unwrap(), "PUBLIC_KEY=abc\nA=2\n");
+            assert_eq!(outcome(&whole), Outcome::Allow);
+            let changed = make_write(path.to_str().unwrap(), "PUBLIC_KEY=abd\nA=2\n");
+            assert_eq!(outcome(&changed), Outcome::Block);
             for name in [".env", "production.env", "other.env"] {
                 let path = fx.work.join(name);
                 let edit = make_edit(path.to_str().unwrap(), "A=1", "A=2");
@@ -1059,6 +1137,31 @@ mod tests {
             let path = fx.work.join(PINS);
             let edit = make_edit(path.to_str().unwrap(), "A=1", &format!("GH={token}"));
             assert_eq!(outcome(&edit), Outcome::Block);
+        }
+
+        #[test]
+        fn pins_are_not_secret_settings() {
+            for pin in [
+                "KEYCLOAK_VERSION",
+                "KEYCLOAK_SHA256_AMD64",
+                "KEYCLOAK",
+                "CERT_MANAGER",
+                "OAUTH2_PROXY",
+                "AUTHENTIK_PORT",
+                "TOKENIZERS",
+                "COMPASS",
+            ] {
+                assert!(!adds_a_secret(&format!("{pin}=1")), "{pin}");
+            }
+            for secret in [
+                "PGPASSWORD",
+                "dbPassword",
+                "API_KEY",
+                "AUTH_TOKEN",
+                "PG_PASS",
+            ] {
+                assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
+            }
         }
 
         #[test]
