@@ -49,6 +49,8 @@ impl Logger for LogSession {
         let state = common::state_dir();
         let counted = crate::session_commits::count(&state, session_id);
         let hook_time = crate::hook_time::rollup(&state, session_id);
+        // Before the clear, which removes the markers it reads.
+        crate::guard_outcome::settle_ended(&common::metrics_dir(), session_id);
         clear_session_state(&state, session_id);
         let Some(transcript_path) = input.transcript_path.as_deref() else {
             return;
@@ -225,6 +227,7 @@ fn clear_session_state(state_dir: &std::path::Path, session_id: &str) {
         "commits",
         crate::hook_time::KIND,
         crate::block_verdict::KIND,
+        crate::guard_outcome::KIND,
     ] {
         let _ = std::fs::remove_dir_all(state_dir.join(kind).join(session_id));
     }

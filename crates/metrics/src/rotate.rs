@@ -74,9 +74,11 @@ pub const NEVER_DROP_LEDGERS: [&str; 3] = ["commits", "sessions", "plan-links"];
 pub const STALE_SESSION_STATE_DAYS: u64 = 7;
 /// The `state/` parents whose per-session dirs the sweep may remove:
 /// `subagents/<session>/` (`log-subagent` Start markers), `bypass/<session>/`
-/// (once-per-session bypass claims), and `commits/<session>/` (the per-session
-/// commit counter, cameronsjo/cadence-hooks#1599).
-pub const SESSION_STATE_PARENTS: [&str; 3] = ["subagents", "bypass", "commits"];
+/// (once-per-session bypass claims), `commits/<session>/` (the per-session
+/// commit counter, cameronsjo/cadence-hooks#1599), and `outcomes/<session>/`
+/// (guard fires waiting for the next call, cameronsjo/cadence-hooks#1602).
+pub const SESSION_STATE_PARENTS: [&str; 4] =
+    ["subagents", "bypass", "commits", crate::guard_outcome::KIND];
 /// A `state/failopen-version-mismatch-*` marker last written longer ago than
 /// this is removed. A marker only limits rows on the UTC day it names, so an
 /// older one limits nothing; the window keeps a margin over that day.
