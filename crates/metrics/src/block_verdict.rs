@@ -68,7 +68,7 @@ fn marker_path(state_dir: &Path, session_id: &str, hook: &str) -> Option<PathBuf
 }
 
 /// Hex SHA-256 of the tool name and input, as JSON. Stays in local state.
-fn input_digest(input: &HookInput) -> String {
+pub(crate) fn input_digest(input: &HookInput) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.tool_name.as_deref().unwrap_or("").as_bytes());
     hasher.update([0]);
@@ -80,7 +80,7 @@ fn input_digest(input: &HookInput) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)

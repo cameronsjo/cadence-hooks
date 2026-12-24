@@ -184,7 +184,9 @@ Each line names where the control is enforced.
     (`write_atomically` in `src/migrate.rs`).
 15. **Ledger privacy.** `log_denial` (`crates/metrics/src/log_denial.rs`) records which
     guard fired on which tool in which repo, never the command, path or content; a unit
-    test checks this. Parse-failure rows carry only the binary's own message, not payload
+    test checks this. `guard_outcome` (`crates/metrics/src/guard_outcome.rs`) keeps a
+    digest of the fired call in a `0600` local marker until the next call, and writes
+    only tool names to its ledger. Parse-failure rows carry only the binary's own message, not payload
     text (`parse_or_exit`).
 16. **Panics.** The dispatch seam catches panics (`catch_unwind` in `src/dispatch.rs`)
     and a panic exits 1, not 2 (`src/main.rs`); the build refuses `panic = "abort"`
