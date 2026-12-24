@@ -62,7 +62,7 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **THEN** the hook exits 0
 
 #### Scenario: Delete outside the vault beside another command
-- **WHEN** the cwd is the vault and a Bash call runs `npm test && rm -rf /tmp/out`, `rm -rf /tmp/build-*`, `find /tmp/x -name "*.log" -delete`, `git -C /tmp/repo rm -r old` or `mv note.md .trash/ && rm /tmp/scratch`
+- **WHEN** the cwd is the vault and a Bash call runs `npm test && rm -rf /tmp/out`, `rm -rf /tmp/build-*`, `find /tmp/x -name "*.log" -delete`, `find /tmp/x -name '*.log' -exec rm {} \;`, `git -C /tmp/repo rm -r old` or `mv note.md .trash/ && rm /tmp/scratch`
 - **THEN** the hook exits 0
 
 ### Requirement: What the guard cannot read is allowed
@@ -73,8 +73,8 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **THEN** the hook exits 0
 
 #### Scenario: Plain cd moves the operand
-- **WHEN** the cwd is `/home/me` and a Bash call runs `cd /vault && rm note.md`
-- **THEN** the hook exits 2, judging `note.md` inside the vault
+- **WHEN** the cwd is `/home/me` and a Bash call runs `cd /vault && rm note.md` or `cd /vault && find -L . -name x.md -delete`
+- **THEN** the hook exits 2, judging the relative path inside the vault
 
 #### Scenario: Unknown operand
 - **WHEN** the cwd is the vault and a Bash call runs `rm -rf "$B"`, `ls | xargs rm`, `for f in *.md; do rm "$f"; done`, `rm -f $(cat list)` or `ln -s /vault /tmp/l; rm -rf /tmp/l/`
@@ -88,13 +88,17 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **WHEN** the cwd is the vault and a Bash call runs `rm *.md`, `find . -name "*.tmp" -delete` or `find -name x -delete`
 - **THEN** the hook exits 2
 
+#### Scenario: Glob behind a symlink to the vault
+- **WHEN** the cwd is the vault, `/link` is a symlink to it, and a Bash call runs `rm /link/*.md`
+- **THEN** the hook exits 2
+
 #### Scenario: Glob in a parent of the vault
 - **WHEN** the cwd is the vault and a Bash call runs `cd .. && rm -rf *`
 - **THEN** the hook exits 2, because the glob matches the vault
 - **AND** `cd .. && rm -f *.log` exits 0
 
 #### Scenario: Literal part in the vault
-- **WHEN** the cwd is the vault and a Bash call runs `rm "notes/$f"`, `f=note.md; rm "$f"` or `xargs rm note.md`
+- **WHEN** the cwd is the vault and a Bash call runs `rm "notes/$f"`, `f=note.md; rm "$f"`, `xargs rm note.md` or `ls | xargs -I{} rm /vault/{}`
 - **THEN** the hook exits 2
 
 ### Requirement: Clobbering redirects over vault files

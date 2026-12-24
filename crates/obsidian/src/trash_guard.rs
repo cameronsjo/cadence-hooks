@@ -473,6 +473,8 @@ struct Operand {
     follows_link: bool,
     /// The `.` a `find` with no start path starts at.
     implied: bool,
+    /// Counts only when read from a directory in the vault ([`find_start_paths`]).
+    only_in_vault: bool,
 }
 
 impl Operand {
@@ -530,7 +532,12 @@ impl Reading<'_> {
                     found.retain(|operand| !operand.is_relative());
                 }
                 if let Some(stand_in) = xargs_stand_in(&tokens[..head]) {
-                    found.retain(|operand| !operand.text.contains(&stand_in));
+                    // The rest of the word is unread, as after a variable.
+                    for operand in &mut found {
+                        if let Some(at) = operand.text.find(&stand_in) {
+                            operand.text.replace_range(at.., "$");
+                        }
+                    }
                 }
                 out.append(&mut found);
             } else if verb == "find" {
@@ -594,10 +601,14 @@ impl Reading<'_> {
             // The action's argument list is an executable position like any
             // other, so it gets the same peel the segment head gets.
             let action = &argv[at + 1..];
+            // A `\;` that ends the segment is cut to its backslash.
             let end = action
                 .iter()
-                .position(|t| {
-                    matches!(t.as_str(), ";" | "\\;" | "+") || EXEC_ACTIONS.contains(&t.as_str())
+                .enumerate()
+                .position(|(i, t)| {
+                    matches!(t.as_str(), ";" | "\\;" | "+")
+                        || (t == "\\" && i + 1 == action.len())
+                        || EXEC_ACTIONS.contains(&t.as_str())
                 })
                 .unwrap_or(action.len());
             let peeled = peel_command_runners(&action[..end]);
@@ -630,7 +641,9 @@ impl Reading<'_> {
     /// - A word with a variable or a substitution in it counts only when the
     ///   literal part before it is already in the vault (`/vault/notes/$f`).
     /// - A word with a glob counts when it can match the vault, something in
-    ///   it or a parent of it ([`glob_reaches`]).
+    ///   it or a parent of it ([`glob_reaches`]). From inside the vault the
+    ///   directory in front of the glob is also read in its canonical form;
+    ///   from outside it that was never judged.
     /// - A literal path is read as text, then through its canonical parent, so
     ///   `rm /outside/link/x` lands in the vault while `rm /outside/link`
     ///   (removing only the link) does not. Past `links`' budget only the
@@ -639,6 +652,11 @@ impl Reading<'_> {
     ///   so `rm /home/me/My\ Vault/x.md` names the vault.
     fn touches(&self, operand: &Operand, dir: &str, links: &mut Links) -> bool {
         let text = operand.text.as_str();
+        // An empty word names no file. `find … -exec rm {} \;` is also listed
+        // as `rm '{}' ''`, the `''` being what is left of its `\;`.
+        if text.is_empty() || operand.only_in_vault && !inside(dir, self.vault) {
+            return false;
+        }
         if self.from_vault && text.contains('\\') {
             let unescaped = Operand {
                 text: text.replace('\\', ""),
@@ -648,9 +666,17 @@ impl Reading<'_> {
                 return true;
             }
         }
-        // `{}` is what `xargs` or `find` fills in.
-        if text.contains("{}") {
-            return false;
+        // `{}` is what `xargs` or `find` fills in. A relative word in front of
+        // it is not judged: `find -execdir rm ./{}` runs where the match is.
+        if let Some(at) = text.find("{}") {
+            if operand.is_relative() {
+                return false;
+            }
+            let filled = Operand {
+                text: format!("{}$", &text[..at]),
+                ..operand.clone()
+            };
+            return self.touches(&filled, dir, links);
         }
         // A bare `*` or `find` in a parent of the vault reaches it. Where the
         // shell itself started in that parent, neither was ever judged.
@@ -693,7 +719,10 @@ impl Reading<'_> {
             } else {
                 resolve_operand(parent, dir, self.home)
             };
-            return parent.is_some_and(|parent| glob_reaches(pattern, &parent, self.vault));
+            return parent.is_some_and(|parent| {
+                glob_reaches(pattern, &parent, self.vault)
+                    || self.from_vault && links.lead_glob_into_vault(pattern, &parent, self)
+            });
         }
         let Some(path) = resolve_operand(text, dir, self.home) else {
             return false;
@@ -988,21 +1017,10 @@ struct Links {
 }
 
 impl Links {
-    /// Does `path`, absolute and outside the vault as text, reach it through a
-    /// symlinked parent, or, where `follow_last` is set, by being a link into
-    /// it?
-    fn lead_into_vault(&mut self, path: &str, follow_last: bool, reading: &Reading) -> bool {
-        if path.len() > MAX_OPERAND_LEN
-            || path.split('/').count() > MAX_OPERAND_DEPTH + 1
-            || path.chars().any(char::is_control)
-        {
-            return false;
-        }
-        let Some((parent, name)) = path.rsplit_once('/') else {
-            return false;
-        };
-        let parent = if parent.is_empty() { "/" } else { parent };
-        self.calls += 1 + usize::from(follow_last);
+    /// Charge `calls` lookups, and one more for the vault the first time;
+    /// `false` when they do not fit.
+    fn afford(&mut self, calls: usize, reading: &Reading) -> bool {
+        self.calls += calls;
         if self.canonical_vault.is_none() {
             self.calls += 1;
             self.canonical_vault = Some(
@@ -1012,7 +1030,39 @@ impl Links {
                     .map(|v| normalize_path(&v)),
             );
         }
-        if self.calls > MAX_CANONICALIZE_CALLS {
+        self.calls <= MAX_CANONICALIZE_CALLS
+    }
+
+    /// Does the glob `pattern` reach the vault from the canonical form of
+    /// `parent`, the absolute directory in front of it (`""` for the root)?
+    fn lead_glob_into_vault(&mut self, pattern: &str, parent: &str, reading: &Reading) -> bool {
+        if !is_resolvable(parent) || !self.afford(1, reading) {
+            return false;
+        }
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let Some(real) = reading.meta.canonical_dir(parent) else {
+            return false;
+        };
+        let real = normalize_path(&real);
+        let canonical_vault = self.canonical_vault.as_ref().and_then(Option::as_deref);
+        [Some(reading.vault), canonical_vault]
+            .into_iter()
+            .flatten()
+            .any(|vault| glob_reaches(pattern, &real, vault))
+    }
+
+    /// Does `path`, absolute and outside the vault as text, reach it through a
+    /// symlinked parent, or, where `follow_last` is set, by being a link into
+    /// it?
+    fn lead_into_vault(&mut self, path: &str, follow_last: bool, reading: &Reading) -> bool {
+        if !is_resolvable(path) {
+            return false;
+        }
+        let Some((parent, name)) = path.rsplit_once('/') else {
+            return false;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        if !self.afford(1 + usize::from(follow_last), reading) {
             return false;
         }
         let touches = |real: &str| {
@@ -1033,6 +1083,13 @@ impl Links {
                     .physical(path)
                     .is_some_and(|real| touches(&real)))
     }
+}
+
+/// Is this absolute path short and shallow enough to look up on disk?
+fn is_resolvable(path: &str) -> bool {
+    path.len() <= MAX_OPERAND_LEN
+        && path.split('/').count() <= MAX_OPERAND_DEPTH + 1
+        && !path.chars().any(char::is_control)
 }
 
 /// Does this text hold `cd`, `pushd` or `popd` as a word of its own? Quoted
@@ -1229,17 +1286,21 @@ fn find_start_paths(argv: &[String], lens: &[usize], reading: &Reading, out: &mu
             text: ".".to_string(),
             follows_link: false,
             implied: true,
+            only_in_vault: false,
         });
     }
     for path in &mut paths {
         path.follows_link |= follows_links;
     }
     // From outside the vault, a path behind those options was judged only when
-    // the command spelled the vault out, and stays so.
+    // the command spelled the vault out, and stays so. A relative one counts
+    // where a `cd` puts it in the vault.
     if at > 1 && !reading.from_vault {
         let words = tokenize(reading.command);
-        paths.retain(|path| {
-            inside(&normalize_path(&path.text), reading.vault) && words.contains(&path.text)
+        paths.retain_mut(|path| {
+            path.only_in_vault = path.is_relative();
+            path.only_in_vault
+                || inside(&normalize_path(&path.text), reading.vault) && words.contains(&path.text)
         });
     }
     out.append(&mut paths);
@@ -1278,6 +1339,7 @@ fn collect_operands(
             text: arg.clone(),
             follows_link: matches!(verb, "truncate" | "shred") || arg.ends_with('/'),
             implied: false,
+            only_in_vault: false,
         });
         i += words_in_open_substitution(&argv[i..]);
     }
@@ -1764,6 +1826,32 @@ mod tests {
                 "/home/me/proj",
                 Block,
             ),
+            // A `cd` into the vault places a relative start path there.
+            (
+                "cd '/home/me/My Vault' && find -L . -name x.md -delete",
+                "/home/me/proj",
+                Block,
+            ),
+            (
+                "cd '/home/me/My Vault' && find -H . -name x.md -exec rm {} +",
+                "/home/me/proj",
+                Block,
+            ),
+            (
+                "cd '/home/me/My Vault' && find -P -name x.md -delete",
+                "/home/me/proj",
+                Block,
+            ),
+            (
+                "cd '/home/me/My Vault' && find -L ../other -delete",
+                "/home/me/proj",
+                Allow,
+            ),
+            (
+                "cd /home/me && find -L . -name x -delete",
+                "/home/me/proj",
+                Allow,
+            ),
         ] {
             let result = check_destructive_in_vault_at(
                 command,
@@ -1965,7 +2053,8 @@ mod tests {
             ("rm /tmp/a $(echo note.md)", Block),
             ("rm /tmp/a `echo note.md`", Block),
             ("rm \" /tmp/a\"", Allow),
-            ("rm ''", Block),
+            // An empty word names no file.
+            ("rm ''", Allow),
             ("rm ~/x", Allow),
             // A word with a dash after an operand is an option, as GNU reads it.
             ("rm /tmp/a -f", Allow),
@@ -2007,7 +2096,14 @@ mod tests {
             ("echo note.md | xargs rm", Allow),
             ("xargs rm /tmp/a", Allow),
             ("find /tmp/x -delete", Allow),
-            (r"find /tmp/x -exec rm {} \;", Block),
+            // The `\;` that ends an action is not an operand.
+            (r"find /tmp/x -exec rm {} \;", Allow),
+            (r"find /tmp/x -name '*.log' -exec rm {} \; && ls", Allow),
+            (r"find /tmp/x -name '*.log' -exec rm {} \; | cat", Allow),
+            (r"find /tmp/x -exec truncate -s 0 {} \;", Allow),
+            (r"find /tmp/x -execdir rm ./{} \;", Allow),
+            (r"find /tmp/x -exec rm {} note.md \;", Block),
+            (r"find . -exec rm {} \; && ls", Block),
             ("eval rm /tmp/a", Allow),
             ("sh -c 'eval rm /tmp/a'", Allow),
             (r"find /tmp -exec sh -c 'rm /tmp/a' \;", Allow),
@@ -2171,13 +2267,13 @@ mod tests {
             ("flock /tmp/l git rm /tmp/a", Allow),
             ("sh -c 'find /tmp -delete'", Allow),
             ("flock /tmp/l find /tmp -delete", Allow),
-            (r"sh -c 'find /tmp -exec rm {} \;'", Block),
+            (r"sh -c 'find /tmp -exec rm {} \;'", Allow),
             ("sh -c 'eval rm /tmp/a'", Allow),
             ("watch -x eval rm /tmp/a", Allow),
             ("echo /vault/note.md | xargs flock /tmp/l rm", Allow),
             ("xargs sh -c 'rm /tmp/a'", Allow),
             (r"find /tmp -exec sh -c 'rm /tmp/a' \;", Allow),
-            (r"find /tmp -delete -exec flock /tmp/l rm /tmp/a \;", Block),
+            (r"find /tmp -delete -exec flock /tmp/l rm /tmp/a \;", Allow),
             // A wrapper core read no script out of deletes nothing the guard saw.
             ("rm /tmp/a; sh clean.sh", Allow),
             ("rm /tmp/a; bash ./clean.sh /tmp/b", Allow),
@@ -2371,6 +2467,16 @@ mod tests {
                 judge(&format!("rm {outside_s}/link/note.md"), &vault_s),
                 Block
             );
+            // A glob behind the link, or one spelled physically when the vault
+            // is named through a link.
+            for (command, vault, expected) in [
+                (format!("rm {outside_s}/link/*.md"), &vault_s, Block),
+                (format!("rm {vault_s}/*.md"), &alias_s, Block),
+                (format!("rm {outside_s}/*.md"), &vault_s, Allow),
+                (format!("rm {outside_s}/*.md"), &alias_s, Allow),
+            ] {
+                assert_eq!(judge(&command, vault), expected, "{command}");
+            }
             // A link the same command creates does not exist at hook time, so the
             // operand reads as a path outside.
             assert_eq!(
@@ -3058,6 +3164,8 @@ mod tests {
         {
             assert_eq!(judge("rm link/notes/x.md"), Block);
             assert_eq!(judge("rm link"), Allow);
+            // A glob behind the link was never judged from outside the vault.
+            assert_eq!(judge("rm link/*.md"), Allow);
         }
     }
 
@@ -3306,13 +3414,30 @@ mod tests {
     }
 
     #[test]
+    fn a_literal_part_in_the_vault_before_the_xargs_stand_in_blocks() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        for (command, cwd, expected) in [
+            ("ls | xargs -I{} rm /vault/{}", "/vault", Block),
+            ("ls | xargs -I{} rm /vault/{}", "/home/me", Block),
+            ("ls | xargs -I % rm /vault/notes/%.md", "/home/me", Block),
+            ("ls | xargs -I % rm notes/%", "/vault", Block),
+            ("ls | xargs -I{} sh -c 'rm /vault/{}'", "/home/me", Block),
+            ("ls | xargs -I % rm notes/%", "/home/me", Allow),
+            ("ls | xargs -I{} rm /tmp/{}", "/vault", Allow),
+            ("ls | xargs -I % rm %/a.md", "/vault", Allow),
+        ] {
+            let result = check_destructive_in_vault(command, cwd, "/vault", &FakeFs::default());
+            assert_eq!(result.outcome, expected, "cwd={cwd}: {command}");
+        }
+    }
+
+    #[test]
     fn a_name_only_xargs_or_a_loop_supplies_is_not_judged() {
         // The guard sees the variable or the pipe, not the file
         // (cameronsjo/cadence-hooks#1638).
         for command in [
             "find . -name '*.md' -print0 | xargs -0 rm",
             "ls | xargs -I{} rm {}",
-            "ls | xargs -I % rm notes/%",
             "for f in *.md; do rm $f; done",
             "while read f; do rm $f; done < list",
         ] {
