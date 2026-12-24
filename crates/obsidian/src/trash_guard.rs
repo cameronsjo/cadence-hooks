@@ -5,15 +5,20 @@
 //! files with `rm`, `unlink`, `shred`, `truncate`, or `find … -delete` bypasses
 //! it and loses recoverability. This guard blocks those commands inside the
 //! vault directory and suggests `mv` to `.trash/` instead.
+//!
+//! It blocks only a deletion it read exactly (cadence-ecosystem ADR-0046,
+//! cameronsjo/cadence-hooks#1638): a literal path in the vault or a parent of
+//! it, a relative glob or a `find` start path in the vault, or a word whose
+//! literal part is already in the vault. A variable, `xargs` input, what a
+//! substitution prints, and a relative path after a directory change it cannot
+//! follow are passed over, and what else the command runs is not judged.
 
 use cadence_hooks_core::shell::{
-    COMMAND_RUNNERS, UNRESOLVABLE_DIR, carries_substitution, child_scripts,
-    clobber_redirect_targets, command_segments, command_word, executable_tokens,
-    executable_tokens_marked, git_rm_exemption_is_trusted, git_rm_is_dry_run,
-    git_rm_keeps_the_tree, installs_trap_action, is_assignment_word, looks_absolute,
-    peel_command_runners, redirect_operator_span, redirect_targets, segment_scripts,
-    segment_work_dirs, skip_git_global_options, strip_verbatim_prefix, substitution_bodies,
-    token_redirects, tokenize,
+    COMMAND_RUNNERS, UNRESOLVABLE_DIR, child_scripts, clobber_redirect_targets, command_segments,
+    command_word, executable_tokens, executable_tokens_marked, git_rm_exemption_is_trusted,
+    git_rm_is_dry_run, git_rm_keeps_the_tree, is_assignment_word, looks_absolute,
+    peel_command_runners, redirect_operator_span, segment_scripts, segment_work_dirs,
+    skip_git_global_options, strip_verbatim_prefix, substitution_bodies, tokenize,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
 
@@ -29,21 +34,8 @@ const EXEC_ACTIONS: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 /// spelling must not recurse without end.
 const MAX_NESTED_DEPTH: usize = 3;
 
-/// Destructive-command gate: shapes that delete or zero a vault file,
-/// bypassing Obsidian's `.trash/`. Verbs are matched only where the shell runs
-/// an executable, which is two positions — the segment head (after shell
-/// keywords) and a `find` exec-family action — read through the SAME
-/// [`peel_command_runners`]/[`head_deletes`] pair, plus an operand a command
-/// re-executes (`eval`, `find … -exec sh -c`). A path-qualified invocation
-/// (`/bin/unlink`) is caught, while prose or a filename argument such as
-/// `echo RM` or `shredder.md` is not.
-fn is_destructive(command: &str) -> bool {
-    is_destructive_at(command, 0)
-}
-
 thread_local! {
     static RESCAN_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static RESCAN_SPENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Bytes the `eval`/`coproc`/`find -exec` re-scans of one judgement may read
@@ -60,10 +52,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// [`command_segments`] of `command`, read once per judgement: the
-/// destructive test, the operand walk, the sibling check and the redirect
-/// check each asked for the same walk, which on a 200 KB flood is most of
-/// the deadline (cameronsjo/cadence-hooks#1266 review C3). Only the command
+/// [`command_segments`] of `command`, read once per judgement: the operand
+/// walk and the redirect check ask for the same walk, which on a 200 KB flood
+/// is most of the deadline (cameronsjo/cadence-hooks#1266 review C3). Only the command
 /// being judged is kept, and only while a [`RescanBudget`] is armed.
 fn segments_of(command: &str) -> std::rc::Rc<Vec<String>> {
     let cached = JUDGED_SEGMENTS.with(|judged| {
@@ -93,14 +84,8 @@ struct RescanBudget;
 impl RescanBudget {
     fn arm() -> RescanBudget {
         RESCAN_LEFT.with(|left| left.set(Some(RESCAN_ALLOWANCE)));
-        RESCAN_SPENT.with(|spent| spent.set(false));
         JUDGED_SEGMENTS.with(|judged| *judged.borrow_mut() = None);
         RescanBudget
-    }
-
-    /// Whether the allowance ran out, leaving a re-scan unread.
-    fn spent() -> bool {
-        RESCAN_SPENT.with(std::cell::Cell::get)
     }
 }
 
@@ -111,21 +96,8 @@ impl Drop for RescanBudget {
     }
 }
 
-/// [`is_destructive_at`] on a script a segment re-executes, charged to the
-/// re-scan allowance. Past it the script is not read: it counts as
-/// destructive when its text could spell a deleting verb or a redirect
-/// ([`DELETING_SPELLINGS`], the [`eval_flood`] rule), so the guard refuses
-/// rather than grinding past its deadline.
-fn rescanned_destructive(script: &str, depth: usize) -> bool {
-    if rescan(script) {
-        is_destructive_at(script, depth)
-    } else {
-        DELETING_SPELLINGS.iter().any(|verb| script.contains(verb))
-    }
-}
-
-/// Charge a re-scan of `text`; `false`, and the allowance marked spent, when
-/// it does not fit. Unarmed, every re-scan fits.
+/// Charge a re-scan of `text`; `false` when it does not fit, and the text is
+/// then left unread. Unarmed, every re-scan fits.
 fn rescan(text: &str) -> bool {
     RESCAN_LEFT.with(|left| match left.get() {
         None => true,
@@ -135,46 +107,26 @@ fn rescan(text: &str) -> bool {
         }
         Some(_) => {
             left.set(Some(0));
-            RESCAN_SPENT.with(|spent| spent.set(true));
             false
         }
     })
 }
 
-/// Substrings that mark a deleting verb inside text the scan will not peel.
+/// Substrings one of which any text that deletes something holds.
 const DELETING_SPELLINGS: &[&str] = &[
     "rm", "unlink", "shred", "truncate", "find", "git", "-delete", ">",
 ];
 
-/// A run of `eval` words longer than [`MAX_NESTED_DEPTH`] is a nest the walk
-/// gives up on, and expanding it costs seconds per thousand words
-/// (`eval ` × 30,000 took 27.7 s and the hook deadline fails OPEN). Read
-/// linearly instead: `Some(true)` when the text past the run could carry a
-/// deleting verb or a redirect (ambiguity blocks), `Some(false)` when it cannot, `None`
-/// when there is no such run and the ordinary walk applies.
-fn eval_flood(command: &str) -> Option<bool> {
+/// Does the command hold a run of `eval` words longer than
+/// [`MAX_NESTED_DEPTH`]? The walk gives up on such a nest, and expanding it
+/// costs seconds per thousand words (`eval ` × 30,000 took 27.7 s), so the
+/// command is not read at all.
+fn is_eval_flood(command: &str) -> bool {
     let mut run = 0;
-    let mut start = None;
-    for (offset, word) in word_offsets(command) {
-        if word == "eval" {
-            run += 1;
-            if run > MAX_NESTED_DEPTH {
-                start = Some(offset);
-                break;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    let start = start?;
-    let rest = &command[start..];
-    Some(DELETING_SPELLINGS.iter().any(|verb| rest.contains(verb)))
-}
-
-/// Whitespace-separated words with their byte offsets.
-fn word_offsets(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    text.split_whitespace()
-        .map(move |word| (word.as_ptr() as usize - text.as_ptr() as usize, word))
+    command.split_whitespace().any(|word| {
+        run = if word == "eval" { run + 1 } else { 0 };
+        run > MAX_NESTED_DEPTH
+    })
 }
 
 /// True when the command at the head of an already-peeled `argv` deletes or
@@ -243,94 +195,6 @@ fn coproc_command(argv: &[String]) -> Option<&[String]> {
     Some(peel_command_runners(rest))
 }
 
-/// Worker for [`is_destructive`]; `depth` bounds the re-executed-operand walk.
-fn is_destructive_at(command: &str, depth: usize) -> bool {
-    for segment in segments_of(command).iter() {
-        // Compound scaffolding first: `for f in *.md; do rm $f; done` segments
-        // as `do rm $f`, `case x in x) rm $f;; esac` as `case x in x) rm $f`,
-        // and `f() { rm $f; }` as `f() { rm $f` — so without this the head word
-        // is `do`/`case`/`f()` and the `rm` behind it is never examined. The
-        // wrapper hunt inside `command_segments` runs the SAME
-        // `executable_tokens`, so a shell wrapper in those bodies is expanded
-        // rather than hidden (#528 review E).
-        let tokens = executable_tokens(segment);
-        let argv = peel_command_runners(&tokens);
-        if head_deletes(argv, segment_cached_is_trusted(segment, &tokens, argv)) {
-            return true;
-        }
-        let Some(first) = argv.first() else {
-            continue;
-        };
-        let verb = command_word(first);
-        // `eval` re-executes its operand, so scan that operand as a command in
-        // its own right — the head word of the segment is `eval`, and the verb
-        // it runs is invisible to a head test.
-        if verb == "eval" && depth < MAX_NESTED_DEPTH && argv.len() > 1 {
-            let script = argv[1..].join(" ");
-            if rescanned_destructive(&script, depth + 1) {
-                return true;
-            }
-        }
-        // `coproc` is a reserved word that runs a command, not a prefix with
-        // flags, so the verb behind it is invisible to a head test. Its
-        // operand is judged as a command in its own right, like `eval`'s.
-        if verb == "coproc"
-            && depth < MAX_NESTED_DEPTH
-            && let Some(rest) = coproc_command(argv)
-        {
-            let script = rest.join(" ");
-            if rescanned_destructive(&script, depth + 1) {
-                return true;
-            }
-        }
-        // `find … -delete` — `find` alone is read-only; only `-delete`
-        // destroys. Exec-family actions name another executable position, so
-        // inspect what follows the action rather than every operand in the
-        // segment.
-        if verb == "find" {
-            if argv.iter().any(|token| token == "-delete") {
-                return true;
-            }
-            for (i, token) in argv.iter().enumerate() {
-                if !EXEC_ACTIONS.contains(&token.as_str()) {
-                    continue;
-                }
-                // The action's argument list is an executable position like any
-                // other, so it gets the SAME peel the segment head gets —
-                // otherwise `-exec git rm {} \;` and `-exec nice -n 10 rm {} \;`
-                // read their verb as `git`/`nice` and go unjudged.
-                let action_argv = peel_command_runners(&argv[i + 1..]);
-                // A `find` action is never a plain command (`{}`, `\;`), so
-                // its `git rm --cached` is read as a deletion.
-                if head_deletes(action_argv, false) {
-                    return true;
-                }
-                // An exec action can name a shell instead of the verb itself
-                // (`-exec sh -c 'rm …'`). `command_segments` only unwraps a
-                // wrapper at the segment head, so the nested script is expanded
-                // here, from the action's own argument list.
-                //
-                // The PEELED slice is handed over, so the verb test and the
-                // wrapper test read the same window. `child_scripts` peels
-                // again internally and the peel is idempotent, so this is
-                // belt-and-suspenders rather than the only guard rope — but it
-                // is the rope that does not depend on a callee's internals: a
-                // reader here can see that `-exec nice -n 10 sh -c '…'` reaches
-                // the wrapper hunt without going and checking what
-                // `child_scripts` happens to strip today.
-                if depth < MAX_NESTED_DEPTH
-                    && child_scripts(action_argv, "")
-                        .iter()
-                        .any(|script| rescanned_destructive(script, depth + 1))
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Filesystem existence probe for the redirect-truncation check. Injected so
 /// the guard stays a pure function over fake paths in tests (#192): a `>`
 /// redirect truncates only a file that ALREADY exists — distinguishing
@@ -358,8 +222,8 @@ pub trait FileMeta {
     }
 
     /// True iff `path` is an existing directory (symlinks followed). The
-    /// default, no directory, keeps every deletion judged where the shell
-    /// started: a `cd` into one that is not there fails and moves nothing.
+    /// default, no directory, reads a `cd` as one that failed and left the
+    /// shell where it was.
     fn is_dir(&self, _path: &str) -> bool {
         false
     }
@@ -487,41 +351,25 @@ fn resolve_in_vault(target: &str, cwd: &str, vault: &str, vault_prefix: &str) ->
     }
 }
 
-/// Most operands one destructive command may carry and still be judged
-/// operand by operand. Each one can cost a `canonicalize` walk, and the hook
-/// deadline fails OPEN, so a command past this keeps the cwd verdict (block)
-/// instead of racing the clock.
-const MAX_JUDGED_OPERANDS: usize = 64;
-
-/// Longest operand judged, `PATH_MAX`: the kernel refuses a longer path, and
-/// the physical walk costs a lookup per component, so anything past this is
-/// read as possibly inside the vault.
+/// Longest operand resolved through symlinks, `PATH_MAX`: the kernel refuses a
+/// longer path, and the lookup costs one step per component. A longer one is
+/// judged by its text alone.
 const MAX_OPERAND_LEN: usize = 4096;
 
-/// Deepest operand judged. Resolving a path through symlinks (`realpath`)
+/// Deepest operand resolved through symlinks. `realpath`
 /// costs a lookup of every prefix, quadratic in depth, and an existing tree
 /// 1000 directories deep took 0.57 s for 8 operands; anything deeper than this
-/// is read as possibly inside the vault.
+/// is judged by its text alone.
 const MAX_OPERAND_DEPTH: usize = 64;
 
-/// Longest command judged operand by operand. A deletion anyone types is far
-/// shorter; past this the cwd verdict (block) stands without a second
-/// segmentation pass over the input.
+/// Longest command read a second time, segment by segment, to follow its
+/// directory changes. Past this a relative operand beside one is unread.
 const MAX_JUDGED_COMMAND_LEN: usize = 16 * 1024;
 
-/// Most segments a command may carry and still be judged operand by operand,
-/// for the same reason: every `eval`/`find` segment is re-scanned, and a
-/// 200 KB chain of them came within 0.05 s of the hook deadline.
+/// Most segments [`Reading::place`] reads, for the same reason: every
+/// `eval`/`find` segment is re-scanned, and a 200 KB chain of them came within
+/// 0.05 s of the hook deadline.
 const MAX_JUDGED_SEGMENTS: usize = 256;
-
-/// Characters that make an operand's target unknowable from its text: a
-/// parameter, substitution, glob, brace, extglob, or escape the shell
-/// expands before `rm` sees the word. The tokenizer has already removed
-/// quoting, so a quoted `'*'` lands here too — an over-block, never a miss.
-/// (A tilde needs no entry: only an absolute word is judged, and a word that
-/// starts with `/` is never tilde-expanded.)
-const UNRESOLVABLE_OPERAND_CHARS: &[char] =
-    &['$', '`', '*', '?', '[', ']', '{', '}', '(', ')', '\\'];
 
 /// True when `path` (normalized, absolute) is the vault, sits inside it, or
 /// is one of its ancestors — `rm -r /home/me` deletes a vault under it just
@@ -534,596 +382,30 @@ fn touches_vault(path: &str, vault: &str) -> bool {
         || vault.starts_with(&format!("{path}/"))
 }
 
-/// Judge one operand of a deletion issued from inside the vault: `true` only
-/// when it provably names a path outside it (cadence-hooks#839). Anything the
-/// text cannot settle — a relative name (it resolves under the vault cwd), an
-/// expansion, a `..` climb a symlink could redirect, a control character —
-/// reads as inside.
-fn operand_outside_vault(operand: &str, vault: &str, meta: &dyn FileMeta) -> bool {
-    if operand.len() > MAX_OPERAND_LEN
-        || !looks_absolute(operand)
-        || operand.contains(UNRESOLVABLE_OPERAND_CHARS)
-        || operand.chars().any(char::is_control)
-    {
-        return false;
-    }
-    let path = normalize_path(operand);
-    if path.split('/').count() > MAX_OPERAND_DEPTH + 1
-        || path.split('/').any(|segment| segment == "..")
-    {
-        return false;
-    }
-    let lexical = collapse_dots(&path);
-    if touches_vault(&lexical, vault) {
-        return false;
-    }
-    // A symlink outside the vault can point into it. Resolve both sides
-    // physically, so neither a linked operand nor a vault reached through a
-    // symlinked parent (`/var` → `/private/var`) slips past the prefix test.
-    let physical_vault = meta.physical(vault);
-    let vaults = std::iter::once(vault).chain(physical_vault.as_deref());
-    match meta.physical(&lexical) {
-        Some(physical) => !vaults
-            .into_iter()
-            .any(|v| touches_vault(&physical, v) || touches_vault(&lexical, v)),
-        None => true,
-    }
-}
-
-/// Verbs that neither touch the filesystem nor run another command, so a
-/// segment made of one (with no output redirect) cannot change what a
-/// sibling deletion's operand resolves to.
-/// `exit` only ends the shell, so it can stop a later deletion from running
-/// and never moves one (cameronsjo/cadence-hooks#1536). `set` is not here: a
-/// few of its options do reach a deletion, so [`set_toggles_only_strict_mode`]
-/// reads its arguments.
-const INERT_VERBS: &[&str] = &[
-    "echo", "printf", "true", ":", "ls", "cat", "pwd", "test", "[", "exit",
-];
-
-/// The `set` option letters that mean the same harmless thing in bash, zsh
-/// and ksh: `e` (exit on error), `u` (fail on an unset variable), `x` and `v`
-/// (trace to stderr), and `E` (bash: traps follow functions; zsh: `pushd`
-/// prints less).
-const STRICT_MODE_SET_LETTERS: &str = "euxvE";
-
-/// The `set -o` names of those options, plus `pipefail`, as bash spells them.
-/// zsh ignores case and `_` in a name (`ERR_EXIT`), so a name is compared in
-/// that form.
-const STRICT_MODE_SET_NAMES: &[&str] = &[
-    "errexit", "nounset", "xtrace", "verbose", "errtrace", "pipefail",
-];
-
-/// Is this `set` one a script runs for strict mode, and nothing else
-/// (cameronsjo/cadence-hooks#1536)? `set -euo pipefail`, `set -e`, `set +x`,
-/// `set -o errexit`, and a bare `set` or `set -o` (which print) qualify: each
-/// argument is a `-`/`+` cluster of [`STRICT_MODE_SET_LETTERS`], where a final
-/// `o` takes the next argument as one of [`STRICT_MODE_SET_NAMES`].
-///
-/// Any other `set` keeps the verdict, because some options reach a deletion:
-/// zsh's and ksh's `set -A t note.md` puts `note.md` in `$t`, so a variable
-/// assigned from `mktemp` no longer holds the temp path at `rm -f "$t"`; and
-/// bash's `set -P`, zsh's `set -w` and `set -o physical` make `cd link/..`
-/// land beside the link's target instead of beside the link, so a deletion
-/// placed by that `cd` moves. A positional argument or `--` keeps it too, as
-/// does any letter not listed.
-fn set_toggles_only_strict_mode(args: &[String]) -> bool {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let Some(cluster) = arg.strip_prefix(['-', '+']) else {
-            return false;
-        };
-        let (letters, names_next) = match cluster.strip_suffix('o') {
-            Some(letters) => (letters, true),
-            None => (cluster, false),
-        };
-        if (letters.is_empty() && !names_next)
-            || !letters.chars().all(|c| STRICT_MODE_SET_LETTERS.contains(c))
-        {
-            return false;
-        }
-        if names_next
-            && let Some(name) = args.next()
-            && !STRICT_MODE_SET_NAMES.contains(&name.to_ascii_lowercase().replace('_', "").as_str())
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Does this command run only an [`INERT_VERBS`] verb, or a `set` that
-/// toggles only strict mode ([`set_toggles_only_strict_mode`])?
-fn runs_inert_verb(argv: &[String]) -> bool {
-    argv.first().is_some_and(|first| {
-        let verb = command_word(first);
-        INERT_VERBS.contains(&verb.as_ref())
-            || (verb == "set" && set_toggles_only_strict_mode(&argv[1..]))
-    })
-}
-
-/// Is this non-deleting segment one that cannot reshape the filesystem before
-/// a sibling deletion runs? An inert head ([`runs_inert_verb`]) with no output
-/// redirect. Everything else — `ln`, `mv`, `cp`, `mkdir`, `cd`, `pushd`, a
-/// shell wrapper, `find`, `eval`, a function call, an unknown command — is not.
-fn is_inert_segment(argv: &[String], segment: &str) -> bool {
-    runs_inert_verb(argv) && redirect_targets(segment).is_empty()
-}
-
-/// Commands that fill, read or send a fresh `mktemp` file and leave what its
-/// deletion hits alone (cameronsjo/cadence-hooks#1536). Each runs in a process
-/// of its own, so it cannot give the shell's variable another value, and none
-/// moves an existing file into the fresh path, which would put a vault file
-/// under the deletion. `mv`, `rsync`, `tee`, an interpreter and every other
-/// command keep the block. `git` is on it only for
-/// [`FRESH_TEMP_GIT_SUBCOMMANDS`].
-const FRESH_TEMP_COMPANIONS: &[&str] = &[
-    "gh", "curl", "jq", "yq", "grep", "egrep", "fgrep", "rg", "sed", "awk", "head", "tail", "wc",
-    "sort", "uniq", "cut", "tr", "diff", "cmp", "date", "stat", "du",
-];
-
-/// The `git` subcommands among [`FRESH_TEMP_COMPANIONS`]: those that read,
-/// commit or send. None moves or deletes a work-tree file, as `mv`, `rm`,
-/// `clean`, `checkout` or `stash` can.
-const FRESH_TEMP_GIT_SUBCOMMANDS: &[&str] = &[
-    "add",
-    "archive",
-    "blame",
-    "branch",
-    "cat-file",
-    "clone",
-    "commit",
-    "describe",
-    "diff",
-    "diff-tree",
-    "fetch",
-    "for-each-ref",
-    "format-patch",
-    "grep",
-    "log",
-    "ls-files",
-    "ls-tree",
-    "merge-base",
-    "push",
-    "remote",
-    "rev-list",
-    "rev-parse",
-    "shortlog",
-    "show",
-    "status",
-    "tag",
-];
-
-/// Is this segment one of the commands above, or an inert one, with every
-/// output redirect into a fresh `mktemp` path or `/dev/null`? It leaves a
-/// fresh path fresh, but a literal path beside it can still change (a `git
-/// clone` can create a link), so [`deletions_all_outside_vault`] accepts it
-/// only when every deletion in the command is of a fresh path. Behind `xargs`
-/// its words are not all in view.
-fn is_fresh_temp_companion(tokens: &[String], argv: &[String], segment: &str) -> bool {
-    let Some(first) = argv.first() else {
-        return false;
-    };
-    let verb = command_word(first);
-    let named = if verb == "git" {
-        skip_git_global_options(&argv[1..])
-            .first()
-            .is_some_and(|sub| FRESH_TEMP_GIT_SUBCOMMANDS.contains(&command_word(sub).as_ref()))
-    } else {
-        FRESH_TEMP_COMPANIONS.contains(&verb.as_ref()) || runs_inert_verb(argv)
-    };
-    named
-        && !tokens[..tokens.len() - argv.len()]
-            .iter()
-            .any(|t| command_word(t) == "xargs")
-        && redirect_targets(segment)
-            .iter()
-            .all(|target| target == "/dev/null" || is_fresh_temp_word(target))
-}
-
-/// Does this segment assign a `mktemp` call in front of a command
-/// (`HOME=$(mktemp -d) git status`)? The value is that command's alone, so a
-/// later `rm -rf "$HOME"` deletes the shell's own `$HOME`, but
-/// [`command_segments`] reads that variable as the fresh path too.
-fn prefixes_a_fresh_temp(segment: &str) -> bool {
-    let words = tokenize(segment);
-    let assigned = words
-        .iter()
-        .take_while(|word| is_assignment_word(word))
-        .count();
-    // A call that ends the segment can lose its `)` and be cut at its blanks
-    // (`t=$(mktemp` and `-d`), so an unclosed one has no command after it.
-    assigned < words.len()
-        && words[..assigned]
-            .iter()
-            .any(|word| word.contains("mktemp") && word.contains([')', '`']))
-}
-
-/// Can the command give a variable a value that no assignment segment shows,
-/// or skip an assignment [`command_segments`] reads as made? Then a variable
-/// assigned from `mktemp` need not hold that path at its deletion:
-///
-/// - a parameter default (`t=${t:-$(mktemp)}`, `${t:=…}`, `${t+…}`), which the
-///   shell leaves at the value the name already holds;
-/// - an assignment straight after `&&` or `||` (`[ -z "$t" ] && t=$(mktemp)`),
-///   which a failed test skips;
-/// - `printf -v t …`, which assigns from inside a command that is otherwise
-///   inert. (An arithmetic assignment, `$((t=3))`, lists as a segment of its
-///   own and is not inert.)
-/// - a bare `*` (`t=*`, `t="*"`, [`assigns_a_bare_star`]), which the walk
-///   cannot tell from the `*` it lists beside an assignment from `mktemp`.
-///
-/// Substring tests that can only keep a block.
-fn assigns_unseen(command: &str, segments: &[String]) -> bool {
-    uses_parameter_default(command)
-        || assigns_after_logical_operator(command)
-        || assigns_a_bare_star(command)
-        || (command.contains("printf")
-            && segments.iter().any(|segment| {
-                let tokens = executable_tokens(segment);
-                let argv = peel_command_runners(&tokens);
-                argv.first()
-                    .is_some_and(|first| command_word(first) == "printf")
-                    && argv[1..].iter().any(|arg| arg.starts_with("-v"))
-            }))
-}
-
-/// Does the command use a parameter default or substitution (`${t:-word}`,
-/// `${t:=word}`, `${t+word}`)? A `${t:0:3}` reads as one too.
-fn uses_parameter_default(command: &str) -> bool {
-    command.match_indices("${").any(|(at, _)| {
-        let rest = &command[at + 2..];
-        let name = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(rest.len());
-        name > 0 && rest[name..].starts_with([':', '-', '=', '+', '?'])
-    })
-}
-
-/// Does the command assign a bare `*`, as `t=*` or `t="*"`? The `*` must end
-/// the value: a blank, a `;`, `&`, `|`, `)` or a closing quote comes next, or
-/// nothing does. A closing quote counts only when the command mentions `trap`,
-/// whose quoted action can end in one (`trap 'tmp=*' INT`): without one,
-/// `echo 'a=*' > "$t"` is text. [`command_segments`] lists a `*`
-/// beside an assignment from `mktemp`, so the operand walk passes that
-/// segment ([`is_fresh_temp_bookkeeping`]). A `*` the command typed never
-/// shows in the raw text that way: it is a glob, and after
-/// `trap 'rm -rf $t' EXIT; t=*` the trap deletes every file in the cwd.
-fn assigns_a_bare_star(command: &str) -> bool {
-    let traps = command.contains("trap");
-    command.match_indices('=').any(|(at, _)| {
-        command[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            && ["*", "\"*\""].iter().any(|star| {
-                command[at + 1..].strip_prefix(star).is_some_and(|rest| {
-                    rest.chars().next().is_none_or(|c| {
-                        c.is_whitespace()
-                            || matches!(c, ';' | '&' | '|' | ')')
-                            || (traps && matches!(c, '\'' | '"'))
-                    })
-                })
-            })
-    })
-}
-
-/// Does a `$(mktemp …)` call run a second command before its first `)`, as
-/// `$(mktemp -d; ls)` or `$(mktemp -d && pwd)` do? Core cuts the deletion's
-/// segment at that `;`, `&`, `|` or newline, so the segment ends in
-/// `$(mktemp -d` and [`unquoted_fresh_temp_span`] would close the call with
-/// the trimmed `)`, while the shell also deletes what the second command
-/// prints: `rm -rf $(mktemp -d; pwd)` deletes the cwd. A substring test that
-/// can only keep a block.
-fn mktemp_call_runs_more(command: &str) -> bool {
-    command.match_indices("$(").any(|(at, _)| {
-        let body = command[at + 2..].trim_start();
-        body.starts_with("mktemp")
-            && body
-                .find([')', ';', '&', '|', '\n'])
-                .is_some_and(|end| body.as_bytes()[end] != b')')
-    })
-}
-
-/// Does an `&&` or `||` come straight before an assignment word?
-fn assigns_after_logical_operator(command: &str) -> bool {
-    ["&&", "||"].iter().any(|operator| {
-        command.match_indices(operator).any(|(at, _)| {
-            let rest = command[at + operator.len()..].trim_start();
-            let name = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len());
-            name > 0 && rest[name..].starts_with(['=', '+'])
-        })
-    })
-}
-
-/// Is this word exactly one `$(mktemp …)` or backtick `mktemp` substitution?
-/// Its path is one `mktemp` has just made, so it holds no vault file:
-/// `mktemp` never returns a path that existed before (with `-u`, it names one
-/// that does not exist), whatever its options, template or `TMPDIR`.
-/// [`command_segments`] writes a variable assigned from such a call into the
-/// later segments as the call itself, so `t=$(mktemp); rm "$t"` reads
-/// `rm "$(mktemp)"`. The call is read only over plain words: a quote, a `$` or
-/// a nested substitution in it is not read. A `/` only says where the new path
-/// goes.
-fn is_fresh_temp_word(word: &str) -> bool {
-    let Some(inner) = word
-        .strip_prefix("$(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .or_else(|| {
-            word.strip_prefix('`')
-                .and_then(|rest| rest.strip_suffix('`'))
-        })
-    else {
-        return false;
-    };
-    inner
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '=' | '/'))
-        && inner.split_whitespace().next() == Some("mktemp")
-}
-
-/// How many words an unquoted `$(mktemp …)` operand at the head of `words`
-/// spans, when it is one ([`is_fresh_temp_word`]). A segment's last `)` is
-/// trimmed as a group closer, so a call that ends the segment loses its own,
-/// and [`tokenize`] then cuts what is left at its blanks: `rm -f $(mktemp)`
-/// ends in the word `$(mktemp`, and `rm -rf $(mktemp -d)` in `$(mktemp` and
-/// `-d`. The call is put back together from its words: each must be
-/// unquoted (a quoted `'$(mktemp'` is a file name), and the first `)` must
-/// end one of them. When the words run out first, the trimmed `)` closed it,
-/// or core cut the segment at a second command inside the call
-/// (`$(mktemp -d; ls)`), which [`mktemp_call_runs_more`] refuses before this
-/// runs. A call that does not end the segment is one word already.
-///
-/// Unquoted, the shell splits and globs what the call prints, which is one
-/// path except under GNU's `--help` and `--version` (or an abbreviation) and
-/// its undocumented `-V`, alone or in a group (`-dV`, but not after a `p`,
-/// which takes the rest of the group as its directory: `-pVault`):
-/// `rm -f $(mktemp --help)` deletes any file named `a` or `file`. This does not put such a call back
-/// together, so that spelling keeps the block.
-fn unquoted_fresh_temp_span(words: &[String], unquoted_prefix_lens: &[usize]) -> Option<usize> {
-    if !words.first()?.starts_with("$(") {
-        return None;
-    }
-    let mut call = String::new();
-    for (count, (word, &len)) in words.iter().zip(unquoted_prefix_lens).enumerate() {
-        let prints_text = word.starts_with("--h")
-            || word.starts_with("--v")
-            || (word.starts_with('-')
-                && !word.starts_with("--")
-                && word.split('p').next().is_some_and(|own| own.contains('V')));
-        if len < word.len() || prints_text {
-            return None;
-        }
-        if count > 0 {
-            call.push(' ');
-        }
-        call.push_str(word);
-        if let Some(at) = word.find(')') {
-            return (at + 1 == word.len() && is_fresh_temp_word(&call)).then_some(count + 1);
-        }
-    }
-    call.push(')');
-    is_fresh_temp_word(&call).then_some(words.len())
-}
-
-/// The value of a segment that only assigns one variable (`t=$(mktemp)`,
-/// `t="$(mktemp -d)"`, `t=*`), with one pair of double quotes taken off.
-fn plain_assignment_value(segment: &str) -> Option<&str> {
-    let segment = segment.trim();
-    let (name, value) = segment.split_once('=')?;
-    if name.ends_with('+') || !is_assignment_word(segment) {
-        return None;
-    }
-    Some(
-        value
-            .strip_prefix('"')
-            .and_then(|quoted| quoted.strip_suffix('"'))
-            .unwrap_or(value),
-    )
-}
-
-/// Is this segment one the operand walk may pass over because all it does is
-/// make or fill a fresh `mktemp` path? The path is judged as a deletion operand
-/// ([`is_fresh_temp_word`]), and none of these can move a vault file under it:
-///
-/// - an assignment of such a call, or of the `*` the walk lists beside it;
-/// - the call itself, with no redirect;
-/// - an [`INERT_VERBS`] command whose every redirect writes such a path;
-/// - a `trap` whose action hands its commands only variables
-///   (`trap 'rm -rf "$tmp"' EXIT`, [`trap_action_takes_only_variables`]). The
-///   action runs later, but each variable in it reads as the call it was
-///   assigned, so its deletion is judged in this walk like any other, and an
-///   operand that is not a variable (`trap 'rm -rf build' EXIT`) keeps the
-///   verdict.
-///
-/// Any other assignment, `t=note.md` or `t=$(date)`, is not inert, so a
-/// variable that is reassigned anywhere in the command keeps the block.
-fn is_fresh_temp_bookkeeping(tokens: &[String], argv: &[String], segment: &str) -> bool {
-    if plain_assignment_value(segment)
-        .is_some_and(|value| value == "*" || is_fresh_temp_word(value))
-    {
-        return true;
-    }
-    let Some(first) = argv.first() else {
-        return false;
-    };
-    let verb = command_word(first);
-    let targets = redirect_targets(segment);
-    if verb == "mktemp" {
-        return targets.is_empty();
-    }
-    if INERT_VERBS.contains(&verb.as_ref()) {
-        return !targets.is_empty() && targets.iter().all(|target| is_fresh_temp_word(target));
-    }
-    verb == "trap" && installs_trap_action(tokens) && trap_action_takes_only_variables(segment)
-}
-
-/// Is every word after the head of each command in this `trap`'s action,
-/// options aside, one that starts with `$` (`rm -rf "$tmp"`, `rm -f $a ${b}`)?
-/// Read standalone, so a variable stays the reference it is. This tells a
-/// variable from a path. The closing `]` of a `[` test, a redirect to
-/// `/dev/null` and a descriptor copy (`2>&1`) name no file, so they pass; a
-/// redirect to any other target does not. The action's commands are segments
-/// of the operand walk too and are judged there like any other: a deletion of
-/// a variable that is not a fresh `mktemp` path, or a command that is not
-/// inert, keeps the block.
-fn trap_action_takes_only_variables(segment: &str) -> bool {
-    segment_scripts(segment).iter().all(|script| {
-        command_segments(script).iter().all(|inner| {
-            let (tokens, lens) = executable_tokens_marked(inner);
-            let head = tokens.len() - peel_command_runners(&tokens).len();
-            let is_test = tokens.get(head).is_some_and(|t| command_word(t) == "[");
-            let mut skip = std::collections::HashSet::new();
-            for redirect in token_redirects(&tokens, &lens) {
-                let token = &tokens[redirect.index];
-                let at = token.find(&redirect.operator).unwrap_or(0);
-                // Only a word that is all redirect is passed over; any other
-                // (`/tmp/a>/dev/null`, a quoted `"$tmp -> gone"`) is judged
-                // as a word below.
-                if !redirect.certain || !token[..at].chars().all(|c| c.is_ascii_digit()) {
-                    continue;
-                }
-                let target = redirect.target.as_deref();
-                let copies = redirect.operator.ends_with('&')
-                    && target.is_some_and(|t| t.chars().all(|c| c.is_ascii_digit()));
-                if copies || target == Some("/dev/null") {
-                    skip.insert(redirect.index);
-                    if token[at..] == redirect.operator {
-                        skip.insert(redirect.index + 1);
-                    }
-                }
-            }
-            tokens
-                .iter()
-                .enumerate()
-                .skip(head + 1)
-                .filter(|(at, _)| !skip.contains(at))
-                .filter(|(at, arg)| !(is_test && *arg == "]" && at + 1 == tokens.len()))
-                .all(|(_, arg)| arg.starts_with(['-', '$']))
-        })
-    })
-}
-
 /// Verbs that run a command string they were handed in a child of their own: a
 /// shell's `-c`, `env -S`, `script -c`, `flock`, `watch`, and `su`/`runuser`.
 /// These are the wrappers core reads a script out of ([`segment_scripts`]) that
 /// are not also a deletion or a re-pointing shape: `find -exec`, `git`, `tmux`,
 /// `eval` and `trap` are left out. What the wrapper does with its own file
-/// operands is not judged, as on `main` for the bare forms: `script` truncates
-/// its typescript file and `flock` creates its lock file, and
-/// `script -q -c 'echo hi' note.md` already allowed there.
+/// operands (`script`'s typescript, `flock`'s lock file) is not judged.
 const SCRIPT_WRAPPERS: &[&str] = &[
     "sh", "bash", "zsh", "dash", "env", "script", "flock", "watch", "su", "runuser",
 ];
-
-/// `find` runs a command of its own (`-exec`), and core can read that command
-/// in place of the wrapper's whole command: it reads `runuser -u root find .
-/// -exec rm {} +` as running only `rm`, so the `find` would be passed over. A
-/// wrapper with `find` among its own words keeps the verdict, also where the
-/// word is only an argument (`flock /tmp/l rm /tmp/find`), which keeps main's
-/// block. A word with a blank in it is a script string, judged as its own
-/// segments, and is not read here. The other commands that run something of
-/// their own (`git`, `eval`, `trap`, `xargs`, `tmux`) already keep the verdict
-/// behind such a wrapper, so a user or file of that name keeps the relief.
-const RUNS_ITS_OWN: &str = "find";
-
-/// The segments of the command being judged, with the lookup
-/// [`is_script_wrapper`] asks of them, built on first use.
-struct ListedSegments<'a> {
-    segments: &'a [String],
-    set: std::cell::OnceCell<std::collections::HashSet<&'a str>>,
-}
-
-impl<'a> ListedSegments<'a> {
-    fn new(segments: &'a [String]) -> Self {
-        ListedSegments {
-            segments,
-            set: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn contains(&self, segment: &str) -> bool {
-        self.set
-            .get_or_init(|| self.segments.iter().map(String::as_str).collect())
-            .contains(segment)
-    }
-}
-
-/// Is this non-deleting segment a wrapper that does no more than run the script
-/// core read out of it (cadence-hooks#1443)? [`command_segments`] lists that
-/// script's own segments beside the wrapper's, so each is judged on its own in
-/// the same walk and the wrapper adds nothing to judge: `flock /tmp/l rm
-/// /tmp/x` is `rm /tmp/x`, and `sh -c 'rm note.md'` is `rm note.md`.
-///
-/// That holds only while the list really holds them, so each script is read
-/// afresh and every segment of it must already be listed. Past the nesting
-/// [`command_segments`] expands, the deepest commands are not listed (`flock a
-/// flock b flock c flock d flock e rm note.md`), and the wrapper keeps the
-/// verdict. So does a wrapper core read no script out of (`sh script.sh`,
-/// `watch` with no command, an option it could not classify), and a wrapper
-/// behind `xargs`, whose stdin words land on the end of the command the
-/// wrapper runs.
-fn is_script_wrapper(
-    tokens: &[String],
-    argv: &[String],
-    segment: &str,
-    listed: &ListedSegments,
-) -> bool {
-    let Some(first) = argv.first() else {
-        return false;
-    };
-    if !SCRIPT_WRAPPERS.contains(&command_word(first).as_ref()) {
-        return false;
-    }
-    let runners = &tokens[..tokens.len() - argv.len()];
-    if runners.iter().any(|t| command_word(t) == "xargs") {
-        return false;
-    }
-    if tokens
-        .iter()
-        .any(|t| !t.contains(char::is_whitespace) && command_word(t) == RUNS_ITS_OWN)
-    {
-        return false;
-    }
-    let scripts = segment_scripts(segment);
-    !scripts.is_empty()
-        && scripts.iter().all(|script| {
-            rescan(script)
-                && command_segments(script)
-                    .iter()
-                    .all(|inner| listed.contains(inner))
-        })
-}
-
-/// Could this text move the shell's directory? A substring test, so a path
-/// that merely contains `cd` also reads as a move, which keeps a verdict and
-/// never lifts one. The directory walk places a wrapper's whole script where
-/// the wrapper starts, so a `cd` inside the script would put its deletions
-/// somewhere the walk does not look: `cd /tmp && sh -c 'cd /vault; rm x.md'`.
-/// A wrapper that moves by an option of its own (`env -C`, `su -l`, `sudo -i`)
-/// is [`moves_by_option`]'s question. A bare deletion behind the same option
-/// (`cd /tmp && env -C /vault rm x.md`) is placed by core, unchanged here.
-fn may_move_directory(text: &str) -> bool {
-    ["cd", "pushd", "popd"]
-        .iter()
-        .any(|word| text.contains(word))
-}
 
 /// Does a wrapper segment start its script somewhere other than where the
 /// segment runs, by an option of the wrapper or of a runner in front of it?
 /// `env -C <dir>` and `sudo -D <dir>` (each also `--chdir`) move to the
 /// directory they name, and a login (`su -`, `su -l`, `runuser -l`,
 /// `sudo -i`) moves to the target user's home. The directory walk places a
-/// wrapper's script where the wrapper starts, so one that moves keeps the cwd
-/// verdict there: `cd /tmp && env -C /vault sh -c 'rm x.md'` deletes the
-/// vault's `x.md`, not `/tmp/x.md`.
+/// wrapper's script where the wrapper starts, so a relative operand behind one
+/// that moves is left unread.
 ///
 /// Each runner's options are read as that runner's (`sudo -u me env -i`
-/// does not log in), and a short cluster ends at a flag that takes a value,
-/// so `sudo -uadmin` and `su -s/usr/local/bin/zsh` are not read as `-i` or
+/// does not log in), and a short cluster ends at a flag that takes a value or
+/// is not the tool's own, so `sudo -uadmin` and `su -s/usr/local/bin/zsh` are not read as `-i` or
 /// `-l`. A login shell (`bash -lc`, `sh -l -c`) and a cleared environment
 /// (`env -i`) stay where they started and are not moves, and the wrapper's
 /// own options end at `--`, so `runuser -u me -- bash -lc '…'` is not either.
-/// Reading a move that is not there only keeps the cwd verdict.
 fn moves_by_option(tokens: &[String], argv: &[String]) -> bool {
     let mut runner = None;
     for token in &tokens[..tokens.len() - argv.len()] {
@@ -1150,12 +432,14 @@ fn moves_by_option(tokens: &[String], argv: &[String]) -> bool {
 /// Does `word`, one option word handed to `tool`, change the directory the
 /// command runs in ([`moves_by_option`])?
 fn option_moves(tool: &str, word: &str) -> bool {
-    // Per tool: the short flags that move, the short flags that take a value
-    // (the rest of the cluster is that value), and the long options that move.
-    let (moving, valued, long): (&str, &str, &[&str]) = match tool {
-        "env" => ("C", "uSPa", &["--chdir"]),
-        "sudo" => ("iD", "aCcgpRrTtUu", &["--login", "--chdir"]),
-        "su" | "runuser" => ("l", "cgGsuw", &["--login"]),
+    // Per tool: the short flags that move, the ones that take no value and do
+    // not (any other flag takes the rest of the cluster as its value, or
+    // belongs to the command the tool runs, as `find`'s `-delete` does), and
+    // the long options that move.
+    let (moving, plain, long): (&str, &str, &[&str]) = match tool {
+        "env" => ("C", "i0v", &["--chdir"]),
+        "sudo" => ("iD", "ABbEeHKklNnPSsVv", &["--login", "--chdir"]),
+        "su" | "runuser" => ("l", "fmpPT", &["--login"]),
         _ => return false,
     };
     if word == "-" {
@@ -1173,305 +457,604 @@ fn option_moves(tool: &str, word: &str) -> bool {
         if moving.contains(flag) {
             return true;
         }
-        if valued.contains(flag) {
+        if !plain.contains(flag) {
             return false;
         }
     }
     false
 }
 
-/// With the shell standing inside the vault, is every deletion the command
-/// makes provably aimed outside it (cadence-hooks#839)? The cwd names where
-/// the shell stands, not what `rm` is handed, so `rm /tmp/scratch.py` issued
-/// from the vault is not the trash guard's business.
-///
-/// Only a plain deletion verb (`rm`, `unlink`, `shred`, `truncate`) at a
-/// segment head is judged operand by operand, and so is the deletion a script
-/// wrapper runs (`sh -c 'rm /tmp/x'`, `flock /tmp/l rm /tmp/x`,
-/// [`is_script_wrapper`]): its script is a segment of its own. Every other
-/// destructive shape keeps the cwd verdict: `git rm` (pathspecs,
-/// `--pathspec-from-file`), `xargs` (operands arrive on stdin), and every
-/// command that sits beside the deletion unless it is inert
-/// ([`is_inert_segment`]) — so `find`, `eval`, a wrapper core read no script
-/// out of, and anything that could re-point an operand (`ln`, `mv`, `cd`) keep
-/// the block. An operand that is a fresh `mktemp` path ([`is_fresh_temp_word`],
-/// which is what [`command_segments`] makes of `rm "$t"` after `t=$(mktemp)`,
-/// and unquoted, [`unquoted_fresh_temp_span`]) holds no vault file, and the
-/// segments that make or fill one pass ([`is_fresh_temp_bookkeeping`]). When
-/// every deletion is of such a path, so do the everyday commands that use one
-/// ([`is_fresh_temp_companion`]): `git diff > "$t"`, `gh … --body-file "$t"`.
-/// Options are skipped only before the first operand or `--`, so a `-f` a
-/// strict-POSIX `rm` would treat as a file is judged as one. A redirection is
-/// skipped only when its operator is unquoted — a quoted `'>note.md'` is a
-/// file `rm` deletes.
-/// A paragraph for the block message when a word carries a shell variable the
-/// guard did not resolve (#1654). From a cwd inside the vault such a target is
-/// judged as a vault file whatever it holds, so a `mktemp -d` dir set in an
-/// earlier call is blocked under a message that names no vault path. The
-/// block stays: the guard cannot see the value. Only the reason is added.
-/// Variables the guard expands itself (`$HOME`, `$OBSIDIAN_VAULT`) are not
-/// named. Empty when no such word is found.
-fn unresolved_variable_hint(command: &str) -> String {
-    const RESOLVED: [&str; 4] = ["$HOME", "${HOME}", "$OBSIDIAN_VAULT", "${OBSIDIAN_VAULT}"];
-    let word = tokenize(command).into_iter().find(|w| {
-        w.contains('$')
-            && !is_assignment_word(w)
-            && !carries_substitution(w)
-            && !RESOLVED.iter().any(|r| w.starts_with(r))
-    });
-    match word {
-        Some(w) => format!(
-            "The guard cannot see what `{w}` holds, so from a directory inside the vault it \
-             counts it as a vault file. If it is a path outside the vault, use the literal \
-             path instead.\n\n"
-        ),
-        None => String::new(),
+/// One operand of a deletion, as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Operand {
+    text: String,
+    /// The command acts on what a symlink points at rather than on the link:
+    /// `truncate` and `shred`, or a path written with a trailing slash.
+    follows_link: bool,
+    /// The `.` a `find` with no start path starts at.
+    implied: bool,
+}
+
+impl Operand {
+    /// Is this a path that depends on the directory the command runs in?
+    fn is_relative(&self) -> bool {
+        !looks_absolute(&self.text) && !self.text.starts_with(['~', '$', '`'])
+    }
+
+    /// The same operand read from `dir`.
+    fn under(&self, dir: &str) -> Operand {
+        Operand {
+            text: format!("{dir}/{}", self.text),
+            ..self.clone()
+        }
     }
 }
 
-fn deletions_all_outside_vault(command: &str, vault: &str, meta: &dyn FileMeta) -> bool {
-    if command.len() > MAX_JUDGED_COMMAND_LEN {
-        return false;
-    }
-    let segments: Vec<String> = segments_of(command).to_vec();
-    if segments.len() > MAX_JUDGED_SEGMENTS {
-        return false;
-    }
-    let listed = ListedSegments::new(&segments);
-    // A variable assigned from `mktemp` holds the path it just made unless
-    // something in the command can change or skip the assignment, and a call
-    // is read only when it runs nothing else.
-    let fresh_temps = !assigns_unseen(command, &segments) && !mktemp_call_runs_more(command);
-    let mut judged = 0;
-    // A companion of a fresh path vouches for nothing else, so it does not mix
-    // with an operand that is a literal path, or with a variable that may not
-    // hold the fresh path ([`prefixes_a_fresh_temp`]).
-    let mut passed_a_companion = false;
-    let mut deletes_a_literal = false;
-    let mut prefixed = false;
-    for segment in &segments {
-        let (tokens, unquoted_prefix_lens) = executable_tokens_marked(segment);
-        let argv = peel_command_runners(&tokens);
-        prefixed |= prefixes_a_fresh_temp(segment);
-        if !head_deletes(argv, segment_cached_is_trusted(segment, &tokens, argv)) {
-            // Every other segment must be provably inert. The physical check
-            // reads the disk at hook time, so a sibling that reshapes it first
-            // — `ln -s <vault> /tmp/l; rm -rf /tmp/l/`, a `mv`, a `cd` — would
-            // walk an operand into the vault after the check passed it. A
-            // script wrapper is its script's segments, judged in this same
-            // walk, so it is passed over.
-            if !is_inert_segment(argv, segment)
-                && !is_script_wrapper(&tokens, argv, segment, &listed)
-                && !(fresh_temps && is_fresh_temp_bookkeeping(&tokens, argv, segment))
-            {
-                if !(fresh_temps && is_fresh_temp_companion(&tokens, argv, segment)) {
-                    return false;
-                }
-                passed_a_companion = true;
-            }
-            continue;
-        }
-        let runners = &tokens[..tokens.len() - argv.len()];
-        if command_word(&argv[0]) == "git" || runners.iter().any(|t| command_word(t) == "xargs") {
-            return false;
-        }
-        let lens = &unquoted_prefix_lens[unquoted_prefix_lens.len() - argv.len()..];
-        let truncate = command_word(&argv[0]) == "truncate";
-        let mut options_done = false;
-        let mut i = 1;
-        while let Some(arg) = argv.get(i) {
-            if let Some((operator_len, bare)) = redirect_operator_span(arg)
-                && lens.get(i).is_some_and(|&len| len >= operator_len)
-            {
-                i += if bare { 2 } else { 1 };
-                continue;
-            }
-            if !options_done {
-                if arg == "--" {
-                    options_done = true;
-                    i += 1;
-                    continue;
-                }
-                if arg.len() > 1 && arg.starts_with('-') {
-                    i += 1 + usize::from(truncate && option_takes_next_word(arg));
-                    continue;
-                }
-            }
-            options_done = true;
-            judged += 1;
-            if judged > MAX_JUDGED_OPERANDS {
-                return false;
-            }
-            if fresh_temps && let Some(span) = unquoted_fresh_temp_span(&argv[i..], &lens[i..]) {
-                i += span;
-                continue;
-            }
-            if !(fresh_temps && is_fresh_temp_word(arg)) {
-                if !operand_outside_vault(arg, vault, meta) {
-                    return false;
-                }
-                deletes_a_literal = true;
-            }
-            i += 1;
-        }
-    }
-    !(passed_a_companion && (deletes_a_literal || prefixed))
+/// What every step of one judgement reads but never changes.
+struct Reading<'a> {
+    /// The command as typed.
+    command: &'a str,
+    /// Where the shell starts, the vault (both normalized), and the home.
+    cwd: &'a str,
+    vault: &'a str,
+    home: Option<&'a str>,
+    /// Does the shell start inside the vault?
+    from_vault: bool,
+    meta: &'a dyn FileMeta,
 }
 
-/// With the shell standing inside the vault, does every deletion run in a
-/// directory a plain `cd`/`pushd` earlier in the command placed, and land
-/// provably outside the vault there (cameronsjo/cadence-hooks#1271)? `cd
-/// /tmp && rm -rf build` deletes `/tmp/build`, not the vault's `build`.
-///
-/// The [`deletions_all_outside_vault`] rules hold otherwise: only a plain
-/// deletion verb at a segment head is judged (not `git rm`, `xargs`,
-/// `find`), every operand must pass [`operand_outside_vault`] as the path it
-/// lands on, and every other segment must be a directory move, inert, or a
-/// script wrapper ([`is_script_wrapper`]) that does not move on its own
-/// ([`may_move_directory`], [`moves_by_option`]). Every segment of such a
-/// wrapper's script is a segment of this walk too, so a wrapper inside it is
-/// judged the same way. Beside or inside such a wrapper, no deletion may move
-/// by an option either. A deletion the walk leaves in `cwd`, or cannot place,
-/// keeps the block.
-fn placed_deletions_all_outside_vault(
-    command: &str,
-    cwd: &str,
-    vault: &str,
-    home: Option<&str>,
-    meta: &dyn FileMeta,
-) -> bool {
-    if command.len() > MAX_JUDGED_COMMAND_LEN {
-        return false;
-    }
-    let segments = segments_of(command);
-    if segments.len() > MAX_JUDGED_SEGMENTS {
-        return false;
-    }
-    let listed = ListedSegments::new(&segments);
-    let mut passed_a_wrapper = false;
-    let mut a_deletion_moves = false;
-    for segment in segments.iter() {
-        let tokens = executable_tokens(segment);
-        let argv = peel_command_runners(&tokens);
-        let Some(first) = argv.first() else {
-            continue;
-        };
-        let verb = command_word(first);
-        if head_deletes(argv, segment_cached_is_trusted(segment, &tokens, argv)) {
-            let runners = &tokens[..tokens.len() - argv.len()];
-            if verb == "git" || runners.iter().any(|t| command_word(t) == "xargs") {
-                return false;
+impl Reading<'_> {
+    /// Collect the path operands of every deletion in `command`: a deleting
+    /// verb at the head of a segment, a `find` that deletes, and the scripts
+    /// an `eval`, a `coproc` or a `find -exec sh -c` runs. Only a word a
+    /// deletion is handed is listed. Words the text does not show (`xargs`
+    /// input, what a `$(…)` prints) are not, and a relative word behind an
+    /// option that changes directory (`env -C`, `sudo -i`) is left out: the
+    /// guard does not know where it lands.
+    fn deletion_operands(&self, command: &str, depth: usize, out: &mut Vec<Operand>) {
+        for segment in segments_of(command).iter() {
+            let (tokens, unquoted_prefix_lens) = executable_tokens_marked(segment);
+            let argv = peel_command_runners(&tokens);
+            let Some(first) = argv.first() else {
+                continue;
+            };
+            let head = tokens.len() - argv.len();
+            let lens = &unquoted_prefix_lens[head..];
+            let verb = command_word(first);
+            if head_deletes(argv, segment_cached_is_trusted(segment, &tokens, argv)) {
+                let mut found = Vec::new();
+                self.verb_operands(argv, lens, &mut found);
+                if moves_by_option(&tokens, argv) {
+                    found.retain(|operand| !operand.is_relative());
+                }
+                if let Some(stand_in) = xargs_stand_in(&tokens[..head]) {
+                    found.retain(|operand| !operand.text.contains(&stand_in));
+                }
+                out.append(&mut found);
+            } else if verb == "find" {
+                self.find_operands(argv, lens, depth, out);
+            } else if depth < MAX_NESTED_DEPTH && argv.len() > 1 {
+                let scripts = match verb.as_ref() {
+                    "eval" => vec![argv[1..].join(" ")],
+                    "coproc" => {
+                        let run = coproc_command(argv).unwrap_or_default();
+                        let mut scripts = child_scripts(run, "");
+                        scripts.push(run.join(" "));
+                        scripts
+                    }
+                    _ => continue,
+                };
+                for script in scripts.iter().filter(|script| rescan(script)) {
+                    self.deletion_operands(script, depth + 1, out);
+                }
             }
-            a_deletion_moves |= moves_by_option(&tokens, argv);
-        } else if !matches!(verb.as_ref(), "cd" | "pushd" | "popd")
-            && !is_inert_segment(argv, segment)
+        }
+    }
+
+    /// The operands of a deleting verb at the head of `argv`. A `git -C <dir>
+    /// rm` reads its relative pathspecs from `<dir>`.
+    fn verb_operands(&self, argv: &[String], lens: &[usize], out: &mut Vec<Operand>) {
+        let verb = command_word(&argv[0]);
+        if verb != "git" {
+            collect_operands(argv, lens, 1, &verb, out);
+            return;
+        }
+        let rest = skip_git_global_options(&argv[1..]);
+        let subcommand = argv.len() - rest.len();
+        let mut found = Vec::new();
+        collect_operands(argv, lens, subcommand + 1, &verb, &mut found);
+        // From outside the vault a directory is followed only where the
+        // command spells it out as an absolute path, as before #1638.
+        if let Some(dir) = git_start_dir(&argv[1..subcommand])
+            && (self.from_vault || (looks_absolute(&dir) && self.command.contains(&dir)))
         {
-            if !(is_script_wrapper(&tokens, argv, segment, &listed)
-                && !may_move_directory(segment)
-                && !moves_by_option(&tokens, argv))
-            {
-                return false;
-            }
-            passed_a_wrapper = true;
-        }
-    }
-    // Core places a deletion behind `env -C <dir>` or `sudo -i` where the `cd`
-    // put the shell, not where the option moves it. Beside a wrapper, `main`
-    // blocked that deletion only because the wrapper ended this walk, so a
-    // walk that passed one over keeps the block: `cd /tmp && flock /tmp/l echo
-    // hi; env -C /vault rm x.md` deletes the vault's `x.md`. A deletion inside
-    // the wrapper's script is one of this walk's segments, so `cd /tmp && sh
-    // -c 'env -C /vault rm x.md'` keeps it too. An option on a command that
-    // deletes nothing moves only that command: `cd /tmp && sh -c 'sudo -i
-    // true; rm -rf build'` deletes `/tmp/build`.
-    if passed_a_wrapper && a_deletion_moves {
-        return false;
-    }
-    let placed = moved_deletion_operands(command, cwd, vault, home, meta);
-    if placed.lifted.is_empty() || placed.judged.len() > MAX_JUDGED_OPERANDS {
-        return false;
-    }
-    let mut left = Vec::new();
-    deletion_operands(&with_known_dirs(command, vault, home), 0, &mut left);
-    if RescanBudget::spent() {
-        return false;
-    }
-    remove_each(&mut left, &placed.lifted);
-    left.is_empty()
-        && placed
-            .judged
-            .iter()
-            .all(|operand| operand_outside_vault(operand, vault, meta))
-}
-
-/// Collect the path operands of every deletion in `command`, read through the
-/// same segment/peel/`eval`/`find -exec` walk [`is_destructive_at`] uses, so an
-/// operand is judged only where a deleting verb receives it. Options and
-/// unquoted redirections are skipped; `find` contributes its start paths. A
-/// deletion whose operands arrive on stdin (`xargs rm`) names none here.
-fn deletion_operands(command: &str, depth: usize, out: &mut Vec<String>) {
-    for segment in segments_of(command).iter() {
-        let (tokens, unquoted_prefix_lens) = executable_tokens_marked(segment);
-        let argv = peel_command_runners(&tokens);
-        let Some(first) = argv.first() else {
-            continue;
-        };
-        let lens = &unquoted_prefix_lens[unquoted_prefix_lens.len() - argv.len()..];
-        let verb = command_word(first);
-        if head_deletes(argv, segment_cached_is_trusted(segment, &tokens, argv)) {
-            let mut start = 1;
-            if verb == "git" {
-                let rest = skip_git_global_options(&argv[1..]);
-                start = argv.len() - rest.len() + 1;
-            }
-            collect_operands(argv, lens, start, false, verb == "truncate", out);
-        } else if verb == "find" {
-            let is_delete = argv.iter().any(|t| t == "-delete");
-            let has_exec = argv.iter().any(|t| EXEC_ACTIONS.contains(&t.as_str()));
-            if is_delete || has_exec {
-                collect_operands(argv, lens, 1, true, false, out);
-            }
-            for (i, token) in argv.iter().enumerate() {
-                if !EXEC_ACTIONS.contains(&token.as_str()) {
-                    continue;
+            for operand in &mut found {
+                if operand.is_relative() {
+                    *operand = operand.under(&dir);
                 }
-                let action_argv = peel_command_runners(&argv[i + 1..]);
-                if depth < MAX_NESTED_DEPTH {
-                    for script in child_scripts(action_argv, "") {
-                        if rescan(&script) {
-                            deletion_operands(&script, depth + 1, out);
-                        }
+            }
+        }
+        out.append(&mut found);
+    }
+
+    /// The operands of a `find`: its start paths when it deletes what it
+    /// finds (`-delete`, or an exec action that deletes), and the literal
+    /// paths a deleting action names itself.
+    fn find_operands(&self, argv: &[String], lens: &[usize], depth: usize, out: &mut Vec<Operand>) {
+        let mut deletes = argv.iter().any(|t| t == "-delete");
+        let mut named = Vec::new();
+        for (at, token) in argv.iter().enumerate() {
+            if !EXEC_ACTIONS.contains(&token.as_str()) {
+                continue;
+            }
+            // The action's argument list is an executable position like any
+            // other, so it gets the same peel the segment head gets.
+            let action = &argv[at + 1..];
+            let end = action
+                .iter()
+                .position(|t| matches!(t.as_str(), ";" | "\\;" | "+"))
+                .unwrap_or(action.len());
+            let peeled = peel_command_runners(&action[..end]);
+            if head_deletes(peeled, false) {
+                deletes = true;
+                let from = at + 1 + end - peeled.len();
+                self.verb_operands(peeled, &lens[from..from + peeled.len()], &mut named);
+            } else if depth < MAX_NESTED_DEPTH {
+                for script in child_scripts(peeled, "") {
+                    if rescan(&script) {
+                        let before = named.len();
+                        self.deletion_operands(&script, depth + 1, &mut named);
+                        deletes |= named.len() > before;
                     }
                 }
             }
-        } else if verb == "eval" && depth < MAX_NESTED_DEPTH && argv.len() > 1 {
-            let script = argv[1..].join(" ");
-            if rescan(&script) {
-                deletion_operands(&script, depth + 1, out);
+        }
+        if !deletes {
+            return;
+        }
+        // `{}` is a path under the start paths, which are judged themselves.
+        named.retain(|operand| !operand.text.contains("{}"));
+        out.append(&mut named);
+        find_start_paths(argv, lens, out);
+    }
+
+    /// Does `operand`, read from `dir`, name the vault, something in it, or a
+    /// parent of it?
+    ///
+    /// - A word with a variable or a substitution in it counts only when the
+    ///   literal part before it is already in the vault (`/vault/notes/$f`).
+    /// - A word with a glob is read by its literal part. A relative glob with
+    ///   none (`*.md`) counts when `dir` is in the vault.
+    /// - A literal path is read as text, then through its canonical parent, so
+    ///   `rm /outside/link/x` lands in the vault while `rm /outside/link`
+    ///   (removing only the link) does not. Past `links`' budget only the
+    ///   text is read.
+    /// - From inside the vault a backslash is also read as the shell drops it,
+    ///   so `rm /home/me/My\ Vault/x.md` names the vault.
+    fn touches(&self, operand: &Operand, dir: &str, links: &mut Links) -> bool {
+        let text = operand.text.as_str();
+        if self.from_vault && text.contains('\\') {
+            let unescaped = Operand {
+                text: text.replace('\\', ""),
+                ..operand.clone()
+            };
+            if self.touches(&unescaped, dir, links) {
+                return true;
             }
-        } else if verb == "coproc"
-            && depth < MAX_NESTED_DEPTH
-            && let Some(rest) = coproc_command(argv)
-        {
-            let script = rest.join(" ");
-            if rescan(&script) {
-                deletion_operands(&script, depth + 1, out);
+        }
+        if operand.implied && !inside(dir, self.vault) {
+            return false;
+        }
+        if let Some(at) = text.find(GLOB_CHARS) {
+            let prefix = &text[..at];
+            let is_variable = text[at..].starts_with(['$', '`']);
+            if prefix.is_empty() {
+                return !is_variable && inside(dir, self.vault);
+            }
+            let literal = if normalize_path(prefix).is_empty() {
+                Some("/".to_string())
+            } else {
+                resolve_operand(prefix, dir, self.home)
+            };
+            return literal.is_some_and(|literal| {
+                if is_variable {
+                    inside(&literal, self.vault)
+                } else {
+                    self.vault.starts_with(&literal) || touches_vault(&literal, self.vault)
+                }
+            });
+        }
+        let Some(path) = resolve_operand(text, dir, self.home) else {
+            return false;
+        };
+        touches_vault(&path, self.vault)
+            || links.lead_into_vault(&path, operand.follows_link && self.from_vault, self)
+    }
+
+    /// Does any deletion in the command name the vault, something in it, or a
+    /// parent of it? Only what the guard read exactly counts: an operand it
+    /// cannot read, or cannot place, is passed over (cadence-ecosystem
+    /// ADR-0046, cameronsjo/cadence-hooks#1638).
+    fn deletes_in_vault(&self) -> bool {
+        // `$OBSIDIAN_VAULT` and `$HOME` read as the values the guard holds.
+        let text = with_known_dirs(self.command, self.vault, self.home, self.from_vault);
+        let mut operands = Vec::new();
+        self.deletion_operands(&text, 0, &mut operands);
+        if operands.is_empty() {
+            return false;
+        }
+        // An operand a directory change moved is judged where it lands, and no
+        // longer in `cwd` (cameronsjo/cadence-hooks#1271).
+        let mut placed = Placed::default();
+        if text.len() <= MAX_JUDGED_COMMAND_LEN {
+            let start = Start {
+                base: self.cwd,
+                assigned: String::new(),
+                read_in: self.cwd,
+            };
+            self.place(&text, &start, 0, &mut placed);
+        } else if self.from_vault && may_move_directory(&text) {
+            // Too long to place: a relative operand may land anywhere.
+            operands.retain(|operand| !operand.is_relative());
+        }
+        for operand in &placed.lifted {
+            if let Some(at) = operands.iter().position(|o| o == operand) {
+                operands.remove(at);
+            }
+        }
+        let mut links = Links::default();
+        operands
+            .iter()
+            .any(|operand| self.touches(operand, self.cwd, &mut links))
+            || placed
+                .judged
+                .iter()
+                .any(|(operand, dir)| self.touches(operand, dir, &mut links))
+    }
+
+    /// Find each deletion in `script` that a directory change earlier in it
+    /// moved, and where it lands.
+    ///
+    /// - **Top level and `( … )`**: [`segment_work_dirs`] places each segment,
+    ///   a subshell's `cd` ending at its `)`.
+    /// - **`$( … )`, backtick and `<( … )` bodies** are placed as scripts of
+    ///   their own, so a `cd` in one moves only its own deletions.
+    /// - **Wrapper scripts** (`sh -c 'cd /tmp && rm x'`) are placed the same
+    ///   way, only with the shell starting in the vault: from outside it a
+    ///   deletion after such a `cd` was never judged.
+    ///
+    /// A segment that may run in several directories, or in one the walk
+    /// cannot name (`cd "$D"`, `cd -`, a `cd` in an `if`), leaves its relative
+    /// operands unread, unless every directory it may run in is in the vault.
+    fn place(&self, script: &str, start: &Start, depth: usize, out: &mut Placed) {
+        let follows = may_move_directory(script);
+        if !follows && !self.from_vault {
+            return;
+        }
+        let mut located = segment_work_dirs(script, start.base);
+        if !follows {
+            // The walk also leaves the directory unnamed after a command word
+            // only an expansion names (`"$PY" x.py; rm note.md`). With no
+            // directory change in the text, the shell is read as staying put.
+            located.dedup_by(|a, b| a.raw == b.raw);
+            for segment in &mut located {
+                segment.dir = start.base.into();
+            }
+        }
+        let moved = located.iter().any(|segment| *segment.dir != *start.base);
+        let mut assigned = start.assigned.clone();
+        // Did a command run that could have made a directory that is not
+        // there yet (`mkdir -p /tmp/d && cd /tmp/d`)?
+        let mut may_have_made_a_dir = false;
+        // The walk lists a segment once per directory it may run in, one after
+        // the other.
+        for group in located.chunk_by(|a, b| a.raw == b.raw) {
+            let raw = &group[0].raw;
+            if let Some(assignment) = assignment_prefix(raw) {
+                assigned.push_str(&assignment);
+                continue;
+            }
+            let tokens = executable_tokens(raw);
+            let argv = peel_command_runners(&tokens);
+            let verb = argv.first().map(|first| command_word(first));
+            let is_move = matches!(verb.as_deref(), Some("cd" | "pushd" | "popd") | None);
+            let made_a_dir_before = may_have_made_a_dir;
+            may_have_made_a_dir |=
+                !is_move && !DESTRUCTIVE_VERBS.contains(&verb.as_deref().unwrap_or_default());
+            if !DELETING_SPELLINGS
+                .iter()
+                .any(|spelling| raw.contains(spelling))
+            {
+                continue;
+            }
+            out.read += 1;
+            if out.read > MAX_JUDGED_SEGMENTS {
+                return;
+            }
+            let dir = collapse_dots(&normalize_path(&group[0].dir));
+            let one_dir = group.iter().all(|segment| segment.dir == group[0].dir);
+            let unread = !one_dir
+                && !group
+                    .iter()
+                    .all(|segment| inside(&normalize_path(&segment.dir), self.vault))
+                || *group[0].dir == *UNRESOLVABLE_DIR;
+
+            let is_wrapper = verb
+                .as_deref()
+                .is_some_and(|verb| SCRIPT_WRAPPERS.contains(&verb));
+            let wrapper_moves = is_wrapper && moves_by_option(&tokens, argv);
+            if self.from_vault
+                && is_wrapper
+                && !unread
+                && !wrapper_moves
+                && depth < MAX_NESTED_DEPTH
+            {
+                let scripts = segment_scripts(raw);
+                if !scripts.is_empty() {
+                    for script in scripts.iter().filter(|script| rescan(script)) {
+                        let start = Start {
+                            base: &dir,
+                            assigned: assigned.clone(),
+                            read_in: start.read_in,
+                        };
+                        self.place(script, &start, depth + 1, out);
+                    }
+                    continue;
+                }
+            }
+            if *group[0].dir == *start.read_in && !unread && !wrapper_moves {
+                continue;
+            }
+            // A `cd` into a directory that is not there fails and leaves the
+            // shell where it was, so the reading there stands too.
+            let leaves_cwd = unread || wrapper_moves || made_a_dir_before || self.meta.is_dir(&dir);
+            let mut operands = Vec::new();
+            self.deletion_operands(&format!("{assigned}{raw}"), 0, &mut operands);
+            for operand in operands.into_iter().filter(Operand::is_relative) {
+                if !unread && !wrapper_moves {
+                    out.judged.push((operand.clone(), dir.clone()));
+                }
+                if leaves_cwd {
+                    out.lifted.push(operand);
+                }
+            }
+        }
+        if depth >= MAX_NESTED_DEPTH {
+            return;
+        }
+        // Where a body starts is known only when nothing at this level moved.
+        let base = if moved { UNRESOLVABLE_DIR } else { start.base };
+        for body in substitution_bodies(script) {
+            if !may_move_directory(&body)
+                || !DELETING_SPELLINGS
+                    .iter()
+                    .any(|spelling| body.contains(spelling))
+                || !out.bodies.insert(body.clone())
+                || !rescan(&body)
+            {
+                continue;
+            }
+            let start = Start {
+                base,
+                assigned: assigned.clone(),
+                read_in: base,
+            };
+            let lifted = out.lifted.len();
+            self.place(&body, &start, depth + 1, out);
+            if moved {
+                // The segment walk already lifted what this body holds.
+                out.lifted.truncate(lifted);
             }
         }
     }
 }
 
-/// Push the operands of `argv[start..]`. `roots_only` (a `find`) stops at the
-/// first expression token instead of skipping options. `truncate` also skips
-/// the values of `-s`/`--size` (a size) and `-r`/`--reference` (a file it only
-/// reads), which are not files it truncates (cadence-hooks#1172).
+/// Where [`Reading::place`] starts a script.
+struct Start<'a> {
+    base: &'a str,
+    /// The assignments made before it, so a variable in an operand resolves
+    /// as it does in the whole command.
+    assigned: String,
+    /// The directory whose readings already stand, so a segment that runs
+    /// there needs no second one.
+    read_in: &'a str,
+}
+
+/// What [`Reading::place`] found.
+#[derive(Default)]
+struct Placed {
+    /// Each placed relative operand, with the directory it is read from.
+    judged: Vec<(Operand, String)>,
+    /// Each operand no longer read from the starting directory, once per
+    /// deletion that names it.
+    lifted: Vec<Operand>,
+    /// Bodies already placed, so a body two readings list is lifted once.
+    bodies: std::collections::HashSet<String>,
+    /// Segments read, against [`MAX_JUDGED_SEGMENTS`].
+    read: usize,
+}
+
+/// The symlink lookups of one judgement, against [`MAX_CANONICALIZE_CALLS`].
+#[derive(Default)]
+struct Links {
+    calls: usize,
+    canonical_vault: Option<Option<String>>,
+}
+
+impl Links {
+    /// Does `path`, absolute and outside the vault as text, reach it through a
+    /// symlinked parent, or, where `follow_last` is set, by being a link into
+    /// it?
+    fn lead_into_vault(&mut self, path: &str, follow_last: bool, reading: &Reading) -> bool {
+        if path.len() > MAX_OPERAND_LEN
+            || path.split('/').count() > MAX_OPERAND_DEPTH + 1
+            || path.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let Some((parent, name)) = path.rsplit_once('/') else {
+            return false;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        self.calls += 1 + usize::from(follow_last);
+        if self.canonical_vault.is_none() {
+            self.calls += 1;
+            self.canonical_vault = Some(
+                reading
+                    .meta
+                    .canonical_dir(reading.vault)
+                    .map(|v| normalize_path(&v)),
+            );
+        }
+        if self.calls > MAX_CANONICALIZE_CALLS {
+            return false;
+        }
+        let touches = |real: &str| {
+            touches_vault(real, reading.vault)
+                || self
+                    .canonical_vault
+                    .as_ref()
+                    .and_then(Option::as_deref)
+                    .is_some_and(|v| touches_vault(real, v))
+        };
+        reading
+            .meta
+            .canonical_dir(parent)
+            .is_some_and(|parent| touches(&format!("{}/{name}", normalize_path(&parent))))
+            || (follow_last
+                && reading
+                    .meta
+                    .physical(path)
+                    .is_some_and(|real| touches(&real)))
+    }
+}
+
+/// Does this text hold `cd`, `pushd` or `popd` as a word of its own? Quoted
+/// text counts, so `echo "cd x"` reads as a move; a path (`/tmp/cd`, `cd.txt`)
+/// or a longer word (`abcd`) does not.
+fn may_move_directory(text: &str) -> bool {
+    let part_of_a_word =
+        |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '=' | ':');
+    ["cd", "pushd", "popd"].iter().any(|word| {
+        text.match_indices(word).any(|(at, _)| {
+            !text[..at].ends_with(part_of_a_word)
+                && !text[at + word.len()..].starts_with(part_of_a_word)
+        })
+    })
+}
+
+/// A segment that only assigns variables, as the text to put in front of a
+/// later segment so its variables resolve as they do in the whole command. A
+/// value the text does not show becomes a substitution, which no operand is
+/// read out of.
+fn assignment_prefix(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let assignments = raw.strip_prefix("export ").unwrap_or(raw);
+    let name_len = assignments.find('=')?;
+    if !is_assignment_word(assignments) {
+        return None;
+    }
+    if assignments.contains(['$', '`']) {
+        let name = assignments[..name_len].trim_end_matches('+');
+        return Some(format!("{name}=$(:); "));
+    }
+    tokenize(assignments)
+        .iter()
+        .all(|word| is_assignment_word(word))
+        .then(|| format!("{assignments}; "))
+}
+
+/// The word `xargs` replaces with its input (`-I X`, `-IX`, `-J X`, `-i`,
+/// `--replace`), when a runner in front of the deletion is an `xargs` that
+/// names one. An operand that holds it is not a path the text shows.
+fn xargs_stand_in(runners: &[String]) -> Option<String> {
+    let at = runners.iter().position(|t| command_word(t) == "xargs")?;
+    let mut words = runners[at + 1..].iter();
+    while let Some(word) = words.next() {
+        for option in ["-I", "-J"] {
+            match word.strip_prefix(option) {
+                Some("") => return words.next().cloned(),
+                Some(glued) => return Some(glued.to_string()),
+                None => {}
+            }
+        }
+        if let Some(value) = word
+            .strip_prefix("--replace")
+            .or_else(|| word.strip_prefix("-i"))
+        {
+            let value = value.trim_start_matches('=');
+            return Some(if value.is_empty() { "{}" } else { value }.to_string());
+        }
+    }
+    None
+}
+
+/// The directory `git`'s global options (`-C <dir>`, `--work-tree <dir>`) put
+/// a relative pathspec in, as written. `None` when no option names one.
+fn git_start_dir(options: &[String]) -> Option<String> {
+    let mut dir: Option<String> = None;
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        let next = match word.as_str() {
+            "-C" | "--work-tree" => words.next().cloned(),
+            _ => word.strip_prefix("--work-tree=").map(str::to_string),
+        };
+        let Some(next) = next.filter(|next| !next.is_empty()) else {
+            continue;
+        };
+        dir = Some(match dir {
+            Some(dir) if !looks_absolute(&next) => format!("{dir}/{next}"),
+            _ => next,
+        });
+    }
+    dir
+}
+
+/// Push the start paths of a `find`, or the `.` it starts at when it names
+/// none. Its `-H`, `-L`, `-P`, `-D` and `-O` options come first; the first
+/// other word with a dash, `(` or `!` starts the expression.
+fn find_start_paths(argv: &[String], lens: &[usize], out: &mut Vec<Operand>) {
+    let mut at = 1;
+    let mut follows_links = false;
+    while let Some(word) = argv.get(at) {
+        match word.as_str() {
+            "-H" | "-L" => follows_links = true,
+            "-P" => {}
+            "-D" => at += 1,
+            word if word.starts_with("-O") => {}
+            _ => break,
+        }
+        at += 1;
+    }
+    let end = argv[at.min(argv.len())..]
+        .iter()
+        .position(|word| word.starts_with('-') || word == "(" || word == "!")
+        .map_or(argv.len(), |len| at + len);
+    let mut paths = Vec::new();
+    collect_operands(&argv[..end], &lens[..end], at, "find", &mut paths);
+    if at >= end {
+        paths.push(Operand {
+            text: ".".to_string(),
+            follows_link: false,
+            implied: true,
+        });
+    }
+    for path in &mut paths {
+        path.follows_link |= follows_links;
+    }
+    out.append(&mut paths);
+}
+
+/// Push the operands of `argv[start..]`, for the command `verb`. Options and
+/// their values, unquoted redirections, and the words inside an unquoted
+/// `$(…)` or backtick span are not operands. A word with a dash after the
+/// first operand is read as an option too, as GNU's tools read it.
 fn collect_operands(
     argv: &[String],
     lens: &[usize],
     start: usize,
-    roots_only: bool,
-    truncate: bool,
-    out: &mut Vec<String>,
+    verb: &str,
+    out: &mut Vec<Operand>,
 ) {
     let mut options_done = false;
     let mut i = start;
@@ -1482,41 +1065,72 @@ fn collect_operands(
             i += if bare { 2 } else { 1 };
             continue;
         }
-        if roots_only && (arg.starts_with('-') || arg == "(" || arg == "!") {
-            break;
+        if !options_done && (arg == "--" || (verb == "git" && arg == "--end-of-options")) {
+            options_done = true;
+            i += 1;
+            continue;
         }
-        if !options_done && !roots_only {
-            if arg == "--" {
-                options_done = true;
-                i += 1;
-                continue;
-            }
-            if arg.len() > 1 && arg.starts_with('-') {
-                i += 1 + usize::from(truncate && option_takes_next_word(arg));
-                continue;
-            }
+        if !options_done && arg.len() > 1 && arg.starts_with('-') {
+            i += 1 + usize::from(option_takes_next_word(verb, arg));
+            continue;
         }
-        options_done = true;
-        out.push(arg.clone());
-        i += 1;
+        out.push(Operand {
+            text: arg.clone(),
+            follows_link: matches!(verb, "truncate" | "shred") || arg.ends_with('/'),
+            implied: false,
+        });
+        i += words_in_open_substitution(&argv[i..]);
     }
 }
 
-/// Does this `truncate` option leave its value in the next word? `-s SIZE` and
-/// `-r RFILE`, alone or last in a cluster (`-cs 0`), and their long names, whole
-/// or abbreviated as getopt allows (`--size 0`, `--ref f`). A value glued to
-/// the option (`-s0`, `-cs0`, `--size=0`) is in the same word.
-fn option_takes_next_word(arg: &str) -> bool {
+/// How many words the substitution the first of `words` leaves open spans;
+/// 1 when it leaves none open. The tokenizer cuts an unquoted `$(cat list)` at
+/// its blanks when it ends a segment, and `list` is not an operand.
+fn words_in_open_substitution(words: &[String]) -> usize {
+    let first = words.first().map_or("", String::as_str);
+    let backticks = |word: &str| word.matches('`').count();
+    if backticks(first) % 2 == 1 {
+        return words
+            .iter()
+            .skip(1)
+            .position(|word| backticks(word) % 2 == 1)
+            .map_or(words.len(), |at| at + 2);
+    }
+    if !["$(", "<(", ">("].iter().any(|open| first.contains(open)) {
+        return 1;
+    }
+    let mut open = 0isize;
+    for (at, word) in words.iter().enumerate() {
+        open += word.matches('(').count() as isize - word.matches(')').count() as isize;
+        if open <= 0 {
+            return at + 1;
+        }
+    }
+    words.len()
+}
+
+/// Does this option leave its value in the next word? `truncate`'s `-s SIZE`
+/// and `-r RFILE` (cadence-hooks#1172) and `shred`'s `-n N` and `-s N`, alone
+/// or last in a cluster (`-cs 0`), and their long names, whole or abbreviated
+/// as getopt allows (`--size 0`, `--ref f`). A value glued to the option
+/// (`-s0`, `-cs0`, `--size=0`) is in the same word.
+fn option_takes_next_word(verb: &str, arg: &str) -> bool {
+    let (valued, flags, names): (&str, &str, &[&str]) = match verb {
+        "truncate" => ("sr", "co", &["size", "reference"]),
+        "shred" => ("ns", "fuvxz", &["iterations", "size", "random-source"]),
+        _ => return false,
+    };
     if let Some(long) = arg.strip_prefix("--") {
         return !long.is_empty()
             && !long.contains('=')
-            && ("size".starts_with(long) || "reference".starts_with(long));
+            && names.iter().any(|name| name.starts_with(long));
     }
     for (at, c) in arg.char_indices().skip(1) {
-        match c {
-            's' | 'r' => return at + c.len_utf8() == arg.len(),
-            'c' | 'o' => {}
-            _ => return false,
+        if valued.contains(c) {
+            return at + c.len_utf8() == arg.len();
+        }
+        if !flags.contains(c) {
+            return false;
         }
     }
     false
@@ -1542,324 +1156,15 @@ fn resolve_operand(operand: &str, cwd: &str, home: Option<&str>) -> Option<Strin
     looks_absolute(&joined).then(|| collapse_dots(&joined))
 }
 
-/// Judge an operand containing an expansion by its literal prefix. The shell
-/// expands the rest, so the prefix may name the vault, something in it, or a
-/// partial name of the vault or one of its ancestors (`~/Doc*`). An empty
-/// prefix says nothing and is not judged.
-fn operand_lexically_touches_vault(
-    operand: &str,
-    cwd: &str,
-    vault: &str,
-    home: Option<&str>,
-) -> bool {
-    let Some(at) = operand.find(GLOB_CHARS) else {
-        return resolve_operand(operand, cwd, home).is_some_and(|path| touches_vault(&path, vault));
-    };
-    let prefix = &operand[..at];
-    if prefix.is_empty() {
-        return false;
-    }
-    let literal = if normalize_path(prefix).is_empty() {
-        Some("/".to_string())
-    } else {
-        resolve_operand(prefix, cwd, home)
-    };
-    literal.is_some_and(|l| vault.starts_with(&l) || touches_vault(&l, vault))
-}
-
 /// Characters after which an operand's text is no longer its final path.
 const GLOB_CHARS: &[char] = &['*', '?', '[', '{', '$', '`'];
-
-/// Does a sibling segment of the deletion re-point or move a path into the
-/// vault (`ln -s <vault> /out/l`, `mv <vault>/x /out/y`, `cp -s …`)? Such a
-/// segment is not inert ([`is_inert_segment`], the rule the inside-the-vault
-/// path applies), so a deletion that follows can reach the vault through what
-/// it made: the physical check reads the disk before the link exists.
-fn sibling_reshapes_vault(command: &str, cwd: &str, vault: &str, home: Option<&str>) -> bool {
-    for segment in segments_of(command).iter() {
-        let (tokens, unquoted_prefix_lens) = executable_tokens_marked(segment);
-        let argv = peel_command_runners(&tokens);
-        let Some(first) = argv.first() else {
-            continue;
-        };
-        let verb = command_word(first);
-        let makes_link = match verb.as_ref() {
-            "ln" | "mv" => true,
-            "cp" => argv.iter().skip(1).any(|a| {
-                a == "--symbolic-link"
-                    || a == "--link"
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains(['s', 'l']))
-            }),
-            _ => false,
-        };
-        if !makes_link || is_inert_segment(argv, segment) {
-            continue;
-        }
-        let lens = &unquoted_prefix_lens[unquoted_prefix_lens.len() - argv.len()..];
-        let mut operands = Vec::new();
-        collect_operands(argv, lens, 1, false, false, &mut operands);
-        if operands
-            .iter()
-            .any(|operand| operand_lexically_touches_vault(operand, cwd, vault, home))
-        {
-            return true;
-        }
-    }
-    false
-}
 
 /// Most `canonicalize` calls one command may cost (cadence-hooks#1171).
 const MAX_CANONICALIZE_CALLS: usize = 64;
 
-/// With the shell standing OUTSIDE the vault, does any deletion operand name
-/// the vault, something inside it, or an ancestor of it? Judged like a
-/// deletion inside the vault: lexically first, then through the operand's
-/// canonical PARENT, so `rm /outside/link/x` lands in the vault while `rm
-/// /outside/link` (removing only the link) does not. Past the canonicalize
-/// budget the answer is yes: an unjudged operand is read as inside.
-fn operands_touch_vault(
-    command: &str,
-    cwd: &str,
-    vault: &str,
-    home: Option<&str>,
-    meta: &dyn FileMeta,
-) -> bool {
-    // `$OBSIDIAN_VAULT` and `$HOME` read as the values the guard holds, so
-    // `rm -rf "$OBSIDIAN_VAULT"` names the vault ([`with_known_dirs`]).
-    let mut operands = Vec::new();
-    deletion_operands(&with_known_dirs(command, vault, home), 0, &mut operands);
-    // An operand the re-scan allowance left unread may name a vault path.
-    if RescanBudget::spent() {
-        return true;
-    }
-    // A relative operand a `cd` earlier in the command moved is judged where
-    // it lands, and no longer in `cwd` (cameronsjo/cadence-hooks#1271).
-    let placed = moved_deletion_operands(command, cwd, vault, home, meta);
-    remove_each(&mut operands, &placed.lifted);
-    operands.extend(placed.judged);
-    let mut calls = 0;
-    let mut canonical_vault: Option<Option<String>> = None;
-    for operand in operands {
-        if operand.contains(GLOB_CHARS) {
-            if operand_lexically_touches_vault(&operand, cwd, vault, home) {
-                return true;
-            }
-            continue;
-        }
-        let Some(path) = resolve_operand(&operand, cwd, home) else {
-            continue;
-        };
-        if touches_vault(&path, vault) {
-            return true;
-        }
-        if path.len() > MAX_OPERAND_LEN || path.chars().any(char::is_control) {
-            continue;
-        }
-        let Some((parent, name)) = path.rsplit_once('/') else {
-            continue;
-        };
-        let parent = if parent.is_empty() { "/" } else { parent };
-        calls += 1;
-        if canonical_vault.is_none() {
-            calls += 1;
-            canonical_vault = Some(meta.canonical_dir(vault).map(|v| normalize_path(&v)));
-        }
-        if calls > MAX_CANONICALIZE_CALLS {
-            return true;
-        }
-        let Some(real_parent) = meta.canonical_dir(parent) else {
-            continue;
-        };
-        let real = format!("{}/{name}", normalize_path(&real_parent));
-        if touches_vault(&real, vault)
-            || canonical_vault
-                .as_ref()
-                .and_then(Option::as_deref)
-                .is_some_and(|v| touches_vault(&real, v))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Bytes of substitution bodies [`moved_deletion_operands`] reads again: a
-/// `cd` someone types sits in a short command, and a flood of nested `$(`
-/// would otherwise be walked once per level.
-const MAX_MOVED_BODY_BYTES: usize = 16 * 1024;
-
-/// Each relative deletion operand that a plain `cd`/`pushd` earlier in the
-/// same command moved, rewritten as the absolute path it lands on, so the
-/// caller judges it as if typed that way (cameronsjo/cadence-hooks#1271).
-///
-/// - **Top level and `( … )`**: [`segment_work_dirs`] places each segment, a
-///   subshell's `cd` ending at its `)`. A segment it places in a directory
-///   other than `cwd` contributes its deletions' relative operands there.
-/// - **`$( … )`, backtick and `<( … )` bodies**: each body is placed as a
-///   script of its own, so its `cd` moves only its own deletions. A body
-///   starts in `cwd` when no top-level segment moved, and in a directory
-///   the walk cannot place otherwise, so only an absolute (or
-///   `$OBSIDIAN_VAULT`/`$HOME`/`~`) `cd` in it is followed.
-/// - `$OBSIDIAN_VAULT` and `$HOME` read as the values the guard holds
-///   ([`with_known_dirs`]).
-///
-/// A placed operand is judged only where it lands: [`Placed::lifted`]
-/// lists it as written, for the caller to stop judging in `cwd` — only when
-/// the directory it lands in exists and the script has no `||`, since a
-/// failed `cd` leaves the deletion in `cwd`. A move the
-/// top level makes leaves a body's starting directory unknown, so what such
-/// a body places is judged there but not lifted from `cwd`.
-///
-/// A deletion after a move the walk cannot place (`cd "$D"`, `cd -`,
-/// `popd`, a `cd` in an `if`), or inside a wrapper script (`bash -c 'cd …;
-/// rm …'`), is not listed: it keeps the verdict it had in `cwd`.
-fn moved_deletion_operands(
-    command: &str,
-    cwd: &str,
-    vault: &str,
-    home: Option<&str>,
-    meta: &dyn FileMeta,
-) -> Placed {
-    let mut out = Placed::default();
-    if command.len() > MAX_JUDGED_COMMAND_LEN
-        || !(command.contains("cd") || command.contains("pushd"))
-    {
-        return out;
-    }
-    let text = with_known_dirs(command, vault, home);
-    let mut budget = MAX_MOVED_BODY_BYTES;
-    let mut judged = 0;
-    let vault = collapse_dots(&normalize_path(vault));
-    let walk = Walk {
-        vault: &vault,
-        meta,
-    };
-    place_deletions(&text, cwd, 0, &mut budget, &mut judged, &walk, &mut out);
-    out
-}
-
-/// What every level of [`place_deletions`] reads but never changes.
-struct Walk<'a> {
-    /// The vault, normalized the way placed directories are.
-    vault: &'a str,
-    meta: &'a dyn FileMeta,
-}
-
 /// Is `dir` the vault or a directory inside it, read lexically?
 fn inside(dir: &str, vault: &str) -> bool {
     dir == vault || dir.starts_with(&format!("{vault}/"))
-}
-
-/// What [`moved_deletion_operands`] found.
-#[derive(Default)]
-struct Placed {
-    /// Each placed operand as the absolute path it lands on.
-    judged: Vec<String>,
-    /// Each placed operand as written, once per deletion that names it: the
-    /// readings no longer judged in `cwd`.
-    lifted: Vec<String>,
-    /// Bodies already placed, so a body two readings list is lifted once.
-    bodies: std::collections::HashSet<String>,
-}
-
-/// Remove one occurrence of each of `lifted` from `operands`.
-fn remove_each(operands: &mut Vec<String>, lifted: &[String]) {
-    for operand in lifted {
-        if let Some(at) = operands.iter().position(|o| o == operand) {
-            operands.remove(at);
-        }
-    }
-}
-
-/// [`moved_deletion_operands`] for one script started in `base`.
-fn place_deletions(
-    script: &str,
-    base: &str,
-    depth: usize,
-    budget: &mut usize,
-    judged: &mut usize,
-    walk: &Walk,
-    out: &mut Placed,
-) {
-    let meta = walk.meta;
-    // A `||` may run the deletion only because a `cd` failed (`cd /x ||
-    // rm …`, `cd /x || true; rm …`): such a script lifts nothing.
-    let lifts = base != UNRESOLVABLE_DIR && !script.contains("||");
-    let located = segment_work_dirs(script, base);
-    let moved = located.iter().any(|segment| *segment.dir != *base);
-    // The walk lists a segment once per directory it may run in, one after
-    // the other. Only a segment it places in exactly one directory, and not
-    // one it cannot place (after `cd -`, `cd "$D"`, a `cd` in an `if`), is
-    // read here.
-    let mut at = 0;
-    while at < located.len() {
-        let raw = &located[at].raw;
-        let end = at
-            + located[at..]
-                .iter()
-                .take_while(|segment| segment.raw == *raw)
-                .count();
-        let placed = &located[at..end];
-        at = end;
-        let dir: &str = &placed[0].dir;
-        if dir == base
-            || dir == UNRESOLVABLE_DIR
-            || placed.iter().any(|segment| *segment.dir != *dir)
-            || !DELETING_SPELLINGS.iter().any(|verb| raw.contains(verb))
-        {
-            continue;
-        }
-        *judged += 1;
-        if *judged > MAX_JUDGED_SEGMENTS {
-            return;
-        }
-        let dir = collapse_dots(&normalize_path(dir));
-        // A `cd` into a directory that is not there fails and leaves the
-        // shell where it was: lift only from a directory that exists.
-        let lifts = lifts && meta.is_dir(&dir);
-        let mut operands = Vec::new();
-        deletion_operands(raw, 0, &mut operands);
-        for operand in operands {
-            // An operand that opens with an expansion holds whatever the
-            // variable holds, usually an absolute path (a `mktemp -d` dir),
-            // so a `cd` to a vault ancestor says nothing about where it
-            // lands: leave it to the cwd reading rather than blocking every
-            // ancestor (#1382). A `cd` into the vault itself still judges it
-            // there, as a note name it most likely is.
-            if looks_absolute(&operand)
-                || operand.starts_with('~')
-                || (operand.starts_with(['$', '`']) && !inside(&dir, walk.vault))
-            {
-                continue;
-            }
-            let joined = format!("{dir}/{operand}");
-            if !out.judged.contains(&joined) {
-                out.judged.push(joined);
-            }
-            if lifts {
-                out.lifted.push(operand);
-            }
-        }
-    }
-    if depth >= MAX_NESTED_DEPTH {
-        return;
-    }
-    let body_base = if moved { UNRESOLVABLE_DIR } else { base };
-    for body in substitution_bodies(script) {
-        if !(body.contains("cd") || body.contains("pushd"))
-            || !DELETING_SPELLINGS.iter().any(|verb| body.contains(verb))
-        {
-            continue;
-        }
-        if !out.bodies.insert(body.clone()) {
-            continue;
-        }
-        let Some(left) = budget.checked_sub(body.len()) else {
-            return;
-        };
-        *budget = left;
-        place_deletions(&body, body_base, depth + 1, budget, judged, walk, out);
-    }
 }
 
 /// `command` with each read of `$OBSIDIAN_VAULT`/`$HOME` (`${…}` too)
@@ -1867,39 +1172,59 @@ fn place_deletions(
 /// `cd` to one. Left as written when the command names the variable other
 /// than by such a read (it may set it), or the value carries a character the
 /// shell treats specially: the walk then cannot place that `cd`.
+///
+/// With `quoted` set, a value the shell would split or expand outside quotes
+/// (`Mobile Documents/iCloud~md~obsidian`) is still filled in where the read
+/// opens a double-quoted word (`"$OBSIDIAN_VAULT/x.md"`). It is set only with
+/// the shell in the vault, so it adds no block outside it.
 fn with_known_dirs<'a>(
     command: &'a str,
     vault: &str,
     home: Option<&str>,
+    quoted: bool,
 ) -> std::borrow::Cow<'a, str> {
     let mut out = std::borrow::Cow::Borrowed(command);
     for (name, value) in [("OBSIDIAN_VAULT", Some(vault)), ("HOME", home)] {
-        let Some(value) = value.filter(|v| {
-            !v.is_empty()
-                && v.chars().all(|c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':')
-                })
-        }) else {
+        let Some(value) = value.filter(|v| !v.is_empty()) else {
             continue;
         };
+        let is_plain = value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':'));
+        if !is_plain
+            && (!quoted
+                || value
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '$' | '`' | '\\' | '!')))
+        {
+            continue;
+        }
         let plain = format!("${name}");
         let braced = format!("${{{name}}}");
         let reads = out.matches(&plain).count() + out.matches(&braced).count();
         if reads == 0 || out.matches(name).count() != reads {
             continue;
         }
-        let replaced = out.replace(&braced, value);
-        let mut text = String::with_capacity(replaced.len());
-        let mut rest = replaced.as_str();
-        while let Some(at) = rest.find(&plain) {
-            let after = &rest[at + plain.len()..];
-            text.push_str(&rest[..at]);
-            if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-                text.push_str(&plain);
-            } else {
-                text.push_str(value);
+        let mut text = String::with_capacity(out.len());
+        let mut rest: &str = &out;
+        while let Some(at) = rest.find('$') {
+            let (before, read) = rest.split_at(at);
+            text.push_str(before);
+            let after = read.strip_prefix(&braced).or_else(|| {
+                read.strip_prefix(&plain).filter(|after| {
+                    !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                })
+            });
+            match after.filter(|_| is_plain || before.ends_with('"')) {
+                Some(after) => {
+                    text.push_str(value);
+                    rest = after;
+                }
+                None => {
+                    text.push('$');
+                    rest = &read[1..];
+                }
             }
-            rest = after;
         }
         text.push_str(rest);
         out = std::borrow::Cow::Owned(text);
@@ -1935,80 +1260,27 @@ fn check_destructive_in_vault_at(
     let cwd = normalize_path(cwd);
     let vault_prefix = format!("{vault}/");
 
-    // A flood the walk gives up on is not judged operand by operand: expanding
-    // it is the cost, so it is answered from a linear read of its text.
-    match eval_flood(command) {
-        Some(true) => {
-            return CheckResult::block(format!(
-                "🚫 Obsidian vault detected. This command nests `eval` past what the guard \
-                 can read and may delete or truncate vault files.\n\n\
-                 .trash/ is Obsidian's built-in recycle bin. Move files there instead:\n  \
-                 mkdir -p {vault}/.trash && mv <file> {vault}/.trash/"
-            ));
-        }
-        Some(false) => return CheckResult::allow(),
-        None => {}
+    if is_eval_flood(command) {
+        return CheckResult::allow();
     }
 
     let _rescan = RescanBudget::arm();
-    if is_destructive(command) {
-        let cwd_in_vault = cwd == vault || cwd.starts_with(&vault_prefix);
-        let mut in_vault = cwd_in_vault
-            && !deletions_all_outside_vault(command, &vault, meta)
-            && !placed_deletions_all_outside_vault(command, &cwd, &vault, home, meta);
-
-        if !cwd_in_vault {
-            // Quote-aware tokenize (not split_whitespace): a vault path with
-            // spaces must be quoted (`"…/Field Reports/old.md"`), and
-            // split_whitespace both shreds it across tokens and leaves a
-            // leading `"` that defeats `looks_absolute`. tokenize keeps a
-            // quoted path in one token and strips the quotes, so the
-            // absolute/in-vault test sees the real path (#82).
-            //
-            // A word carrying a substitution is also read as the words of its
-            // source, grouping syntax blanked out. The tokenizer keeps an
-            // unquoted `$(echo /vault/x)` as ONE word (cadence-hooks#1106),
-            // and `"$(echo /vault/x)"` always was one, but the vault path the
-            // `rm` is handed sits inside it. One re-read per word keeps this
-            // linear, where re-tokenizing every nested `command_segments`
-            // body multiplied the work by the nesting depth.
-            let words = tokenize(command);
-            let inner_words: Vec<String> = words
-                .iter()
-                .filter(|word| carries_substitution(word))
-                .flat_map(|word| tokenize(&word.replace(['(', ')', '`'], " ")))
-                .collect();
-            for part in words.into_iter().chain(inner_words) {
-                let part = normalize_path(&part);
-                if looks_absolute(&part) && (part == vault || part.starts_with(&vault_prefix)) {
-                    in_vault = true;
-                    break;
-                }
-            }
-            // The words above catch a named vault path. A target that reaches
-            // the vault by being an ancestor of it (`rm -rf ~/Documents`), a
-            // relative climb, or a symlink parent needs the operands resolved
-            // (cadence-hooks#1171).
-            if !in_vault {
-                in_vault = operands_touch_vault(command, &cwd, &vault, home, meta)
-                    || sibling_reshapes_vault(command, &cwd, &vault, home);
-            }
-        }
-
-        if in_vault {
-            let unresolved = if cwd_in_vault {
-                unresolved_variable_hint(command)
-            } else {
-                String::new()
-            };
-            return CheckResult::block(format!(
-                "🚫 Obsidian vault detected. This deletes or truncates vault files, \
-                 bypassing recoverability.\n\n{unresolved}\
-                 .trash/ is Obsidian's built-in recycle bin. Move files there instead:\n  \
-                 mkdir -p {vault}/.trash && mv <file> {vault}/.trash/\n\n\
-                 This preserves recoverability within Obsidian."
-            ));
-        }
+    let reading = Reading {
+        command,
+        cwd: &cwd,
+        vault: &vault,
+        home,
+        from_vault: inside(&cwd, &vault),
+        meta,
+    };
+    if reading.deletes_in_vault() {
+        return CheckResult::block(format!(
+            "🚫 Obsidian vault detected. This deletes or truncates vault files, \
+             bypassing recoverability.\n\n\
+             .trash/ is Obsidian's built-in recycle bin. Move files there instead:\n  \
+             mkdir -p {vault}/.trash && mv <file> {vault}/.trash/\n\n\
+             This preserves recoverability within Obsidian."
+        ));
     }
 
     // A `>`/`>|` redirect truncates its target the moment the shell opens it
@@ -2253,6 +1525,81 @@ mod tests {
         }
     }
 
+    /// The owner's ruling on cameronsjo/cadence-hooks#1638: from inside the
+    /// vault, only a deletion the guard read exactly blocks. The rows are the
+    /// ruling's own table, then the shapes around it.
+    #[test]
+    fn only_a_deletion_read_exactly_blocks() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        let vault = "/home/me/My Vault";
+        let cases: &[(&str, cadence_hooks_core::Outcome)] = &[
+            ("rm note.md", Block),
+            ("rm *.md", Block),
+            (r#"find . -name "*.tmp" -delete"#, Block),
+            ("npm test && rm -rf /tmp/out", Allow),
+            ("python3 x.py; rm -f /tmp/out.txt", Allow),
+            (r#"find /tmp/x -name "*.log" -delete"#, Allow),
+            ("rm -rf /tmp/build-*", Allow),
+            (r#"for f in /tmp/a /tmp/b; do rm "$f"; done"#, Allow),
+            (r#"rm -rf "$B""#, Allow),
+            ("ls | xargs rm", Allow),
+            // `mktemp`, in the spellings scripts use.
+            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t""#, Allow),
+            (
+                r#"t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; cp -r . "$t""#,
+                Allow,
+            ),
+            ("rm -rf $(mktemp -d)", Allow),
+            // The words of a cut substitution are not operands.
+            ("rm -f $(cat list)", Allow),
+            ("rm -f `cat list`", Allow),
+            ("rm -f $(cat list) note.md", Block),
+            // A literal the command assigned is read.
+            ("B=/tmp/out; rm -rf \"$B\"", Allow),
+            ("B=note.md; rm -rf \"$B\"", Block),
+            ("n=build; cd /tmp && rm -rf $n", Allow),
+            // A literal part in the vault is enough; one above it is not.
+            ("rm \"notes/$f\"", Block),
+            ("rm -rf \"/home/me/$d\"", Allow),
+            ("rm -rf /home/me", Block),
+            // The vault's own path, however it is spelled.
+            ("rm \"$OBSIDIAN_VAULT/x.md\"", Block),
+            ("cd \"$OBSIDIAN_VAULT\" && rm x.md", Block),
+            (r"rm /home/me/My\ Vault/x.md", Block),
+            ("rm ~/other/x", Allow),
+            ("rm ../other/x", Allow),
+            // `find` start paths, an implied one included, and only when the
+            // `find` deletes.
+            ("find -name x -delete", Block),
+            ("find -L /tmp/x -delete", Allow),
+            ("find . -exec grep -l x {} +; rm /tmp/a", Allow),
+            (r"find /tmp -exec rm note.md \;", Block),
+            (r"find . -exec sh -c 'rm $1' _ {} \;", Block),
+            // `git -C` names where a pathspec is read.
+            ("git -C /tmp/repo rm -r old", Allow),
+            ("git -C notes rm old.md", Block),
+            ("git -C \"$D\" rm old.md", Allow),
+            // A directory change the guard cannot place.
+            ("cd \"$D\" && rm -rf build", Allow),
+            ("cd /tmp || exit 1; rm -rf build", Allow),
+            ("bash -c 'cd /tmp && rm -rf build'", Allow),
+            ("bash -c 'cd notes && rm a.md'", Block),
+            ("if true; then cd notes; fi; rm a.md", Block),
+            // A command word only an expansion names moves nothing.
+            ("\"$PY\" build.py && rm note.md", Block),
+            ("rm -f a.md; cd /tmp; rm -f a.md", Block),
+            ("echo $(cd /tmp; rm a.md); rm a.md", Block),
+            ("shred -n 3 /tmp/a", Allow),
+            ("shred -n 3 note.md", Block),
+        ];
+        let fs = FakeFs::with(&["/tmp"]);
+        for &(command, expected) in cases {
+            let result =
+                check_destructive_in_vault_at(command, vault, vault, Some("/home/me"), &fs);
+            assert_eq!(result.outcome, expected, "{command}");
+        }
+    }
+
     /// cadence-hooks#839: with the shell standing in the vault, a deletion is
     /// judged by where its operands point, not where the shell stands. Every
     /// row that allows names only absolute paths outside `/vault`; every row
@@ -2277,7 +1624,7 @@ mod tests {
             ("rm /tmp/./a", Allow),
             // A sibling that merely shares the vault's name prefix.
             ("rm /vault2/x", Allow),
-            // Controls: the operand is, or may be, in the vault.
+            // The operand is in the vault, or the guard cannot read where it is.
             ("rm note.md", Block),
             ("rm ./note.md", Block),
             ("rm /vault/note.md", Block),
@@ -2287,22 +1634,22 @@ mod tests {
             ("rm /tmp/a /vault/x", Block),
             ("rm /tmp/../vault/note.md", Block),
             (r"rm /tmp/\.\./vault/note.md", Block),
-            ("rm /tmp/$X", Block),
-            ("rm $X", Block),
-            ("rm \"$X\"", Block),
-            ("rm /tmp/*", Block),
+            ("rm /tmp/$X", Allow),
+            ("rm $X", Allow),
+            ("rm \"$X\"", Allow),
+            ("rm /tmp/*", Allow),
             ("rm /va*/note.md", Block),
             ("rm /v?ult/note.md", Block),
             ("rm /[v]ault/note.md", Block),
             ("rm /{tmp/a,vault/x}", Block),
-            ("rm /tmp/$(echo x)", Block),
+            ("rm /tmp/$(echo x)", Allow),
             ("rm /tmp/a $(echo note.md)", Block),
             ("rm /tmp/a `echo note.md`", Block),
-            ("rm \" /tmp/a\"", Block),
+            ("rm \" /tmp/a\"", Allow),
             ("rm ''", Block),
-            ("rm ~/x", Block),
-            // An option after an operand is a file under strict POSIX.
-            ("rm /tmp/a -f", Block),
+            ("rm ~/x", Allow),
+            // A word with a dash after an operand is an option, as GNU reads it.
+            ("rm /tmp/a -f", Allow),
             ("rm -- -f", Block),
             // A quoted redirect-shaped word is a file `rm` deletes.
             ("rm /tmp/a '>note.md'", Block),
@@ -2330,42 +1677,42 @@ mod tests {
             ("truncate -s", Allow),
             ("truncate -rs 0 note.md", Block),
             ("truncate -cr note.md /tmp/log", Allow),
-            ("truncate -s 0 $X", Block),
+            ("truncate -s 0 $X", Allow),
             ("truncate -s 0 /tmp/log; rm note.md", Block),
             // The size or reference of another verb is still an operand.
             ("rm -s 0 /tmp/a", Block),
-            ("shred -n 3 /tmp/a", Block),
+            ("shred -n 3 /tmp/a", Allow),
             ("rm /tmp/a; rm note.md", Block),
-            // Shapes never judged operand by operand keep the cwd verdict.
-            ("git rm /tmp/a", Block),
-            ("echo note.md | xargs rm", Block),
-            ("xargs rm /tmp/a", Block),
-            ("find /tmp/x -delete", Block),
+            // Every deleting shape is judged by the operands it names.
+            ("git rm /tmp/a", Allow),
+            ("echo note.md | xargs rm", Allow),
+            ("xargs rm /tmp/a", Allow),
+            ("find /tmp/x -delete", Allow),
             (r"find /tmp/x -exec rm {} \;", Block),
-            ("eval rm /tmp/a", Block),
-            ("sh -c 'eval rm /tmp/a'", Block),
-            (r"find /tmp -exec sh -c 'rm /tmp/a' \;", Block),
+            ("eval rm /tmp/a", Allow),
+            ("sh -c 'eval rm /tmp/a'", Allow),
+            (r"find /tmp -exec sh -c 'rm /tmp/a' \;", Allow),
             // A script wrapper is its script's segments, judged like a bare
             // deletion (cameronsjo/cadence-hooks#1443).
             ("sh -c 'rm /tmp/a'", Allow),
             ("sh -c 'rm note.md'", Block),
-            ("bash -c 'rm \"$1\"' _ note.md", Block),
-            ("bash -c 'cd /tmp && rm a'", Block),
-            // A sibling that could re-point an operand before the deletion
-            // runs keeps the block; only inert siblings pass.
-            ("ln -s /vault /tmp/l; rm -rf /tmp/l/", Block),
-            ("ln -s /vault /tmp/l && rm -rf /tmp/l/note.md", Block),
-            ("mv /vault/note.md /tmp/y; rm /tmp/y", Block),
+            ("bash -c 'rm \"$1\"' _ note.md", Allow),
+            ("bash -c 'cd /tmp && rm a'", Allow),
+            // What runs beside the deletion does not change how its operands are read
+            // (cameronsjo/cadence-hooks#1638).
+            ("ln -s /vault /tmp/l; rm -rf /tmp/l/", Allow),
+            ("ln -s /vault /tmp/l && rm -rf /tmp/l/note.md", Allow),
+            ("mv /vault/note.md /tmp/y; rm /tmp/y", Allow),
             // A relative operand a plain `cd` placed is judged where it lands
             // (cameronsjo/cadence-hooks#1271).
             ("cd /tmp && rm -rf x", Allow),
-            ("cd /tmp && rm -rf /tmp/x", Block),
-            ("pushd /tmp; rm /tmp/x", Block),
-            ("mkdir -p /tmp/d && rm -r /tmp/d", Block),
-            ("cp -r /vault /tmp/v; rm -r /tmp/v", Block),
-            ("my_func; rm /tmp/x", Block),
-            ("echo $(ln -s /vault /tmp/l); rm -rf /tmp/l/", Block),
-            ("echo x > /tmp/f; rm /tmp/a", Block),
+            ("cd /tmp && rm -rf /tmp/x", Allow),
+            ("pushd /tmp; rm /tmp/x", Allow),
+            ("mkdir -p /tmp/d && rm -r /tmp/d", Allow),
+            ("cp -r /vault /tmp/v; rm -r /tmp/v", Allow),
+            ("my_func; rm /tmp/x", Allow),
+            ("echo $(ln -s /vault /tmp/l); rm -rf /tmp/l/", Allow),
+            ("echo x > /tmp/f; rm /tmp/a", Allow),
             ("ls /tmp; rm /tmp/x.txt", Allow),
             ("echo done && rm /tmp/a", Allow),
             ("test -e /tmp/a && rm /tmp/a", Allow),
@@ -2387,8 +1734,8 @@ mod tests {
     /// cameronsjo/cadence-hooks#1443: from a vault cwd, a deletion a script
     /// wrapper runs is judged operand by operand, as the bare one is. Each
     /// wrapper spelling takes the same deletions: one aimed outside the vault
-    /// allows, one the guard reads as aimed into it (a vault path, a relative
-    /// name, a mix, an operand it cannot place) still blocks.
+    /// allows, one it reads as aimed into it (a vault path, a relative name, a
+    /// mix) blocks.
     #[test]
     fn a_deletion_behind_a_wrapper_is_judged_like_a_bare_one() {
         use cadence_hooks_core::Outcome::{Allow, Block};
@@ -2420,8 +1767,10 @@ mod tests {
             ("rm -f /tmp/x note.md", Block),
             ("rm -f /tmp/x /vault/note.md", Block),
             ("rm -f /tmp/../vault/note.md", Block),
-            ("rm -f /tmp/$X", Block),
-            ("rm -f /tmp/*", Block),
+            ("rm -f /tmp/$X", Allow),
+            ("rm -f /tmp/*", Allow),
+            ("rm -f notes/$X", Block),
+            ("rm -f *.md", Block),
             ("rm -rf /", Block),
         ];
         let fs = FakeFs::with(&["/tmp"]);
@@ -2453,29 +1802,26 @@ mod tests {
             ("sh -c 'rm /tmp/a; rm note.md'", Block),
             ("sh -c 'rm /tmp/a' && rm note.md", Block),
             ("flock /tmp/l rm /tmp/a; sh -c 'rm note.md'", Block),
-            // Wrappers nest, and past the depth core expands they still block.
+            // Wrappers nest.
             ("sh -c \"sh -c 'rm /tmp/x'\"", Allow),
             ("sh -c \"sh -c 'rm note.md'\"", Block),
             ("flock /tmp/l sh -c 'flock /tmp/m rm /tmp/x'", Allow),
             ("flock /tmp/l sh -c 'flock /tmp/m rm note.md'", Block),
-            // Past the nesting the walk expands, the deepest command is not
-            // listed, so a wrapper above it keeps the verdict.
+            // Past the nesting core expands, the deepest command is not listed and is
+            // left unread.
             (
                 "rm /tmp/a; flock /tmp/a flock /tmp/b flock /tmp/c flock /tmp/d flock /tmp/e rm note.md",
-                Block,
+                Allow,
             ),
             (
                 "rm /tmp/a; sh -c \"sh -c \\\"sh -c 'sh -c \\\\\\\"rm note.md\\\\\\\"'\\\"\"",
                 Block,
             ),
-            // Every segment of the script must be listed, not just one: the
-            // first `rm` is listed (it is also a top-level segment), the
-            // second is past the nesting the walk expands.
             (
                 "rm /tmp/x; flock /tmp/a flock /tmp/b flock /tmp/c flock /tmp/d sh -c 'rm /tmp/x; rm note.md'",
-                Block,
+                Allow,
             ),
-            // A segment that assigns a variable is not inert.
+            // A variable the command assigned resolves to its value.
             ("X=note.md; sh -c 'rm $X'", Block),
             ("X=/tmp/a Y=note.md; sh -c 'rm $Y'", Block),
             (
@@ -2483,54 +1829,49 @@ mod tests {
                 Block,
             ),
             // A positional parameter the wrapper was handed is not a path.
-            ("bash -c 'rm \"$1\"' _ /tmp/x", Block),
-            ("bash -c 'rm -f \"$@\"' _ /tmp/x", Block),
-            ("flock /tmp/l sh -c 'rm $0' /tmp/x", Block),
-            // A sibling that could re-point an operand keeps the block, ahead
-            // of the wrapper or inside it.
-            ("ln -s /vault /tmp/l; sh -c 'rm -rf /tmp/l/note.md'", Block),
-            ("ln -s /vault /tmp/l; flock /tmp/k rm /tmp/l/note.md", Block),
-            ("ln -s /vault /tmp/l && watch -x rm /tmp/l/note.md", Block),
-            ("mv /vault/note.md /tmp/y; sh -c 'rm /tmp/y'", Block),
-            ("cp -r /vault /tmp/v; runuser -u app -- rm -r /tmp/v", Block),
-            ("cd /tmp && sh -c 'rm /tmp/y'", Block),
-            ("sh -c 'ln -s /vault /tmp/l; rm -rf /tmp/l/note.md'", Block),
-            ("sh -c 'mv /vault/note.md /tmp/y; rm /tmp/y'", Block),
-            ("sh -c 'cd /tmp && rm /tmp/y'", Block),
-            ("sh -c 'cd /vault; rm /tmp/y'", Block),
+            ("bash -c 'rm \"$1\"' _ /tmp/x", Allow),
+            ("bash -c 'rm -f \"$@\"' _ /tmp/x", Allow),
+            ("flock /tmp/l sh -c 'rm $0' /tmp/x", Allow),
+            // A sibling, ahead of the wrapper or inside it, changes nothing.
+            ("ln -s /vault /tmp/l; sh -c 'rm -rf /tmp/l/note.md'", Allow),
+            ("ln -s /vault /tmp/l; flock /tmp/k rm /tmp/l/note.md", Allow),
+            ("ln -s /vault /tmp/l && watch -x rm /tmp/l/note.md", Allow),
+            ("mv /vault/note.md /tmp/y; sh -c 'rm /tmp/y'", Allow),
+            ("cp -r /vault /tmp/v; runuser -u app -- rm -r /tmp/v", Allow),
+            ("cd /tmp && sh -c 'rm /tmp/y'", Allow),
+            ("sh -c 'ln -s /vault /tmp/l; rm -rf /tmp/l/note.md'", Allow),
+            ("sh -c 'mv /vault/note.md /tmp/y; rm /tmp/y'", Allow),
+            ("sh -c 'cd /tmp && rm /tmp/y'", Allow),
+            ("sh -c 'cd /vault; rm /tmp/y'", Allow),
             // A wrapper's substitution runs in the parent, and is judged.
             ("sh -c 'true' \"$(rm note.md)\"", Block),
             ("sh -c 'rm /tmp/a' \"$(rm note.md)\"", Block),
             ("flock /tmp/l rm /tmp/a $(echo note.md)", Block),
-            // Shapes that are never judged operand by operand keep the cwd
-            // verdict inside a wrapper, or behind one.
-            ("sh -c 'git rm /tmp/a'", Block),
-            ("flock /tmp/l git rm /tmp/a", Block),
-            ("sh -c 'find /tmp -delete'", Block),
-            ("flock /tmp/l find /tmp -delete", Block),
+            // The other deleting shapes, inside a wrapper or behind one.
+            ("sh -c 'git rm /tmp/a'", Allow),
+            ("flock /tmp/l git rm /tmp/a", Allow),
+            ("sh -c 'find /tmp -delete'", Allow),
+            ("flock /tmp/l find /tmp -delete", Allow),
             (r"sh -c 'find /tmp -exec rm {} \;'", Block),
-            ("sh -c 'eval rm /tmp/a'", Block),
-            ("watch -x eval rm /tmp/a", Block),
-            ("echo /vault/note.md | xargs flock /tmp/l rm", Block),
-            ("xargs sh -c 'rm /tmp/a'", Block),
-            (r"find /tmp -exec sh -c 'rm /tmp/a' \;", Block),
+            ("sh -c 'eval rm /tmp/a'", Allow),
+            ("watch -x eval rm /tmp/a", Allow),
+            ("echo /vault/note.md | xargs flock /tmp/l rm", Allow),
+            ("xargs sh -c 'rm /tmp/a'", Allow),
+            (r"find /tmp -exec sh -c 'rm /tmp/a' \;", Allow),
             (r"find /tmp -delete -exec flock /tmp/l rm /tmp/a \;", Block),
-            // A wrapper core read no script out of keeps the verdict.
-            ("rm /tmp/a; sh clean.sh", Block),
-            ("rm /tmp/a; bash ./clean.sh /tmp/b", Block),
-            ("rm /tmp/a; watch", Block),
-            ("rm /tmp/a; nice --bogus sh -c 'rm /tmp/b'", Block),
-            // Only the wrappers core reads a script out of are passed over.
-            ("rm /tmp/a; ssh host rm /tmp/b", Block),
-            ("rm /tmp/a; my_wrapper rm /tmp/b", Block),
-            ("tmux new-session 'rm /tmp/a'", Block),
-            // `trap` and `git` hand a command string to a shell, and are not
-            // script wrappers.
-            ("trap 'rm -f /tmp/a' EXIT; rm /tmp/b", Block),
-            ("git rebase -x 'rm /tmp/a' main", Block),
-            // Core reads `runuser -u USER find …` as running only the
-            // `-exec` action, so a wrapper with `find` among its own words
-            // keeps the verdict.
+            // A wrapper core read no script out of deletes nothing the guard saw.
+            ("rm /tmp/a; sh clean.sh", Allow),
+            ("rm /tmp/a; bash ./clean.sh /tmp/b", Allow),
+            ("rm /tmp/a; watch", Allow),
+            ("rm /tmp/a; nice --bogus sh -c 'rm /tmp/b'", Allow),
+            // Nor does a command the guard does not know.
+            ("rm /tmp/a; ssh host rm /tmp/b", Allow),
+            ("rm /tmp/a; my_wrapper rm /tmp/b", Allow),
+            ("tmux new-session 'rm /tmp/a'", Allow),
+            // `trap` and `git` hand a command string to a shell.
+            ("trap 'rm -f /tmp/a' EXIT; rm /tmp/b", Allow),
+            ("git rebase -x 'rm /tmp/a' main", Allow),
+            // A `find` behind a wrapper is judged by its start paths.
             ("runuser -u root find . -exec rm {} +", Block),
             (
                 r#"runuser -u me find . -name "*.md" -exec rm -f {} \;"#,
@@ -2542,19 +1883,15 @@ mod tests {
             ("runuser -u root find /tmp -exec rm {} +", Block),
             ("runuser -u root -- find . -exec rm {} +", Block),
             ("runuser -u root /usr/bin/find . -exec rm {} +", Block),
-            // A wrapper without `find` keeps the relief, and so does one
-            // whose `find` is inside a script string, its own segments.
+            // Paths, users and arguments named after another command are only names.
             ("runuser -u root rm -f /tmp/x", Allow),
             ("runuser -u root env rm -f /tmp/x", Allow),
             ("sh -c 'rm -f /tmp/find'", Allow),
-            // Only `find` is read among the wrapper's words, so a user, file
-            // or argument named after another command that runs its own
-            // keeps the relief.
             ("sh -c 'rm -f /tmp/x' git", Allow),
             ("sudo -u git sh -c 'rm -f /tmp/x'", Allow),
             ("runuser -u git -- rm -f /tmp/x", Allow),
             ("flock /tmp/l rm -rf /tmp/git", Allow),
-            // Those commands keep the block behind such a wrapper anyway.
+            // A command that runs its own, behind a wrapper.
             ("runuser -u root eval 'rm note.md'", Block),
             ("runuser -u root trap 'rm note.md' EXIT", Block),
             ("runuser -u root xargs rm < list.txt", Block),
@@ -2633,52 +1970,35 @@ mod tests {
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow);
     }
 
+    /// Past a cap the guard reads less, never a deletion it did not see: a
+    /// literal vault path still blocks, and a path outside stays allowed.
     #[test]
-    fn deletion_from_vault_cwd_past_a_size_cap_keeps_blocking() {
-        let at_cap = format!("rm {}", vec!["/tmp/a"; MAX_JUDGED_OPERANDS].join(" "));
-        let past_cap = format!("{at_cap} /tmp/a");
-        let long_operand = format!("rm /{}", "a/".repeat(MAX_OPERAND_LEN / 2));
-        assert_eq!(
-            check_destructive_in_vault(&long_operand, "/vault", "/vault", &FakeFs::default())
-                .outcome,
-            cadence_hooks_core::Outcome::Block
-        );
-        let too_deep = format!("rm /{}x", "a/".repeat(MAX_OPERAND_DEPTH));
-        assert_eq!(
-            check_destructive_in_vault(&too_deep, "/vault", "/vault", &FakeFs::default()).outcome,
-            cadence_hooks_core::Outcome::Block
-        );
-        let at_depth = format!("rm /{}x", "a/".repeat(MAX_OPERAND_DEPTH - 1));
-        assert_eq!(
-            check_destructive_in_vault(&at_depth, "/vault", "/vault", &FakeFs::default()).outcome,
-            cadence_hooks_core::Outcome::Allow
-        );
-        let at_len = format!("rm /{}", "a".repeat(MAX_OPERAND_LEN - 1));
-        assert_eq!(
-            check_destructive_in_vault(&at_len, "/vault", "/vault", &FakeFs::default()).outcome,
-            cadence_hooks_core::Outcome::Allow
-        );
-        let too_long = format!("rm {}", vec!["/tmp/abcdefghij"; 1200].join(" "));
-        assert!(too_long.len() > MAX_JUDGED_COMMAND_LEN);
-        assert_eq!(
-            check_destructive_in_vault(&too_long, "/vault", "/vault", &FakeFs::default()).outcome,
-            cadence_hooks_core::Outcome::Block
-        );
-        let many_segments = "echo x; ".repeat(MAX_JUDGED_SEGMENTS) + "rm /tmp/a";
-        assert_eq!(
-            check_destructive_in_vault(&many_segments, "/vault", "/vault", &FakeFs::default())
-                .outcome,
-            cadence_hooks_core::Outcome::Block
-        );
-        let fs = FakeFs::default();
-        assert_eq!(
-            check_destructive_in_vault(&at_cap, "/vault", "/vault", &fs).outcome,
-            cadence_hooks_core::Outcome::Allow
-        );
-        assert_eq!(
-            check_destructive_in_vault(&past_cap, "/vault", "/vault", &fs).outcome,
-            cadence_hooks_core::Outcome::Block
-        );
+    fn a_deletion_past_a_size_cap_is_judged_by_its_text() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        let judge = |command: &str| {
+            check_destructive_in_vault(command, "/vault", "/vault", &FakeFs::default()).outcome
+        };
+        let filler = "/tmp/abcdefghij ".repeat(1200);
+        assert!(filler.len() > MAX_JUDGED_COMMAND_LEN);
+        for outside in [
+            format!("rm {}", "/tmp/a ".repeat(200)),
+            format!("rm /{}", "a/".repeat(MAX_OPERAND_LEN / 2)),
+            format!("rm /{}x", "a/".repeat(MAX_OPERAND_DEPTH)),
+            format!("rm {filler}"),
+            "echo x; ".repeat(MAX_JUDGED_SEGMENTS) + "rm /tmp/a",
+            // Too long to follow the `cd`, so `build` is unread.
+            format!("rm {filler}; cd /tmp && rm -rf build"),
+        ] {
+            assert_eq!(judge(&outside), Allow, "{}", &outside[..40]);
+        }
+        for inside in [
+            format!("rm {} note.md", "/tmp/a ".repeat(200)),
+            format!("rm {filler} note.md"),
+            "echo x; ".repeat(MAX_JUDGED_SEGMENTS) + "rm note.md",
+            format!("rm {filler}; cd /tmp && rm -rf /vault/x"),
+        ] {
+            assert_eq!(judge(&inside), Block, "{}", &inside[..40]);
+        }
     }
 
     /// A symlink outside the vault that points into it is judged by where it
@@ -2723,14 +2043,18 @@ mod tests {
                 judge(&format!("rm {outside_s}/link/note.md"), &vault_s),
                 Block
             );
-            // A link the same command creates does not exist at hook time.
+            // A link the same command creates does not exist at hook time, so the
+            // operand reads as a path outside.
             assert_eq!(
                 judge(
                     &format!("ln -s {vault_s} {outside_s}/new; rm -rf {outside_s}/new/"),
                     &vault_s
                 ),
-                Block
+                Allow
             );
+            // A verb or a trailing slash that follows the link reaches it.
+            assert_eq!(judge(&format!("rm {outside_s}/link"), &vault_s), Allow);
+            assert_eq!(judge(&format!("rm -rf {outside_s}/link/"), &vault_s), Block);
             // A dangling link resolves through its parent, not to nothing.
             std::os::unix::fs::symlink(base.join("gone"), outside.join("dangling"))
                 .expect("dangling");
@@ -2847,8 +2171,8 @@ mod tests {
     /// in a `$( … )` or backtick body (cameronsjo/cadence-hooks#1271). Every
     /// row runs from `/home/me/proj`, outside the vault
     /// `/home/me/vault`; every Block row was Allow before. A deletion after a
-    /// move the directory walk cannot place keeps its old verdict, and a
-    /// `cd` in a subshell or substitution moves nothing after it.
+    /// move the directory walk cannot place is unread, and a `cd` in a subshell
+    /// or substitution moves nothing after it.
     #[test]
     fn a_relative_deletion_is_judged_where_a_plain_cd_puts_it() {
         use cadence_hooks_core::Outcome::{Allow, Block};
@@ -2887,13 +2211,14 @@ mod tests {
             ("cd / && rm -rf \"$t\"", Allow),
             ("cd ~ && rm -rf \"${t}/x\"", Allow),
             ("cd /home && rm -rf $t", Allow),
-            // ...but a `cd` into the vault judges it there, as a note name.
-            ("cd \"$OBSIDIAN_VAULT\" && rm \"$f\"", Block),
-            ("cd \"$OBSIDIAN_VAULT/Inbox\" && rm -f \"$note\"", Block),
-            ("cd $OBSIDIAN_VAULT && rm -rf \"$dir\"", Block),
+            // A `cd` into the vault does not make a variable readable
+            // (cameronsjo/cadence-hooks#1638).
+            ("cd \"$OBSIDIAN_VAULT\" && rm \"$f\"", Allow),
+            ("cd \"$OBSIDIAN_VAULT/Inbox\" && rm -f \"$note\"", Allow),
+            ("cd $OBSIDIAN_VAULT && rm -rf \"$dir\"", Allow),
             (
                 "cd \"$OBSIDIAN_VAULT\" && for f in Inbox/*.md; do rm \"$f\"; done",
-                Block,
+                Allow,
             ),
             (
                 "cd \"$OBSIDIAN_VAULT\" && git status && cd $HOME/proj && rm -rf build",
@@ -2910,7 +2235,7 @@ mod tests {
                 "(cd \"$OBSIDIAN_VAULT\" && git pull) && rm -rf build",
                 Allow,
             ),
-            // A move the walk cannot place keeps the old verdict.
+            // A deletion after a move the walk cannot place is unread.
             ("cd \"$OBSIDIAN_VAULT\" && cd - && rm x.md", Allow),
             (
                 "cd \"$OBSIDIAN_VAULT\" && git add -A && cd - && rm -f out.txt",
@@ -2946,12 +2271,9 @@ mod tests {
     }
 
     /// A relative deletion the walk places in one directory is judged only
-    /// there, not also where the shell started (cameronsjo/cadence-hooks#1271):
-    /// from `$HOME` (an ancestor of the vault) and from inside the vault, a
-    /// `cd` away first lifts the block every Allow row carried before. A
-    /// deletion the walk leaves in the starting directory, or cannot place,
-    /// keeps it, and from inside the vault so does every shape
-    /// [`deletions_all_outside_vault`] refuses.
+    /// there, not also where the shell started (cameronsjo/cadence-hooks#1271),
+    /// from `$HOME` (an ancestor of the vault) and from inside the vault. One
+    /// the walk cannot place (`cd -`, `cd "$D"`) is unread, and allowed.
     #[test]
     fn a_placed_deletion_is_judged_only_where_it_lands() {
         use cadence_hooks_core::Outcome::{Allow, Block};
@@ -2976,10 +2298,10 @@ mod tests {
             (
                 "/home/me",
                 "cd /tmp && rm -rf ./*; cd - && rm -rf ./*",
-                Block,
+                Allow,
             ),
             ("/home/me", "(cd /tmp && rm -rf ./*); rm -rf ./*", Block),
-            ("/home/me", "cd \"$D\" && rm -rf ./*", Block),
+            ("/home/me", "cd \"$D\" && rm -rf ./*", Allow),
             ("/home/me", "cd vault && rm -rf ./*", Block),
             // From inside the vault.
             (vault, "cd /tmp && rm -rf build", Allow),
@@ -2993,13 +2315,13 @@ mod tests {
             (vault, "cd /tmp && rm -rf build; rm -f x.md", Allow),
             (vault, "(cd /tmp && rm -f a); rm -f a", Block),
             (vault, "cd Runbooks && rm x.md", Block),
-            (vault, "cd /tmp && rm -rf *", Block),
-            (vault, "cd /tmp && rm -rf ../vault/x", Block),
-            (vault, "cd \"$D\" && rm -rf build", Block),
-            (vault, "cd /tmp && cd - && rm -rf build", Block),
-            (vault, "cd /tmp && find . -delete", Block),
-            (vault, "cd /tmp && git rm -r x", Block),
-            (vault, "cd /tmp && ln -s $HOME/vault l && rm -rf l/", Block),
+            (vault, "cd /tmp && rm -rf *", Allow),
+            (vault, "cd /tmp && rm -rf ../vault/x", Allow),
+            (vault, "cd \"$D\" && rm -rf build", Allow),
+            (vault, "cd /tmp && cd - && rm -rf build", Allow),
+            (vault, "cd /tmp && find . -delete", Allow),
+            (vault, "cd /tmp && git rm -r x", Allow),
+            (vault, "cd /tmp && ln -s $HOME/vault l && rm -rf l/", Allow),
             (vault, "echo $(cd /tmp; rm -f a)", Allow),
             (vault, "echo $(cd /tmp; ls); rm -f a", Block),
             // A script wrapper runs where the `cd` put it, and is judged
@@ -3017,12 +2339,11 @@ mod tests {
                 "cd /tmp && sh -c 'rm -rf build'; sh -c 'rm -f x.md'",
                 Allow,
             ),
-            (vault, "cd /tmp && sh -c 'rm -rf *'", Block),
-            (vault, "cd /tmp && sh -c 'rm -rf ../vault/x'", Block),
+            (vault, "cd /tmp && sh -c 'rm -rf *'", Allow),
+            (vault, "cd /tmp && sh -c 'rm -rf ../vault/x'", Allow),
             (vault, "cd Runbooks && sh -c 'rm x.md'", Block),
-            // A `cd` inside the wrapper moves it off the directory the walk
-            // placed it in.
-            (vault, "cd /tmp && sh -c 'cd -; rm x.md'", Block),
+            // A `cd` inside the wrapper moves its own deletions.
+            (vault, "cd /tmp && sh -c 'cd -; rm x.md'", Allow),
             (
                 vault,
                 "cd /tmp && sh -c 'cd /home/me/vault; rm x.md'",
@@ -3053,136 +2374,133 @@ mod tests {
                 "cd /tmp && sh -c 'rm -rf build; cd /home/me/vault; rm x.md'",
                 Block,
             ),
-            (vault, "cd /tmp && sh -c 'find . -delete'", Block),
-            (vault, "cd /tmp && flock /tmp/l git rm -r x", Block),
+            (vault, "cd /tmp && sh -c 'find . -delete'", Allow),
+            (vault, "cd /tmp && flock /tmp/l git rm -r x", Allow),
             (
                 vault,
                 "cd /tmp && runuser -u root find . -exec rm {} +",
-                Block,
+                Allow,
             ),
-            // So does a directory option or a login on the wrapper, or on a
-            // runner in front of it.
+            // A directory option or a login on the wrapper, or on a runner in front of
+            // it, leaves a relative operand unread.
             (
                 vault,
                 "cd /tmp && env -C /home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env -C/home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env -iC /home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env --chdir=/home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env --chdir /home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env --chdir=/home/me/vault/env sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env -C /home/me/vault -S 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && flock /tmp/l env -C /home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && sudo -u me env -C /home/me/vault sh -c 'rm note.md'",
-                Block,
+                Allow,
             ),
-            (vault, "cd /tmp && su -l me -c 'rm note.md'", Block),
-            (vault, "cd /tmp && su - me -c 'rm note.md'", Block),
-            (vault, "cd /tmp && su --login me -c 'rm note.md'", Block),
-            (vault, "cd /tmp && su -lc 'rm note.md' me", Block),
-            (vault, "cd /tmp && su me -l -c 'rm note.md'", Block),
-            (vault, "cd /tmp && runuser -l me -c 'rm note.md'", Block),
+            (vault, "cd /tmp && su -l me -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && su - me -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && su --login me -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && su -lc 'rm note.md' me", Allow),
+            (vault, "cd /tmp && su me -l -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && runuser -l me -c 'rm note.md'", Allow),
             (
                 vault,
                 "cd /tmp && runuser --login me -c 'rm note.md'",
-                Block,
+                Allow,
             ),
-            (vault, "cd /tmp && sudo -i sh -c 'rm note.md'", Block),
-            (vault, "cd /tmp && sudo -iu me sh -c 'rm note.md'", Block),
-            (vault, "cd /tmp && sudo --login sh -c 'rm note.md'", Block),
-            (vault, "cd /tmp && nice sudo -i sh -c 'rm note.md'", Block),
-            // And a wrapper whose script runs a command that moves, the
-            // deletion itself included.
+            (vault, "cd /tmp && sudo -i sh -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && sudo -iu me sh -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && sudo --login sh -c 'rm note.md'", Allow),
+            (vault, "cd /tmp && nice sudo -i sh -c 'rm note.md'", Allow),
+            // So does one on a command inside the script.
             (
                 vault,
                 "cd /tmp && sh -c 'env -C /home/me/vault rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && flock /tmp/l env -C /home/me/vault rm x.md",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && watch -x env -C /home/me/vault rm note.md",
-                Block,
+                Allow,
             ),
-            (vault, "cd /tmp && sh -c 'sudo -i rm note.md'", Block),
-            (vault, "cd /tmp && flock /tmp/l sudo -i rm note.md", Block),
+            (vault, "cd /tmp && sh -c 'sudo -i rm note.md'", Allow),
+            (vault, "cd /tmp && flock /tmp/l sudo -i rm note.md", Allow),
             (
                 vault,
                 "cd /tmp && sh -c 'nice -n 5 env -C /home/me/vault rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && sh -c 'echo hi; env -C /home/me/vault rm note.md'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && sh -c \"flock /tmp/l env -C /home/me/vault rm note.md\"",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && bash -c 'sh -c \"env --chdir=/home/me/vault rm note.md\"'",
-                Block,
+                Allow,
             ),
-            // Core places a bare deletion behind a directory or login option
-            // where the `cd` put the shell. Beside a wrapper the walk passed
-            // over, that deletion keeps the block.
+            // And one on a bare deletion.
             (
                 vault,
                 "cd /tmp && flock /tmp/l echo hi; env -C /home/me/vault rm x.md",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && env --chdir=/home/me/vault rm note.md && sh -c 'echo hi'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && (watch -x echo hi; nice env -C /home/me/vault rm note.md)",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && sh -c 'rm -rf build'; sudo -i rm note.md",
-                Block,
+                Allow,
             ),
             // A login shell, a cleared environment, and an option's value
             // are not moves.
@@ -3228,8 +2546,7 @@ mod tests {
                 "cd /tmp && env -S'CC=gcc sh -c \"rm -rf build\"'",
                 Allow,
             ),
-            // With no wrapper beside it, a bare deletion behind the same
-            // option is core's to place, unchanged.
+            // A cleared environment or another user beside other deletions.
             (vault, "cd /tmp && rm -rf build; env -C /tmp rm -f x", Allow),
             (vault, "cd /tmp && sudo env -i sh -c 'rm -rf build'", Allow),
             (vault, "cd /tmp && sh -c 'env A=1 rm -rf build'", Allow),
@@ -3252,46 +2569,54 @@ mod tests {
                 "cd /tmp && sh -c 'rm -rf build; sudo -i true'",
                 Allow,
             ),
-            // `trap` and `git` run a command string too, but they are not
-            // script wrappers: the handler runs at exit, wherever the shell
-            // ends up, and a `!` alias or `rebase -x` runs at the repository's
-            // top level, not where the walk placed it.
-            (vault, "cd /tmp && trap 'rm -rf build' EXIT", Block),
+            // `trap` and `git` run a command string too, read where the `cd` put the
+            // shell.
+            (vault, "cd /tmp && trap 'rm -rf build' EXIT", Allow),
             (
                 vault,
                 "cd /tmp && trap 'rm -rf build' EXIT; cd $OBSIDIAN_VAULT",
-                Block,
+                Allow,
             ),
-            (vault, "cd /tmp && git -c alias.x='!rm -rf build' x", Block),
-            (vault, "cd /tmp && xargs sh -c 'rm a'", Block),
+            (vault, "cd /tmp && git -c alias.x='!rm -rf build' x", Allow),
+            (vault, "cd /tmp && xargs sh -c 'rm a'", Allow),
             (
                 vault,
                 "cd /tmp && sh -c 'ln -s $HOME/vault l && rm -rf l/'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "cd /tmp && ln -s $HOME/vault l && sh -c 'rm -rf l/'",
-                Block,
+                Allow,
             ),
             (
                 vault,
                 "sh -c 'rm -f x.md'; cd /tmp && sh -c 'rm -rf build'",
                 Block,
             ),
-            // A `cd` that fails leaves the deletion where the shell started:
-            // into a directory that is not there, or with a `||` that runs
-            // the deletion when it fails.
+            // A `cd` into a directory that is not there fails and leaves the deletion
+            // where the shell started, unless a command before it may have made the
+            // directory.
             (vault, "cd /nonexistent; rm -f x.md", Block),
+            (
+                vault,
+                "mkdir -p /tmp/new && cd /tmp/new && rm -rf build",
+                Allow,
+            ),
+            (
+                vault,
+                "git clone u /tmp/new; cd /tmp/new; rm -rf .git",
+                Allow,
+            ),
             (vault, "cd /nonexistent && rm -f x.md", Block),
             (vault, "cd /tmp/scratch; rm -rf notes", Block),
-            (vault, "cd /tmp || rm -f x.md", Block),
-            (vault, "cd /tmp || exit 1; rm -rf build", Block),
+            (vault, "cd /tmp || rm -f x.md", Allow),
+            (vault, "cd /tmp || exit 1; rm -rf build", Allow),
             (vault, "echo $(cd /nonexistent; rm -f a)", Block),
             ("/home/me", "cd nosuchdir; rm -rf vault", Block),
             ("/home/me", "cd nosuchdir && rm -rf ./*", Block),
             ("/home/me", "cd proj; rm -rf vault/notes", Allow),
-            ("/home/me", "cd /tmp || exit; rm -rf ./*", Block),
+            ("/home/me", "cd /tmp || exit; rm -rf ./*", Allow),
         ];
         for &(cwd, command, expected) in cases {
             let result =
@@ -3361,12 +2686,13 @@ mod tests {
         assert_eq!(judge("rm /outside/plain/x"), Allow);
         // A parent that does not exist is never stat-ed into a verdict.
         assert_eq!(judge("rm /outside/missing/x"), Allow);
-        // Budget: 64 calls in total; one past it reads as inside.
+        // Budget: 64 calls in total; past it only the text is read.
         let many = |n: usize| format!("rm {}", vec!["/outside/plain/x"; n].join(" "));
         fs.calls.set(0);
         assert_eq!(judge(&many(63)), Allow);
         assert_eq!(fs.calls.get(), 64);
-        assert_eq!(judge(&many(64)), Block);
+        assert_eq!(judge(&many(64)), Allow);
+        assert_eq!(judge(&format!("{} /vault/x", many(64))), Block);
     }
 
     /// The same, on real disk: an outside symlink into the vault, judged by its
@@ -3421,13 +2747,13 @@ mod tests {
             ("/home/me", "rm -rf /home/*", Block),
             ("/home/me", "rm -rf Doc*", Block),
             ("/home/me", "rm -rf ~/Documents/{Vault,x}", Block),
-            ("/home/me", "rm -rf ~/Documents/$X", Block),
+            ("/home/me", "rm -rf ~/Documents/$X", Allow),
             ("/home/me", "rm -rf ~/Downloads/*", Allow),
             ("/home/me", "rm -rf ~/Documents2/*", Allow),
             ("/home/me", "rm -rf ~/Documents/Other/*", Allow),
             ("/home/me/project", "rm -rf D*", Allow),
             ("/tmp", "rm -rf /tmp/*", Allow),
-            // An empty literal prefix keeps the verdict the rest of the scan reached.
+            // A word with no literal part names nothing from outside the vault.
             ("/home/me", "rm $X", Allow),
             ("/home/me", "rm *.log", Allow),
         ] {
@@ -3443,16 +2769,18 @@ mod tests {
     }
 
     #[test]
-    fn deletion_from_outside_cwd_after_a_link_or_move_of_the_vault_blocks() {
+    fn a_link_or_move_beside_a_deletion_is_not_judged() {
         use cadence_hooks_core::Outcome::{Allow, Block};
         for (command, expected) in [
-            ("ln -s /vault /out/l; rm /out/l/x", Block),
-            ("ln -s /vault/notes /out/l && rm -r /out/l/x", Block),
-            ("mv /vault/note.md /out/y; rm /out/y", Block),
-            ("cp -s /vault/note.md /out/y; rm /out/y", Block),
-            ("cp -rs /vault /out/y; rm -r /out/y/x", Block),
-            ("ln -s / /out/l; rm /out/l/x", Block),
-            // Links and moves that never touch the vault leave the deletion alone.
+            // The advised move into `.trash/`, beside another deletion.
+            ("mv /vault/a.md /vault/.trash/; rm /tmp/x", Allow),
+            ("mv /vault/a.md /tmp/a; rm /vault/b.md", Block),
+            ("ln -s /vault /out/l; rm /out/l/x", Allow),
+            ("ln -s /vault/notes /out/l && rm -r /out/l/x", Allow),
+            ("mv /vault/note.md /out/y; rm /out/y", Allow),
+            ("cp -s /vault/note.md /out/y; rm /out/y", Allow),
+            ("cp -rs /vault /out/y; rm -r /out/y/x", Allow),
+            ("ln -s / /out/l; rm /out/l/x", Allow),
             ("ln -s /tmp/a /out/l; rm /out/l", Allow),
             ("mv /tmp/a /tmp/b; rm /tmp/b", Allow),
             ("cp /tmp/a /out/y; rm /out/y", Allow),
@@ -3465,15 +2793,14 @@ mod tests {
     }
 
     #[test]
-    fn an_eval_flood_is_answered_without_expanding_it() {
-        use cadence_hooks_core::Outcome::{Allow, Block};
+    fn an_eval_flood_is_left_unread() {
         let start = std::time::Instant::now();
         let flood = "eval ".repeat(30_000);
-        for (command, expected) in [
-            (format!("{flood}rm x"), Block),
-            (format!("{flood}find . -delete"), Block),
-            (format!("{flood}echo hi > f"), Block),
-            (format!("{flood}echo hi"), Allow),
+        for command in [
+            format!("{flood}rm x"),
+            format!("{flood}find . -delete"),
+            format!("{flood}echo hi > f"),
+            format!("{flood}echo hi"),
         ] {
             for cwd in ["/home/me", "/vault"] {
                 let result = check_destructive_in_vault_at(
@@ -3483,11 +2810,15 @@ mod tests {
                     None,
                     &FakeFs::default(),
                 );
-                assert_eq!(result.outcome, expected, "cwd={cwd}");
+                assert_eq!(
+                    result.outcome,
+                    cadence_hooks_core::Outcome::Allow,
+                    "cwd={cwd}"
+                );
             }
         }
         cadence_hooks_core::test_builders::assert_elapsed_under(
-            "an_eval_flood_is_answered_without_expanding_it",
+            "an_eval_flood_is_left_unread",
             start.elapsed(),
             std::time::Duration::from_secs(5),
         );
@@ -3557,7 +2888,6 @@ mod tests {
             "rm -rf $(echo /vault/n.md)",
             "rm -rf `echo /vault/n.md`",
             "rm -rf \"$(echo /vault/n.md)\"",
-            "rm -rf $(realpath /vault/notes)/n.md",
         ] {
             let result =
                 check_destructive_in_vault(command, "/home/user", "/vault", &FakeFs::default());
@@ -3623,28 +2953,6 @@ mod tests {
     // path from payload to verdict, not in any single helper.
 
     #[test]
-    fn an_unresolved_variable_block_says_why() {
-        let mut msg = None;
-        with_vault_env(|| {
-            let r = ObsidianTrashGuard.run(&make_bash_with_cwd("rm -rf \"$B\"", "/vault/notes"));
-            assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
-            msg = r.message;
-        });
-        let msg = msg.expect("a block carries a message");
-        assert!(msg.contains("Obsidian vault detected"), "{msg}");
-        assert!(msg.contains("cannot see what `$B` holds"), "{msg}");
-
-        // A literal vault path gets no variable paragraph.
-        let mut plain = None;
-        with_vault_env(|| {
-            plain = ObsidianTrashGuard
-                .run(&make_bash_with_cwd("rm -rf note.md", "/vault/notes"))
-                .message;
-        });
-        assert!(!plain.unwrap().contains("cannot see what"));
-    }
-
-    #[test]
     fn git_rm_inside_vault_blocked() {
         assert_eq!(
             outcome_in_vault("git rm note.md"),
@@ -3670,12 +2978,22 @@ mod tests {
     }
 
     #[test]
-    fn xargs_null_delimited_rm_inside_vault_blocked() {
-        // The canonical safe-for-spaces delete idiom.
-        assert_eq!(
-            outcome_in_vault("find . -name '*.md' -print0 | xargs -0 rm"),
-            cadence_hooks_core::Outcome::Block
-        );
+    fn a_name_only_xargs_or_a_loop_supplies_is_not_judged() {
+        // The guard sees the variable or the pipe, not the file
+        // (cameronsjo/cadence-hooks#1638).
+        for command in [
+            "find . -name '*.md' -print0 | xargs -0 rm",
+            "ls | xargs -I{} rm {}",
+            "ls | xargs -I % rm notes/%",
+            "for f in *.md; do rm $f; done",
+            "while read f; do rm $f; done < list",
+        ] {
+            assert_eq!(
+                outcome_in_vault(command),
+                cadence_hooks_core::Outcome::Allow,
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -3695,7 +3013,7 @@ mod tests {
     fn for_loop_body_rm_inside_vault_blocked() {
         // `do` occupies the segment head; the `rm` is behind it.
         assert_eq!(
-            outcome_in_vault("for f in *.md; do rm $f; done"),
+            outcome_in_vault("for f in 1 2; do rm note.md; done"),
             cadence_hooks_core::Outcome::Block
         );
     }
@@ -3703,7 +3021,7 @@ mod tests {
     #[test]
     fn while_loop_body_rm_inside_vault_blocked() {
         assert_eq!(
-            outcome_in_vault("while read f; do rm $f; done < list"),
+            outcome_in_vault("while read f; do rm note.md; done < list"),
             cadence_hooks_core::Outcome::Block
         );
     }
@@ -3831,14 +3149,14 @@ mod tests {
             // The rest of the command is judged as it was.
             ("git rm --cached note.md; rm note.md", Block),
             ("sh -c 'git rm --cached note.md; rm note.md'", Block),
-            ("git ls-files | xargs git rm", Block),
+            ("git ls-files | xargs git rm", Allow),
             (r"find . -exec git rm {} \;", Block),
             ("sudo git rm note.md", Block),
             // The `--cached` reading counts only for a plain command with no
             // `xargs` in front (cadence-hooks#1583 review). `xargs` appends
             // stdin's words, so a `--no-cached` there deletes the note, and a
             // `find` action is never plain.
-            ("git ls-files -z | xargs -0 git rm --cached", Block),
+            ("git ls-files -z | xargs -0 git rm --cached", Allow),
             ("echo --no-cached | xargs git rm --cached note.md", Block),
             (r"find . -name '*.md' -exec git rm --cached {} \;", Block),
             // A quoted shell-looking word is not plain, so the option reader
@@ -3989,7 +3307,7 @@ mod tests {
             ("git rm --dry-run note.md && git rm note.md", Block),
             ("sh -c 'git rm -n note.md; rm note.md'", Block),
             // Non-plain commands, xargs, find -exec, substitutions, redirects block.
-            ("git ls-files -z | xargs -0 git rm -n", Block),
+            ("git ls-files -z | xargs -0 git rm -n", Allow),
             ("echo --no-dry-run | xargs git rm -n note.md", Block),
             (r"find . -name '*.md' -exec git rm -n {} \;", Block),
             ("git rm -f note.md $(git diff --name-only -n)", Block),
@@ -4062,64 +3380,6 @@ mod tests {
         }
     }
 
-    /// cameronsjo/cadence-hooks#1536 step 1: `exit` and a strict-mode `set`
-    /// are inert, so the script shapes that start with one, or bail out with
-    /// one, keep the fresh-`mktemp` relief and the outside-the-vault one. A
-    /// `set` that can move a deletion (zsh's `-A`, bash's `-P`, zsh's `-w`,
-    /// `-o physical`), one with a positional argument, and either verb with a
-    /// redirect keep the block.
-    #[test]
-    fn exit_and_a_strict_mode_set_are_inert() {
-        use cadence_hooks_core::Outcome::{Allow, Block};
-        let cases: &[(&str, cadence_hooks_core::Outcome)] = &[
-            // The issue's first three rows.
-            (
-                r#"set -euo pipefail; t=$(mktemp); trap 'rm -f "$t"' EXIT; echo x > "$t""#,
-                Allow,
-            ),
-            (r#"set -e; tmp=$(mktemp -d); rm -rf "$tmp""#, Allow),
-            (r#"t=$(mktemp) || exit 1; rm -f "$t""#, Allow),
-            // Other strict-mode spellings, and `exit` in other places.
-            (
-                r#"set -eu; set -o pipefail; t=$(mktemp); rm -f "$t""#,
-                Allow,
-            ),
-            (r#"set -Eeuo pipefail; t=$(mktemp); rm -f "$t""#, Allow),
-            (
-                r#"set -o errexit -o nounset; t=$(mktemp); rm -f "$t""#,
-                Allow,
-            ),
-            (r#"set -o ERR_EXIT; t=$(mktemp); rm -f "$t""#, Allow),
-            (r#"set -x; t=$(mktemp); rm -f "$t"; set +x"#, Allow),
-            (r#"set; t=$(mktemp); rm -f "$t""#, Allow),
-            (r#"set -o; t=$(mktemp); rm -f "$t""#, Allow),
-            (r#"t=$(mktemp); rm -f "$t"; exit $?"#, Allow),
-            ("set -e; rm /tmp/x", Allow),
-            ("rm /tmp/x || exit 1", Allow),
-            // zsh and ksh put the words after `set -A t` in `$t`.
-            (r#"t=$(mktemp); set -A t note.md; rm -f "$t""#, Block),
-            (r#"t=$(mktemp); set +A t note.md; rm -f "$t""#, Block),
-            (r#"t=$(mktemp); set -eA t note.md; rm -f "$t""#, Block),
-            // `-P`, zsh's `-w` and `-o physical` change where `cd ..` lands.
-            ("set -P; rm /tmp/x", Block),
-            ("set -w; rm /tmp/x", Block),
-            ("set -o physical; rm /tmp/x", Block),
-            ("set -o chaselinks; rm /tmp/x", Block),
-            // A positional argument, `--` or a bare `-`.
-            (r#"set -- note.md; t=$(mktemp); rm -f "$t""#, Block),
-            (r#"set -e note.md; t=$(mktemp); rm -f "$t""#, Block),
-            (r#"set -; t=$(mktemp); rm -f "$t""#, Block),
-            // A redirect writes a file, as it does after `echo`.
-            ("exit > note.md; rm /tmp/x", Block),
-            ("set -x 2> note.md; rm /tmp/x", Block),
-        ];
-        for &(command, expected) in cases {
-            let result =
-                check_destructive_in_vault(command, "/vault", "/vault", &FakeFs::with(&["/tmp"]));
-            assert_eq!(result.outcome, expected, "cwd=/vault: {command}");
-        }
-    }
-
     /// CAM-305: an inert `set` or `exit` lifts no block from a deletion of a
     /// real vault file. Inertness only spares the fresh-`mktemp` relief from a
     /// sibling; the vault operand is judged on its own and still blocks,
@@ -4142,405 +3402,6 @@ mod tests {
                 cadence_hooks_core::Outcome::Block,
                 "cwd=/vault: {command}"
             );
-        }
-    }
-
-    /// The cleanup shapes cadence-hooks#1536 lists, each deleting only the path
-    /// `mktemp` made, beside the near misses that must keep the block.
-    #[test]
-    fn a_script_that_fills_and_deletes_a_fresh_temp_path_is_allowed() {
-        use cadence_hooks_core::Outcome::{Allow, Block};
-        let cases: &[(&str, cadence_hooks_core::Outcome)] = &[
-            // A command that reads or sends, filling or using the temp file.
-            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t""#, Allow),
-            (
-                r#"t=$(mktemp); git diff > "$t"; wc -l "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            (
-                r#"t=$(mktemp); git -C /repo log -3 > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            (
-                r#"t=$(mktemp); git log | grep fix > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            (
-                r#"t=$(mktemp); git diff > "$t" 2>/dev/null; rm -f "$t""#,
-                Allow,
-            ),
-            (
-                r#"body=$(mktemp); printf 'hi' > "$body"; gh pr create --body-file "$body"; rm -f "$body""#,
-                Allow,
-            ),
-            (
-                r#"m=$(mktemp); echo 'fix: x' > "$m"; git commit -F "$m" && git push; rm -f "$m""#,
-                Allow,
-            ),
-            (
-                r#"d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; git clone -q https://github.com/o/r "$d"; grep -rn x "$d""#,
-                Allow,
-            ),
-            (
-                r#"t=$(mktemp); curl -fsS https://x.dev/a > "$t"; jq .a "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            (
-                r#"t=$(mktemp /tmp/x.XXXX); git diff > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            // The same commands can move or swap what a path names, so they
-            // excuse no operand but the fresh one.
-            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t" /tmp/a"#, Block),
-            (
-                r#"t=$(mktemp); git diff > "$t"; rm -f "$t"; rm /tmp/a"#,
-                Block,
-            ),
-            ("git status; rm -f /tmp/a", Block),
-            (r#"t=$(mktemp); git diff > "$t"; rm -f "$t" note.md"#, Block),
-            (
-                r#"t=$(mktemp); git diff > "$t"; rm -f "$t"; rm note.md"#,
-                Block,
-            ),
-            (r#"t=$(mktemp); git diff > note.md; rm -f "$t""#, Block),
-            // A git command that moves or deletes files, or one not listed.
-            (
-                r#"d=$(mktemp -d -p .); git mv note.md "$d"; rm -rf "$d""#,
-                Block,
-            ),
-            (r#"t=$(mktemp); git clean -fd; rm -f "$t""#, Block),
-            (
-                r#"t=$(mktemp); git diff > "$t"; git apply -R "$t"; rm "$t""#,
-                Block,
-            ),
-            (r#"t=$(mktemp); git rm note.md; rm -f "$t""#, Block),
-            // An assignment in front of a command is that command's alone: the
-            // deletion gets the shell's own value.
-            (r#"HOME=$(mktemp -d) git status; rm -rf "$HOME""#, Block),
-            (
-                r#"HOME="$(mktemp -d)" curl -s https://x.dev; rm -rf "$HOME""#,
-                Block,
-            ),
-            (
-                r#"A=1 PWD=$(mktemp -d) gh auth status; rm -rf "$PWD""#,
-                Block,
-            ),
-            (
-                r#"HOME=$(mktemp -d) sh -c 'git status'; rm -rf "$HOME""#,
-                Block,
-            ),
-            (r#"env HOME=$(mktemp -d) git status; rm -rf "$HOME""#, Block),
-            (
-                r#"t=$(mktemp); GH_HOST=x.dev gh pr view 5 > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            // A command that can give the variable another value, or one whose
-            // words arrive on stdin.
-            (r#"t=$(mktemp); ls | while read t; do rm "$t"; done"#, Block),
-            (r#"t=$(mktemp); for t in *.md; do rm "$t"; done"#, Block),
-            (
-                r#"t=$(mktemp); source ./env; git diff > "$t"; rm "$t""#,
-                Block,
-            ),
-            (r#"t=$(mktemp); ls | xargs git add; rm "$t""#, Block),
-            (r#"t=$(mktemp); python3 x.py > "$t"; rm "$t""#, Block),
-            // A trap action with a null redirect or a `[` test.
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null' EXIT"#,
-                Allow,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" >/dev/null 2>&1' EXIT"#,
-                Allow,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2> /dev/null' EXIT"#,
-                Allow,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap '[ -n "$tmp" ] && rm -rf "$tmp"' EXIT"#,
-                Allow,
-            ),
-            (r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" ]' EXIT"#, Block),
-            // A quoted `>` in a message is text, and a path glued to a null
-            // redirect is still a path.
-            (
-                r#"tmp=$(mktemp -d); trap 'echo "$tmp -> removed"; rm -rf "$tmp"' EXIT"#,
-                Allow,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp"; echo "--> cleaned"' EXIT"#,
-                Allow,
-            ),
-            ("trap 'rm -f /tmp/a>/dev/null' EXIT; rm /tmp/b", Block),
-            ("trap 'rm -f /tmp/a 2>/dev/null' EXIT; rm /tmp/b", Block),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null note.md' EXIT"#,
-                Block,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" 2>/dev/null' EXIT; rm note.md"#,
-                Block,
-            ),
-            // `-p` takes the rest of its cluster as the directory.
-            ("rm -f $(mktemp -pVault)", Allow),
-            ("rm -rf $(mktemp -dpVault)", Allow),
-            ("rm -f $(mktemp -Vp .)", Block),
-            ("rm -f $(mktemp -tV)", Block),
-            // A quoted `a=*` is text, not an assignment, unless a trap could
-            // run it.
-            (r#"t=$(mktemp); echo 'a=*' > "$t"; rm -f "$t""#, Allow),
-            (r#"t=$(mktemp); echo "a=*" > "$t"; rm -f "$t""#, Allow),
-            (
-                r#"t=$(mktemp); git log --format='x=*' > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            (
-                r#"t=$(mktemp); printf '%s\n' 'PATH=*' > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-        ];
-        for &(command, expected) in cases {
-            let result =
-                check_destructive_in_vault(command, "/vault", "/vault", &FakeFs::with(&["/tmp"]));
-            assert_eq!(result.outcome, expected, "{command}");
-        }
-    }
-
-    /// With the shell standing in the vault, a variable assigned from a bare
-    /// `$(mktemp …)` in the same command, or such a call as the operand, holds
-    /// only the path `mktemp` just made, so deleting it deletes no vault file,
-    /// whatever the call's options, template or `TMPDIR`. A call the guard does
-    /// not read, a reassignment, an assignment that may not have run, a suffix,
-    /// another operand, or a sibling that is not listed keeps the block.
-    #[test]
-    fn a_fresh_mktemp_path_holds_no_vault_file() {
-        use cadence_hooks_core::Outcome::{Allow, Block};
-        let cases: &[(&str, cadence_hooks_core::Outcome)] = &[
-            // The reports.
-            (r#"t=$(mktemp); echo x > "$t"; rm -f "$t""#, Allow),
-            (r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT"#, Allow),
-            (r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; ls"#, Allow),
-            // The assignment, the call and the quoted operand, in each spelling.
-            (r#"t=$(mktemp); rm -f "$t""#, Allow),
-            (r#"t=$(mktemp -d); rm -rf "$t""#, Allow),
-            ("t=`mktemp`; rm -f \"$t\"", Allow),
-            (r#"t="$(mktemp -d)"; rm -rf "$t""#, Allow),
-            (r#"t=$(mktemp) && rm -f "$t""#, Allow),
-            (r#"t=$(mktemp); printf '%s\n' "$t"; rm -f "$t""#, Allow),
-            (r#"t=$(mktemp); rm -f "${t}""#, Allow),
-            (r#"rm -f "$(mktemp)""#, Allow),
-            (r#"t=$(mktemp -u); rm -f "$t""#, Allow),
-            (r#"t=$(mktemp --suffix=.md); rm -f "$t""#, Allow),
-            // A `V` in a long option's value is not GNU's `-V`.
-            (r#"rm -f $(mktemp --suffix=-V)"#, Allow),
-            (r#"t=$(mktemp --); rm -f "$t""#, Allow),
-            (r#"tmp=$(mktemp -d); trap 'rm -rf "${tmp}"' EXIT"#, Allow),
-            // An unquoted operand. A call that ends the segment loses its `)`
-            // to the group-closer trim and splits at its blanks, so it is put
-            // back together; one that does not is one word already.
-            (r#"t=$(mktemp); rm -f $t"#, Allow),
-            (r#"rm -f $(mktemp)"#, Allow),
-            (r#"rm -rf $(mktemp -d)"#, Allow),
-            (r#"rm -rf $(mktemp -d) 2>/dev/null"#, Allow),
-            (
-                r#"tmp=$(mktemp); echo x > "$tmp"; cat "$tmp"; rm -f $tmp"#,
-                Allow,
-            ),
-            (r#"tmp=$(mktemp); trap 'rm -f $tmp' EXIT"#, Allow),
-            // `mktemp` only makes a new path, wherever its options, template
-            // or `TMPDIR` put it.
-            (r#"t=$(mktemp -t note.XXXX); rm -f "$t""#, Allow),
-            (r#"t=$(mktemp -d -t note); rm -rf "$t""#, Allow),
-            (r#"t=$(mktemp -p .); rm "$t""#, Allow),
-            (r#"t=$(mktemp -dp .); rm -rf "$t""#, Allow),
-            (r#"t=$(mktemp -p.); rm "$t""#, Allow),
-            (r#"t=$(mktemp --tmpdir); rm "$t""#, Allow),
-            (r#"t=$(mktemp --tmp); rm "$t""#, Allow),
-            (r#"t=$(mktemp --tmpdir=.); rm "$t""#, Allow),
-            (r#"t=$(mktemp note.XXXX); rm "$t""#, Allow),
-            (r#"t=$(mktemp -d note.XXXX); rm -rf "$t""#, Allow),
-            (r#"rm -f $(mktemp -p .)"#, Allow),
-            (r#"TMPDIR=. mktemp; rm -f "$(mktemp)""#, Allow),
-            // What fills the path: a fresh redirect on an inert verb, and a
-            // bare call with no redirect.
-            (
-                r#"t=$(mktemp); echo x >> "$t"; cat "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            (r#"t=$(mktemp); cat note.md > "$t"; rm -f "$t""#, Allow),
-            // A second command inside a substitution that is not a `mktemp`
-            // call leaves the reading on.
-            (
-                r#"t=$(mktemp); echo "$(ls; pwd)" > "$t"; rm -f "$t""#,
-                Allow,
-            ),
-            ("mktemp; rm /tmp/x", Allow),
-            ("mktemp -t /vault/x.XXXX; rm /tmp/x", Allow),
-            // A trap whose action hands its commands only variables, deleting
-            // or not; the walk judges those commands where they stand.
-            (
-                r#"tmp=$(mktemp -d); trap 'echo "$tmp"' EXIT; rm -rf "$tmp""#,
-                Allow,
-            ),
-            // No assignment, so the variable is not read.
-            (r#"rm -f "$t""#, Block),
-            (r#"trap 'rm -rf "$tmp"' EXIT"#, Block),
-            // A `/` in the call is only where the new path goes.
-            (r#"t=$(mktemp -p /vault/x); rm "$t""#, Allow),
-            (r#"t=$(mktemp --tmpdir=/vault); rm "$t""#, Allow),
-            (r#"t=$(mktemp /tmp/x.XXXX); rm "$t""#, Allow),
-            (r#"t=$(mktemp -t /tmp/x.XXXX); rm "$t""#, Allow),
-            (r#"t=$(mktemp /tmp/x.XXXX)/note.md; rm "$t""#, Block),
-            // A `TMPDIR` assignment is a sibling that is not inert, and a call
-            // behind a `TMPDIR=` prefix is not read.
-            (r#"TMPDIR=.; t=$(mktemp); rm "$t""#, Block),
-            (r#"export TMPDIR=.; t=$(mktemp); rm "$t""#, Block),
-            (r#"t=$(TMPDIR=. mktemp); rm "$t""#, Block),
-            // A reassignment a segment shows is a sibling that is not inert.
-            (r#"t=$(mktemp); t=note.md; rm "$t""#, Block),
-            (r#"t=$(mktemp); t+=note.md; rm "$t""#, Block),
-            (r#"t=$(mktemp); read t; rm "$t""#, Block),
-            (r#"t=$(mktemp); echo $((t=5)); rm "$t""#, Block),
-            (r#"t=$(mktemp); : $((t = 5)); rm "$t""#, Block),
-            (r#"t=$(mktemp); (( t = 5 )); rm "$t""#, Block),
-            (r#"t=$(mktemp); u=$(date); rm "$u""#, Block),
-            (
-                r#"tmp=$(mktemp -d); tmp=note.md; trap 'rm -rf "$tmp"' EXIT"#,
-                Block,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT; tmp=note.md"#,
-                Block,
-            ),
-            // A reassignment the walk cannot see as one (`assigns_unseen`):
-            // `printf -v`, and a bare `*`, which is a glob.
-            (r#"t=$(mktemp); printf -v t note.md; rm "$t""#, Block),
-            (r#"t=$(mktemp); printf -vt note.md; rm "$t""#, Block),
-            (r#"t=$(mktemp -d); trap 'rm -rf $t' EXIT; t=*"#, Block),
-            (r#"t=$(mktemp -d); trap 'rm -rf $t' EXIT; t="*""#, Block),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT; ls; tmp=*"#,
-                Block,
-            ),
-            // The `*` can sit before a terminator, or be a trap's whole action.
-            (r#"t=$(mktemp -d); trap 'rm -rf $t' EXIT; t=*; ls"#, Block),
-            (r#"t=$(mktemp -d); trap 'rm -rf $t' EXIT; t=*&& ls"#, Block),
-            (r#"t=$(mktemp -d); trap 'rm -rf $t' EXIT; t=*|cat"#, Block),
-            ("t=$(mktemp -d); trap 'rm -rf $t' EXIT\nt=*\nls", Block),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT; trap 'tmp=*' INT"#,
-                Block,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf $tmp' EXIT; trap "tmp=*" INT"#,
-                Block,
-            ),
-            // A `*` that is not a whole value assigned to a name is not one.
-            (r#"t=$(mktemp); echo a=*.md > "$t"; rm -f "$t""#, Allow),
-            (r#"t=$(mktemp); echo "x =* y" > "$t"; rm -f "$t""#, Allow),
-            // An assignment that may not have run (`assigns_unseen`: a
-            // parameter default, an `&&` or `||` before it), one that does not
-            // reach the deletion (a subshell, a prefix), or one that is not the
-            // bare call (an append, a suffix).
-            (r#"t=${t:-$(mktemp)}; rm -f "$t""#, Block),
-            (r#": ${t:=$(mktemp)}; rm -f "$t""#, Block),
-            (r#"[ -n "$t" ] || t=$(mktemp); rm -f "$t""#, Block),
-            (r#"false && t=$(mktemp); rm -f "$t""#, Block),
-            (r#"[ -z "$t" ] && t=$(mktemp); rm -f "$t""#, Block),
-            (r#"[ -n "$t" ] || t=$(mktemp) && rm -f "$t""#, Block),
-            (r#"t=$(mktemp); rm -f "${t:-note.md}""#, Block),
-            (r#"(t=$(mktemp)); rm -f "$t""#, Block),
-            (r#"t=$(mktemp) rm -f "$t""#, Block),
-            (r#"t+=$(mktemp); rm -f "$t""#, Block),
-            (r#"t=$(mktemp -d)/x; rm -rf "$t""#, Block),
-            // Only the path itself is read, quoted or not, and every operand
-            // must be one.
-            (r#"t=$(mktemp -d); rm -rf "$t"/x"#, Block),
-            (r#"t=$(mktemp); rm -rf $t/x"#, Block),
-            (r#"rm -rf $(mktemp -d)/x"#, Block),
-            (r#"rm -rf $(mktemp -d)x"#, Block),
-            (r#"t=$(mktemp -d -t "$(cat note.md)"); rm -rf "$t""#, Block),
-            (r#"t=$(mktemp); rm -f "$t" note.md"#, Block),
-            (r#"rm -rf $(mktemp -d) note.md"#, Block),
-            // A call that prints text, not a path, is not put back together,
-            // and a quoted word is a file name, not a call.
-            (r#"rm -f $(mktemp --help)"#, Block),
-            (r#"rm -f $(mktemp --ver)"#, Block),
-            (r#"rm -f $(mktemp -V)"#, Block),
-            (r#"rm -f $(mktemp -dV)"#, Block),
-            (r#"rm -f '$(mktemp' '-d)'"#, Block),
-            // A call that runs a second command deletes what that prints too.
-            (r#"rm -rf $(mktemp -d; ls)"#, Block),
-            (r#"rm -rf $(mktemp -d && pwd)"#, Block),
-            (r#"rm -f $(mktemp & echo note.md)"#, Block),
-            (r#"rm -f $(mktemp | cat)"#, Block),
-            ("rm -rf $(mktemp -d\nls)", Block),
-            (r#"rm -rf $( mktemp -d; ls )"#, Block),
-            // Every call is read, not only the first.
-            (r#"rm -rf $(mktemp -d) $(mktemp -d; ls)"#, Block),
-            (r#"sh -c 'rm -rf $(mktemp -d; ls)'"#, Block),
-            (r#"t=$(mktemp); rm -f "$t" "$u""#, Block),
-            (r#"t=$(mktemp); rm -f "$t"; rm note.md"#, Block),
-            // A sibling that moves, copies or links files, or a redirect to
-            // anything but the fresh path.
-            (
-                r#"tmp=$(mktemp -d); mv note.md "$tmp"; rm -rf "$tmp""#,
-                Block,
-            ),
-            (r#"tmp=$(mktemp -d); cp -r . "$tmp"; rm -rf "$tmp""#, Block),
-            (r#"tmp=$(mktemp -d); cd "$tmp"; rm -rf "$tmp""#, Block),
-            (
-                r#"tmp=$(mktemp -d); ln -s $PWD "$tmp/l"; rm -rf "$tmp""#,
-                Block,
-            ),
-            (
-                r#"t=$(mktemp); echo x > "$t"; echo y > note.md; rm -f "$t""#,
-                Block,
-            ),
-            (r#"t=$(mktemp); tee "$t" < note.md; rm -f "$t""#, Block),
-            ("mktemp > note.md; rm /tmp/x", Block),
-            ("mktemp -t > note.md; rm /tmp/x", Block),
-            // A trap whose action hands a command a path or a redirect, or
-            // runs a command the walk does not pass.
-            (r#"tmp=$(mktemp -d); trap 'rm -rf build' EXIT"#, Block),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp"; rm note.md' EXIT"#,
-                Block,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" note.md' EXIT"#,
-                Block,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'rm -rf "$tmp" > note.md' EXIT"#,
-                Block,
-            ),
-            (
-                r#"tmp=$(mktemp -d); trap 'mv "$x" "$tmp"' EXIT; rm -rf "$tmp""#,
-                Block,
-            ),
-            (r#"tmp=$(mktemp -d); trap 'git rm -rf "$tmp"' EXIT"#, Block),
-            (
-                r#"tmp=$(mktemp -d); trap "$cleanup" EXIT; rm -rf "$tmp""#,
-                Block,
-            ),
-            (r#"tmp=$(mktemp -d); trap 'rm -rf "$1"' EXIT"#, Block),
-            (r#"tmp=$(mktemp -d); trap 'rm -rf $' EXIT"#, Block),
-        ];
-        for &(command, expected) in cases {
-            let result =
-                check_destructive_in_vault(command, "/vault", "/vault", &FakeFs::with(&["/tmp"]));
-            assert_eq!(result.outcome, expected, "cwd=/vault: {command}");
-        }
-        // From a vault subdirectory the same.
-        for command in [
-            r#"t=$(mktemp); echo x > "$t"; rm -f "$t""#,
-            r#"t=$(mktemp); rm -f $t"#,
-        ] {
-            let result =
-                check_destructive_in_vault(command, "/vault/notes", "/vault", &FakeFs::default());
-            assert_eq!(result.outcome, Allow, "cwd=/vault/notes: {command}");
         }
     }
 
@@ -4595,7 +3456,7 @@ mod tests {
             // The canonical null-delimited idiom, wrapped: the script reads
             // its operands from `"$@"`, so no delete verb is ever spelled at
             // an executable position the head scan can see.
-            r#"xargs -0 sh -c 'rm "$@"' _"#,
+            r#"xargs -0 sh -c 'rm note.md' _"#,
             "xargs -I{} sh -c 'rm note.md'",
             "xargs -n1 sh -c 'rm note.md'",
             // Stacked runners, and a runner mixed with a transparent prefix

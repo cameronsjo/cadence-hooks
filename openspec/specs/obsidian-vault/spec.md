@@ -47,7 +47,7 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **THEN** the hook exits 2
 
 ### Requirement: Ordinary commands are allowed
-`trash-guard` is wired with no prefilter, so it SHALL stay a silent allow on ordinary commands. A deleting word used as an argument, a word that merely contains `rm`, a non-deleting command naming a vault path, `mv` into `.trash/`, `find` without `-delete`, and a delete whose every operand resolves outside the vault MUST all be allowed, even from a cwd inside the vault.
+`trash-guard` is wired with no prefilter, so it SHALL stay a silent allow on ordinary commands. A deleting word used as an argument, a word that merely contains `rm`, a non-deleting command naming a vault path, `mv` into `.trash/`, `find` without `-delete`, and a delete whose every operand resolves outside the vault MUST all be allowed, from a cwd inside the vault too and whatever else the command runs.
 
 #### Scenario: Look-alike commands in the vault
 - **WHEN** the cwd is the vault and a Bash call runs `npm run format`, `terraform destroy` or `echo RM note.md`
@@ -61,8 +61,12 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 - **WHEN** the cwd is the vault and a Bash call runs `rm /tmp/scratch.txt`
 - **THEN** the hook exits 0
 
+#### Scenario: Delete outside the vault beside another command
+- **WHEN** the cwd is the vault and a Bash call runs `npm test && rm -rf /tmp/out`, `rm -rf /tmp/build-*`, `find /tmp/x -name "*.log" -delete`, `git -C /tmp/repo rm -r old` or `mv note.md .trash/ && rm /tmp/scratch`
+- **THEN** the hook exits 0
+
 ### Requirement: What the guard cannot read is allowed
-`trash-guard` SHALL block only on a verb and operand it read exactly. A verb built by a substitution the guard cannot read (`$(which rm) x`), a body bash does not run (`trap 'rm x'` with no signal, which installs nothing), a deleting binary outside its verb list (`srm`), a runner option it cannot classify (`nice --bogus rm x`), and a relative delete after a `cd` it cannot place (`cd "$D"`, `cd -`) MUST be judged on what was read and otherwise allowed.
+`trash-guard` SHALL block only on a verb and operand it read exactly: a literal path in the vault or a parent of it, a relative glob or a `find` start path in the vault, or a word whose literal part is already in the vault. A variable, `xargs` input, what a substitution prints, a verb or runner option it cannot read, a deleting binary outside its verb list (`srm`), a link another command makes, and a nest too deep to expand MUST be passed over.
 
 #### Scenario: Unlisted deleting binary
 - **WHEN** the cwd is the vault and a Bash call runs `srm note.md`
@@ -71,6 +75,22 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 #### Scenario: Plain cd moves the operand
 - **WHEN** the cwd is `/home/me` and a Bash call runs `cd /vault && rm note.md`
 - **THEN** the hook exits 2, judging `note.md` inside the vault
+
+#### Scenario: Unknown operand
+- **WHEN** the cwd is the vault and a Bash call runs `rm -rf "$B"`, `ls | xargs rm`, `for f in *.md; do rm "$f"; done`, `rm -f $(cat list)` or `ln -s /vault /tmp/l; rm -rf /tmp/l/`
+- **THEN** the hook exits 0
+
+#### Scenario: Temp path from mktemp
+- **WHEN** the cwd is the vault and a Bash call runs `t=$(mktemp); git diff > "$t"; rm -f "$t"` or `t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; cp -r . "$t"`
+- **THEN** the hook exits 0
+
+#### Scenario: Glob or start path in the vault
+- **WHEN** the cwd is the vault and a Bash call runs `rm *.md`, `find . -name "*.tmp" -delete` or `find -name x -delete`
+- **THEN** the hook exits 2
+
+#### Scenario: Literal part in the vault
+- **WHEN** the cwd is the vault and a Bash call runs `rm "notes/$f"`, `f=note.md; rm "$f"` or `xargs rm note.md`
+- **THEN** the hook exits 2
 
 ### Requirement: Clobbering redirects over vault files
 `trash-guard` SHALL block a `>` or `>|` redirect (including `: > file`, inside `sh -c` or a substitution, and after brace expansion of the target) whose target resolves to an existing file in the vault, with a message suggesting a move to `.trash/` and `>>` or a new filename. An append (`>>`), a redirect creating a new file, and a redirect outside the vault MUST be allowed.
@@ -105,40 +125,6 @@ A verb SHALL count only where the shell runs it: at the head of a segment or as 
 #### Scenario: Patch rename into the trash
 - **WHEN** an `apply_patch` moves `/vault/note.md` to `/vault/.trash/note.md`
 - **THEN** the hook exits 0
-
-### Requirement: A fresh mktemp path holds no vault file
-From a cwd inside the vault, `trash-guard` SHALL read a bare `$(mktemp …)` operand, or a variable the command assigned from one or a backtick `mktemp`, quoted or not, as a fresh path holding no vault file, whatever its options, template or `TMPDIR`, and allow deleting it and what makes or fills it. A call it does not read, a reassignment, an assignment that may be skipped, a suffix, an operand that may be a vault file and any sibling not inert or listed below MUST keep the block.
-
-#### Scenario: Fresh path made, filled and deleted
-- **WHEN** the cwd is the vault and a Bash call runs `t=$(mktemp); echo x > "$t"; rm -f "$t"`, `tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT`, `t=$(mktemp); rm -f $t`, `t=$(mktemp /tmp/x.XXXX); rm "$t"`, `tmp=$(mktemp -d); trap '[ -n "$tmp" ] && rm -rf "$tmp" 2>/dev/null' EXIT` or `t=$(mktemp -p .); rm "$t"`
-- **THEN** the hook exits 0
-
-#### Scenario: A call the guard does not read
-- **WHEN** the cwd is the vault and a Bash call runs `rm -f $(mktemp $opts)` (a `$` in the call), `t=$(TMPDIR=. mktemp); rm "$t"` (a word before `mktemp`) or `rm -f $(mktemp --help)` (the call prints text, not a path)
-- **THEN** the hook exits 2
-
-#### Scenario: A variable that may not hold the fresh path
-- **WHEN** the cwd is the vault and a Bash call runs `t=$(mktemp); t=note.md; rm "$t"`, `t=$(mktemp -d); trap 'rm -rf $t' EXIT; t=*` or `tmp=$(mktemp -d); mv note.md "$tmp"; rm -rf "$tmp"`
-- **THEN** the hook exits 2
-
-### Requirement: Commands that use a fresh mktemp path
-When every deletion in a command is of a fresh `mktemp` path, `trash-guard` SHALL also pass a sibling that cannot move a file into it: `gh`, `curl`, `jq`, `yq`, `date`, `stat`, `du`, text filters (`grep`, `sed`, `sort`), and `git` where the subcommand reads, commits, clones, sends or lists refs. Each output redirect of such a sibling MUST be to a fresh `mktemp` path or `/dev/null`. Any other sibling MUST keep the block.
-
-#### Scenario: A temp file filled by git or sent by gh
-- **WHEN** the cwd is the vault and a Bash call runs `t=$(mktemp); git diff > "$t"; wc -l "$t"; rm -f "$t"` or `body=$(mktemp); printf hi > "$body"; gh pr create --body-file "$body"; rm -f "$body"`
-- **THEN** the hook exits 0
-
-#### Scenario: The same sibling beside another deletion
-- **WHEN** the cwd is the vault and a Bash call runs `t=$(mktemp); git diff > "$t"; rm -f "$t" note.md` or `t=$(mktemp); git diff > "$t"; rm -f "$t" /tmp/a`
-- **THEN** the hook exits 2
-
-#### Scenario: A mktemp call assigned for one command only
-- **WHEN** the cwd is the vault and a Bash call runs `HOME=$(mktemp -d) git status; rm -rf "$HOME"`
-- **THEN** the hook exits 2, because the deletion gets the shell's own `$HOME`
-
-#### Scenario: A sibling that can move a note or set the variable
-- **WHEN** the cwd is the vault and a Bash call runs `d=$(mktemp -d); mv note.md "$d"; rm -rf "$d"`, `t=$(mktemp); git clean -fd; rm -f "$t"` or `t=$(mktemp); ls | while read t; do rm "$t"; done`
-- **THEN** the hook exits 2
 
 ### Requirement: Protected guard
 `trash-guard` is a protected, security-critical guard: `CADENCE_DISABLE` MUST NOT turn it off. `CADENCE_BYPASS=1` keeps its general meaning.
@@ -184,33 +170,6 @@ From a cwd inside the vault, `trash-guard` SHALL judge a deletion that a script 
 - **WHEN** the cwd is the vault, `/tmp` exists, and a Bash call runs `cd /tmp && sh -c 'rm -rf build'`
 - **THEN** the hook exits 0
 
-### Requirement: What a wrapper does not hand to the operand walk
-A deletion the guard reads behind a wrapper SHALL keep the cwd verdict, a block, when the wrapper sits behind `xargs`, runs `find`, `git rm` or `eval`, runs `cd`, `pushd` or `popd` in its script, follows `ln`, `mv`, or a `cd` the walk cannot place, or has a script too deep to read in full beside a deletion the guard read. After a `cd`, so SHALL one where the wrapper has a directory or login option (`env -C`, `sudo -i`), and one with such an option inside or beside a wrapper.
-
-#### Scenario: Wrapper changes directory itself
-- **WHEN** the cwd is the vault and a Bash call runs `cd /tmp && sh -c 'cd /vault; rm x.md'`
-- **THEN** the hook exits 2
-
-#### Scenario: Wrapper moves by its own option
-- **WHEN** the cwd is the vault, `/tmp` exists, and a Bash call runs `cd /tmp && env -C /vault sh -c 'rm x.md'`
-- **THEN** the hook exits 2
-
-#### Scenario: Wrapper runs find
-- **WHEN** the cwd is the vault and a Bash call runs `runuser -u root find . -exec rm {} +`
-- **THEN** the hook exits 2
-
-#### Scenario: Deletion moves by its own option beside a wrapper
-- **WHEN** the cwd is the vault, `/tmp` exists, and a Bash call runs `cd /tmp && flock /tmp/l echo hi; env -C /vault rm x.md`
-- **THEN** the hook exits 2
-
-#### Scenario: Sibling re-points an operand
-- **WHEN** the cwd is the vault and a Bash call runs `ln -s /vault /tmp/l; sh -c 'rm -rf /tmp/l/note.md'`
-- **THEN** the hook exits 2
-
-#### Scenario: Wrapped delete behind xargs
-- **WHEN** the cwd is the vault and a Bash call runs `echo note.md | xargs flock /tmp/l rm`
-- **THEN** the hook exits 2
-
 ### Requirement: A git rm that leaves the file on disk is allowed
 A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined short flag such as `-rn`) among its options leaves the file on disk, so `trash-guard` SHALL allow it. Git reads those flags in any order with `-r`, `-q` and `-f`, ahead of any `--` or `--end-of-options`, and as unambiguous prefixes (`--cach`, `--dry`); a later `--no-cached` or `--no-dry-run` undoes its flag.
 
@@ -244,15 +203,19 @@ A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined s
 - **THEN** the hook exits 2, because the command is not plain
 
 ### Requirement: The --cached exemption applies only to a plain command
-`trash-guard` SHALL honor `--cached` and `-n`/`--dry-run` only when every word of the `git rm` command is plain text (letters, digits, `._/@:+=,%-` and a leading `~/`, optionally quoted or backslash-escaped) and no `xargs` runs it. A `find -exec` action or any other shell syntax MUST be read as a deletion.
+`trash-guard` SHALL honor `--cached` and `-n`/`--dry-run` only when every word of the `git rm` command is plain text (letters, digits, `._/@:+=,%-` and a leading `~/`, optionally quoted or backslash-escaped) and no `xargs` runs it, so any path such a command names is judged. A `find -exec` action or any other shell syntax MUST be read as a deletion.
 
 #### Scenario: Plain command behind a runner or from outside the vault
 - **WHEN** a Bash call runs `sudo git rm --cached note.md` in the vault, or `git rm -r --cached ~/Documents` from `/home/me`
 - **THEN** the hook exits 0
 
 #### Scenario: Shell syntax or xargs around a --cached
-- **WHEN** the cwd is the vault and a Bash call runs `git rm --cached --ignore-unmatch note.md '>' --no-cached`, `git rm --ignore-unmatch '\--cached' note.md`, `git ls-files -z | xargs -0 git rm --cached` or `find . -exec git rm --cached {} \;`
+- **WHEN** the cwd is the vault and a Bash call runs `git rm --cached --ignore-unmatch note.md '>' --no-cached`, `git rm --ignore-unmatch '\--cached' note.md`, `git ls-files | xargs git rm --cached note.md` or `find . -exec git rm --cached {} \;`
 - **THEN** the hook exits 2
+
+#### Scenario: xargs git rm that names no path
+- **WHEN** the cwd is the vault and a Bash call runs `git ls-files -z | xargs -0 git rm --cached`
+- **THEN** the hook exits 0
 
 ### Requirement: Single-writer git guard for vault working tree
 `obsidian vault-git-guard` SHALL, when `OBSIDIAN_VAULT` is non-empty, block (exit 2) Bash `git` writes or unrecognised verbs targeting the vault unless every target path resolves under `<vault>/.claude/`. Read-only verbs, `git pull --ff-only`, non-destructive `git push`, and leading `CLAUDE_VAULT_GIT_OVERRIDE=1` MUST be allowed; `CADENCE_DISABLE` MUST NOT turn it off.
@@ -299,3 +262,18 @@ A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined s
 #### Scenario: Git between two heredocs with one marker
 - **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call writes a file from a heredoc ending in `EOF`, then runs `git add .`, then `git commit` with a second `EOF` heredoc message
 - **THEN** the hook exits 2 for the `git add .`
+
+### Requirement: A relative deletion is judged where a directory change puts it
+`trash-guard` SHALL read a relative operand from the directory a literal `cd` or `pushd` earlier in the command puts it in, also inside a subshell, a substitution or, from a cwd in the vault, a wrapper's script. After a change it cannot follow (`cd "$D"`, `cd -`, a `cd` in an `if`, `env -C`), the operand MUST be passed over, unless every directory it may run in is in the vault. A `cd` into a missing directory that no earlier command could have made leaves it where the shell started.
+
+#### Scenario: Plain cd out of the vault
+- **WHEN** the cwd is the vault, `/tmp` exists, and a Bash call runs `cd /tmp || exit 1; rm -rf build`, `bash -c 'cd /tmp && rm -rf build'` or `mkdir -p /tmp/w && cd /tmp/w && rm -rf build`
+- **THEN** the hook exits 0
+
+#### Scenario: A cd the guard cannot follow
+- **WHEN** the cwd is the vault and a Bash call runs `cd "$D" && rm -rf build` or `cd /tmp && cd - && rm -rf build`
+- **THEN** the hook exits 0
+
+#### Scenario: A cd that fails
+- **WHEN** the cwd is the vault, `/gone` does not exist, and a Bash call runs `cd /gone; rm note.md`
+- **THEN** the hook exits 2
