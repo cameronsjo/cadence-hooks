@@ -80,10 +80,12 @@ pub struct Review {
 
 /// Whether the important findings a snapshot counts are open.
 ///
-/// forgectl sums `imp` over every marker at the head and does not drop one its
-/// reviewer has since replaced. With one marker the sum is that marker's own
-/// count. With several, a reviewer may have cleared the finding at this same
-/// head, so the guard asks GitHub which marker is each reviewer's newest.
+/// The snapshot's sum cannot settle it, whatever `at_head` says. forgectl adds
+/// up every marker it counted, one its reviewer has since replaced included; it
+/// does not count a joined marker (`pr-reviewer+security-reviewer`), so a
+/// re-review posted as one is missing; and a marker posted since the last poll
+/// is missing too. So the guard asks GitHub which marker is each reviewer's
+/// newest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Imp {
     /// No important finding, or each was cleared by its reviewer.
@@ -94,18 +96,17 @@ pub enum Imp {
     Unread,
 }
 
-/// Read [`Imp`] from a snapshot. `ask` runs only when the sum cannot settle it
-/// and answers whether findings are open, `None` when it cannot say.
+/// Read [`Imp`] from a snapshot. `ask` answers whether findings are open at
+/// the head, `None` when it cannot say. It runs only when `imp` is above zero
+/// and `crit`, which blocks on the sum alone, is not.
 fn read_imp(review: Option<&Review>, ask: impl FnOnce() -> Option<bool>) -> Imp {
-    match review {
-        // `crit` already blocks on the sum, so there is nothing to ask.
-        Some(r) if r.at_head > 1 && r.imp > 0 && r.crit == 0 => match ask() {
-            Some(true) => Imp::Open,
-            Some(false) => Imp::Clear,
-            None => Imp::Unread,
-        },
-        Some(r) if r.at_head > 0 && r.imp > 0 => Imp::Open,
-        _ => Imp::Clear,
+    if !review.is_some_and(|r| r.at_head > 0 && r.imp > 0 && r.crit == 0) {
+        return Imp::Clear;
+    }
+    match ask() {
+        Some(true) => Imp::Open,
+        Some(false) => Imp::Clear,
+        None => Imp::Unread,
     }
 }
 
@@ -181,13 +182,18 @@ pub fn judge(
     }
     let imp = read_imp(snap.review.as_ref(), || ask(head));
     match &snap.review {
-        Some(r) if r.at_head > 0 && (r.crit > 0 || imp == Imp::Open) => {
+        Some(r) if r.at_head > 0 && r.crit > 0 => {
             problems.push(format!(
                 "the review at the head found crit={} imp={}",
                 r.crit, r.imp
             ));
         }
-        Some(r) if r.at_head > 0 => {}
+        Some(r) if r.at_head > 0 => {
+            // No count: the sum can include a marker that was replaced.
+            if imp == Imp::Open {
+                problems.push("a review at the head has open important findings".into());
+            }
+        }
         _ => problems.push("no cadence-review marker from your login counts at the head".into()),
     }
     if snap.citl {
@@ -414,9 +420,9 @@ impl Check for GuardGhMerge {
             Verdict::Clear => CheckResult::allow(),
             Verdict::ImpUnread => CheckResult::nudge(format!(
                 "guard-gh-merge: a cadence-review marker at the head of {pr} reports important \
-                 findings, and the reviews could not be read to see whether that reviewer has \
-                 cleared them. Before merging, check that each reviewer's newest marker says \
-                 `crit=0 imp=0`."
+                 findings, and the PR's reviews could not be matched to that head to see whether \
+                 they were cleared. Before merging, run `forgectl events poll --once` and check \
+                 that each reviewer's newest marker says `crit=0 imp=0`."
             )),
             Verdict::Unknown(why) => CheckResult::nudge(format!(
                 "guard-gh-merge: {why}, so checks and review at the head were not checked before \
@@ -475,29 +481,23 @@ mod tests {
     }
 
     #[test]
-    fn one_marker_with_an_important_finding_is_unsafe() {
-        assert_eq!(
-            problems(judged(&reviewed(1, 0, 1), None, NOW)),
-            ["the review at the head found crit=0 imp=1"]
-        );
-    }
-
-    #[test]
-    fn several_markers_are_read_before_an_important_finding_counts() {
-        let s = reviewed(2, 0, 1);
-        let ask = |answer| {
-            judge(&s, None, NOW, move |head| {
-                assert_eq!(head, HEAD);
-                answer
-            })
-        };
-        assert_eq!(
-            problems(ask(Some(true))),
-            ["the review at the head found crit=0 imp=1"]
-        );
-        // The reviewer replaced its finding at this same head.
-        assert_eq!(ask(Some(false)), Verdict::Clear);
-        assert_eq!(ask(None), Verdict::ImpUnread);
+    fn an_important_finding_counts_only_while_it_is_open() {
+        // One marker too: its replacement may be joined or newer than the poll.
+        for at_head in [1, 2] {
+            let s = reviewed(at_head, 0, 1);
+            let ask = |answer| {
+                judge(&s, None, NOW, move |head| {
+                    assert_eq!(head, HEAD);
+                    answer
+                })
+            };
+            assert_eq!(
+                problems(ask(Some(true))),
+                ["a review at the head has open important findings"]
+            );
+            assert_eq!(ask(Some(false)), Verdict::Clear);
+            assert_eq!(ask(None), Verdict::ImpUnread);
+        }
     }
 
     #[test]

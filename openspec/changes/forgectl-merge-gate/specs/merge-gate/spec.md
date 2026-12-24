@@ -15,18 +15,18 @@ With a snapshot of an open PR polled under 10 minutes ago, the gate SHALL block 
 - **THEN** the merge is blocked and the message says `checks at the head are FAILURE`
 
 ### Requirement: Merge gate counts only open important findings
-The gate SHALL block when the snapshot's `crit` is above 0, or when its one marker at the head has `imp` above 0. When several markers sum to `imp` > 0 and `crit` = 0, it SHALL read the PR's reviews from github.com and block only if a marker with findings at that head is still its reviewer's newest. When it cannot read them, or the head moved, it SHALL allow with a nudge unless another fact blocks.
+The gate SHALL block when the snapshot's `crit` is above 0. When its `imp` is above 0 and `crit` is 0, it SHALL read the PR's reviews from github.com and block only if a marker with findings at that head is still its reviewer's newest. When it cannot read them, the head moved, or no marker there reports findings, it SHALL allow with a nudge unless another fact blocks.
 
-#### Scenario: One marker with an important finding
-- **WHEN** the snapshot has one marker at the head with `imp` 1 and nothing else is wrong
-- **THEN** the merge is blocked and the message says `the review at the head found crit=0 imp=1`
+#### Scenario: Open important finding
+- **WHEN** the snapshot's marker at the head has `imp` 1, it is that reviewer's newest, and nothing else is wrong
+- **THEN** the merge is blocked and the message says `a review at the head has open important findings`
 
 #### Scenario: Finding cleared at the same head
-- **WHEN** two markers at the head sum to `imp` 1 and the second is the same reviewer's clean marker
+- **WHEN** the snapshot says `imp` 1 and the same reviewer has since posted a clean marker at that head, alone or joined with another
 - **THEN** the hook exits 0 with no output
 
 #### Scenario: Reviews unreadable
-- **WHEN** two markers at the head sum to `imp` 1 and `gh` fails
+- **WHEN** the snapshot says `imp` 1 and `gh` fails
 - **THEN** the merge is allowed and a nudge says to check each reviewer's newest marker
 
 ### Requirement: Merge gate reads --match-head-commit as a prefix

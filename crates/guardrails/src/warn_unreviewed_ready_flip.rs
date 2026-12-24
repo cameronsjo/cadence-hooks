@@ -197,14 +197,27 @@ struct OpenFinding {
 /// stays open until the seat that made it reviews again. A joined marker is
 /// the newest word of each seat it names. A seat's later marker at the same
 /// head replaces its earlier one, which is how a re-review or a dismissal the
-/// operator agreed to is recorded.
-fn open_findings(reviews: &[ParsedReview]) -> Vec<OpenFinding> {
+/// operator agreed to is recorded. A clean marker for an earlier `head` does
+/// not: a review started before a push can post after the one that followed it.
+///
+/// Only the newest 100 reviews are read ([`PR_STATE_QUERY`]), so a finding
+/// older than that is not seen.
+fn open_findings(reviews: &[ParsedReview], head: &str) -> Vec<OpenFinding> {
     // Reviews arrive oldest first, so a later one replaces the earlier.
     let mut newest: BTreeMap<String, usize> = BTreeMap::new();
     for (i, review) in reviews.iter().enumerate() {
-        if let Some(marker) = own_marker(review) {
-            for seat in marker["reviewer"].split('+') {
-                newest.insert(base_seat(seat).to_string(), i);
+        let Some(marker) = own_marker(review) else {
+            continue;
+        };
+        let late_and_clean = is_clean(&marker) && &marker["head"] != head;
+        for seat in marker["reviewer"].split('+') {
+            let seat = base_seat(seat).to_string();
+            let at_head = newest
+                .get(&seat)
+                .and_then(|&j| own_marker(&reviews[j]))
+                .is_some_and(|m| &m["head"] == head);
+            if !(late_and_clean && at_head) {
+                newest.insert(seat, i);
             }
         }
     }
@@ -644,7 +657,8 @@ fn has_approval_signal(reviews: &[ParsedReview], head: &str, author: &str) -> bo
     let formal_approved = reviews
         .iter()
         .any(|r| r.login != author && r.state == "APPROVED" && r.commit_id == head);
-    formal_approved || (has_clean_review_marker(reviews, head) && open_findings(reviews).is_empty())
+    formal_approved
+        || (has_clean_review_marker(reviews, head) && open_findings(reviews, head).is_empty())
 }
 
 /// Did the signed-in account post a clean marker at `head` from a code or
@@ -677,14 +691,16 @@ fn open_findings_sentence(findings: &[OpenFinding], head: &str) -> String {
     format!(
         " A reviewer's newest `cadence-review` marker still reports findings: {listed}. Another \
          reviewer's clean marker or a new push does not clear them. Fix them, have the same \
-         reviewer check again, and post its new marker."
+         reviewer check again, and post its new marker. If the operator agreed to dismiss a \
+         finding, post that reviewer's marker again without it."
     )
 }
 
 /// Is a marker at `head` that reports findings still its reviewer's newest?
 ///
-/// For `guard-gh-merge`, whose snapshot only sums counts over every marker at
-/// the head. `None` when gh does not answer or the PR is no longer at `head`.
+/// For `guard-gh-merge`, whose snapshot counted findings at `head`. `None`
+/// when gh does not answer, the PR is no longer at `head`, or no marker there
+/// reports findings: the snapshot saw one, so these are not the same markers.
 pub(crate) fn findings_are_open(
     gh: &dyn GhRunner,
     repo: &QueryRepo,
@@ -692,7 +708,16 @@ pub(crate) fn findings_are_open(
     head: &str,
 ) -> Option<bool> {
     let state = fetch_pr_state(gh, repo, number)?;
-    (state.head == head).then(|| open_findings(&state.reviews).iter().any(|f| f.head == head))
+    let seen = state
+        .reviews
+        .iter()
+        .filter_map(own_marker)
+        .any(|m| &m["head"] == head && !is_clean(&m));
+    (state.head == head && seen).then(|| {
+        open_findings(&state.reviews, head)
+            .iter()
+            .any(|f| f.head == head)
+    })
 }
 
 /// The opening every well-formed marker starts with, as [`MARKER_RE`] spells it.
@@ -1041,11 +1066,13 @@ pub fn evaluate(
     let mut msg =
         format!("warn-unreviewed-ready-flip: PR #{pr_num} is not reviewed at head {short_head}.");
     if !approved {
-        let findings = open_findings(&state.reviews);
+        let findings = open_findings(&state.reviews, head);
         if !findings.is_empty() {
             msg.push_str(&open_findings_sentence(&findings, head));
         }
-        if !has_clean_review_marker(&state.reviews, head) {
+        // A finding at this head means a review was posted here already.
+        if !has_clean_review_marker(&state.reviews, head) && findings.iter().all(|f| f.head != head)
+        {
             msg.push_str(
                 " It has no approval signal on this SHA — neither a non-author human APPROVED \
              review nor a `pr-reviewer` or `security-reviewer` `cadence-review` marker with \
@@ -2970,5 +2997,42 @@ mod tests {
             .state_json
             .map(|s| s.replace("viewerDidAuthor", "somethingElse"));
         assert_eq!(eval("gh pr merge 5", &gh), None);
+    }
+
+    #[test]
+    fn a_late_clean_marker_for_an_older_head_clears_nothing_here() {
+        let gh = marked(&[
+            (OPERATOR, "pr-reviewer", NOW, 0, 0),
+            (OPERATOR, "security-reviewer", NOW, 0, 1),
+            (OPERATOR, "security-reviewer", EARLIER, 0, 0),
+        ]);
+        assert!(eval("gh pr merge 5", &gh).is_some());
+    }
+
+    #[test]
+    fn a_lone_marker_with_findings_is_not_told_to_post_them() {
+        let msg = eval(
+            "gh pr merge 5",
+            &marked(&[(OPERATOR, "pr-reviewer", NOW, 0, 1)]),
+        )
+        .expect("open finding");
+        assert!(msg.contains("`crit=0 imp=1` at this SHA"), "{msg}");
+        assert!(!msg.contains("no approval signal"), "{msg}");
+    }
+
+    #[test]
+    fn the_merge_guards_question_is_answered_only_from_the_markers_it_counted() {
+        let repo = QueryRepo::Placeholders;
+        let ask = |rows: &[(&str, &str, &str, u32, u32)], head| {
+            findings_are_open(&marked(rows), &repo, 5, head)
+        };
+        let finding = (OPERATOR, "security-reviewer", NOW, 0, 1);
+        let joined = (OPERATOR, "pr-reviewer+security-reviewer", NOW, 0, 0);
+        assert_eq!(ask(&[finding], NOW), Some(true));
+        assert_eq!(ask(&[finding, joined], NOW), Some(false));
+        // The head moved, another account's markers, or no gh.
+        assert_eq!(ask(&[finding], EARLIER), None);
+        assert_eq!(ask(&[("other", "security-reviewer", NOW, 0, 1)], NOW), None);
+        assert_eq!(findings_are_open(&ErrGh, &repo, 5, NOW), None);
     }
 }

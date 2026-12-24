@@ -25,5 +25,5 @@ Policy: cadence-ecosystem ADR-0046, amendment 2026-11-27 (the merge gate joins r
 
 ## Impact
 
-- New spawns: `forgectl events state` before a matched merge, `forgectl events watch` after a PR create, each bounded by the shared tool cap (2 s). `guard-gh-merge` asks GitHub only when several markers at the head sum to important findings, to see whether they were cleared; `watch-created-pr` never does.
+- New spawns: `forgectl events state` before a matched merge, `forgectl events watch` after a PR create, each bounded by the shared tool cap (2 s). `guard-gh-merge` asks GitHub only when the snapshot counts important findings and no critical ones, to see whether they were cleared; `watch-created-pr` never does.
 - Merge method is not checked: GitHub refuses a method the repository does not allow, so a block there would add nothing.

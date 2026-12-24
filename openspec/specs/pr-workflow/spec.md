@@ -300,7 +300,7 @@ Before it nudges on a PR body, `warn-post-provenance` SHALL ask GitHub for the r
 - **THEN** the hook nudges with the hidden-comment block
 
 ### Requirement: Open findings in review markers
-`warn-unreviewed-ready-flip` SHALL NOT count a clean marker while any reviewer's newest marker by the signed-in account, at any head, has `crit` or `imp` above 0. A joined marker is the newest marker of each seat it names, and a plugin prefix or `-generic` suffix names the same seat. The nudge SHALL give each open marker's counts and head and MUST NOT echo the reviewer name. A non-author human APPROVED review on the head SHALL still count on its own.
+`warn-unreviewed-ready-flip` SHALL NOT count a clean marker while any reviewer's newest marker by the signed-in account, at any head, has `crit` or `imp` above 0. A joined marker is the newest marker of each seat it names, and a plugin prefix or `-generic` suffix names the same seat. A clean marker for an earlier head SHALL NOT replace a seat's marker at the current head.
 
 #### Scenario: Another reviewer's finding
 - **WHEN** PR 5's head has a clean `pr-reviewer` marker and a `security-reviewer` marker with `crit=0 imp=1`
@@ -312,6 +312,17 @@ Before it nudges on a PR body, `warn-post-provenance` SHALL ask GitHub for the r
 
 #### Scenario: Finding cleared at the same head
 - **WHEN** a `security-reviewer` marker with `imp=1` is followed by a clean `security-reviewer` marker at the same head
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Late clean marker for an earlier head
+- **WHEN** a `security-reviewer` marker with `imp=1` at the current head is followed by a clean `security-reviewer` marker naming an earlier head
+- **THEN** the hook nudges
+
+### Requirement: Open findings nudge text
+The open-findings nudge SHALL give each open marker's counts and head and MUST NOT echo the reviewer name. A non-author human APPROVED review on the head SHALL still count on its own, whatever the markers say.
+
+#### Scenario: Human approval beside a finding
+- **WHEN** a human other than the author approved PR 5's head and a `pr-reviewer` marker there has `imp=1`
 - **THEN** the hook exits 0 with no output
 
 ### Requirement: Unknown review author

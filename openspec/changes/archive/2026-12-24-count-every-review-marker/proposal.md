@@ -17,9 +17,9 @@ None.
 
 ### Modified Capabilities
 
-- `pr-workflow`: one requirement modified, two added.
+- `pr-workflow`: one requirement modified, three added.
 
 ## Impact
 
 - `warn-unreviewed-ready-flip` makes no extra request: `viewerDidAuthor` joins its one GraphQL query.
-- `guard-gh-merge` makes one GraphQL request, only when more than one marker sits at the head and they sum to important but no critical findings.
+- `guard-gh-merge` makes one GraphQL request, only when the snapshot counts important but no critical findings at the head.

@@ -395,8 +395,8 @@ fn a_stale_snapshot_nudges_and_allows() {
     assert!(all.contains("forgectl events poll"), "{all}");
 }
 
-/// forgectl sums `imp` over every marker at the head, so with two markers the
-/// guard asks GitHub which one is each reviewer's newest.
+/// forgectl sums `imp` over every marker at the head, so the guard asks GitHub
+/// which one is each reviewer's newest.
 #[cfg(unix)]
 #[test]
 fn an_important_finding_blocks_a_merge_until_its_reviewer_clears_it() {
@@ -446,9 +446,9 @@ fn an_important_finding_blocks_a_merge_until_its_reviewer_clears_it() {
         assert_eq!(out.status.code(), Some(code), "{}", stderr(&out));
         let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
         match (code, reviews.is_some()) {
-            (2, _) => assert!(said.contains("found crit=0 imp=1"), "{said}"),
+            (2, _) => assert!(said.contains("open important findings"), "{said}"),
             (_, true) => assert_eq!(said.trim(), ""),
-            (_, false) => assert!(said.contains("could not be read"), "{said}"),
+            (_, false) => assert!(said.contains("could not be matched"), "{said}"),
         }
     }
 }
