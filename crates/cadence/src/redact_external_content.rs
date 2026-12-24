@@ -2328,12 +2328,13 @@ const REA_SERVER: &str = "rea";
 /// exactly and case-sensitively, so a case variant is scanned too.
 ///
 /// Refresh against a newer rea: run
-/// `scripts/generate-rea-local-tools.py <rea>/src/contracts/toolEffects.ts`
-/// and paste its output here (it prints the list sorted), or pass
+/// `node scripts/print-rea-tool-effects.mjs <rea-agents package dir>` and pipe
+/// it to `scripts/generate-rea-local-tools.py -`. Paste the output here (it
+/// prints the list sorted), or pass
 /// `--check crates/cadence/src/redact_external_content.rs` to see the
-/// difference. Update the rea commit above, and move any tool that left the
-/// list into the scanned rows of `rea_local_tools_are_its_closed_world_tools`.
-/// The check is manual: rea's source is in another repo, so CI cannot run
+/// difference. Replace the rea commit above with the `rea-agents` version you
+/// read, and move any tool that left the list into the scanned rows of `rea_local_tools_are_its_closed_world_tools`.
+/// The check is manual: rea is another project's package, so CI does not run
 /// it. Whoever adopts a newer rea runs it.
 const REA_LOCAL_TOOLS: &[&str] = &[
     "address_name",
