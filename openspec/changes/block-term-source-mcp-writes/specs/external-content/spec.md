@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: MCP writes to the term source block
-An `mcp__*` call whose tool name carries a file-changing word (`write`, `edit`, `move`, `delete` and similar) MUST block (exit 2), whatever the tier's state, when a top-level path key or `paths` entry is the term source, absolute or as `~/.config/cadence/redaction.toml`. A copy blocks only as its destination, and an editor tool is judged by its `command`. A read, a dry run or a relative path MUST NOT block on this check.
+An `mcp__*` call whose tool name carries a file-changing word (`write`, `edit`, `move`, `delete` and similar) MUST block (exit 2), whatever the tier's state, when a top-level path key or `paths` entry is the term source, absolute or as `~/.config/cadence/redaction.toml`. A copy blocks only as its destination, and an editor tool is judged by its `command`. A tool name led by a read word (`get`, `view`, `list`, `read`, `preview`), a dry run or a relative path MUST NOT block on this check.
 
 #### Scenario: MCP write weakens the tier
 - **WHEN** an `mcp__filesystem__write_file` call's `path` is the term source and its `content` is `mode = "warn"`
@@ -10,6 +10,14 @@ An `mcp__*` call whose tool name carries a file-changing word (`write`, `edit`, 
 #### Scenario: MCP move takes the term source away
 - **WHEN** an `mcp__filesystem__move_file` call's `source` is the term source
 - **THEN** the hook exits 2
+
+#### Scenario: MCP rename onto the term source
+- **WHEN** an `mcp__fs__rename_file` call's `new_path` is the term source
+- **THEN** the hook exits 2
+
+#### Scenario: Read tool with a write word in its name
+- **WHEN** an `mcp__fs__get_last_update` call's `path` is the term source
+- **THEN** this check does not block it
 
 #### Scenario: MCP read of the term source
 - **WHEN** an `mcp__filesystem__read_text_file` call's `path` is the term source

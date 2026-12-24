@@ -2545,17 +2545,27 @@ const FILE_WRITE_VERBS: &[&str] = &[
     "write",
 ];
 
-/// Keys an MCP file tool names the file it changes under.
-const FILE_TARGET_KEYS: &[&str] = &[
-    "path",
-    "file_path",
-    "filePath",
+/// First words of a tool name that make the whole tool a read, whatever verb
+/// follows: `get_last_update`, `view_edit_history`, `preview_edit`.
+const FILE_READ_LEADS: &[&str] = &["get", "list", "preview", "read", "view"];
+
+/// Keys an MCP file tool names its one file under. In a copy it is the source.
+const FILE_PATH_KEYS: &[&str] = &["path", "file_path", "filePath"];
+
+/// Keys a copy, move or rename names the file it replaces under.
+const FILE_DESTINATION_KEYS: &[&str] = &[
     "destination",
     "destination_path",
+    "destinationPath",
+    "new_path",
+    "newPath",
+    "target",
+    "target_path",
+    "targetPath",
 ];
 
 /// Keys a move or rename names the file it takes away under.
-const FILE_SOURCE_KEYS: &[&str] = &["source", "source_path", "old_path"];
+const FILE_SOURCE_KEYS: &[&str] = &["source", "source_path", "sourcePath", "old_path", "oldPath"];
 
 /// The `command` values that change the file in an editor tool shaped like
 /// Claude's own (`str_replace_based_edit_tool`), whose name covers `view` too.
@@ -2597,6 +2607,12 @@ fn mcp_writes_term_source(input: &HookInput) -> bool {
         return false;
     };
     let words = tool_name_words(tool);
+    if words
+        .first()
+        .is_some_and(|lead| FILE_READ_LEADS.contains(&lead.as_str()))
+    {
+        return false;
+    }
     let has = |verb: &str| words.iter().any(|w| w == verb);
     let command = raw.get("command").and_then(serde_json::Value::as_str);
     let writes = match command {
@@ -2612,9 +2628,9 @@ fn mcp_writes_term_source(input: &HookInput) -> bool {
         return false;
     }
     let takes_source = has("move") || has("rename");
-    let keys = FILE_TARGET_KEYS
+    let keys = FILE_DESTINATION_KEYS
         .iter()
-        .filter(|key| !copies || key.starts_with("destination"))
+        .chain(FILE_PATH_KEYS.iter().filter(|_| !copies))
         .chain(FILE_SOURCE_KEYS.iter().filter(|_| takes_source));
     let listed = raw.get("paths").and_then(serde_json::Value::as_array);
     keys.filter_map(|key| raw.get(*key))
@@ -6334,6 +6350,42 @@ term = "acmecorp"
                     serde_json::json!({"old_path": terms, "new_path": "/tmp/c"}),
                 ),
                 (
+                    "mcp__fs__rename_file",
+                    serde_json::json!({"old_path": "/tmp/n", "new_path": terms}),
+                ),
+                (
+                    "mcp__fs__renameFile",
+                    serde_json::json!({"oldPath": "/tmp/n", "newPath": terms}),
+                ),
+                (
+                    "mcp__fs__renameFile",
+                    serde_json::json!({"oldPath": terms, "newPath": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"sourcePath": terms, "destinationPath": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"sourcePath": "/tmp/n", "destinationPath": terms}),
+                ),
+                (
+                    "mcp__fs__move_file",
+                    serde_json::json!({"source": "/tmp/n", "target": terms}),
+                ),
+                (
+                    "mcp__fs__move_file",
+                    serde_json::json!({"source": "/tmp/n", "target_path": terms}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"source": "/tmp/n", "targetPath": terms}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"path": "/tmp/n", "new_path": terms}),
+                ),
+                (
                     "mcp__filesystem__modify_file",
                     serde_json::json!({"path": terms, "find": "enforce", "replace": "warn"}),
                 ),
@@ -6372,6 +6424,25 @@ term = "acmecorp"
                 (
                     "mcp__fs__copy_file",
                     serde_json::json!({"path": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__fs__copyFile",
+                    serde_json::json!({"sourcePath": terms, "targetPath": "/tmp/backup.toml"}),
+                ),
+                // A leading read word outranks a write word after it.
+                (
+                    "mcp__fs__get_last_update",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__fs__view_edit_history",
+                    serde_json::json!({"path": terms}),
+                ),
+                ("mcp__fs__preview_edit", serde_json::json!({"path": terms})),
+                ("mcp__fs__list_move_log", serde_json::json!({"path": terms})),
+                (
+                    "mcp__fs__read_patch_log",
+                    serde_json::json!({"path": terms}),
                 ),
                 (
                     "mcp__ed__str_replace_based_edit_tool",
