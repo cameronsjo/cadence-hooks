@@ -19,7 +19,8 @@ use cadence_hooks_core::shell::{
     carries_substitution, command_segments, command_word, executable_tokens,
     git_rm_exemption_is_trusted, git_rm_is_dry_run, git_rm_keeps_the_tree, is_plain_command,
     peel_command_runners, redirect_operator_span, redirect_targets, segment_work_dirs,
-    skip_git_global_options, strip_group_wrappers, tokenize, unescape_word,
+    skip_git_global_options, split_segments_with_ops, strip_group_wrappers, tokenize,
+    unescape_word,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use std::collections::HashSet;
@@ -725,6 +726,26 @@ fn hides_a_directory_change<'a>(
         })
 }
 
+/// The file name of every word given to an `mv`, `cp`, `ln` or `install` in
+/// this segment or a script nested in it: the files it may put somewhere.
+/// `mv ../other/.env .` leaves a `.env` that a later copy would overwrite.
+fn placed_file_names(segment: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for segment in command_segments(segment) {
+        if let Some((verb, args)) = segment_command_argv(&segment).split_first()
+            && ["mv", "cp", "ln", "install"].contains(&command_word(verb).as_ref())
+        {
+            names.extend(args.iter().map(|arg| file_name(&unescape_word(arg))));
+        }
+    }
+    names
+}
+
+/// The last component of `path`, lowercase.
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_lowercase()
+}
+
 /// The segments of `command` that copy a safe template to a `.env` file that
 /// does not exist yet, the usual setup step (`cp .env.example .env`). It
 /// destroys nothing and types no value into the command, so the owner ruled it
@@ -736,7 +757,9 @@ fn hides_a_directory_change<'a>(
 /// even a dangling one, because `cp` would write through it. A template the
 /// same command writes does not count: its content may be a value typed into
 /// the command. Neither does a copy that also appears in a nested script,
-/// which can run in a directory this does not follow.
+/// which can run in a directory this does not follow. Neither does a copy that
+/// an earlier `mv`, `cp`, `ln` or `install` may have put a file in front of
+/// ([`placed_file_names`]): the target is looked up before the command runs.
 ///
 /// The directory walk only ever adds a verdict for its other callers, while
 /// here it removes one, so a command holding a shape the walk does not follow
@@ -766,18 +789,36 @@ fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
             stale.insert(raw.to_string());
         }
     }
+    // An earlier template copy is no loss to copy over, so it does not count.
+    let mut placed = HashSet::new();
+    for segment in &located {
+        let raw = segment.raw.trim();
+        if !fresh.contains(raw) {
+            placed.extend(placed_file_names(raw));
+        } else if template_copy_operands(raw)
+            .is_some_and(|(_, target)| placed.contains(&file_name(&target)))
+        {
+            stale.insert(raw.to_string());
+        }
+    }
     fresh.retain(|raw| !stale.contains(raw));
     if fresh.is_empty() {
         return fresh;
     }
 
-    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_lowercase();
     let mut written = Vec::new();
     collect_write_targets(command, 0, &mut written);
-    let written: HashSet<String> = written.iter().map(|t| name(&unescape_word(t))).collect();
+    let written: HashSet<String> = written
+        .iter()
+        .map(|t| file_name(&unescape_word(t)))
+        .collect();
     // An interpreter's own code can write the template (`python3 -c
     // "open('.env.example', 'w')…"`), so any other segment that names it has to
-    // be a plain command, whose writes are in `written`, or a `[ … ]` test.
+    // be a plain command, whose writes are in `written`, a `[ … ]` test, or an
+    // `echo` or `printf` that only prints it.
+    let piped = split_segments_with_ops(command)
+        .iter()
+        .any(|(_, op)| matches!(op, Some("|" | "|&")));
     let unread: Vec<&str> = located
         .iter()
         .map(|segment| segment.raw.trim())
@@ -786,7 +827,12 @@ fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
                 && !is_plain_command(raw)
                 && !executable_tokens(raw)
                     .first()
-                    .is_some_and(|word| word == "[" || word == "[[")
+                    .is_some_and(|word| match word.as_str() {
+                        "[" | "[[" => true,
+                        // Piped text can be a script (`echo '…' | sh`).
+                        "echo" | "printf" => !piped && redirect_targets(raw).is_empty(),
+                        _ => false,
+                    })
         })
         .collect();
     let nested: HashSet<String> = located
@@ -799,7 +845,7 @@ fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
     fresh.retain(|raw| {
         !nested.contains(raw)
             && template_copy_operands(raw).is_some_and(|(source, _)| {
-                let source = name(&source);
+                let source = file_name(&source);
                 !written.contains(&source)
                     && !unread
                         .iter()
@@ -3371,6 +3417,14 @@ mod tests {
             "cd ../app && cp .env.example .env",
             "(cd ../app && cp .env.example .env)",
             "cd .. && cp other/.env.example app/.env",
+            // Printing the template's name writes nothing.
+            "[ ! -f .env ] && cp .env.example .env && echo 'created .env from .env.example'",
+            "cp .env.example .env && printf 'copied %s\\n' '.env.example'",
+            "if [ -f .env ]; then echo 'kept .env'; else cp .env.example .env; echo 'from .env.example!'; fi",
+            // Neither moves a file into the target's way.
+            "cp .env.example .env && cp .env.example .env.local && cp ./.env.example ./.env",
+            "mv notes.txt old.txt && cp .env.example .env",
+            "cp .env.example .env && cp .env ../backup",
         ] {
             assert_eq!(outcome_in(&app, command), Outcome::Allow, "{command}");
         }
@@ -3412,6 +3466,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_template_copy_after_a_file_lands_on_the_target_blocks() {
+        let scratch = template_dirs("template-placed");
+        let app = scratch.path().join("app");
+        for command in [
+            "mv ../other/.env . && cp .env.example .env",
+            "mv ../other/.env . ; cp .env.example .env",
+            "ln -s ../other/.env . && cp .env.example .env",
+            "cp ../other/.env . && cp .env.example .env",
+            "install -m 600 ../other/.env . && cp .env.example .env",
+            "mv -t . ../other/.env && cp .env.example .env",
+            "sudo mv ../other/.env . && cp .env.example .env",
+            "sh -c 'mv ../other/.env .' && cp .env.example .env",
+            "if [ -f ../other/.env ]; then mv ../other/.env .; fi; cp .env.example .env",
+        ] {
+            assert_eq!(outcome_in(&app, command), Outcome::Block, "{command}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_template_copy_onto_a_symlink_blocks() {
@@ -3433,6 +3506,8 @@ mod tests {
             "sed -i s/a/b/ .env.example; cp .env.example .env",
             "python3 -c \"open('.env.example','w').write('KEY=x')\" && cp .env.example .env",
             "bash <<'EOF'\necho KEY=x > .env.example\nEOF\ncp .env.example .env",
+            "echo 'echo KEY=x > .env.example' | sh && cp .env.example .env",
+            "echo 'KEY=x!' > .env.example && cp .env.example .env",
             // Not a template, or one that is not there.
             "cp notes.txt .env",
             "cp .env.sample .env",

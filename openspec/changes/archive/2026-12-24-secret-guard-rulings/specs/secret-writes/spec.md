@@ -46,3 +46,14 @@ The template copy exemption SHALL apply only to a plain `cp` with no runner, exa
 #### Scenario: Shapes that still block
 - **WHEN** a Bash command runs `cp .env.example $D/.env`, `cp .env.example .env 2>/dev/null`, `env -C app cp .env.example .env`, `sh -c 'cp .env.example .env'`, `out=$(cd app && cp .env.example .env)` or `for d in a b; do cp .env.example .env; cd ../$d; done`, and `.env` does not exist
 - **THEN** the hook blocks
+
+### Requirement: Other steps around a template copy
+The template copy exemption MUST NOT apply when an earlier `mv`, `cp`, `ln` or `install` in the command, other than an exempt copy, names a file called like the target. An `echo` or `printf` that names the template, with no redirect and no pipe in the command, SHALL NOT cancel the exemption.
+
+#### Scenario: A file placed on the target first
+- **WHEN** a Bash command runs `mv ../other/.env . && cp .env.example .env` or `ln -s ../other/.env . && cp .env.example .env`, and `.env` does not exist before it
+- **THEN** the hook blocks
+
+#### Scenario: A message that names the template
+- **WHEN** a Bash command runs `[ ! -f .env ] && cp .env.example .env && echo 'created .env from .env.example'` and `.env` does not exist
+- **THEN** the hook allows
