@@ -40,8 +40,8 @@
 //!
 //! **Known over-block:** an Edit that creates a new file (empty `old_string`)
 //! under the directory blocks as uncomputable; create it with the Write tool.
-//! `NotebookEdit` carries its target in `notebook_path`, which no guard reads;
-//! a notebook is not a runbook.
+//! `NotebookEdit` carries its target in `notebook_path`, which this guard does
+//! not read; a notebook is not a runbook.
 //!
 //! **Charter:** inert when `$CADENCE_RUNBOOKS_DIR` is unset or blank. Fails
 //! open on its own failure (ADR-0001) — no path means allow — and an
