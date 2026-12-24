@@ -536,7 +536,9 @@ fn script_operand(segment: &str) -> Option<String> {
     } else {
         return None;
     };
-    (!operand.contains(['$', '`', '*', '?', '[', '<', '~'])).then(|| operand.clone())
+    // Only a leading `~` expands; Windows short names (`RUNNER~1`) hold one.
+    let is_literal = !operand.starts_with('~') && !operand.contains(['$', '`', '*', '?', '[', '<']);
+    is_literal.then(|| operand.clone())
 }
 
 /// The text of a script file. `None` when it is missing, not regular, too
@@ -1728,6 +1730,9 @@ mod tests {
     #[test]
     fn a_script_run_that_prints_a_decrypt_nudges_with_script_and_line() {
         let dir = script_dir(LEAKY);
+        // A Windows short name, as in a runner's temp directory.
+        std::fs::create_dir(dir.path().join("RUNNER~1")).unwrap();
+        std::fs::write(dir.path().join("RUNNER~1/probe.sh"), LEAKY).unwrap();
         let abs = dir
             .path()
             .join("probe.sh")
@@ -1742,6 +1747,7 @@ mod tests {
             "FOO=1 timeout 60 bash probe.sh 2>&1 | tail -5".to_string(),
             "chmod +x probe.sh && ./probe.sh".to_string(),
             "cat > other <<'EOF'\nhi\nEOF\nbash probe.sh".to_string(),
+            "bash RUNNER~1/probe.sh".to_string(),
             format!("cd / && bash {abs}"),
         ] {
             let (outcome, message) = verdict(&dir, &command);
@@ -1800,6 +1806,9 @@ mod tests {
         let dir = script_dir(LEAKY);
         let big = format!("sops -d s\n{}", "#".repeat(MAX_SCRIPT_BYTES as usize));
         std::fs::write(dir.path().join("big.sh"), big).unwrap();
+        // `~/probe.sh` is in the home directory, never this one.
+        std::fs::create_dir(dir.path().join("~")).unwrap();
+        std::fs::write(dir.path().join("~/probe.sh"), LEAKY).unwrap();
         for command in [
             "cat probe.sh",
             "bash -n probe.sh",
@@ -1807,6 +1816,7 @@ mod tests {
             "bash missing.sh",
             "bash big.sh",
             "bash \"$SCRIPT\"",
+            "bash ~/probe.sh",
             "T=$(./probe.sh)",
             "./probe.sh > out.log",
             "./probe.sh | kubectl apply -f -",
