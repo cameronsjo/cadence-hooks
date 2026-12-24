@@ -42,6 +42,11 @@
 - **WHEN** the cwd is the vault and a Bash call runs `rm *.md`, `find . -name "*.tmp" -delete` or `find -name x -delete`
 - **THEN** the hook exits 2
 
+#### Scenario: Glob in a parent of the vault
+- **WHEN** the cwd is the vault and a Bash call runs `cd .. && rm -rf *`
+- **THEN** the hook exits 2, because the glob matches the vault
+- **AND** `cd .. && rm -f *.log` exits 0
+
 #### Scenario: Literal part in the vault
 - **WHEN** the cwd is the vault and a Bash call runs `rm "notes/$f"`, `f=note.md; rm "$f"` or `xargs rm note.md`
 - **THEN** the hook exits 2
@@ -77,6 +82,10 @@
 #### Scenario: A cd that fails
 - **WHEN** the cwd is the vault, `/gone` does not exist, and a Bash call runs `cd /gone; rm note.md`
 - **THEN** the hook exits 2
+
+#### Scenario: Deletion inside an assigned value
+- **WHEN** the cwd is the vault, `/tmp` exists, and a Bash call runs `cd /tmp && out=$(rm -rfv build 2>&1); echo "$out"`
+- **THEN** the hook exits 0
 
 ## REMOVED Requirements
 

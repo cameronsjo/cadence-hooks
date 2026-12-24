@@ -364,7 +364,7 @@ const MAX_OPERAND_DEPTH: usize = 64;
 
 /// Longest command read a second time, segment by segment, to follow its
 /// directory changes. Past this a relative operand beside one is unread.
-const MAX_JUDGED_COMMAND_LEN: usize = 16 * 1024;
+const MAX_JUDGED_COMMAND_LEN: usize = 64 * 1024;
 
 /// Most segments [`Reading::place`] reads, for the same reason: every
 /// `eval`/`find` segment is re-scanned, and a 200 KB chain of them came within
@@ -564,9 +564,11 @@ impl Reading<'_> {
         let mut found = Vec::new();
         collect_operands(argv, lens, subcommand + 1, &verb, &mut found);
         // From outside the vault a directory is followed only where the
-        // command spells it out as an absolute path, as before #1638.
+        // command spells the vault out, so no new shape blocks there.
         if let Some(dir) = git_start_dir(&argv[1..subcommand])
-            && (self.from_vault || (looks_absolute(&dir) && self.command.contains(&dir)))
+            && (self.from_vault
+                || (inside(&normalize_path(&dir), self.vault)
+                    && tokenize(self.command).contains(&dir)))
         {
             for operand in &mut found {
                 if operand.is_relative() {
@@ -592,7 +594,9 @@ impl Reading<'_> {
             let action = &argv[at + 1..];
             let end = action
                 .iter()
-                .position(|t| matches!(t.as_str(), ";" | "\\;" | "+"))
+                .position(|t| {
+                    matches!(t.as_str(), ";" | "\\;" | "+") || EXEC_ACTIONS.contains(&t.as_str())
+                })
                 .unwrap_or(action.len());
             let peeled = peel_command_runners(&action[..end]);
             if head_deletes(peeled, false) {
@@ -615,7 +619,7 @@ impl Reading<'_> {
         // `{}` is a path under the start paths, which are judged themselves.
         named.retain(|operand| !operand.text.contains("{}"));
         out.append(&mut named);
-        find_start_paths(argv, lens, out);
+        find_start_paths(argv, lens, self.from_vault, out);
     }
 
     /// Does `operand`, read from `dir`, name the vault, something in it, or a
@@ -623,8 +627,8 @@ impl Reading<'_> {
     ///
     /// - A word with a variable or a substitution in it counts only when the
     ///   literal part before it is already in the vault (`/vault/notes/$f`).
-    /// - A word with a glob is read by its literal part. A relative glob with
-    ///   none (`*.md`) counts when `dir` is in the vault.
+    /// - A word with a glob counts when it can match the vault, something in
+    ///   it or a parent of it ([`glob_reaches`]).
     /// - A literal path is read as text, then through its canonical parent, so
     ///   `rm /outside/link/x` lands in the vault while `rm /outside/link`
     ///   (removing only the link) does not. Past `links`' budget only the
@@ -642,27 +646,44 @@ impl Reading<'_> {
                 return true;
             }
         }
-        if operand.implied && !inside(dir, self.vault) {
+        // `{}` is what `xargs` or `find` fills in.
+        if text.contains("{}") {
             return false;
+        }
+        // A bare `*` or `find` in a parent of the vault reaches it. Where the
+        // shell itself started in that parent, neither was ever judged.
+        let reads_parent = self.from_vault || *dir != *self.cwd;
+        if operand.implied {
+            return inside(dir, self.vault)
+                && (self.from_vault || dir == self.cwd || self.command.contains(dir))
+                || self.from_vault && touches_vault(dir, self.vault);
         }
         if let Some(at) = text.find(GLOB_CHARS) {
             let prefix = &text[..at];
-            let is_variable = text[at..].starts_with(['$', '`']);
-            if prefix.is_empty() {
-                return !is_variable && inside(dir, self.vault);
+            // [`command_segments`] also lists a substitution's value as a `*`
+            // (`"$(git rev-parse --show-toplevel)/build"` as `*/build`), which
+            // is no glob the command typed.
+            let typed: String = text[at..].chars().take(2).collect();
+            let is_variable = text[at..].starts_with(['$', '`'])
+                || (typed.starts_with('*') && !self.command.contains(&typed));
+            if is_variable {
+                return !prefix.is_empty()
+                    && resolve_operand(prefix, dir, self.home)
+                        .is_some_and(|literal| inside(&literal, self.vault));
             }
-            let literal = if normalize_path(prefix).is_empty() {
-                Some("/".to_string())
-            } else {
-                resolve_operand(prefix, dir, self.home)
+            let (parent, pattern) = match prefix.rfind('/') {
+                Some(0) => ("/", &text[1..]),
+                Some(slash) => (&text[..slash], &text[slash + 1..]),
+                None if inside(dir, self.vault) => return true,
+                None if prefix.is_empty() && !reads_parent => return false,
+                None => (".", text),
             };
-            return literal.is_some_and(|literal| {
-                if is_variable {
-                    inside(&literal, self.vault)
-                } else {
-                    self.vault.starts_with(&literal) || touches_vault(&literal, self.vault)
-                }
-            });
+            let parent = if normalize_path(parent).is_empty() {
+                Some(String::new())
+            } else {
+                resolve_operand(parent, dir, self.home)
+            };
+            return parent.is_some_and(|parent| glob_reaches(pattern, &parent, self.vault));
         }
         let Some(path) = resolve_operand(text, dir, self.home) else {
             return false;
@@ -693,10 +714,14 @@ impl Reading<'_> {
                 read_in: self.cwd,
             };
             self.place(&text, &start, 0, &mut placed);
-        } else if self.from_vault && may_move_directory(&text) {
-            // Too long to place: a relative operand may land anywhere.
+        } else {
+            placed.is_partial = may_move_directory(&text);
+        }
+        if placed.is_partial && self.from_vault {
+            // Too much to place: a relative operand may land anywhere.
             operands.retain(|operand| !operand.is_relative());
         }
+        operands.retain(|operand| !placed.lifted_everywhere.contains(operand));
         for operand in &placed.lifted {
             if let Some(at) = operands.iter().position(|o| o == operand) {
                 operands.remove(at);
@@ -750,17 +775,22 @@ impl Reading<'_> {
         // the other.
         for group in located.chunk_by(|a, b| a.raw == b.raw) {
             let raw = &group[0].raw;
+            let before = assigned.len();
+            let mut assigns_output = false;
             if let Some(assignment) = assignment_prefix(raw) {
                 assigned.push_str(&assignment);
-                continue;
+                // `out=$(rm -v x)` assigns and deletes.
+                assigns_output = raw.contains(['$', '`']);
+                if !assigns_output {
+                    continue;
+                }
             }
             let tokens = executable_tokens(raw);
             let argv = peel_command_runners(&tokens);
             let verb = argv.first().map(|first| command_word(first));
             let is_move = matches!(verb.as_deref(), Some("cd" | "pushd" | "popd") | None);
             let made_a_dir_before = may_have_made_a_dir;
-            may_have_made_a_dir |=
-                !is_move && !DESTRUCTIVE_VERBS.contains(&verb.as_deref().unwrap_or_default());
+            may_have_made_a_dir |= !is_move && may_make_a_dir(argv);
             if !DELETING_SPELLINGS
                 .iter()
                 .any(|spelling| raw.contains(spelling))
@@ -769,10 +799,14 @@ impl Reading<'_> {
             }
             out.read += 1;
             if out.read > MAX_JUDGED_SEGMENTS {
+                out.is_partial = true;
                 return;
             }
             let dir = collapse_dots(&normalize_path(&group[0].dir));
-            let one_dir = group.iter().all(|segment| segment.dir == group[0].dir);
+            // The same text twice in a row is one group, listed for each run.
+            let dirs: std::collections::HashSet<_> = group.iter().map(|s| &s.dir).collect();
+            let runs = group.len() / dirs.len();
+            let one_dir = dirs.len() == 1;
             let unread = !one_dir
                 && !group
                     .iter()
@@ -809,13 +843,18 @@ impl Reading<'_> {
             // shell where it was, so the reading there stands too.
             let leaves_cwd = unread || wrapper_moves || made_a_dir_before || self.meta.is_dir(&dir);
             let mut operands = Vec::new();
-            self.deletion_operands(&format!("{assigned}{raw}"), 0, &mut operands);
+            self.deletion_operands(&format!("{}{raw}", &assigned[..before]), 0, &mut operands);
             for operand in operands.into_iter().filter(Operand::is_relative) {
                 if !unread && !wrapper_moves {
                     out.judged.push((operand.clone(), dir.clone()));
                 }
-                if leaves_cwd {
-                    out.lifted.push(operand);
+                if !leaves_cwd {
+                    continue;
+                }
+                if assigns_output {
+                    out.lifted_everywhere.push(operand);
+                } else {
+                    out.lifted.extend(std::iter::repeat_n(operand, runs));
                 }
             }
         }
@@ -868,10 +907,15 @@ struct Placed {
     /// Each operand no longer read from the starting directory, once per
     /// deletion that names it.
     lifted: Vec<Operand>,
+    /// The same for a deletion in an assigned value (`out=$(rm x)`), which
+    /// [`command_segments`] lists again wherever `$out` is read.
+    lifted_everywhere: Vec<Operand>,
     /// Bodies already placed, so a body two readings list is lifted once.
     bodies: std::collections::HashSet<String>,
     /// Segments read, against [`MAX_JUDGED_SEGMENTS`].
     read: usize,
+    /// Was some of the command left unplaced?
+    is_partial: bool,
 }
 
 /// The symlink lookups of one judgement, against [`MAX_CANONICALIZE_CALLS`].
@@ -950,18 +994,98 @@ fn may_move_directory(text: &str) -> bool {
 fn assignment_prefix(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let assignments = raw.strip_prefix("export ").unwrap_or(raw);
-    let name_len = assignments.find('=')?;
-    if !is_assignment_word(assignments) {
+    let words = tokenize(assignments);
+    let mut names = Vec::new();
+    let mut at = 0;
+    while let Some(word) = words.get(at) {
+        let (name, _) = word.split_once('=').filter(|_| is_assignment_word(word))?;
+        names.push(name.trim_end_matches('+'));
+        at += words_in_open_substitution(&words[at..]);
+    }
+    if names.is_empty() {
         return None;
     }
     if assignments.contains(['$', '`']) {
-        let name = assignments[..name_len].trim_end_matches('+');
-        return Some(format!("{name}=$(:); "));
+        return Some(names.iter().map(|name| format!("{name}=$(:); ")).collect());
     }
-    tokenize(assignments)
-        .iter()
-        .all(|word| is_assignment_word(word))
-        .then(|| format!("{assignments}; "))
+    Some(format!("{assignments}; "))
+}
+
+/// Commands that make no directory a later `cd` could enter.
+const MAKES_NO_DIR: &[&str] = &[
+    "echo", "printf", "ls", "cat", "pwd", "test", "[", "true", ":", "set", "exit", "grep", "rm",
+    "unlink", "shred", "truncate",
+];
+
+/// `git` subcommands that make none either.
+const GIT_MAKES_NO_DIR: &[&str] = &[
+    "status", "log", "diff", "show", "add", "commit", "push", "fetch", "branch", "rm",
+];
+
+/// Could this command have made a directory that is not there when the hook
+/// runs? Anything not listed above could.
+fn may_make_a_dir(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let verb = command_word(first);
+    if verb == "git" {
+        return !skip_git_global_options(&argv[1..])
+            .first()
+            .is_some_and(|sub| GIT_MAKES_NO_DIR.contains(&sub.as_str()));
+    }
+    !MAKES_NO_DIR.contains(&verb.as_ref())
+}
+
+/// Can `pattern`, a relative path with a glob in it, match the vault, a path in
+/// it or a parent of it, read from the directory `parent` (`""` for the root)?
+/// Compared one path component at a time. A brace that was not expanded
+/// matches anything, and a component with a variable in it nothing.
+fn glob_reaches(pattern: &str, parent: &str, vault: &str) -> bool {
+    if inside(parent, vault) {
+        return true;
+    }
+    let Some(rest) = vault
+        .strip_prefix(parent)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    // The shorter of the two decides: a pattern that ends first matches a
+    // parent of the vault, and one that goes on names something in it.
+    pattern
+        .split('/')
+        .filter(|component| !component.is_empty())
+        .zip(rest.split('/'))
+        .all(|(component, name)| component_matches(component, name))
+}
+
+/// Does one glob component match `name`? `[…]` is read as any one character.
+fn component_matches(component: &str, name: &str) -> bool {
+    if component.contains(['$', '`']) || (name.starts_with('.') && !component.starts_with('.')) {
+        return false;
+    }
+    let mut pattern = String::from("^");
+    let mut chars = component.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => pattern.push_str(".*"),
+            '?' => pattern.push('.'),
+            '[' if chars.as_str().contains(']') => {
+                pattern.push('.');
+                chars.by_ref().find(|&c| c == ']');
+            }
+            '{' => {
+                pattern.push_str(".*");
+                break;
+            }
+            c => pattern.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    if !component.contains('{') {
+        pattern.push('$');
+    }
+    regex::Regex::new(&pattern).is_ok_and(|pattern| pattern.is_match(name))
 }
 
 /// The word `xargs` replaces with its input (`-I X`, `-IX`, `-J X`, `-i`,
@@ -1013,7 +1137,7 @@ fn git_start_dir(options: &[String]) -> Option<String> {
 /// Push the start paths of a `find`, or the `.` it starts at when it names
 /// none. Its `-H`, `-L`, `-P`, `-D` and `-O` options come first; the first
 /// other word with a dash, `(` or `!` starts the expression.
-fn find_start_paths(argv: &[String], lens: &[usize], out: &mut Vec<Operand>) {
+fn find_start_paths(argv: &[String], lens: &[usize], from_vault: bool, out: &mut Vec<Operand>) {
     let mut at = 1;
     let mut follows_links = false;
     while let Some(word) = argv.get(at) {
@@ -1041,6 +1165,11 @@ fn find_start_paths(argv: &[String], lens: &[usize], out: &mut Vec<Operand>) {
     }
     for path in &mut paths {
         path.follows_link |= follows_links;
+    }
+    // From outside the vault a relative path behind those options was never
+    // judged, and stays so.
+    if at > 1 && !from_vault {
+        paths.retain(|path| !path.is_relative());
     }
     out.append(&mut paths);
 }
@@ -1525,6 +1654,40 @@ mod tests {
         }
     }
 
+    /// A long heredoc in front of a literal `cd` does not hide it.
+    #[test]
+    fn a_long_heredoc_does_not_hide_a_cd() {
+        use cadence_hooks_core::Outcome::{Allow, Block};
+        let heredoc = format!(
+            "cat > /tmp/x.md <<'EOF'\n{}EOF\n",
+            "some text\n".repeat(1900)
+        );
+        let fs = FakeFs::with(&["/tmp"]);
+        for (tail, cwd, expected) in [
+            ("cd /vault && rm note.md", "/home/me", Block),
+            ("cd /tmp && rm note.md", "/vault", Allow),
+            ("rm note.md", "/vault", Block),
+        ] {
+            let command = format!("{heredoc}{tail}");
+            let result = check_destructive_in_vault_at(&command, cwd, "/vault", None, &fs);
+            assert_eq!(result.outcome, expected, "cwd={cwd}: {tail}");
+        }
+    }
+
+    /// Unterminated `-exec` actions each end where the next begins, so a run of
+    /// them costs one read per word (3.3 s at 8 KB otherwise).
+    #[test]
+    fn an_unterminated_exec_flood_is_judged_promptly() {
+        let command = format!("find /tmp/a {}", "-exec rm ".repeat(20_000));
+        let start = std::time::Instant::now();
+        check_destructive_in_vault_at(&command, "/home/me", "/vault", None, &FakeFs::default());
+        cadence_hooks_core::test_builders::assert_elapsed_under(
+            "an_unterminated_exec_flood_is_judged_promptly",
+            start.elapsed(),
+            std::time::Duration::from_secs(4),
+        );
+    }
+
     /// The owner's ruling on cameronsjo/cadence-hooks#1638: from inside the
     /// vault, only a deletion the guard read exactly blocks. The rows are the
     /// ruling's own table, then the shapes around it.
@@ -1588,11 +1751,33 @@ mod tests {
             // A command word only an expansion names moves nothing.
             ("\"$PY\" build.py && rm note.md", Block),
             ("rm -f a.md; cd /tmp; rm -f a.md", Block),
+            ("cd /tmp; rm -f a.md; rm -f a.md", Allow),
             ("echo $(cd /tmp; rm a.md); rm a.md", Block),
             ("shred -n 3 /tmp/a", Allow),
             ("shred -n 3 note.md", Block),
+            // What a substitution prints, with more path after it.
+            (r#"rm -rf "$(git rev-parse --show-toplevel)/build""#, Allow),
+            (r#"ROOT=$(foo); rm -rf "$ROOT/build""#, Allow),
+            // An assignment whose value deletes, or in front of a deletion.
+            (
+                r#"cd /tmp && out=$(rm -rfv build 2>&1); echo "$out""#,
+                Allow,
+            ),
+            (r#"cd notes && out=$(rm -v a.md 2>&1); echo "$out""#, Block),
+            ("cd notes && FOO=$(date) rm a.md", Block),
+            // A glob or an implied `find` start in a parent of the vault.
+            ("cd .. && rm -rf *", Block),
+            ("cd .. && rm -rf M*/", Block),
+            ("cd .. && rm -f *.log", Allow),
+            ("cd .. && find -name '*.tmp' -delete", Block),
+            ("rm -f /home/me/*.tmp", Allow),
+            ("rm -rf /home/me/*", Block),
+            ("rm -rf /home/me/*/notes", Block),
+            ("ls | xargs -I{} sh -c 'rm {}'", Allow),
+            // A mistyped `cd` leaves the deletion where the shell started.
+            ("git status; cd /tmp/typo; rm -rf notes", Block),
         ];
-        let fs = FakeFs::with(&["/tmp"]);
+        let fs = FakeFs::with(&["/tmp", "/home/me", "/home/me/My Vault/notes"]);
         for &(command, expected) in cases {
             let result =
                 check_destructive_in_vault_at(command, vault, vault, Some("/home/me"), &fs);
@@ -1880,7 +2065,7 @@ mod tests {
             ("runuser -u root find . -exec shred {} +", Block),
             ("runuser -u root env find . -exec rm {} +", Block),
             ("runuser -u root timeout 5 find . -exec rm {} +", Block),
-            ("runuser -u root find /tmp -exec rm {} +", Block),
+            ("runuser -u root find /tmp -exec rm {} +", Allow),
             ("runuser -u root -- find . -exec rm {} +", Block),
             ("runuser -u root /usr/bin/find . -exec rm {} +", Block),
             // Paths, users and arguments named after another command are only names.
@@ -1978,7 +2163,7 @@ mod tests {
         let judge = |command: &str| {
             check_destructive_in_vault(command, "/vault", "/vault", &FakeFs::default()).outcome
         };
-        let filler = "/tmp/abcdefghij ".repeat(1200);
+        let filler = "/tmp/abcdefghij ".repeat(4200);
         assert!(filler.len() > MAX_JUDGED_COMMAND_LEN);
         for outside in [
             format!("rm {}", "/tmp/a ".repeat(200)),
@@ -1988,6 +2173,12 @@ mod tests {
             "echo x; ".repeat(MAX_JUDGED_SEGMENTS) + "rm /tmp/a",
             // Too long to follow the `cd`, so `build` is unread.
             format!("rm {filler}; cd /tmp && rm -rf build"),
+            format!(
+                "cd /tmp{}",
+                (0..MAX_JUDGED_SEGMENTS + 40)
+                    .map(|n| format!("; rm f{n}"))
+                    .collect::<String>()
+            ),
         ] {
             assert_eq!(judge(&outside), Allow, "{}", &outside[..40]);
         }
