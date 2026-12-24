@@ -317,6 +317,10 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "cameronsjo/cadence-hooks#1966: cadence-guardrails wiring PR",
     ),
     (
+        "cadence warn-term-source-write",
+        "cameronsjo/cadence-hooks#1778: cadence wiring PR",
+    ),
+    (
         "guardrails guard-oauth-token",
         "2026-12-22 rules audit: cadence-guardrails wiring PR",
     ),

@@ -77,6 +77,7 @@ mod context;
 mod identity;
 
 pub(crate) use context::is_local_temp_file;
+pub(crate) use identity::terms_path;
 
 use crate::credential_scan;
 use regex::Regex;

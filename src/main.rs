@@ -316,6 +316,8 @@ enum CadenceCommands {
     },
     /// Block a work-identifiable term or credential token in an external post; nudge on internal harness vocabulary
     RedactExternalContent,
+    /// Nudge when a shell command writes or deletes the redaction term source
+    WarnTermSourceWrite,
     /// Mask secret values in Bash output before they reach the transcript
     RedactSecretOutput,
     /// Block a command that prints a bare secret value; ask before one feeds a consumer
@@ -743,6 +745,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "nudge-polish-before-pr" => CadenceCommands::NudgePolishBeforePr,
             "guard-held-close" => CadenceCommands::GuardHeldClose { ledger: None },
             "redact-external-content" => CadenceCommands::RedactExternalContent,
+            "warn-term-source-write" => CadenceCommands::WarnTermSourceWrite,
             "redact-secret-output" => CadenceCommands::RedactSecretOutput,
             "guard-secret-dump" => CadenceCommands::GuardSecretDump,
             "platform-drift" => CadenceCommands::PlatformDrift { baseline: None },
@@ -895,6 +898,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             CadenceCommands::NudgePolishBeforePr => "nudge-polish-before-pr",
             CadenceCommands::GuardHeldClose { .. } => "guard-held-close",
             CadenceCommands::RedactExternalContent => "redact-external-content",
+            CadenceCommands::WarnTermSourceWrite => "warn-term-source-write",
             CadenceCommands::RedactSecretOutput => "redact-secret-output",
             CadenceCommands::GuardSecretDump => "guard-secret-dump",
             CadenceCommands::PlatformDrift { .. } => "platform-drift",
@@ -1111,6 +1115,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             CadenceCommands::RedactExternalContent => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::redact_external_content::RedactExternalContent),
+                pre,
+            ),
+            CadenceCommands::WarnTermSourceWrite => CheckPlan::new(
+                Box::new(cadence_hooks_cadence::warn_term_source_write::WarnTermSourceWrite),
                 pre,
             ),
             CadenceCommands::RedactSecretOutput => CheckPlan::new(

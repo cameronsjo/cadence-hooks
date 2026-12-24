@@ -226,6 +226,16 @@ pub const HOOKS: &[HookEntry] = &[
         suppressible: false,
     },
     HookEntry {
+        name: "warn-term-source-write",
+        description: "Nudge when a shell command writes or deletes the redaction term source",
+        namespace: "cadence",
+        events: &[HookEvent::PreToolUse],
+        // Remote: read-only nudge over the command text.
+        remote: RemotePolicy::Run,
+        // It guards a guard's own source, so no per-repo file may silence it.
+        suppressible: false,
+    },
+    HookEntry {
         name: "redact-secret-output",
         description: "Mask secret values in Bash output before they reach the transcript",
         namespace: "cadence",
@@ -1055,6 +1065,10 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         ),
         ("guardrails", "warn-entry-posture") => Some(
             r#"{"session_id":"test","tool_name":"Edit","cwd":"/tmp","tool_input":{"file_path":"/tmp/x.rs"}}"#,
+        ),
+        // The generic sample writes nothing.
+        ("cadence", "warn-term-source-write") => Some(
+            r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"rm ~/.config/cadence/redaction.toml"}}"#,
         ),
         ("guardrails", "warn-stale-pr-body") => Some(
             r#"{"session_id":"test","tool_name":"Bash","tool_input":{"command":"gh pr ready 5"}}"#,
