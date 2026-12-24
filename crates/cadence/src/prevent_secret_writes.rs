@@ -707,7 +707,7 @@ fn template_copy_operands(segment: &str) -> Option<(String, String)> {
 /// Does `command` hold a shape that can run a `cp` in a directory
 /// [`segment_work_dirs`] does not report, or feed a script it does not read: a
 /// substitution, a heredoc, a function, or a loop, whose next pass starts
-/// where the last one ended? Read from the text, so a quoted mention counts
+/// where the last one ended (its `do` shows one behind `then` or `time`)? Read from the text, so a quoted mention counts
 /// too and the command blocks as it always did.
 fn hides_a_directory_change<'a>(
     command: &str,
@@ -719,7 +719,9 @@ fn hides_a_directory_change<'a>(
         || segments.any(|raw| {
             tokenize(strip_group_wrappers(raw))
                 .first()
-                .is_some_and(|word| ["for", "while", "until", "select"].contains(&word.as_str()))
+                .is_some_and(|word| {
+                    ["for", "while", "until", "select", "do"].contains(&word.as_str())
+                })
         })
 }
 
@@ -3400,6 +3402,8 @@ mod tests {
             "cat <(cd ../other && cp .env.example .env)",
             "for i in 1 2; do cp .env.example .env; cd ../other; done",
             "while true; do cp .env.example .env; cd ../other; done",
+            "if true; then for i in 1 2; do cp .env.example .env; cd ../other; done; fi",
+            "time for i in 1 2; do cp .env.example .env; cd ../other; done",
             "(for i in 1 2; do cp .env.example .env; cd ../other; done)",
             "setup() { cp .env.example .env; }; cd ../other; setup",
             "cp .env.example .env; bash <<'EOF'\ncd ../other\ncp .env.example .env\nEOF",

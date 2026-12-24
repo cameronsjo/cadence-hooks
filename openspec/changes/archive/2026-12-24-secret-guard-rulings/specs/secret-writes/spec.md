@@ -44,5 +44,5 @@
 The template copy exemption SHALL apply only to a plain `cp` with no runner, exactly two operands, and no option but `-a`, `-f`, `-i`, `-n`, `-p`, `-v`, `-T` or its long form. It MUST NOT apply when the payload has no working directory, when a path cannot be read exactly, or when the command writes the template, repeats the copy in a nested script, or holds a substitution, heredoc, function or loop.
 
 #### Scenario: Shapes that still block
-- **WHEN** a Bash command runs `cp .env.example $D/.env`, `cp .env.example .env 2>/dev/null`, `env -C app cp .env.example .env` `sh -c 'cp .env.example .env'`, `out=$(cd app && cp .env.example .env)` or `for d in a b; do cp .env.example .env; cd ../$d; done`, and `.env` does not exist
+- **WHEN** a Bash command runs `cp .env.example $D/.env`, `cp .env.example .env 2>/dev/null`, `env -C app cp .env.example .env`, `sh -c 'cp .env.example .env'`, `out=$(cd app && cp .env.example .env)` or `for d in a b; do cp .env.example .env; cd ../$d; done`, and `.env` does not exist
 - **THEN** the hook blocks
