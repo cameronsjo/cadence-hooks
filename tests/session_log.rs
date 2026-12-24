@@ -84,7 +84,12 @@ fn non_session_end_event_writes_no_row() {
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-1", "PostToolUse", &transcript, None);
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000001",
+        "PostToolUse",
+        &transcript,
+        None,
+    );
     let output = run_with_stdin(cmd, &payload);
 
     assert_eq!(output.status.code(), Some(0), "loggers always exit 0");
@@ -106,7 +111,7 @@ fn session_end_writes_one_priced_row() {
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-session"]);
     let payload = session_payload(
-        "sess-1",
+        "00000000-0000-4000-8000-000000000001",
         "SessionEnd",
         &transcript,
         Some("prompt_input_exit"),
@@ -120,7 +125,7 @@ fn session_end_writes_one_priced_row() {
     assert_eq!(lines.len(), 1, "exactly one row, got: {contents}");
 
     let row: serde_json::Value = serde_json::from_str(lines[0]).expect("row parses as JSON");
-    assert_eq!(row["sessionId"], "sess-1");
+    assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
     assert_eq!(row["reason"], "prompt_input_exit");
     assert_eq!(row["model"], "claude-opus-4-7");
     // tokens == whole-transcript sum (m1 + m2).
@@ -150,7 +155,12 @@ fn unpriced_model_lands_in_unpriced_never_silently_zero() {
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-2", "SessionEnd", &transcript, None);
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000002",
+        "SessionEnd",
+        &transcript,
+        None,
+    );
     let output = run_with_stdin(cmd, &payload);
     assert_eq!(output.status.code(), Some(0));
 
@@ -184,13 +194,21 @@ fn session_start_then_end_round_trip_computes_duration() {
     let mut start_cmd = cadence_hooks();
     start_cmd.env("CADENCE_METRICS_DIR", dir.path());
     start_cmd.args(["metrics", "log-session-start"]);
-    let start_output = run_with_stdin(start_cmd, &session_start_payload("sess-bounds"));
+    let start_output = run_with_stdin(
+        start_cmd,
+        &session_start_payload("00000000-0000-4000-8000-000000000004"),
+    );
     assert_eq!(start_output.status.code(), Some(0), "loggers always exit 0");
 
     let mut end_cmd = cadence_hooks();
     end_cmd.env("CADENCE_METRICS_DIR", dir.path());
     end_cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-bounds", "SessionEnd", &transcript, None);
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000004",
+        "SessionEnd",
+        &transcript,
+        None,
+    );
     let end_output = run_with_stdin(end_cmd, &payload);
     assert_eq!(end_output.status.code(), Some(0), "loggers always exit 0");
 
@@ -208,7 +226,10 @@ fn session_start_then_end_round_trip_computes_duration() {
     // The `.start` marker is consumed — a second SessionEnd for the same
     // session must not see a stale duration.
     assert!(
-        !dir.path().join("state").join("sess-bounds.start").exists(),
+        !dir.path()
+            .join("state")
+            .join("00000000-0000-4000-8000-000000000004.start")
+            .exists(),
         "start marker must be consumed"
     );
 }
@@ -223,7 +244,12 @@ fn session_end_without_start_marker_has_null_bounds() {
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-no-start", "SessionEnd", &transcript, None);
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000005",
+        "SessionEnd",
+        &transcript,
+        None,
+    );
     let output = run_with_stdin(cmd, &payload);
     assert_eq!(output.status.code(), Some(0));
 
@@ -244,9 +270,9 @@ fn session_end_counts_commits_for_this_session() {
 
     // Seed commits.jsonl with 2 rows for this session and 1 for another.
     let commits_jsonl = [
-        r#"{"sessionId":"sess-commits"}"#,
+        r#"{"sessionId":"00000000-0000-4000-8000-000000000006"}"#,
         r#"{"sessionId":"other-session"}"#,
-        r#"{"sessionId":"sess-commits"}"#,
+        r#"{"sessionId":"00000000-0000-4000-8000-000000000006"}"#,
     ]
     .join("\n");
     std::fs::write(dir.path().join("commits.jsonl"), commits_jsonl).expect("seed commits.jsonl");
@@ -254,7 +280,12 @@ fn session_end_counts_commits_for_this_session() {
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-commits", "SessionEnd", &transcript, None);
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000006",
+        "SessionEnd",
+        &transcript,
+        None,
+    );
     let output = run_with_stdin(cmd, &payload);
     assert_eq!(output.status.code(), Some(0));
 
@@ -274,8 +305,8 @@ fn session_end_counts_commits_from_the_counter_not_the_ledger() {
     let transcript = dir.path().join("transcript.jsonl");
     write_transcript(&transcript);
     let ledger = [
-        r#"{"sessionId":"sess-counted"}"#,
-        r#"{"sessionId":"sess-counted"}"#,
+        r#"{"sessionId":"00000000-0000-4000-8000-000000000007"}"#,
+        r#"{"sessionId":"00000000-0000-4000-8000-000000000007"}"#,
     ]
     .join("\n");
     std::fs::write(dir.path().join("commits.jsonl"), ledger).expect("seed commits.jsonl");
@@ -285,7 +316,12 @@ fn session_end_counts_commits_from_the_counter_not_the_ledger() {
         ("log-session", "SessionEnd"),
     ] {
         let payload = with_source(
-            &session_payload("sess-counted", event, &transcript, None),
+            &session_payload(
+                "00000000-0000-4000-8000-000000000007",
+                event,
+                &transcript,
+                None,
+            ),
             "startup",
         );
         run_metrics(dir.path(), sub, &payload);
@@ -296,7 +332,9 @@ fn session_end_counts_commits_from_the_counter_not_the_ledger() {
         serde_json::from_str(contents.lines().next().unwrap()).expect("parse");
     assert_eq!(row["commits"], 0, "the counter, not the ledger, decides");
     assert!(
-        !dir.path().join("state/commits/sess-counted").exists(),
+        !dir.path()
+            .join("state/commits/00000000-0000-4000-8000-000000000007")
+            .exists(),
         "SessionEnd removes the counter it read"
     );
 }
@@ -323,23 +361,35 @@ fn a_resumed_session_counts_its_earlier_commits_from_the_ledger() {
     write_transcript(&transcript);
     let start = |src: &str| {
         with_source(
-            &session_payload("sess-resumed", "SessionStart", &transcript, None),
+            &session_payload(
+                "00000000-0000-4000-8000-000000000008",
+                "SessionStart",
+                &transcript,
+                None,
+            ),
             src,
         )
     };
-    let end = session_payload("sess-resumed", "SessionEnd", &transcript, None);
+    let end = session_payload(
+        "00000000-0000-4000-8000-000000000008",
+        "SessionEnd",
+        &transcript,
+        None,
+    );
     run_metrics(dir.path(), "log-session-start", &start("startup"));
     run_metrics(dir.path(), "log-session", &end);
     // Two commits landed in the ledger before the resume.
     let ledger = [
-        r#"{"sessionId":"sess-resumed"}"#,
-        r#"{"sessionId":"sess-resumed"}"#,
+        r#"{"sessionId":"00000000-0000-4000-8000-000000000008"}"#,
+        r#"{"sessionId":"00000000-0000-4000-8000-000000000008"}"#,
     ]
     .join("\n");
     std::fs::write(dir.path().join("commits.jsonl"), ledger).expect("seed commits.jsonl");
     run_metrics(dir.path(), "log-session-start", &start("resume"));
     assert!(
-        !dir.path().join("state/commits/sess-resumed").exists(),
+        !dir.path()
+            .join("state/commits/00000000-0000-4000-8000-000000000008")
+            .exists(),
         "a resume starts no counter"
     );
     run_metrics(dir.path(), "log-session", &end);
@@ -458,26 +508,44 @@ fn log_commit_resumes_from_the_counter_not_the_ledger() {
     write_transcript(&transcript);
     git_repo(&repo);
     let start = with_source(
-        &session_payload("sess-c", "SessionStart", &transcript, None),
+        &session_payload(
+            "00000000-0000-4000-8000-000000000009",
+            "SessionStart",
+            &transcript,
+            None,
+        ),
         "startup",
     );
     run_metrics(&metrics, "log-session-start", &start);
-    std::fs::write(metrics.join("state/commits/sess-c/last"), "m1").unwrap();
     std::fs::write(
-        metrics.join("commits.jsonl"),
-        "{\"sessionId\":\"sess-c\",\"lastMessageId\":\"m2\"}\n",
+        metrics.join("state/commits/00000000-0000-4000-8000-000000000009/last"),
+        "m1",
     )
     .unwrap();
-    commit_and_log(&metrics, &repo, "sess-c", &transcript);
+    std::fs::write(
+        metrics.join("commits.jsonl"),
+        "{\"sessionId\":\"00000000-0000-4000-8000-000000000009\",\"lastMessageId\":\"m2\"}\n",
+    )
+    .unwrap();
+    commit_and_log(
+        &metrics,
+        &repo,
+        "00000000-0000-4000-8000-000000000009",
+        &transcript,
+    );
     let rows = commit_rows(&metrics);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["sinceMarker"], "m1");
-    let count = std::fs::metadata(metrics.join("state/commits/sess-c/count"))
-        .unwrap()
-        .len();
+    let count =
+        std::fs::metadata(metrics.join("state/commits/00000000-0000-4000-8000-000000000009/count"))
+            .unwrap()
+            .len();
     assert_eq!(count, 1);
     assert_eq!(
-        std::fs::read_to_string(metrics.join("state/commits/sess-c/last")).unwrap(),
+        std::fs::read_to_string(
+            metrics.join("state/commits/00000000-0000-4000-8000-000000000009/last")
+        )
+        .unwrap(),
         "m2"
     );
 }
@@ -494,14 +562,23 @@ fn log_commit_without_a_counter_uses_the_ledger_and_creates_none() {
     std::fs::create_dir_all(&metrics).unwrap();
     std::fs::write(
         metrics.join("commits.jsonl"),
-        "{\"sessionId\":\"sess-old\",\"lastMessageId\":\"m1\"}\n",
+        "{\"sessionId\":\"00000000-0000-4000-8000-000000000010\",\"lastMessageId\":\"m1\"}\n",
     )
     .unwrap();
-    commit_and_log(&metrics, &repo, "sess-old", &transcript);
+    commit_and_log(
+        &metrics,
+        &repo,
+        "00000000-0000-4000-8000-000000000010",
+        &transcript,
+    );
     let rows = commit_rows(&metrics);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["sinceMarker"], "m1");
-    assert!(!metrics.join("state/commits/sess-old").exists());
+    assert!(
+        !metrics
+            .join("state/commits/00000000-0000-4000-8000-000000000010")
+            .exists()
+    );
 }
 
 /// A row that fails to write leaves the counter where it was.
@@ -513,15 +590,26 @@ fn a_failed_commit_row_leaves_the_counter_alone() {
     write_transcript(&transcript);
     git_repo(&repo);
     let start = with_source(
-        &session_payload("sess-f", "SessionStart", &transcript, None),
+        &session_payload(
+            "00000000-0000-4000-8000-000000000011",
+            "SessionStart",
+            &transcript,
+            None,
+        ),
         "startup",
     );
     run_metrics(&metrics, "log-session-start", &start);
     std::fs::create_dir_all(metrics.join("commits.jsonl")).unwrap();
-    commit_and_log(&metrics, &repo, "sess-f", &transcript);
-    let count = std::fs::metadata(metrics.join("state/commits/sess-f/count"))
-        .unwrap()
-        .len();
+    commit_and_log(
+        &metrics,
+        &repo,
+        "00000000-0000-4000-8000-000000000011",
+        &transcript,
+    );
+    let count =
+        std::fs::metadata(metrics.join("state/commits/00000000-0000-4000-8000-000000000011/count"))
+            .unwrap()
+            .len();
     assert_eq!(count, 0);
 }
 
@@ -541,7 +629,12 @@ fn unwritable_metrics_dir_fails_open() {
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", &blocker);
     cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-3", "SessionEnd", &transcript, None);
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000003",
+        "SessionEnd",
+        &transcript,
+        None,
+    );
     let output = run_with_stdin(cmd, &payload);
     assert_eq!(output.status.code(), Some(0), "fail-open: still exits 0");
 }
@@ -574,7 +667,12 @@ fn session_end_row_carries_a_grading() {
     let mut cmd = cadence_hooks();
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-session"]);
-    let payload = session_payload("sess-grade", "SessionEnd", &transcript, Some("clear"));
+    let payload = session_payload(
+        "00000000-0000-4000-8000-000000000012",
+        "SessionEnd",
+        &transcript,
+        Some("clear"),
+    );
     let output = run_with_stdin(cmd, &payload);
     assert_eq!(output.status.code(), Some(0), "loggers always exit 0");
 
@@ -627,7 +725,7 @@ fn session_end_records_outcomes_links_and_interrupts() {
     let extra = [
         r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git push -u origin feat"}}]}}"#,
         r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/r/a.rs"}}]}}"#,
-        r#"{"type":"pr-link","sessionId":"sess-1","prUrl":"https://github.com/o/r/pull/7"}"#,
+        r#"{"type":"pr-link","sessionId":"00000000-0000-4000-8000-000000000001","prUrl":"https://github.com/o/r/pull/7"}"#,
         r#"{"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}"#,
     ];
     let mut body = std::fs::read_to_string(&transcript).expect("read transcript");
@@ -642,7 +740,12 @@ fn session_end_records_outcomes_links_and_interrupts() {
     cmd.args(["metrics", "log-session"]);
     let output = run_with_stdin(
         cmd,
-        &session_payload("sess-1", "SessionEnd", &transcript, None),
+        &session_payload(
+            "00000000-0000-4000-8000-000000000001",
+            "SessionEnd",
+            &transcript,
+            None,
+        ),
     );
     assert_eq!(output.status.code(), Some(0), "loggers always exit 0");
 
@@ -666,9 +769,14 @@ fn session_end_records_outcomes_links_and_interrupts() {
 #[test]
 fn subagent_stop_row_carries_the_agents_startup_tokens() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let parent = dir.path().join("sess-sub.jsonl");
+    let parent = dir
+        .path()
+        .join("00000000-0000-4000-8000-000000000013.jsonl");
     std::fs::write(&parent, "").expect("write parent");
-    let agents = dir.path().join("sess-sub").join("subagents");
+    let agents = dir
+        .path()
+        .join("00000000-0000-4000-8000-000000000013")
+        .join("subagents");
     std::fs::create_dir_all(&agents).expect("agent dir");
     let agent = [
         r#"{"type":"user","isSidechain":true,"timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"brief"}}"#,
@@ -682,7 +790,7 @@ fn subagent_stop_row_carries_the_agents_startup_tokens() {
     cmd.env("CADENCE_METRICS_DIR", dir.path());
     cmd.args(["metrics", "log-subagent"]);
     let payload = serde_json::json!({
-        "session_id": "sess-sub",
+        "session_id": "00000000-0000-4000-8000-000000000013",
         "hook_event_name": "SubagentStop",
         "transcript_path": parent.to_string_lossy(),
         "agent_id": "a1",
@@ -717,14 +825,16 @@ fn hook_runs_roll_up_onto_the_session_row() {
         cmd.env("CADENCE_HOOK_TIMING_ROLLUP", "1");
         cmd.args(["metrics", "log-subagent"]);
         let payload = serde_json::json!({
-            "session_id": "sess-ht",
+            "session_id": "00000000-0000-4000-8000-000000000014",
             "hook_event_name": "SubagentStart",
             "cwd": "/tmp",
         });
         let out = run_with_stdin(cmd, &payload.to_string());
         assert_eq!(out.status.code(), Some(0));
     }
-    let times = dir.path().join("state/hooktime/sess-ht/times");
+    let times = dir
+        .path()
+        .join("state/hooktime/00000000-0000-4000-8000-000000000014/times");
     assert!(times.is_file(), "the seam recorded each run");
 
     let mut cmd = cadence_hooks();
@@ -733,7 +843,12 @@ fn hook_runs_roll_up_onto_the_session_row() {
     cmd.args(["metrics", "log-session"]);
     let out = run_with_stdin(
         cmd,
-        &session_payload("sess-ht", "SessionEnd", &transcript, None),
+        &session_payload(
+            "00000000-0000-4000-8000-000000000014",
+            "SessionEnd",
+            &transcript,
+            None,
+        ),
     );
     assert_eq!(out.status.code(), Some(0));
 
@@ -744,7 +859,9 @@ fn hook_runs_roll_up_onto_the_session_row() {
     assert_eq!(sub["event"], "logger");
     assert!(row["hookTime"]["totalMs"].is_u64());
     assert!(
-        !dir.path().join("state/hooktime/sess-ht").exists(),
+        !dir.path()
+            .join("state/hooktime/00000000-0000-4000-8000-000000000014")
+            .exists(),
         "the session's times are removed once rolled up"
     );
 }
@@ -759,7 +876,12 @@ fn a_message_split_by_a_commit_is_billed_once() {
     let transcript = dir.path().join("transcript.jsonl");
     git_repo(&repo);
     let start = with_source(
-        &session_payload("sess-b", "SessionStart", &transcript, None),
+        &session_payload(
+            "00000000-0000-4000-8000-000000000020",
+            "SessionStart",
+            &transcript,
+            None,
+        ),
         "startup",
     );
     run_metrics(&metrics, "log-session-start", &start);
@@ -775,13 +897,23 @@ fn a_message_split_by_a_commit_is_billed_once() {
     for range in [["m1", "m2"], ["m1", "m3"], ["m4", "m3"], ["m2", "m1"]] {
         text.extend(range.map(line));
         std::fs::write(&transcript, &text).unwrap();
-        commit_and_log(&metrics, &repo, "sess-b", &transcript);
+        commit_and_log(
+            &metrics,
+            &repo,
+            "00000000-0000-4000-8000-000000000020",
+            &transcript,
+        );
     }
     let rows = commit_rows(&metrics);
     let tokens: Vec<_> = rows.iter().map(|r| r["tokens"]["input"].clone()).collect();
     assert_eq!(tokens, [2_000_000, 1_000_000, 1_000_000, 0], "{rows:?}");
 
-    let end = session_payload("sess-b", "SessionEnd", &transcript, Some("other"));
+    let end = session_payload(
+        "00000000-0000-4000-8000-000000000020",
+        "SessionEnd",
+        &transcript,
+        Some("other"),
+    );
     run_metrics(&metrics, "log-session", &end);
     let session: serde_json::Value = serde_json::from_str(
         std::fs::read_to_string(metrics.join("sessions.jsonl"))
@@ -796,4 +928,33 @@ fn a_message_split_by_a_commit_is_billed_once() {
         (commits - session_cost).abs() < 1e-9,
         "commits {commits} against session {session_cost}"
     );
+}
+
+/// A session whose id is not a UUID has its rows in the side files
+/// (cameronsjo/cadence-hooks#1751), and with no counter it must still find its
+/// own commits there: each is priced from the one before, and all are counted.
+#[test]
+fn a_non_uuid_session_finds_its_commits_in_the_side_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (metrics, repo) = (dir.path().join("metrics"), dir.path().join("repo"));
+    let transcript = dir.path().join("transcript.jsonl");
+    write_transcript(&transcript);
+    git_repo(&repo);
+    std::fs::create_dir_all(&metrics).unwrap();
+    std::fs::write(
+        metrics.join("commits.testrows.jsonl"),
+        "{\"sessionId\":\"other-id\",\"lastMessageId\":\"m1\"}\n",
+    )
+    .unwrap();
+    commit_and_log(&metrics, &repo, "other-id", &transcript);
+    let end = session_payload("other-id", "SessionEnd", &transcript, None);
+    run_metrics(&metrics, "log-session", &end);
+
+    let last = |file: &str| -> serde_json::Value {
+        let text = std::fs::read_to_string(metrics.join(file)).expect(file);
+        serde_json::from_str(text.lines().last().unwrap()).expect("parse")
+    };
+    assert_eq!(last("commits.testrows.jsonl")["sinceMarker"], "m1");
+    assert_eq!(last("sessions.testrows.jsonl")["commits"], 2);
+    assert!(!metrics.join("commits.jsonl").exists());
 }

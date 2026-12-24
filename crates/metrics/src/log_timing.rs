@@ -179,7 +179,7 @@ mod tests {
             Some("cadence"),
             "PreToolUse",
             1500,
-            Some("sess-1"),
+            Some("00000000-0000-4000-8000-000000000001"),
         );
         assert_eq!(rec["hook"], "terminology");
         assert_eq!(rec["plugin"], "cadence");
@@ -187,7 +187,7 @@ mod tests {
         // Numeric, not a string.
         assert_eq!(rec["elapsedMs"], 1500);
         assert!(rec["elapsedMs"].is_number());
-        assert_eq!(rec["sessionId"], "sess-1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert!(rec["ts"].is_string());
     }
 
@@ -250,7 +250,7 @@ mod tests {
                 Some("cadence"),
                 "PreToolUse",
                 1500,
-                Some("sess-1"),
+                Some("00000000-0000-4000-8000-000000000001"),
             );
         });
         let rows = read_lines(tmp.path());
@@ -269,7 +269,7 @@ mod tests {
                 Some("cadence"),
                 "PreToolUse",
                 500,
-                Some("sess-1"),
+                Some("00000000-0000-4000-8000-000000000001"),
             );
         });
         assert!(

@@ -41,7 +41,7 @@ fn run_blocking_edit(
             "new_string": format!("A={new_private_content}\n"),
             "old_string": format!("A={old_private_content}\n"),
         },
-        "session_id": "itsess",
+        "session_id": "00000000-0000-4000-8000-000000000001",
         "cwd": payload_cwd,
     })
     .to_string();
@@ -125,7 +125,7 @@ fn block_writes_one_privacy_safe_deny_row() {
     assert_eq!(row["decision"], "deny");
     assert_eq!(row["event"], "PreToolUse");
     assert_eq!(row["tool"], "Edit");
-    assert_eq!(row["sessionId"], "itsess");
+    assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
     assert!(row["ts"].is_string());
     assert!(row["repo"].is_string());
 
@@ -168,7 +168,7 @@ fn nudge_writes_one_row_by_default() {
     let payload = serde_json::json!({
         "tool_name": "Bash",
         "tool_input": {"command": "git checkout -b probe-branch probe-base"},
-        "session_id": "itnudge",
+        "session_id": "00000000-0000-4000-8000-000000000002",
         "cwd": cwd,
     })
     .to_string();
@@ -253,7 +253,7 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
     assert_eq!(out.status.code(), Some(2), "the .env edit blocks");
     let pending = metrics
         .path()
-        .join("state/blocks/itsess/prevent-secret-writes");
+        .join("state/blocks/00000000-0000-4000-8000-000000000001/prevent-secret-writes");
     assert!(pending.is_file(), "the block leaves a pending marker");
 
     // The session reworks the call: a plain file, allowed.
@@ -264,7 +264,7 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
             "old_string": "a",
             "new_string": "b",
         },
-        "session_id": "itsess",
+        "session_id": "00000000-0000-4000-8000-000000000001",
         "cwd": cwd.path(),
     })
     .to_string();
@@ -293,7 +293,7 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
     assert_eq!(rows.len(), 1, "{text}");
     assert_eq!(rows[0]["hook"], "prevent-secret-writes");
     assert_eq!(rows[0]["verdict"], "changed");
-    assert_eq!(rows[0]["sessionId"], "itsess");
+    assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
     assert!(rows[0]["afterMs"].is_u64());
     assert!(!pending.exists(), "a verdict clears the marker");
     for secret in [old.as_str(), new.as_str(), ".env", "notes.md"] {
@@ -314,7 +314,7 @@ fn denials_and_metrics_cat_carry_harness_and_machine_id() {
             "old_string": "A=1\n",
             "new_string": "A=2\n",
         },
-        "session_id": "itsess-hm",
+        "session_id": "00000000-0000-4000-8000-000000000003",
         "cwd": cwd.path(),
     })
     .to_string();
@@ -379,4 +379,52 @@ fn denials_and_metrics_cat_carry_harness_and_machine_id() {
         .expect("12-hex digest machineId");
     assert_eq!(digest.len(), 12, "{digest}");
     assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
+}
+
+/// The `rule` field end to end (cadence-hooks#1754): the rule that fired, a
+/// fixed name with nothing from the command in it, and null for a hook that
+/// names none.
+#[test]
+fn a_row_names_the_rule_that_fired() {
+    let metrics = tempfile::tempdir().unwrap();
+    let markers = tempfile::tempdir().unwrap();
+    for (hook, command, code) in [
+        ("git-safety", "git push --force origin main", 2),
+        ("git-safety", "git rebase main", 0),
+        ("warn-overshare", "git push origin topic", 0),
+        ("prevent-secret-leaks", "cat .env", 2),
+    ] {
+        let payload = serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        });
+        let mut child = cadence_hooks()
+            .args(["cadence", hook])
+            .env("CADENCE_METRICS_DIR", metrics.path())
+            .env("CADENCE_MARKER_DIR", markers.path())
+            .env_remove("CADENCE_SKIP_OVERSHARE_AUDIT")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(payload.to_string().as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{hook} {command}: {out:?}");
+    }
+    let rules: Vec<_> = denial_rows(metrics.path())
+        .into_iter()
+        .map(|row| row["rule"].clone())
+        .collect();
+    assert_eq!(
+        rules,
+        [
+            serde_json::json!("force-push-protected"),
+            serde_json::json!("rebase"),
+            serde_json::json!("push"),
+            serde_json::Value::Null,
+        ]
+    );
 }

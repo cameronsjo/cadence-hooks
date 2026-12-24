@@ -32,14 +32,12 @@ use crate::common;
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Archive directory under the metrics dir.
@@ -291,14 +289,6 @@ pub(crate) fn archive_month(stem: &str, file_name: &str) -> Option<String> {
         .then(|| month.to_string())
 }
 
-fn uuid_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-            .expect("uuid regex must compile")
-    })
-}
-
 /// Whether a `denials` row is a test row: it parses as JSON and its
 /// `sessionId` is absent, null, not a string, or not a UUID. A line that does
 /// not parse is kept, since nothing proves it is a test row. Pure.
@@ -308,7 +298,7 @@ pub fn is_test_row(line: &str) -> bool {
     };
     !row.get("sessionId")
         .and_then(Value::as_str)
-        .is_some_and(|id| uuid_regex().is_match(id))
+        .is_some_and(crate::test_rows::is_uuid)
 }
 
 /// `bytes` with a final newline added when it has content and lacks one, so

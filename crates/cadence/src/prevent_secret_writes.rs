@@ -719,7 +719,7 @@ impl Check for SecretWritesGuard {
                             return CheckResult::block(format!(
                                 "🚫 BLOCKED: prevent-secret-writes: the content introduces what looks \
                                  like a live secret ({kind}).\n\
-                                 A real credential must never be written into a tracked file.\n\
+                                 A real credential must never be written into a file, inside a repo or outside one.\n\
                                  Fix: replace it with a placeholder or an env-var reference. If this is \
                                  a genuine false positive (test fixture, documentation), write it \
                                  manually outside Claude Code.\n{}",
@@ -2285,6 +2285,20 @@ mod tests {
             &cadence_hooks_core::test_builders::make_write("/project/src/config.py", &body),
         );
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+    }
+
+    #[test]
+    fn content_block_does_not_call_the_file_tracked() {
+        // The scan covers every path but this repo's own sources and never asks
+        // git, so the reason must hold for a scratch file too (#1761).
+        let body = format!("token: ghp_{}", "a".repeat(36));
+        let result = SecretWritesGuard::default().run(
+            &cadence_hooks_core::test_builders::make_write("/tmp/scratch/notes.md", &body),
+        );
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        let message = result.message.expect("a block has a message");
+        assert!(!message.contains("tracked"), "{message}");
+        assert!(message.contains("outside one"), "{message}");
     }
 
     #[test]

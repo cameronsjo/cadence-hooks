@@ -263,7 +263,7 @@ const STALE_HOOK_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 
 /// fewer commits. One segment back is enough: a session never writes a cap's
 /// worth of commit rows (cameronsjo/cadence-hooks#1589 replaces this read).
 fn commits_in_ledger(commits_path: &std::path::Path, session_id: &str) -> u64 {
-    common::read_ledger_recent(commits_path)
+    crate::test_rows::read_recent_for(commits_path, session_id)
         .map(|contents| count_commits(&contents, session_id))
         .unwrap_or(0)
 }

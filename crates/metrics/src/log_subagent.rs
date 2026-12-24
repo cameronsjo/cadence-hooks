@@ -277,7 +277,7 @@ mod tests {
     fn stop_event() -> MetricsInput {
         MetricsInput {
             hook_event_name: Some("SubagentStop".into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("a1".into()),
             agent_type: Some("Explore".into()),
             duration_ms: Some(4200),
@@ -350,7 +350,7 @@ mod tests {
     fn event(name: &str, agent_type: Option<&str>) -> MetricsInput {
         MetricsInput {
             hook_event_name: Some(name.into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("a1".into()),
             agent_type: agent_type.map(String::from),
             ..Default::default()
@@ -394,7 +394,9 @@ mod tests {
         assert!(rows[0]["durationMs"].is_null(), "Start has no duration");
         assert!(rows[1]["durationMs"].is_u64(), "{}", rows[1]);
         assert!(
-            !tmp.path().join("state/subagents/s1/a1.start").exists(),
+            !tmp.path()
+                .join("state/subagents/00000000-0000-4000-8000-000000000001/a1.start")
+                .exists(),
             "the marker is consumed"
         );
     }
@@ -404,7 +406,9 @@ mod tests {
     #[test]
     fn duration_is_measured_from_the_marker_time() {
         let tmp = tempfile::tempdir().unwrap();
-        let marker = tmp.path().join("state/subagents/s1/a1.start");
+        let marker = tmp
+            .path()
+            .join("state/subagents/00000000-0000-4000-8000-000000000001/a1.start");
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, (now_ms() - 10_000).to_string()).unwrap();
         with_metrics_dir(tmp.path(), || {
@@ -421,7 +425,11 @@ mod tests {
         with_metrics_dir(tmp.path(), || {
             LogSubagent.run(&event("SubagentStart", Some("")));
         });
-        assert!(!tmp.path().join("state/subagents/s1/a1.start").exists());
+        assert!(
+            !tmp.path()
+                .join("state/subagents/00000000-0000-4000-8000-000000000001/a1.start")
+                .exists()
+        );
     }
 
     /// A duration the payload already carries wins over the marker.
@@ -441,11 +449,24 @@ mod tests {
     fn start_marker_path_refuses_unsafe_ids() {
         let state = Path::new("/state");
         assert_eq!(
-            start_marker_path(state, Some("s1"), Some("a1")),
-            Some(PathBuf::from("/state/subagents/s1/a1.start"))
+            start_marker_path(
+                state,
+                Some("00000000-0000-4000-8000-000000000001"),
+                Some("a1")
+            ),
+            Some(PathBuf::from(
+                "/state/subagents/00000000-0000-4000-8000-000000000001/a1.start"
+            ))
         );
         assert_eq!(start_marker_path(state, Some("../x"), Some("a1")), None);
-        assert_eq!(start_marker_path(state, Some("s1"), Some("a/b")), None);
+        assert_eq!(
+            start_marker_path(
+                state,
+                Some("00000000-0000-4000-8000-000000000001"),
+                Some("a/b")
+            ),
+            None
+        );
         assert_eq!(start_marker_path(state, None, Some("a1")), None);
     }
 

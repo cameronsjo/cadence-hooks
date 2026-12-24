@@ -591,7 +591,7 @@ fn decide_member(
             // deduped rather than aggregated: they are a different event class
             // with no strictest-wins ordering, and losing one loses the only
             // record that a guardrail was stepped outside of.
-            cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes);
+            cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes, result.rule);
             if result.outcome == Outcome::Allow {
                 cadence_hooks_metrics::allow_counts::record(hook_name);
             }
@@ -1207,6 +1207,7 @@ fn aggregate_results(mut results: Vec<CheckResult>) -> Option<Aggregated> {
     let mut winning_bypass = None;
     let mut updated_tool_output = None;
     let mut system_message = None;
+    let mut rule = None;
     let mut bypasses: Vec<BypassProvenance> = Vec::new();
     for result in &mut results {
         // Harvested from EVERY result, not just the winners: a bypass ridden by
@@ -1240,6 +1241,8 @@ fn aggregate_results(mut results: Vec<CheckResult>) -> Option<Aggregated> {
         if block_metadata.is_none() {
             block_metadata = result.block_metadata.take();
         }
+        // The rule of the outcome that won; the first target's when several won.
+        rule = rule.or(result.rule);
     }
     Some(Aggregated {
         result: CheckResult {
@@ -1251,6 +1254,7 @@ fn aggregate_results(mut results: Vec<CheckResult>) -> Option<Aggregated> {
             bypass: winning_bypass,
             updated_tool_output,
             system_message,
+            rule,
         },
         outcomes,
         bypasses,
@@ -1816,6 +1820,21 @@ mod tests {
         assert_eq!(result.outcomes, vec![Outcome::Nudge, Outcome::Block]);
     }
 
+    /// The denial row's `rule` belongs to its `decision`: a losing nudge's rule
+    /// beside a `deny` would name the wrong one.
+    #[test]
+    fn aggregate_keeps_the_winning_outcomes_rule() {
+        let rule = |results| aggregate_results(results).expect("aggregate").result.rule;
+        let nudge = || CheckResult::nudge("n").with_rule("soft");
+        let block = |name| CheckResult::block("b").with_rule(name);
+        assert_eq!(
+            rule(vec![nudge(), block("first"), block("second")]),
+            Some("first")
+        );
+        assert_eq!(rule(vec![nudge(), CheckResult::block("b")]), None);
+        assert_eq!(rule(vec![CheckResult::allow(), nudge()]), Some("soft"));
+    }
+
     #[test]
     fn aggregate_returns_none_when_every_target_is_effort_skipped() {
         assert!(aggregate_results(Vec::new()).is_none());
@@ -1939,6 +1958,7 @@ mod tests {
                 bypass: None,
                 updated_tool_output: None,
                 system_message: None,
+                rule: None,
             };
 
             for _ in 0..3 {

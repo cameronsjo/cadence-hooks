@@ -264,7 +264,7 @@ mod tests {
         MetricsInput {
             hook_event_name: Some("PostToolUse".into()),
             tool_name: Some("Skill".into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("a1".into()),
             agent_type: Some("Explore".into()),
             tool_input: Some(ToolInput {
@@ -411,7 +411,7 @@ mod tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         let payload = json!({
             "hook_event_name": "UserPromptSubmit",
-            "session_id": "s-slash",
+            "session_id": "00000000-0000-4000-8000-000000000002",
             "cwd": repo_dir.to_str().unwrap(),
             "prompt": "/cadence:capture secret idea text"
         })
@@ -423,7 +423,7 @@ mod tests {
         assert!(record.get("parentSessionId").is_none(), "always null");
         assert_eq!(record["event"], "skill");
         assert_eq!(record["source"], "slash");
-        assert_eq!(record["sessionId"], "s-slash");
+        assert_eq!(record["sessionId"], "00000000-0000-4000-8000-000000000002");
         assert_eq!(record["repo"], "my-repo");
         assert_eq!(record["skill"], "cadence:capture");
         assert_eq!(record["ts"], "2026-12-03T00:00:00Z");
@@ -463,7 +463,7 @@ mod tests {
         }
 
         let ignored = MetricsInput::from_json(
-            r#"{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"/compact"}"#,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"00000000-0000-4000-8000-000000000001","prompt":"/compact"}"#,
         )
         .unwrap();
         LogSkill.run(&ignored);
@@ -474,7 +474,7 @@ mod tests {
 
         let slash_payload = json!({
             "hook_event_name": "UserPromptSubmit",
-            "session_id": "s1",
+            "session_id": "00000000-0000-4000-8000-000000000001",
             "cwd": repo_dir.to_str().unwrap(),
             "prompt": "/outro wrap up"
         })
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(row["event"], "skill");
         assert_eq!(row["source"], "slash");
         assert_eq!(row["skill"], "outro");
-        assert_eq!(row["sessionId"], "s1");
+        assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(row["repo"], "app");
         assert!(row["argsHash"].is_string());
         assert!(!body.contains("wrap up"));

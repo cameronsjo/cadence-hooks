@@ -124,6 +124,10 @@ pub fn open_ledger(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
 /// Append `row` as one line to the ledger `file` in the metrics directory
 /// `dir`, creating the directory when it is missing. True when the row landed.
 ///
+/// A row whose `sessionId` is present but not a UUID lands in the ledger's
+/// test-row side file instead ([`crate::test_rows`],
+/// cameronsjo/cadence-hooks#1751).
+///
 /// Every hook that writes a row goes through here, except the `failopen.jsonl`
 /// writers, so a lost row leaves a record (cameronsjo/cadence-hooks#1697): a
 /// failure adds a `ledger_write_failed` row to `failopen.jsonl`, once per
@@ -136,6 +140,7 @@ pub fn open_ledger(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
 /// while the write is not short: `write_all` retries the rest as a second
 /// append, which a signal or a full disk can cause.
 pub fn append_row(dir: &Path, file: &str, row: &serde_json::Value) -> bool {
+    let file = &*crate::test_rows::file_for(file, row);
     let append = || {
         std::fs::create_dir_all(dir)?;
         let mut line = row.to_string();
@@ -197,7 +202,7 @@ const MAX_SEGMENT_ATTEMPTS: u32 = 1000;
 /// `stamp` (compact UTC, `YYYYMMDDTHHMMSSZ`): `denials.jsonl` →
 /// `denials.<stamp>-<seq as 3 digits>.jsonl`, in the same directory. The fixed
 /// width makes byte order of the names equal their time order, so a script
-/// can read `<stem>.*.jsonl` sorted by name, then the live file.
+/// can read `<stem>.[0-9]*.jsonl` sorted by name, then the live file.
 pub fn ledger_segment_path(path: &Path, stamp: &str, seq: u32) -> PathBuf {
     let name = path
         .file_name()
@@ -1422,7 +1427,7 @@ mod tests {
         for broken in ["a.jsonl", "b.jsonl"] {
             std::fs::create_dir(tmp.path().join(broken)).unwrap();
         }
-        let row = serde_json::json!({"sessionId": "s-1"});
+        let row = serde_json::json!({"sessionId": "00000000-0000-4000-8000-000000000001"});
         for file in ["a.jsonl", "a.jsonl", "b.jsonl", "a.jsonl"] {
             assert!(!append_row(tmp.path(), file, &row), "{file}");
         }
@@ -1435,7 +1440,7 @@ mod tests {
         let named: Vec<_> = rows.iter().map(|r| r["subcommand"].as_str()).collect();
         assert_eq!(named, [Some("a.jsonl"), Some("b.jsonl")]);
         assert_eq!(rows[0]["reason"], "ledger_write_failed");
-        assert_eq!(rows[0]["sessionId"], "s-1");
+        assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
     }
 
     #[test]

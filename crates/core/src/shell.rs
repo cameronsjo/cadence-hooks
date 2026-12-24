@@ -4102,6 +4102,23 @@ struct FlagGrammar {
     reads_head: bool,
 }
 
+impl FlagGrammar {
+    /// True when the shorthand `cluster` (no dash) cannot take the next token:
+    /// every letter is boolean, or a value letter has its value attached. An
+    /// unknown letter may take one, so it is not whole.
+    fn cluster_is_whole(&self, cluster: &str) -> bool {
+        for (idx, letter) in cluster.char_indices() {
+            if self.short_values.contains(letter) {
+                return idx + letter.len_utf8() < cluster.len();
+            }
+            if !self.short_bools.contains(letter) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 const CREATE_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "aBbFlmprTt",
     short_bools: "defhw",
@@ -4143,13 +4160,50 @@ const READY_FLAGS: FlagGrammar = FlagGrammar {
 
 /// `gh pr review`'s flags (gh 2.89.0 `--help`, and gh's trunk source). Not a
 /// ship anchor: only [`gh_repo_flags`] reads it, through [`repo_flag_grammar`],
-/// and it reads only the no-value halves (`short_bools`, `long_bools`). The
-/// value halves are listed so the table matches gh's; no code reads them.
+/// and it reads the no-value halves (`short_bools`, `long_bools`) and
+/// `short_values`, for a value attached to its letter. `long_values` is listed
+/// so the table matches gh's; no code reads it.
 const REVIEW_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "bF",
     short_bools: "achr",
     long_values: &["body", "body-file"],
     long_bools: &["approve", "comment", "help", "request-changes"],
+    reads_head: false,
+};
+
+/// The flags of `gh pr revert`, `gh run cancel`, `gh run rerun` and `gh cache
+/// delete` (gh 2.89.0 `--help`), read as [`REVIEW_FLAGS`] is, to decide
+/// whether a `-R` after one of them is certain. `gh run delete` has no flags
+/// of its own.
+const REVERT_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "bFt",
+    short_bools: "dh",
+    long_values: &["body", "body-file", "title"],
+    long_bools: &["draft", "help"],
+    reads_head: false,
+};
+
+const RUN_CANCEL_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "",
+    short_bools: "h",
+    long_values: &[],
+    long_bools: &["force", "help"],
+    reads_head: false,
+};
+
+const RUN_RERUN_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "j",
+    short_bools: "dh",
+    long_values: &["job"],
+    long_bools: &["debug", "failed", "help"],
+    reads_head: false,
+};
+
+const CACHE_DELETE_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "r",
+    short_bools: "ah",
+    long_values: &["ref"],
+    long_bools: &["all", "help", "succeed-on-no-caches"],
     reads_head: false,
 };
 
@@ -4713,6 +4767,10 @@ fn repo_flag_grammar(argv: &[String]) -> Option<&'static FlagGrammar> {
     match gh_command_path(argv, 2).as_slice() {
         ["pr", "review"] => Some(&REVIEW_FLAGS),
         ["pr", "ready"] => Some(&READY_FLAGS),
+        ["pr", "revert"] => Some(&REVERT_FLAGS),
+        ["run", "cancel"] => Some(&RUN_CANCEL_FLAGS),
+        ["run", "rerun"] => Some(&RUN_RERUN_FLAGS),
+        ["cache", "delete"] => Some(&CACHE_DELETE_FLAGS),
         _ => None,
     }
 }
@@ -4781,9 +4839,8 @@ pub fn gh_repo_flags(argv: &[String]) -> GhRepoFlags {
                 out.unattributable = true;
             }
             // A cluster of the verb's boolean letters (`-a`, `-ac`) takes
-            // nothing.
-            !cluster.contains('=')
-                && !grammar.is_some_and(|g| cluster.chars().all(|c| g.short_bools.contains(c)))
+            // nothing, nor does one that carries its value (`-j7`).
+            !cluster.contains('=') && !grammar.is_some_and(|g| g.cluster_is_whole(cluster))
         } else {
             false
         };
@@ -4909,6 +4966,7 @@ const GH_SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
     ("pr", "edit", GH_EDIT_VALUE_FLAGS, "tbFBm"),
     ("pr", "review", &["--body", "--body-file"], "bF"),
     ("pr", "ready", &[], ""),
+    ("pr", "revert", &["--body", "--body-file", "--title"], "bFt"),
     ("pr", "reopen", &["--comment"], "c"),
     ("pr", "lock", &["--reason"], "r"),
     ("pr", "unlock", &[], ""),
@@ -19534,6 +19592,22 @@ mod tests {
             // `gh pr review`'s booleans, long and short.
             ("gh pr review 1 --approve -R own/a", target("own/a")),
             ("gh pr review 1 -a -R own/a", target("own/a")),
+            ("gh pr revert 1 -d -R own/a", target("own/a")),
+            ("gh run cancel 1 --force -R own/a", target("own/a")),
+            ("gh run rerun 1 --failed -d -R own/a", target("own/a")),
+            ("gh cache delete -a -R own/a", target("own/a")),
+            // A value attached to its letter takes nothing more, and a value
+            // letter at the end of the cluster takes the next token.
+            ("gh run rerun -j7 -R own/a", target("own/a")),
+            ("gh run rerun 1 -dj7 -R own/a", target("own/a")),
+            (
+                "gh run rerun 1 -dj -Rown/a",
+                GhRepoFlag::TargetOrAbsent("own/a".to_string()),
+            ),
+            (
+                "gh cache delete --all --succeed-on-no-caches -R own/a",
+                target("own/a"),
+            ),
             ("gh pr review 1 --comment -R own/a", target("own/a")),
             ("gh pr review 1 -c -R own/a", target("own/a")),
             ("gh pr review 1 --request-changes -R own/a", target("own/a")),
