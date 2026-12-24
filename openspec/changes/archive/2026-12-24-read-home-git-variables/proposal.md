@@ -4,7 +4,7 @@
 
 ## What Changes
 
-- `$HOME` is expanded in a command that assigns or exports only `GIT_DIR` and `GIT_WORK_TREE`, besides the commands already known to leave `HOME` alone.
+- `$HOME` is expanded in a command that assigns or exports only `GIT_DIR`, or `GIT_DIR` and `GIT_WORK_TREE` together, besides the commands already known to leave `HOME` alone. This covers `cd $HOME/…` in such a command too.
 - Such a commit into a primary blocks, and one into a linked worktree passes without the warning.
 
 ## Capabilities
