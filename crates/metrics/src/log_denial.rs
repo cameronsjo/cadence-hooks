@@ -15,6 +15,7 @@
 //! those keys are absent.
 
 use crate::common;
+use crate::guard_outcome::Fire;
 use cadence_hooks_core::{HookEvent, HookInput, Outcome};
 use serde_json::{Value, json};
 
@@ -50,26 +51,31 @@ use serde_json::{Value, json};
 /// `rule` names which rule of the hook decided the winning outcome
 /// ([`cadence_hooks_core::CheckResult::rule`]), or is `None` for a hook that
 /// names none.
+///
+/// Returns the row that was written, so [`crate::guard_outcome`] can follow it;
+/// `None` when there was nothing to log or the write failed.
 pub fn log_denial(
     hook: &str,
     event: HookEvent,
     input: &HookInput,
     outcomes: &[Outcome],
     rule: Option<&'static str>,
-) {
+) -> Option<Fire> {
     let winner = strictest(outcomes);
     if winner == Outcome::Allow {
-        return;
+        return None;
     }
     let nudges_on = nudges_enabled();
-    let Some(decision) = decision_for(winner, nudges_on) else {
-        return;
-    };
+    let decision = decision_for(winner, nudges_on)?;
 
     let record = build_denial_record(hook, event, input, decision, outcomes, nudges_on, rule);
 
     let dir = common::metrics_dir();
-    common::append_row(&dir, "denials.jsonl", &record);
+    common::append_row(&dir, "denials.jsonl", &record).then(|| Fire {
+        ts: record["ts"].as_str().unwrap_or_default().to_string(),
+        decision,
+        rule,
+    })
 }
 
 /// True unless `CADENCE_LOG_NUDGES` explicitly opts out: `0` / `false` / `off`

@@ -47,7 +47,7 @@ The eight loggers MUST exit 0 with no stdout on every input, including an unpars
 - **THEN** `snapshot` and `log-commit` exit 0 and no ledger or marker is written
 
 ### Requirement: Commit detection and snapshot
-`snapshot` SHALL, on a PreToolUse Bash command that runs `git commit` (or `git -C <dir> commit`, but not `git commit-tree`), write HEAD's SHA to `state/<session_id>.before`. `log-commit` SHALL, after such a command, read and delete that marker and append a `commits.jsonl` row only when HEAD moved. Only the process that deletes the marker SHALL write the row. Both MUST no-op when the session id is empty or holds anything but ASCII letters, digits, `-`, and `_`.
+`snapshot` SHALL, on a PreToolUse Bash command that runs `git commit` (or `git -C <dir> commit`, but not `git commit-tree`), write HEAD's SHA to `state/<session_id>.before`. `log-commit` SHALL, after such a command, read and delete that marker and append a `commits.jsonl` row only when HEAD moved. Only the process that takes the marker SHALL write the row. Both MUST no-op when the session id is empty or holds anything but ASCII letters, digits, `-`, and `_`.
 
 #### Scenario: Nothing to commit
 - **WHEN** `git commit` runs and HEAD does not move
@@ -63,6 +63,13 @@ The eight loggers MUST exit 0 with no stdout on every input, including an unpars
 
 #### Scenario: Two entries match one command
 - **WHEN** two `log-commit` processes run for the same commit
+- **THEN** one row is written
+
+### Requirement: One process takes the commit marker
+`log-commit` SHALL take the `.before` marker by locking it and emptying it before the delete. Where the filesystem supports locks, a successful delete alone MUST NOT count as taking it. A process that finds the marker locked or empty SHALL write no row, and MUST NOT wait for the lock.
+
+#### Scenario: Both deletes succeed
+- **WHEN** two `log-commit` processes run for the same commit and the filesystem reports both deletes as successful
 - **THEN** one row is written
 
 ### Requirement: Commit repo follows a leading cd
@@ -371,7 +378,7 @@ Before archiving rows of a `denials` segment, `metrics rotate` SHALL append to `
 - **THEN** the rollup counts equal the rows archived
 
 ### Requirement: Stale per-session state is swept
-`metrics rotate` SHALL remove `state/subagents/<session>/`, `state/bypass/<session>/` and `state/commits/<session>/` when the newest entry inside is older than 7 days. It MUST only remove real directories whose name passes the session-id check, under parents that are real directories, and MUST NOT follow a symlink.
+`metrics rotate` SHALL remove `state/subagents/<session>/`, `state/bypass/<session>/`, `state/commits/<session>/` and `state/outcomes/<session>/` when the newest entry inside is older than 7 days. It MUST only remove real directories whose name passes the session-id check, under parents that are real directories, and MUST NOT follow a symlink.
 
 #### Scenario: A session that never ended
 - **WHEN** `state/subagents/<id>/` was last written 8 days ago and `state/subagents/<other>/` 6 days ago
@@ -921,7 +928,7 @@ A session's `sessions.jsonl` row SHALL be its authoritative cost, and its `commi
 - **THEN** its cost is the second row's, which includes the first's
 
 ### Requirement: Commit rows bill a message once
-For a session counted from its SessionStart, `log-commit` SHALL remember the ids of the messages its rows billed. A later line of one MUST add no tokens to a later row, MUST still count as scanned, and MAY be `lastMessageId`. Usage that grew after its message was billed MAY be missing from the commit rows.
+`log-commit` SHALL remember the ids of the messages a session's rows billed. A later line of one MUST add no tokens to a later row, MUST still count as scanned, and MAY be `lastMessageId`. Usage that grew after its message was billed MAY be missing from the commit rows.
 
 #### Scenario: Message lines on both sides of a commit
 - **WHEN** a transcript holds messages `m1 m2`, a commit, `m1` again and `m3`, and a second commit, all with equal usage
@@ -930,6 +937,17 @@ For a session counted from its SessionStart, `log-commit` SHALL remember the ids
 #### Scenario: Only repeated lines since the last commit
 - **WHEN** every line after a commit belongs to messages already billed, and another commit lands
 - **THEN** its row is written with zero tokens
+
+### Requirement: Billed message ids outlive SessionEnd
+At `SessionEnd`, `log-session` SHALL keep the ids of the messages the session's commit rows billed, and the transcript offset of the last one, and remove the rest of `state/commits/<session>/`, so a resumed session does not bill them again. The stale-state sweep removes them; where `metrics rotate` does not run, `log-session` does. Keeping them MUST NOT create a commit counter.
+
+#### Scenario: Message repeated after a resume
+- **WHEN** a session bills `m1 m2` to a commit, ends, resumes, adds `m1` again and `m3`, and commits
+- **THEN** the second row bills only `m3`, and the rows add up to the session's latest row
+
+#### Scenario: Earlier ids unknown
+- **WHEN** a session with no kept ids has a row for `m1 m2`, commits after another line of `m1`, and commits again after `m3`
+- **THEN** the last row bills only `m3`
 
 ### Requirement: Test-row side file
 A ledger row whose `sessionId` is present and not a UUID SHALL be appended to `<ledger>.testrows.jsonl` in the same directory instead of `<ledger>.jsonl`. A row whose `sessionId` is null or absent MUST stay in the live ledger. The side file SHALL have the private mode, the cap rotation and the archive age of an ordinary ledger, and its rows MUST NOT reach the `denials` rollup. `failopen.jsonl` keeps every row.
@@ -945,3 +963,53 @@ A ledger row whose `sessionId` is present and not a UUID SHALL be appended to `<
 #### Scenario: Resumed session with a non-UUID id
 - **WHEN** such a session has no commit counter and its earlier commits are in `commits.testrows.jsonl`
 - **THEN** `log-commit` prices from its last row there, and `log-session` counts those commits
+
+### Requirement: Guard fires get an outcome
+After a hook writes a `denials.jsonl` row for a payload with a session id, a tool name and a `tool_use_id`, the next PreToolUse call of the same session and agent that any hook sees SHALL append one row to `guard-outcomes.jsonl`. Its `denialTs`, `hook`, `event`, `decision`, `rule`, `tool`, `sessionId` and `agentId` MUST equal the denial row's. The row SHALL also carry `outcome`, `nextTool` and `afterMs`.
+
+#### Scenario: Nudge followed by another command
+- **WHEN** `git-safety` nudges on `git commit --amend` and the session's next call is `git log`
+- **THEN** `guard-outcomes.jsonl` gains one row with `"decision":"nudge"`, `"outcome":"changed"` and `"nextTool":"Bash"`
+
+#### Scenario: Several hooks see the next call
+- **WHEN** 16 hooks run at once on the next call
+- **THEN** one row is written for the fire
+
+#### Scenario: Nudge kept out of the denial log
+- **WHEN** `CADENCE_LOG_NUDGES=0` is set and a hook nudges
+- **THEN** no `guard-outcomes.jsonl` row is written for it
+
+### Requirement: Outcome values
+`outcome` MUST be `none` when the next call came more than 30 minutes after the fire, else `different-tool` for another tool, `retried-same` for the same command (or the same input, for a tool without one), and `changed` otherwise.
+
+#### Scenario: Same command, other description
+- **WHEN** a nudged Bash command is sent again with a different `description`
+- **THEN** the outcome is `retried-same`
+
+### Requirement: Only a later call settles a fire
+Another hook of the call that fired, a call the transcript shows was sent in the same assistant message, and a call from another agent MUST NOT settle a fire. When the transcript shows the fired call but not the new one, the new call SHALL settle the fire only if the fired call's result is there too. When it does not show the fired call, the new call SHALL settle it.
+
+#### Scenario: Parallel calls
+- **WHEN** one message sends two Bash calls, the first is nudged, and the next message sends a third
+- **THEN** the third call settles the nudge
+
+### Requirement: Fires left over are closed
+At SessionEnd `log-session` SHALL append a row with `outcome` `none` and null `afterMs` and `nextTool` for each fire still waiting, then remove the session's markers. With `CLAUDE_CODE_REMOTE=true`, where `log-session` does nothing, no such row is written. `metrics rotate` SHALL remove the markers of a session untouched for 7 days and write no row for them.
+
+#### Scenario: The session ends after a block
+- **WHEN** `git-safety` blocks `git reset --hard` and the session ends with no further call
+- **THEN** one row has `"decision":"deny"` and `"outcome":"none"`, and the session's marker directory is gone
+
+### Requirement: Outcomes carry no content
+A `guard-outcomes.jsonl` row MUST NOT hold a command, path, content, tool call id or any digest of them. The pending digest MUST stay in local state and be removed when the fire is settled.
+
+#### Scenario: A nudged command
+- **WHEN** a nudge on `git commit --amend` is settled
+- **THEN** the row does not contain `commit` or a digest of the command
+
+### Requirement: One process settles a guard fire
+A process SHALL take a fire's marker by locking it and emptying it before the delete, both on the next call and at SessionEnd. Where the filesystem supports locks, a successful delete alone MUST NOT count as taking it. A process that finds the marker locked or empty SHALL write no row for that fire, and MUST NOT wait for the lock.
+
+#### Scenario: Several deletes succeed
+- **WHEN** two hooks of the next call settle one fire and the filesystem reports both deletes as successful
+- **THEN** one row is written

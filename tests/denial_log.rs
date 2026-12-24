@@ -428,3 +428,111 @@ fn a_row_names_the_rule_that_fired() {
         ]
     );
 }
+
+const OUTCOME_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+
+/// One hook process of the tool call `id` in [`OUTCOME_SESSION`].
+fn run_hook(metrics: &std::path::Path, args: [&str; 2], id: &str, command: &str) -> Output {
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_use_id": id,
+        "tool_input": {"command": command},
+        "session_id": OUTCOME_SESSION,
+        "cwd": metrics,
+    });
+    pipe(metrics, args, &payload)
+}
+
+fn pipe(metrics: &std::path::Path, args: [&str; 2], payload: &serde_json::Value) -> Output {
+    let mut child = cadence_hooks()
+        .args(args)
+        .env("CADENCE_METRICS_DIR", metrics)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+fn outcome_text(metrics: &std::path::Path) -> String {
+    std::fs::read_to_string(metrics.join("guard-outcomes.jsonl")).unwrap_or_default()
+}
+
+/// A nudge is followed to the session's next call, and any hook can settle it
+/// (cameronsjo/cadence-hooks#1602).
+#[test]
+fn a_nudge_is_followed_to_the_next_call() {
+    let metrics = tempfile::tempdir().unwrap();
+    let dir = metrics.path();
+    let git_safety = ["cadence", "git-safety"];
+    let leaks = ["cadence", "prevent-secret-leaks"];
+
+    let out = run_hook(dir, git_safety, "toolu_1", "git commit --amend");
+    assert_eq!(out.status.code(), Some(0), "a nudge lets the call run");
+    run_hook(dir, leaks, "toolu_1", "git commit --amend");
+    assert_eq!(outcome_text(dir), "", "a sibling hook is not the next call");
+
+    run_hook(dir, leaks, "toolu_2", "git log --oneline");
+    let text = outcome_text(dir);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let row: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let denial = &denial_rows(dir)[0];
+    assert_eq!(denial["decision"], "nudge");
+    assert_eq!(row["denialTs"], denial["ts"]);
+    for key in ["hook", "event", "decision", "rule", "tool", "sessionId"] {
+        assert_eq!(row[key], denial[key], "{key}");
+    }
+    assert_eq!(row["outcome"], "changed");
+    assert_eq!(row["nextTool"], "Bash");
+    for content in ["amend\"}", "commit --", "oneline", "toolu_"] {
+        assert!(!text.contains(content), "no content: {text}");
+    }
+}
+
+#[test]
+fn a_fire_with_no_next_call_is_closed_when_the_session_ends() {
+    let metrics = tempfile::tempdir().unwrap();
+    let dir = metrics.path();
+    let blocked = run_hook(
+        dir,
+        ["cadence", "git-safety"],
+        "toolu_1",
+        "git reset --hard",
+    );
+    assert_eq!(blocked.status.code(), Some(2));
+    let end = serde_json::json!({"hook_event_name": "SessionEnd", "session_id": OUTCOME_SESSION});
+    pipe(dir, ["metrics", "log-session"], &end);
+    let row: serde_json::Value = serde_json::from_str(&outcome_text(dir)).unwrap();
+    assert_eq!(row["decision"], "deny");
+    assert_eq!(row["outcome"], "none");
+    assert!(!dir.join("state/outcomes").join(OUTCOME_SESSION).exists());
+}
+
+/// A nudge that `CADENCE_LOG_NUDGES=0` keeps out of the denial log has no row
+/// to follow.
+#[test]
+fn a_nudge_that_is_not_logged_is_not_followed() {
+    let metrics = tempfile::tempdir().unwrap();
+    let mut child = cadence_hooks()
+        .args(["cadence", "git-safety"])
+        .env("CADENCE_METRICS_DIR", metrics.path())
+        .env("CADENCE_LOG_NUDGES", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = serde_json::json!({"tool_name": "Bash", "tool_use_id": "toolu_1",
+        "tool_input": {"command": "git commit --amend"}, "session_id": OUTCOME_SESSION});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(payload.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("additionalContext"), "it nudged: {stdout}");
+    assert!(!metrics.path().join("state/outcomes").exists());
+}

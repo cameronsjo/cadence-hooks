@@ -440,7 +440,7 @@ A segment changed within the last minute keeps a last row that has no newline ye
 
 The first SessionStart of each UTC day runs it through `metrics log-session-start`. That run stops between segments once 2 seconds have passed, and it skips any segment larger than twice the rotation cap (32 MiB at the default 16 MiB cap, so an ordinary segment passes and only a ledger that outgrew the cap before rotation existed waits); both leave the rest for a later run, and neither writes `state/rotate.last-success`. The day marker `state/rotate.day` is written before the run starts, so a run that fails or is skipped (another run holds the lock) is not retried until the next UTC day; `state/rotate.last-success` records only complete runs, and `doctor` warns once it is 3 days old. Run `cadence-hooks metrics rotate` by hand to finish a backlog or archive a big segment.
 
-The same run removes per-session state left by sessions that never reached SessionEnd, once untouched for 7 days: `state/subagents/<session>/` (subagent Start markers), `state/bypass/<session>/` (bypass claims) and `state/commits/<session>/` (the per-session commit counter, cameronsjo/cadence-hooks#1599). It also removes `state/failopen-version-mismatch-<16 hex>` markers last written more than 7 days ago: the `version_mismatch` writer keeps one per (binary version, namespace, subcommand) pair to hold that pair to one `failopen.jsonl` row a day, and never deletes one itself, so they pile up with every upgrade. A marker for a pair that still fires is rewritten each day it fires, so it stays. Only regular files with that exact name shape are removed, never a symlink or a directory.
+The same run removes leftover per-session state once untouched for 7 days, mostly from sessions that never reached SessionEnd: `state/subagents/<session>/` (subagent Start markers), `state/bypass/<session>/` (bypass claims), `state/commits/<session>/` (the per-session commit counter, cameronsjo/cadence-hooks#1599, and the billed message ids and transcript offset that an ended session keeps in case it resumes, cameronsjo/cadence-hooks#1786) and `state/outcomes/<session>/` (guard fires waiting for the next call). It also removes `state/failopen-version-mismatch-<16 hex>` markers last written more than 7 days ago: the `version_mismatch` writer keeps one per (binary version, namespace, subcommand) pair to hold that pair to one `failopen.jsonl` row a day, and never deletes one itself, so they pile up with every upgrade. A marker for a pair that still fires is rewritten each day it fires, so it stays. Only regular files with that exact name shape are removed, never a symlink or a directory.
 
 A row that cannot be appended to its ledger is lost, and the hook goes on as if it had been. The writer records that as a `ledger_write_failed` row in `failopen.jsonl` naming the ledger, once per ledger per UTC day, and `doctor` warns about it for 7 days. The usual causes are a ledger that is a symlink or a directory, and one you cannot write. If `failopen.jsonl` or the whole directory cannot be written, no hook can record it, so `doctor` checks for that itself. A full disk is not detected.
 
@@ -484,4 +484,31 @@ Count them with:
 
 ```bash
 cadence-hooks metrics cat denials | jq -r '[.hook, .decision, .rule // "-"] | @tsv' | sort | uniq -c | sort -rn
+```
+
+## What followed a guard
+
+Each deny, ask or nudge on a tool call gets one `guard-outcomes.jsonl` row, written when the session makes its next tool call that a cadence PreToolUse hook is wired for. A tool no such hook sees is skipped, so `retried-same` can have one in between. A hook wired twice for one call writes two denial rows and one outcome. `denialTs`, `hook`, `event`, `decision`, `rule`, `tool`, `sessionId` and `agentId` match the `denials.jsonl` row it follows. `outcome` is one of:
+
+| `outcome` | The next call |
+|---|---|
+| `retried-same` | The same tool with the same command, or the same input for a tool without one |
+| `changed` | The same tool with another command or input |
+| `different-tool` | Another tool, named in `nextTool` |
+| `none` | None within 30 minutes, or the session ended first |
+
+`afterMs` is the time from the guard's decision to the next call, so after a nudge it includes the time the nudged call ran.
+
+`changed` does not prove the guard was obeyed. After a nudge the call has already run, and the next one can be an unrelated step. Compare hooks with each other, not with 100%.
+
+A call counts as the next one only if the model could have seen the guard's message, so other calls in the same assistant message are passed over, and each subagent is followed separately. If the next message sends several calls at once, the first one a hook sees decides the outcome. Nudges with no tool call behind them (session start, a prompt, stop) are not followed, nor are fires still waiting when a session is killed. A cloud session (`CLAUDE_CODE_REMOTE=true`) turns `log-session` off, so its last fires get no `none` row either. A row holds no command, path, or digest of one.
+
+Per hook, the share of nudges followed by each outcome:
+
+```bash
+cadence-hooks metrics cat guard-outcomes | jq -rs '
+  map(select(.decision == "nudge")) | group_by(.hook)[] | length as $n
+  | def pct($o): 100 * (map(select(.outcome == $o)) | length) / $n | round;
+  [.[0].hook, $n, pct("changed"), pct("different-tool"), pct("retried-same"), pct("none")]
+  | @tsv' | (printf 'hook\tnudges\tchanged%%\tother-tool%%\tsame%%\tnone%%\n'; cat)
 ```

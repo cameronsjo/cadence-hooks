@@ -1889,7 +1889,14 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
         }
     };
 
-    let folded = combine(&identity_hits, &hits, &warnings, &notes, identity_list.mode);
+    let folded = combine(
+        &identity_hits,
+        &hits,
+        &warnings,
+        &notes,
+        identity_list.mode,
+        Surface::Post,
+    );
     with_credential_block(&cred_hits, folded)
 }
 
@@ -2194,7 +2201,14 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     {
         return CheckResult::nudge(local_note_message(&identity_hits));
     }
-    combine(&identity_hits, &[], &[], &[], identity_list.mode)
+    combine(
+        &identity_hits,
+        &[],
+        &[],
+        &[],
+        identity_list.mode,
+        Surface::FileWrite,
+    )
 }
 
 /// The identity hits each `(new, old)` pair introduces: each term's matches in
@@ -2774,7 +2788,14 @@ fn run_mcp(
     }
     let folded = if identity_list.is_armed() {
         let identity_hits = introduced_identity_hits(unique, identity_list, None, None);
-        combine(&identity_hits, &[], &[], &[], identity_list.mode)
+        combine(
+            &identity_hits,
+            &[],
+            &[],
+            &[],
+            identity_list.mode,
+            Surface::Post,
+        )
     } else {
         CheckResult::allow()
     };
@@ -2848,6 +2869,16 @@ fn sensitive_terms_bypass() -> Option<String> {
         .filter(|v| !v.is_empty() && v != "0")
 }
 
+/// Where the judged text goes, so a block can say so. It changes the wording
+/// only, never the verdict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// A post, a commit message or an MCP call's input.
+    Post,
+    /// The text a `Write` or `Edit` puts in a file.
+    FileWrite,
+}
+
 /// Fold the two passes and any config warnings into one result.
 ///
 /// Outcome is the max severity across the tiers ([`Outcome::merge`]), and the
@@ -2860,6 +2891,7 @@ fn combine(
     warnings: &[String],
     notes: &[String],
     mode: identity::Mode,
+    surface: Surface,
 ) -> CheckResult {
     let bypass = sensitive_terms_bypass();
 
@@ -2871,6 +2903,7 @@ fn combine(
             identity_hits,
             mode,
             bypass.is_some(),
+            surface,
         ));
     }
     if !hits.is_empty() {
@@ -2970,11 +3003,18 @@ fn build_identity_message(
     hits: &[identity::IdentityHit],
     mode: identity::Mode,
     bypassed: bool,
+    surface: Surface,
 ) -> String {
+    let blocks = mode == identity::Mode::Enforce && !bypassed;
     let header = match (mode, bypassed) {
-        (identity::Mode::Enforce, false) => {
-            "⛔  redact-external-content: BLOCKED — work-identifiable terms in outgoing content:"
-        }
+        (identity::Mode::Enforce, false) => match surface {
+            Surface::Post => {
+                "⛔  redact-external-content: BLOCKED — work-identifiable terms in outgoing content:"
+            }
+            Surface::FileWrite => {
+                "⛔  redact-external-content: BLOCKED — work-identifiable terms in a file write:"
+            }
+        },
         (identity::Mode::Enforce, true) => {
             "⚠️  redact-external-content: work-identifiable terms found; block suppressed by \
              CADENCE_ALLOW_SENSITIVE_TERMS (logged):"
@@ -2986,6 +3026,14 @@ fn build_identity_message(
     let mut out = String::from(header);
     out.push('\n');
     push_identity_terms(&mut out, hits);
+    // A blocked file write reads as a misfire unless it says why a write is
+    // checked at all (cameronsjo/cadence-hooks#1673).
+    if blocks && surface == Surface::FileWrite {
+        out.push_str(
+            "This call posts nothing, but the text can leave this machine later without another \
+             scan, for example in a commit of the file.\n",
+        );
+    }
     out.push_str(
         "Remove the term. If this context is genuinely benign, ask the operator to add a \
          narrow `pattern` allow entry for it in the term source; do not edit the term source \
@@ -2996,7 +3044,7 @@ fn build_identity_message(
     // the same assistant message still run (measured across transcripts,
     // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
     // warn mode or the bypass this call itself runs, so "did not run" is false.
-    if mode == identity::Mode::Enforce && !bypassed {
+    if blocks {
         out.push('\n');
         out.push_str(cadence_hooks_core::BATCH_NOTE);
     }
@@ -7536,7 +7584,7 @@ term = "acmecorp"
             snippet: "acme\u{1b}[2J\u{9b}corp\r\u{7}".to_string(),
             offset: 0,
         }];
-        let msg = build_identity_message(&hits, identity::Mode::Enforce, false);
+        let msg = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         let hit_line = msg.lines().nth(1).expect("one hit line");
         assert!(!hit_line.chars().any(char::is_control), "{hit_line:?}");
         assert!(
@@ -7556,18 +7604,28 @@ term = "acmecorp"
             offset: 0,
         }];
         let batch = "Other tool calls sent in the same message";
-        let block = build_identity_message(&hits, identity::Mode::Enforce, false);
+        let block = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         assert!(
             block.contains(batch),
             "blocking arm names the batch: {block}"
         );
-        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true);
+        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true, Surface::Post);
         assert!(
             !bypass.contains(batch),
             "bypass arm runs the call: {bypass}"
         );
-        let warn = build_identity_message(&hits, identity::Mode::Warn, false);
+        let warn = build_identity_message(&hits, identity::Mode::Warn, false, Surface::Post);
         assert!(!warn.contains(batch), "warn arm runs the call: {warn}");
+        // A file write that goes through says nothing about being blocked.
+        for (mode, bypassed) in [
+            (identity::Mode::Enforce, true),
+            (identity::Mode::Warn, false),
+        ] {
+            assert_eq!(
+                build_identity_message(&hits, mode, bypassed, Surface::FileWrite),
+                build_identity_message(&hits, mode, bypassed, Surface::Post)
+            );
+        }
     }
 
     #[test]
@@ -7734,6 +7792,46 @@ term = "acmecorp"
                 ..Default::default()
             };
             assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Block);
+        });
+    }
+
+    #[test]
+    fn a_blocked_file_edit_is_not_called_outgoing_content() {
+        // cameronsjo/cadence-hooks#1673: nothing is posted by an Edit of a
+        // tracked settings file, so the block says it is a file write and why
+        // that is checked. A post keeps the "outgoing content" header.
+        with_terms(FIXTURE, || {
+            let input = HookInput {
+                tool_name: Some("Edit".into()),
+                tool_input: Some(cadence_hooks_core::ToolInput {
+                    file_path: Some(in_repo("settings.json")),
+                    old_string: Some("{}".into()),
+                    new_string: Some(r#"{"modelSettings": {"acmecorp-model": {}}}"#.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let edit = RedactExternalContent.run(&input);
+            assert_eq!(edit.outcome, Outcome::Block, "the verdict does not change");
+            let msg = edit.message.unwrap_or_default();
+            assert!(!msg.contains("outgoing content"), "nothing goes out: {msg}");
+            assert!(msg.contains("in a file write"), "names the surface: {msg}");
+            assert!(msg.contains("This call posts nothing"), "says so: {msg}");
+            assert!(msg.contains("without another scan"), "says why: {msg}");
+            assert!(msg.contains("[T1] acmecorp"), "names the term: {msg}");
+            assert!(msg.contains("same message"), "names the batch: {msg}");
+
+            let post = run("gh issue create --title t --body \"acmecorp\"");
+            let mcp = run_mcp_call(
+                "mcp__github__create_issue",
+                serde_json::json!({"owner": "o", "repo": "r", "title": "t", "body": "acmecorp"}),
+            );
+            for r in [post, mcp] {
+                assert_eq!(r.outcome, Outcome::Block);
+                let msg = r.message.unwrap_or_default();
+                assert!(msg.contains("in outgoing content:"), "{msg}");
+                assert!(!msg.contains("posts nothing"), "{msg}");
+            }
         });
     }
 

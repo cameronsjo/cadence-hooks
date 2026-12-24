@@ -591,7 +591,10 @@ fn decide_member(
             // deduped rather than aggregated: they are a different event class
             // with no strictest-wins ordering, and losing one loses the only
             // record that a guardrail was stepped outside of.
-            cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes, result.rule);
+            let fire =
+                cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes, result.rule);
+            // Settle the fires this call answers, then follow this one (#1602).
+            cadence_hooks_metrics::guard_outcome::observe(hook_name, event, input, fire.as_ref());
             if result.outcome == Outcome::Allow {
                 cadence_hooks_metrics::allow_counts::record(hook_name);
             }

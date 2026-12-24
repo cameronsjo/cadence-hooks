@@ -552,6 +552,8 @@ fn stale_session_dirs_are_swept_and_symlinks_are_not_followed() {
         ("subagents", "old1", 8),
         ("bypass", "old2", 30),
         ("commits", "old3", 9),
+        ("outcomes", "old4", 9),
+        ("outcomes", "fresh", 6),
         ("subagents", "fresh", 6),
     ] {
         let d = state.join(parent).join(session);
@@ -583,7 +585,7 @@ fn stale_session_dirs_are_swept_and_symlinks_are_not_followed() {
         std::os::unix::fs::symlink(other.path(), state.join("commits")).unwrap();
         let (removed, errors) = sweep_session_state(&state, NOW);
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(removed, 2, "old1 and old2");
+        assert_eq!(removed, 3, "old1, old2 and old4");
         assert!(old.is_dir(), "a symlinked parent is not walked");
         assert!(
             victim.join("keep").is_file(),
