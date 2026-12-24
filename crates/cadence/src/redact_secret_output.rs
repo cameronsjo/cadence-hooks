@@ -1932,8 +1932,8 @@ fn value_masks(strength: Strength, value: &str, colon: bool) -> bool {
 /// letters, digits, `_`, `.` and `-` (at most [`MAX_HOOK_WORD`] bytes), is not
 /// credential-shaped ([`hook_word_is_credential`]), and is followed only by
 /// blanks, or, when `comment` (an unquoted value), by blanks and a `#`
-/// comment that holds no `/`, `=` or `:` and no credential-shaped word: `enabled`,
-/// `cert-manager-webhook`,
+/// comment that holds no `/`, `=` or `:`, no credential-shaped word and no
+/// strong secret name ([`names_a_secret`]): `enabled`, `cert-manager-webhook`,
 /// `enabled  # set by helm`.
 /// A quoted value reaches here without its quotes and must be the word alone
 /// (`{"webhook": "enabled"}`): inside quotes a `#` is text, so
@@ -1961,7 +1961,9 @@ fn hook_field_word(value: &str, comment: bool) -> Option<usize> {
     // A comment is read only up to [`MAX_HOOK_COMMENT`] bytes and must hold no
     // `/`, `=` or `:` and no credential-shaped word, so a URL, a path, an id or
     // a `name=value` field left in it (`disabled # was hooks.example.com/h/<id>`,
-    // `enabled #password=<secret>`) masks (#1910 review).
+    // `enabled #password=<secret>`) masks (#1910 review). Nor may it name a
+    // secret: the word after `# password` may be one too plain to look like a
+    // credential (#2009).
     let note = comment
         && after.starts_with('#')
         && after.len() < rest.len()
@@ -1969,9 +1971,17 @@ fn hook_field_word(value: &str, comment: bool) -> Option<usize> {
         && !after.contains(['/', '=', ':'])
         && !after
             .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
-            .any(hook_word_is_credential);
+            .any(|w| hook_word_is_credential(w) || names_a_secret(w));
     let alone = after.is_empty() || note;
     (alone && !hook_word_is_credential(&value[i..i + n])).then_some(i + n)
+}
+
+/// Is this word of a setting's `#` comment a strong secret name (`password`,
+/// `token`)? A bare `pass` (`# all tests pass`), a weak name (`auth`), a
+/// metadata name (`token_url`) and `webhook` itself are ordinary words in a
+/// comment, so they do not count.
+fn names_a_secret(word: &str) -> bool {
+    name_strength(word) == Some(Strength::Strong)
 }
 
 /// The most blanks [`hook_field_word`] reads before the word.
@@ -2555,6 +2565,17 @@ fn trimmed_line_end(text: &str, eol: usize, cache: &mut (usize, usize)) -> usize
     cache.1
 }
 
+/// Does `text[from..to]` hold a space? `cache` keeps the last search, from
+/// `.0` to the space (or line end) found at `.1`, so a run of labelled fields
+/// before one far space reads that stretch once, not once per field (#2009).
+/// `eol` is the end of `from`'s line, and `to` is at most `eol`.
+fn has_space(text: &str, from: usize, to: usize, eol: usize, cache: &mut (usize, usize)) -> bool {
+    if !(cache.0 <= from && from <= cache.1) {
+        *cache = (from, text[from..eol].find(' ').map_or(eol, |i| from + i));
+    }
+    cache.1 < to
+}
+
 fn at_line_start(text: &str, at: usize) -> bool {
     at == 0 || text.as_bytes()[at - 1] == b'\n'
 }
@@ -2722,6 +2743,7 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
         let mut eol_cache = (usize::MAX, 0);
         let mut mark_cache = (usize::MAX, None);
         let mut trim_cache = (usize::MAX, 0);
+        let mut space_cache = (usize::MAX, 0);
         let mut it = INLINE_COLON.find_iter(text).peekable();
         while let Some(m) = it.next() {
             let head = m.as_str();
@@ -2839,7 +2861,10 @@ fn inline_spans(text: &str, names: &mut Names, spans: &mut Vec<Span>) {
             let masks = if quoted {
                 value_masks(strength, value, false)
             } else if label
-                && value.trim().contains(' ')
+                && {
+                    let from = start + ve - value.trim_start().len();
+                    has_space(text, from, from + value.trim().len(), eol, &mut space_cache)
+                }
                 && !is_header_name(tail_name(&head[..colon]))
             {
                 // Nothing masks here, so a plain `webhook` setting word spends
@@ -5758,6 +5783,13 @@ mod tests {
             format!("{}****", "(webhook=a".repeat(5 * MB / 10)),
             "x webhook:a;".repeat(5 * MB / 12),
             "webhook: a\n".repeat(5 * MB / 11),
+            // #2009: labelled webhook fields, first with a space in each, then
+            // with the only space at the far end of the line, which the label
+            // test may not walk to once per match.
+            "Error: webhook: enabled\t".repeat(5 * MB / 24),
+            format!("{}x y", "a:\twebhook:\tenabled\t".repeat(5 * MB / 20)),
+            // A comment within its size cap is split into words once per match.
+            "x webhook=a # b c d\n".repeat(5 * MB / 20),
             // #2010: comments and descriptions between a name and its value,
             // encoded separators, and the Mattermost hook shape.
             "<!--".repeat(5 * MB / 4),
@@ -6374,6 +6406,14 @@ mod tests {
             "WEBHOOK=enabled #password=hunter2",
             "webhook: enabled #token=hunter2",
             "WEBHOOK=enabled #token:hunter2",
+            // #2009: so does a comment that names a secret in plain words.
+            "WEBHOOK=enabled # password hunter2",
+            "webhook: enabled  # Password is hunter2",
+            "env WEBHOOK=enabled # the token is hunter2",
+            "x webhook: enabled # old secret, hunter2",
+            "WEBHOOK  enabled # db_password hunter2",
+            // Accepted extra masking: prose that names a secret.
+            "WEBHOOK=enabled # token hunter2 is rotated by hand",
         ] {
             let out = masked(input);
             assert!(!out.contains("hunter2"), "{input:?} -> {out:?}");
@@ -6390,6 +6430,11 @@ mod tests {
             "env WEBHOOK=enabled # set by helm",
             "webhook: enabled  # set by helm",
             "WEBHOOK=enabled # see the runbook",
+            // #2009: only a strong secret name in the comment masks.
+            "WEBHOOK=enabled # webhook for deploys",
+            "WEBHOOK=enabled # ask the auth team",
+            "webhook: enabled # all tests pass",
+            "webhook: enabled # set token_url first",
             "x 'webhook=enabled'",
             // #1910 review: code-typed and literal values keep main's
             // exemptions once they are not a lone setting.
