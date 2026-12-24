@@ -1429,8 +1429,8 @@ fn inside(dir: &str, vault: &str) -> bool {
     dir == vault || dir.starts_with(&format!("{vault}/"))
 }
 
-/// `command` with each read of `$OBSIDIAN_VAULT`/`$HOME` (`${…}` too)
-/// replaced by the value the guard holds, so the directory walk can place a
+/// `command` with each read of `$OBSIDIAN_VAULT`/`$HOME` (`${…}`, `${…:?}` and
+/// `${…:?message}` too, which read a set variable the same way) replaced by the value the guard holds, so the directory walk can place a
 /// `cd` to one. Left as written when the command names the variable other
 /// than by such a read (it may set it), or the value carries a character the
 /// shell treats specially: the walk then cannot place that `cd`.
@@ -1463,7 +1463,10 @@ fn with_known_dirs<'a>(
         }
         let plain = format!("${name}");
         let braced = format!("${{{name}}}");
-        let reads = out.matches(&plain).count() + out.matches(&braced).count();
+        let required = format!("${{{name}:?");
+        let reads = out.matches(&plain).count()
+            + out.matches(&braced).count()
+            + out.matches(&required).count();
         if reads == 0 || out.matches(name).count() != reads {
             continue;
         }
@@ -1472,11 +1475,14 @@ fn with_known_dirs<'a>(
         while let Some(at) = rest.find('$') {
             let (before, read) = rest.split_at(at);
             text.push_str(before);
-            let after = read.strip_prefix(&braced).or_else(|| {
-                read.strip_prefix(&plain).filter(|after| {
-                    !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                })
-            });
+            let after = read
+                .strip_prefix(&braced)
+                .or_else(|| after_message(read.strip_prefix(&required)?))
+                .or_else(|| {
+                    read.strip_prefix(&plain).filter(|after| {
+                        !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                });
             match after.filter(|_| is_plain || before.ends_with('"')) {
                 Some(after) => {
                     text.push_str(value);
@@ -1492,6 +1498,14 @@ fn with_known_dirs<'a>(
         out = std::borrow::Cow::Owned(text);
     }
     out
+}
+
+/// The text after the `}` that ends a `${NAME:?message}`, given the text from
+/// the message on. `None` for a message holding a quote, an expansion or an
+/// escape, where the first `}` may not be the one that ends it.
+fn after_message(text: &str) -> Option<&str> {
+    let end = text.find(['}', '{', '$', '`', '\\', '"', '\''])?;
+    text[end..].strip_prefix('}')
 }
 
 /// Check if a destructive command targets the Obsidian vault, or if a
@@ -2689,6 +2703,13 @@ mod tests {
             ("cd build && rm -rf \"$OBSIDIAN_VAULT\"", Block),
             ("rm -f \"${OBSIDIAN_VAULT}/notes/a.md\"", Block),
             ("rm -rf \"$HOME/vault\"", Block),
+            // `:?` reads a set variable the same way.
+            ("rm -f \"${OBSIDIAN_VAULT:?}/notes/a.md\"", Block),
+            ("rm -f \"${OBSIDIAN_VAULT:?not set}/notes/a.md\"", Block),
+            ("rm -rf \"${HOME:?}/vault\"", Block),
+            ("cd \"${HOME:?no home}/vault\" && rm x.md", Block),
+            ("rm -rf \"${HOME:?}/proj/build\"", Allow),
+            ("rm -rf \"${HOME:-/x}/vault\"", Allow),
             ("rm -rf \"$HOME/proj/build\"", Allow),
             ("OBSIDIAN_VAULT=/tmp/v; rm -rf \"$OBSIDIAN_VAULT\"", Allow),
         ];
@@ -3833,10 +3854,49 @@ mod tests {
         }
     }
 
-    /// CAM-305: an inert `set` or `exit` lifts no block from a deletion of a
-    /// real vault file. Inertness only spares the fresh-`mktemp` relief from a
-    /// sibling; the vault operand is judged on its own and still blocks,
-    /// whether it sits in its own segment or beside the temp path.
+    /// A `cd` in a substitution, a subshell, a pipeline stage or a background
+    /// job runs in a shell of its own, so a literal deletion after it is still
+    /// read from the vault, whatever directory that `cd` names.
+    #[test]
+    fn a_cd_in_a_shell_of_its_own_leaves_a_later_deletion_read() {
+        for front in [
+            r#"D=$(cd "$(dirname "$0")" && pwd)"#,
+            r#"D="$(cd "$(dirname "$0")" && pwd)""#,
+            r#"D=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1; pwd -P)"#,
+            r#"export D=$(cd "$(dirname "$0")" && pwd)"#,
+            r#"D=`cd "$(dirname "$0")" && pwd`"#,
+            r#"$(cd "$(dirname "$0")" && pwd)/build.sh"#,
+            r#"(cd "$D" && ls)"#,
+            r#"cd "$D" | cat"#,
+            r#"ls | while read d; do cd "$d"; done"#,
+            r#"for d in a b; do cd "$d"; done | cat"#,
+        ] {
+            for delete in [
+                "rm note.md",
+                "rm -rf notes",
+                "git rm note.md",
+                "find . -delete",
+            ] {
+                for separator in ["; ", "\n"] {
+                    let command = format!("{front}{separator}{delete}");
+                    assert_eq!(
+                        outcome_in_vault(&command),
+                        cadence_hooks_core::Outcome::Block,
+                        "{command} must block"
+                    );
+                }
+            }
+        }
+        // The same `cd` in this shell leaves the deletion unread.
+        assert_eq!(
+            outcome_in_vault(r#"cd "$(dirname "$0")" && pwd; rm note.md"#),
+            cadence_hooks_core::Outcome::Allow
+        );
+    }
+
+    /// CAM-305: a `set`, an `exit` or a temp file's cleanup beside a deletion
+    /// of a real vault file changes nothing. The vault operand is judged on its
+    /// own and blocks, in its own segment or beside the temp path.
     #[test]
     fn exit_or_strict_mode_set_beside_a_vault_file_deletion_blocks() {
         let fs = FakeFs::with(&["/tmp", "/vault/note.md"]);

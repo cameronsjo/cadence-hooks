@@ -91,6 +91,20 @@
 - **WHEN** the cwd is the vault, `/tmp` exists, and a Bash call runs `cd /tmp && out=$(rm -rfv build 2>&1); echo "$out"`
 - **THEN** the hook exits 0
 
+### Requirement: Which directory changes reach a later deletion
+For `trash-guard`, a directory change inside a substitution, a `( … )` subshell, a pipeline stage or a background job SHALL NOT move a deletion after it.
+
+#### Scenario: A cd in a shell of its own
+- **WHEN** the cwd is the vault and a Bash call runs `D=$(cd "$(dirname "$0")" && pwd); rm note.md` or `ls | while read d; do cd "$d"; done; rm note.md`
+- **THEN** the hook exits 2
+
+### Requirement: How much of a command is placed
+From a cwd in the vault, when a command changes directory and is longer than 64 KiB, or has more than 256 segments that may delete or redirect (repeats in a row count once), `trash-guard` SHALL pass over every relative operand.
+
+#### Scenario: More segments than the guard places
+- **WHEN** the cwd is the vault and a Bash call runs `echo "cd x"`, 260 lines `git status > /tmp/o1` to `git status > /tmp/o260`, then `rm note.md`
+- **THEN** the hook exits 0
+
 ## REMOVED Requirements
 
 ### Requirement: A fresh mktemp path holds no vault file
