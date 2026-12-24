@@ -7,17 +7,19 @@
 //! off. The owner ruled that the shell route nudges and never blocks.
 //!
 //! **Only the exact path counts**: the absolute one, or its `~/`, `$HOME/` and
-//! `${HOME}/` spellings. A path built from another variable, reached by `cd`,
-//! or matched by a glob or a directory passes (cadence-ecosystem ADR-0046
-//! rule 3). Nothing reads the file or the filesystem.
+//! `${HOME}/` spellings, written by a redirect, `tee`, `cp`, `mv`, `rm` or
+//! `sed -i`. A path reached by `cd`, a glob, a directory or a variable the
+//! command does not set passes (cadence-ecosystem ADR-0046 rule 3). Nothing reads the file or the filesystem.
 //!
 //! What a command writes comes from the parser `prevent-secret-writes` uses
-//! ([`segment_write_targets`]), so the two agree. That parser names only a
-//! move's destination, so the file `mv` takes away is read here.
+//! ([`segment_write_targets`]). That parser names only a move's destination,
+//! so the file `mv` takes away is read here.
 
 use crate::prevent_secret_writes::{segment_command_argv, segment_write_targets};
 use crate::redact_external_content::terms_path;
-use cadence_hooks_core::shell::{command_segments, command_word, unescape_word};
+use cadence_hooks_core::shell::{
+    command_segments, command_word, redirect_targets, strip_group_wrappers, unescape_word,
+};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use std::path::Path;
 
@@ -40,21 +42,49 @@ fn names_term_source(word: &str, terms: Option<&Path>) -> bool {
         || terms.is_some_and(|terms| Path::new(&*word) == terms)
 }
 
-/// The words after an `mv`: every file it names is moved away or replaced.
-fn move_words(segment: &str) -> Vec<String> {
+/// The commands whose write the owner's ruling names, besides a redirect.
+const WRITER_VERBS: &[&str] = &["tee", "cp", "mv", "rm", "sed", "gsed"];
+
+/// Does an option of this `cp` name the directory it copies into, so that no
+/// operand is written (`cp -t /tmp FILE`)?
+fn names_target_directory(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg.starts_with("--target-directory")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('t'))
+    })
+}
+
+/// Does this segment's own verb write, move or delete the term source?
+fn verb_writes(segment: &str, terms: Option<&Path>) -> bool {
     let argv = segment_command_argv(segment);
-    match argv.split_first() {
-        Some((verb, args)) if command_word(verb) == "mv" => args.to_vec(),
-        _ => Vec::new(),
+    let Some((verb, args)) = argv.split_first() else {
+        return false;
+    };
+    let verb = command_word(verb);
+    if !WRITER_VERBS.contains(&verb.as_ref()) || (verb == "cp" && names_target_directory(args)) {
+        return false;
     }
+    // `tee /tmp/copy < FILE` only reads it, though the shared parser takes the
+    // word after `<` for an operand.
+    let is_operand = args
+        .iter()
+        .enumerate()
+        .any(|(i, word)| names_term_source(word, terms) && (i == 0 || !args[i - 1].ends_with('<')));
+    // Every file an `mv` names is moved away or replaced.
+    is_operand
+        && (verb == "mv"
+            || segment_write_targets(segment)
+                .iter()
+                .any(|word| names_term_source(word, terms)))
 }
 
 fn writes_term_source(command: &str, terms: Option<&Path>) -> bool {
     command_segments(command).iter().any(|segment| {
-        segment_write_targets(segment)
-            .iter()
-            .chain(&move_words(segment))
-            .any(|word| names_term_source(word, terms))
+        verb_writes(segment, terms)
+            || [segment.as_str(), strip_group_wrappers(segment)]
+                .into_iter()
+                .flat_map(redirect_targets)
+                .any(|word| names_term_source(&word, terms))
     })
 }
 
@@ -108,6 +138,8 @@ mod tests {
             "sudo rm /home/op/.config/cadence/redaction.toml",
             "git status && rm ~/.config/cadence/redaction.toml",
             "bash -c 'rm ~/.config/cadence/redaction.toml'",
+            "(echo x > ~/.config/cadence/redaction.toml)",
+            "F=~/.config/cadence/redaction.toml; echo x >> \"$F\"",
         ] {
             assert!(writes(command), "{command}");
         }
@@ -120,6 +152,11 @@ mod tests {
             "grep mode ~/.config/cadence/redaction.toml",
             "sed -n 1,5p ~/.config/cadence/redaction.toml",
             "cp ~/.config/cadence/redaction.toml /tmp/backup.toml",
+            "cp -t /tmp ~/.config/cadence/redaction.toml",
+            "cp ~/.config/cadence/redaction.toml --target-directory=/tmp",
+            "tee /tmp/copy.toml < ~/.config/cadence/redaction.toml",
+            "ln -s -t /tmp ~/.config/cadence/redaction.toml",
+            "find ~/.config/cadence/redaction.toml -newer x -exec cp {} /tmp ;",
             "diff ~/.config/cadence/redaction.toml /tmp/a > /tmp/out.txt",
             "ls -la ~/.config/cadence",
             "cadence-hooks cadence redact-scan --validate-config",

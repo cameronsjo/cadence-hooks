@@ -1586,6 +1586,7 @@ mod tests {
             ("enforce-worktree", false),
             ("redact-external-content", false),
             ("terminology", false),
+            ("warn-term-source-write", false),
             ("log-session", false),
             ("no-such-hook", false),
             ("", false),
