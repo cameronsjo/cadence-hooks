@@ -21,6 +21,8 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
 
+use std::collections::HashSet;
+
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
 /// `env -i A=1`, `nice -n 5`, `timeout 5`, `stdbuf -oL`, `xargs -0`, and the
@@ -691,6 +693,22 @@ impl Default for SecretWritesGuard {
     }
 }
 
+/// The text a NotebookEdit adds: the lines of the new cell source that the
+/// replaced cell does not already hold.
+///
+/// The payload always carries the whole cell, so scanning all of it would
+/// block an unrelated change to a cell that already holds a secret. A replaced
+/// secret sits on a changed line, so it is still scanned.
+fn notebook_added_text(input: &HookInput) -> Option<String> {
+    let new = input.notebook_new_source()?;
+    let Some(old) = input.notebook_replaced_source() else {
+        return Some(new.to_string());
+    };
+    let held: HashSet<&str> = old.lines().collect();
+    let added: Vec<&str> = new.lines().filter(|line| !held.contains(line)).collect();
+    Some(added.join("\n"))
+}
+
 impl Check for SecretWritesGuard {
     fn name(&self) -> &str {
         "prevent-secret-writes"
@@ -719,10 +737,10 @@ impl Check for SecretWritesGuard {
                     let edits = input.edit_fragments().unwrap_or_default();
                     let introduced = edits
                         .iter()
-                        .map(|(introduced, _removed)| introduced.as_str())
-                        .chain(input.notebook_new_source());
+                        .map(|(introduced, _removed)| introduced.clone())
+                        .chain(notebook_added_text(input));
                     for introduced in introduced {
-                        if let Some(kind) = scan_secret_values(introduced) {
+                        if let Some(kind) = scan_secret_values(&introduced) {
                             return CheckResult::block(format!(
                                 "🚫 BLOCKED: prevent-secret-writes: the content introduces what looks \
                                  like a live secret ({kind}).\n\
@@ -932,6 +950,49 @@ mod tests {
             let (outcome, message) = verdict(&input);
             assert_eq!(outcome, want, "{why}: {message}");
             assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
+
+    #[test]
+    fn notebook_edit_of_a_cell_that_already_holds_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        let (first, second) = (token(), format!("ghp_{}", "b".repeat(36)));
+        let cell = format!("a = '{first}'\nb = '{second}'\nx = 1");
+        std::fs::write(
+            &path,
+            serde_json::json!({"cells": [{"id": "c1", "source": cell}]}).to_string(),
+        )
+        .unwrap();
+        let other = format!("ghp_{}", "c".repeat(36));
+        for (why, mode, source, want) in [
+            (
+                "changing another line",
+                "replace",
+                cell.replace("x = 1", "x = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "removing one of two",
+                "replace",
+                format!("a = '{first}'\nx = 1"),
+                Outcome::Allow,
+            ),
+            (
+                "swapping one for another",
+                "replace",
+                cell.replace(&first, &other),
+                Outcome::Block,
+            ),
+            (
+                "copying it into a new cell",
+                "insert",
+                cell.clone(),
+                Outcome::Block,
+            ),
+        ] {
+            let input = make_notebook_edit(path.to_str().unwrap(), Some("c1"), mode, &source);
+            assert_eq!(verdict(&input).0, want, "{why}");
         }
     }
 

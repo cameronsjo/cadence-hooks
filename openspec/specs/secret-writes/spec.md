@@ -225,7 +225,7 @@ A redirect glued to an operand of `rm`, `tee`, `shred` or `unlink` SHALL end the
 - **THEN** the hook blocks
 
 ### Requirement: MultiEdit and NotebookEdit are judged
-`prevent-secret-writes` SHALL judge a MultiEdit as it judges an Edit, checking each edit's new text. It SHALL judge a NotebookEdit by its `notebook_path` and by the cell text it writes. The `new_source` of a `delete` is not written, so it MUST NOT be scanned.
+`prevent-secret-writes` SHALL judge a MultiEdit as it judges an Edit, checking each edit's new text. It SHALL judge a NotebookEdit by its `notebook_path` and by the lines it adds to the cell it replaces, read from disk. For an insert, or when that cell cannot be read, every line counts as added. The `new_source` of a `delete` is not written, so it MUST NOT be scanned.
 
 #### Scenario: A token in a later edit
 - **WHEN** a MultiEdit of `notes.md` introduces a GitHub token in its second edit
@@ -237,4 +237,8 @@ A redirect glued to an operand of `rm`, `tee`, `shred` or `unlink` SHALL end the
 
 #### Scenario: An ordinary cell
 - **WHEN** a NotebookEdit writes a cell that reads a token from the environment
+- **THEN** the hook allows
+
+#### Scenario: A cell that already holds a token
+- **WHEN** a NotebookEdit changes another line of a cell that already holds a GitHub token
 - **THEN** the hook allows

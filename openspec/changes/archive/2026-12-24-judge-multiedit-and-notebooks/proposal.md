@@ -4,7 +4,7 @@
 
 ## What Changes
 
-- `prevent-secret-writes` judges a MultiEdit like an Edit, and a NotebookEdit by its notebook path and new cell source.
+- `prevent-secret-writes` judges a MultiEdit like an Edit, and a NotebookEdit by its notebook path and the lines it adds to the cell.
 - `redact-external-content` scans the cell source a NotebookEdit writes, and counts it against the text the cell already holds on disk. MultiEdit was already read.
 - A deleted cell's `new_source` is not scanned, because it is not written.
 - A `notebook_path` or `new_source` of the wrong type counts as an unreadable field, like the Write and Edit fields.
