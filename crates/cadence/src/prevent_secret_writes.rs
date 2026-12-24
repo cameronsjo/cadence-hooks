@@ -12,7 +12,7 @@ use crate::forgectl_hint::{HintKind, with_forgectl_hint};
 use crate::prevent_secret_leaks::{
     argv_program_opens, raw_file_path, unquoted_substitution_bodies,
 };
-use crate::secret_name_exceptions::{listed_for_edit, listing_hint, resolve};
+use crate::secret_name_exceptions::{EXCEPTIONS_FILE, listed_for_edit, listing_hint};
 use crate::secret_patterns::{
     Filename, ProgramOpen, curl_write_targets, envrc_carveout_allows, is_ambiguous, is_blocked,
     is_dangerous_secret_token_at, is_safe_template, is_secret_scan_exempt, scan_secret_values,
@@ -27,7 +27,7 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use regex::Regex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
@@ -624,27 +624,38 @@ fn find_writes(args: &[String]) -> bool {
     })
 }
 
-/// May this Write or Edit change its file because the repository's published
-/// exceptions list names it (#1905)? Not when the change adds a secret.
+/// The file a Write or Edit call names, when the repository's published
+/// exceptions list names it too (#1905).
 ///
-/// Only these two tools: they carry the exact new text. A shell command often
-/// does not (`sops -d s.yaml | tee x.env`), so it keeps blocking.
-fn listed_edit_allowed(input: &HookInput) -> bool {
-    let Some(file) = raw_file_path(input).and_then(|raw| resolve(raw, input.cwd.as_deref())) else {
-        return false;
-    };
-    // The whole resulting document shows the name of a setting whose value
-    // alone was edited. The fragments cover an edit that does not match the
-    // file as it is now.
+/// Only these two tools, by their own names, and only by absolute path, as
+/// they send it. Then the guard reads the exact new text. An MCP file tool can
+/// carry its text in fields the guard does not know, or write to another
+/// repository, and a shell command often does not show the text at all
+/// (`sops -d s.yaml | tee x.env`), so those keep blocking.
+fn listed_edit_target(input: &HookInput) -> Option<PathBuf> {
+    let file = Path::new(raw_file_path(input)?);
+    (matches!(input.tool_name(), Some("Write" | "Edit"))
+        && file.is_absolute()
+        && listed_for_edit(file))
+    .then(|| file.to_path_buf())
+}
+
+/// Does this Write or Edit of a listed file add no secret?
+fn adds_only_plain_lines(input: &HookInput, file: &Path) -> bool {
     let (Some(document), Some(fragments)) = (input.effective_content(), input.edit_fragments())
     else {
         return false;
     };
-    listed_for_edit(&file)
-        && !adds_a_secret(&new_lines(&document, &file))
-        && !fragments
+    // The lines of the whole resulting document, so an edit of a value alone
+    // still shows the setting's name.
+    let added = new_lines(&document, file);
+    // An edit that brings new text and changes no line did not match the file
+    // as it is now, so its result is unknown.
+    let unmatched = added.is_empty()
+        && fragments
             .iter()
-            .any(|(added, _)| adds_a_secret(&new_lines(added, &file)))
+            .any(|(text, _)| !new_lines(text, file).is_empty());
+    !unmatched && !adds_a_secret(&added)
 }
 
 /// Would this text, added to a listed file, put a secret in it? True for a
@@ -696,11 +707,14 @@ fn is_secret_setting(name: &str) -> bool {
         "pass",
         "password",
         "passwd",
+        "pwd",
+        "pw",
+        "passphrase",
         "secret",
         "token",
         "credential",
     ];
-    const NOT_SECRET: &[&str] = &["bypass", "compass"];
+    const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey"];
     // As the last word only: `IMAGE_PULL_SECRET` is a secret.
     const PIN_ENDINGS: &[&str] = &[
         "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
@@ -862,15 +876,23 @@ impl Check for SecretWritesGuard {
                     if envrc_carveout_allows(filename, input.effective_content().as_deref()) {
                         return CheckResult::allow();
                     }
-                    if listed_edit_allowed(input) {
-                        return CheckResult::allow();
-                    }
+                    let hint = match listed_edit_target(input) {
+                        Some(file) if adds_only_plain_lines(input, &file) => {
+                            return CheckResult::allow();
+                        }
+                        Some(_) => format!(
+                            "\nThis file is in `{EXCEPTIONS_FILE}`, but the change adds a line \
+                             that looks like a secret, or its result could not be read. A listed \
+                             file holds only public values."
+                        ),
+                        None => listing_hint(filename),
+                    };
 
                     let blocked = with_forgectl_hint(
                         format!(
                             "🚫 BLOCKED: '{filename}' is a protected file (secrets/credentials). \
                              Modify manually outside Claude Code.{}",
-                            listing_hint(filename)
+                            hint
                         ),
                         HintKind::Write,
                         Some(&path),
@@ -1022,6 +1044,22 @@ mod tests {
         }
 
         #[test]
+        fn an_mcp_file_tool_on_a_listed_file_still_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            // Its text sits in a field the guard does not read.
+            let payload = serde_json::json!({
+                "tool_name": "mcp__filesystem__edit_file",
+                "tool_input": {
+                    "path": path,
+                    "edits": [{ "oldText": "1.0.0", "newText": "API_KEY=hunter2" }],
+                },
+            });
+            let input = HookInput::from_json(&payload.to_string()).unwrap();
+            assert_eq!(outcome(&input), Outcome::Block);
+        }
+
+        #[test]
         fn a_secret_added_to_a_listed_file_blocks() {
             let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
             let path = fx.work.join(PINS);
@@ -1041,6 +1079,14 @@ mod tests {
             ] {
                 assert_eq!(outcome(&make_edit(path, old, new)), Outcome::Block, "{new}");
             }
+            let result =
+                SecretWritesGuard { detect: || false }.run(&make_edit(path, "A=1", "API_KEY=x"));
+            assert!(result.message.unwrap().contains("looks like a secret"));
+            // A value alone, by a multi-line edit that misses the file's CRLF.
+            write(&fx.work, &[(PINS, "DB_PASSWORD=changeme\r\nA=1\r\n")]);
+            let edit = make_edit(path, "changeme\nA=1", "hunter2\nA=1");
+            assert_eq!(outcome(&edit), Outcome::Block);
+            write(&fx.work, &[(PINS, "DB_PASSWORD=changeme\nA=1\n")]);
             // A line the file already holds is not added.
             let whole = make_write(path, "DB_PASSWORD=changeme\nA=2\n");
             assert_eq!(outcome(&whole), Outcome::Allow);
@@ -1057,6 +1103,7 @@ mod tests {
                 "AUTHENTIK_PORT=1",
                 "TOKENIZERS=1",
                 "COMPASS=1",
+                "VALKEY=1",
                 "EXTERNAL_SECRETS=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
@@ -1065,6 +1112,7 @@ mod tests {
             }
             for secret in [
                 "PGPASSWORD",
+                "DBPWD",
                 "DBPASS",
                 "accessKey",
                 "API_KEY1",

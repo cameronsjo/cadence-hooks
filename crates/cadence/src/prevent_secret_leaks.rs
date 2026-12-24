@@ -3542,9 +3542,19 @@ pub(crate) fn raw_file_path(input: &HookInput) -> Option<&str> {
 /// literal tool-input path, as for the `.envrc` carve-out; a relative one
 /// resolves against the session's `cwd`.
 fn listed_read_allowed(raw_path: Option<&str>, cwd: Option<&str>) -> bool {
-    raw_path
-        .and_then(|raw| crate::secret_name_exceptions::resolve(raw, cwd))
-        .is_some_and(|path| crate::secret_name_exceptions::published_listing(&path))
+    let Some(raw) = raw_path else {
+        return false;
+    };
+    let path = Path::new(raw);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match cwd {
+            Some(dir) => Path::new(dir).join(path),
+            None => return false,
+        }
+    };
+    crate::secret_name_exceptions::published_listing(&resolved)
 }
 
 /// The Bash form of [`listed_read_allowed`]. A relative operand after a `cd`

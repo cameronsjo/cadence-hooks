@@ -278,16 +278,6 @@ pub(crate) fn listed_for_edit(path: &Path) -> bool {
     published_entry(path).is_some()
 }
 
-/// The file a tool call names: `raw` as given, or joined to the call's `cwd`
-/// when relative. `None` when it is relative and there is no `cwd`.
-pub(crate) fn resolve(raw: &str, cwd: Option<&str>) -> Option<PathBuf> {
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        return Some(path.to_path_buf());
-    }
-    Some(Path::new(cwd?).join(path))
-}
-
 /// Does the file on disk hold its published blob, line endings aside?
 fn matches_published_blob(listed: &Listed) -> bool {
     // Only a regular file: opening a FIFO waits for a writer.
