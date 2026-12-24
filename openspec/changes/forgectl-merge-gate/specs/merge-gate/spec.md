@@ -8,11 +8,26 @@
 - **THEN** the hook exits 0 with no output and runs no forgectl command
 
 ### Requirement: Merge gate blocks on facts it read
-With a snapshot of an open PR polled under 10 minutes ago, the gate SHALL block when the check rollup at the head is `FAILURE`, `ERROR`, `PENDING` or `EXPECTED`; when no cadence-review marker counts at the head; when the markers at the head sum to `crit` > 0; when the PR carries `CITL`; or when `--match-head-commit` does not match the head (see below). The block message SHALL name each such fact on its own line. A PR with no check rollup SHALL NOT be blocked for its checks.
+With a snapshot of an open PR polled under 10 minutes ago, the gate SHALL block when the check rollup at the head is `FAILURE`, `ERROR`, `PENDING` or `EXPECTED`; when no cadence-review marker counts at the head; when a marker there reports critical or open important findings; when the PR carries `CITL`; or when `--match-head-commit` does not match the head (see below). The block message SHALL name each such fact on its own line. A PR with no check rollup SHALL NOT be blocked for its checks.
 
 #### Scenario: Red checks
 - **WHEN** the snapshot says checks at the head are `FAILURE` and a clean marker counts at the head
 - **THEN** the merge is blocked and the message says `checks at the head are FAILURE`
+
+### Requirement: Merge gate counts only open important findings
+The gate SHALL block when the snapshot's `crit` is above 0, or when its one marker at the head has `imp` above 0. When several markers sum to `imp` > 0 and `crit` = 0, it SHALL read the PR's reviews from github.com and block only if a marker with findings at that head is still its reviewer's newest. When it cannot read them, or the head moved, it SHALL allow with a nudge unless another fact blocks.
+
+#### Scenario: One marker with an important finding
+- **WHEN** the snapshot has one marker at the head with `imp` 1 and nothing else is wrong
+- **THEN** the merge is blocked and the message says `the review at the head found crit=0 imp=1`
+
+#### Scenario: Finding cleared at the same head
+- **WHEN** two markers at the head sum to `imp` 1 and the second is the same reviewer's clean marker
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Reviews unreadable
+- **WHEN** two markers at the head sum to `imp` 1 and `gh` fails
+- **THEN** the merge is allowed and a nudge says to check each reviewer's newest marker
 
 ### Requirement: Merge gate reads --match-head-commit as a prefix
 A `--match-head-commit` value of 7 to 40 hex digits SHALL count as a failed fact when the head does not start with it, compared without case. Any other value SHALL be skipped.
