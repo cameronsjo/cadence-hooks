@@ -394,3 +394,61 @@ fn a_stale_snapshot_nudges_and_allows() {
     let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
     assert!(all.contains("forgectl events poll"), "{all}");
 }
+
+/// forgectl sums `imp` over every marker at the head, so with two markers the
+/// guard asks GitHub which one is each reviewer's newest.
+#[cfg(unix)]
+#[test]
+fn an_important_finding_blocks_a_merge_until_its_reviewer_clears_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let snapshot = RED_SNAPSHOT
+        .replace("FAILURE", "SUCCESS")
+        .replace(r#""at_head":1"#, r#""at_head":2"#)
+        .replace(r#""imp":0"#, r#""imp":1"#);
+    let head = "a".repeat(40);
+    let review = |seat: &str, imp: u32| {
+        serde_json::json!({
+            "databaseId": 1, "author": {"login": "op", "databaseId": 1}, "state": "COMMENTED",
+            "commit": {"oid": head}, "viewerDidAuthor": true,
+            "body": format!("<!-- cadence-review: {seat} head={head} crit=0 imp={imp} -->"),
+        })
+    };
+    for (reviews, code) in [
+        (
+            Some([review("security-reviewer", 1), review("pr-reviewer", 0)]),
+            2,
+        ),
+        (
+            Some([
+                review("security-reviewer", 1),
+                review("security-reviewer", 0),
+            ]),
+            0,
+        ),
+        (None, 0),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, path) = merge_fixture(root.path(), &snapshot);
+        let script = match &reviews {
+            Some(nodes) => {
+                let answer = serde_json::json!({"data": {"repository": {"pullRequest": {
+                    "headRefOid": head, "author": {"login": "op"}, "reviews": {"nodes": nodes},
+                }}}});
+                format!("#!/bin/sh\ncat <<'JSON'\n{answer}\nJSON\n")
+            }
+            None => "#!/bin/sh\nexit 1\n".to_string(),
+        };
+        let gh = root.path().join("bin/gh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = run_merge(root.path(), &repo, &path, "gh pr merge 7 --merge", "i1");
+        assert_eq!(out.status.code(), Some(code), "{}", stderr(&out));
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), stderr(&out));
+        match (code, reviews.is_some()) {
+            (2, _) => assert!(said.contains("found crit=0 imp=1"), "{said}"),
+            (_, true) => assert_eq!(said.trim(), ""),
+            (_, false) => assert!(said.contains("could not be read"), "{said}"),
+        }
+    }
+}

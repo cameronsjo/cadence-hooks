@@ -9,10 +9,14 @@
 //! and the CITL label. The guard blocks only on a fact it read:
 //!
 //! - checks at the head are not `SUCCESS` (a PR with no checks has none to fail);
-//! - no cadence-review marker counts at the head, or one says `crit` > 0;
+//! - no cadence-review marker counts at the head, or one says `crit` > 0 or
+//!   `imp` > 0 (see [`Imp`]);
 //! - the PR carries `CITL` (its last step needs the operator's hands);
 //! - `--match-head-commit` (or the REST call's `sha` field) names a SHA (7 to
 //!   40 hex digits) the PR's head does not start with.
+//!
+//! The snapshot does not name the reviewers, and nothing in this repo decides
+//! which ones a PR needs, so a missing security review is not a fact here.
 //!
 //! Confirm tier: the first attempt blocks and names each fact, and an
 //! identical retry passes once (recorded as `confirmed`).
@@ -37,8 +41,9 @@ use cadence_hooks_core::time::{now_unix_seconds, rfc3339_unix_seconds};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use serde::Deserialize;
 
-use crate::bounded_tool::run_tool;
+use crate::bounded_tool::{BoundedGhRunner, run_tool};
 use crate::verify_pr_autoclose::{MergeTarget, merge_target, parse_remote};
+use crate::warn_unreviewed_ready_flip::{QueryRepo, findings_are_open};
 
 /// A snapshot older than this is not read as a fact: checks may have gone
 /// green since. The poller runs every 90 seconds by default.
@@ -73,6 +78,37 @@ pub struct Review {
     pub imp: u32,
 }
 
+/// Whether the important findings a snapshot counts are open.
+///
+/// forgectl sums `imp` over every marker at the head and does not drop one its
+/// reviewer has since replaced. With one marker the sum is that marker's own
+/// count. With several, a reviewer may have cleared the finding at this same
+/// head, so the guard asks GitHub which marker is each reviewer's newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Imp {
+    /// No important finding, or each was cleared by its reviewer.
+    Clear,
+    /// A reviewer's newest marker still reports findings.
+    Open,
+    /// The sum is above zero and the markers could not be read.
+    Unread,
+}
+
+/// Read [`Imp`] from a snapshot. `ask` runs only when the sum cannot settle it
+/// and answers whether findings are open, `None` when it cannot say.
+fn read_imp(review: Option<&Review>, ask: impl FnOnce() -> Option<bool>) -> Imp {
+    match review {
+        // `crit` already blocks on the sum, so there is nothing to ask.
+        Some(r) if r.at_head > 1 && r.imp > 0 && r.crit == 0 => match ask() {
+            Some(true) => Imp::Open,
+            Some(false) => Imp::Clear,
+            None => Imp::Unread,
+        },
+        Some(r) if r.at_head > 0 && r.imp > 0 => Imp::Open,
+        _ => Imp::Clear,
+    }
+}
+
 /// What the guard concluded from a snapshot.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -80,6 +116,9 @@ pub enum Verdict {
     Clear,
     /// Facts that make the merge unsafe, one line each.
     Unsafe(Vec<String>),
+    /// Nothing else is wrong, but a marker at the head reports important
+    /// findings and the guard could not read whether they are still open.
+    ImpUnread,
     /// The snapshot cannot be used: why.
     Unknown(String),
 }
@@ -94,8 +133,14 @@ fn is_sha_prefix(s: &str) -> bool {
     (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Judge one snapshot. Pure: `now` is unix seconds.
-pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
+/// Judge one snapshot. `now` is unix seconds. `ask` is [`read_imp`]'s, called
+/// only for a fresh snapshot of an open PR.
+pub fn judge(
+    snap: &Snapshot,
+    match_head: Option<&str>,
+    now: i64,
+    ask: impl FnOnce(&str) -> Option<bool>,
+) -> Verdict {
     // A PR that is not open has nothing left to gate, however old the read.
     if snap.state != "OPEN" {
         return Verdict::Clear;
@@ -134,8 +179,9 @@ pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
             return Verdict::Unknown("forgectl's snapshot has an unknown check state".into());
         }
     }
+    let imp = read_imp(snap.review.as_ref(), || ask(head));
     match &snap.review {
-        Some(r) if r.at_head > 0 && r.crit > 0 => {
+        Some(r) if r.at_head > 0 && (r.crit > 0 || imp == Imp::Open) => {
             problems.push(format!(
                 "the review at the head found crit={} imp={}",
                 r.crit, r.imp
@@ -147,10 +193,12 @@ pub fn judge(snap: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
     if snap.citl {
         problems.push("the PR carries CITL: its last step is the operator's".into());
     }
-    if problems.is_empty() {
-        Verdict::Clear
-    } else {
+    if !problems.is_empty() {
         Verdict::Unsafe(problems)
+    } else if imp == Imp::Unread {
+        Verdict::ImpUnread
+    } else {
+        Verdict::Clear
     }
 }
 
@@ -347,11 +395,29 @@ impl Check for GuardGhMerge {
             return CheckResult::allow();
         };
         let verdict = match parse_snapshot(&stdout, &slug, number) {
-            Some(snap) => judge(&snap, match_head.as_deref(), now_unix_seconds()),
+            Some(snap) => judge(&snap, match_head.as_deref(), now_unix_seconds(), |head| {
+                let (owner, name) = slug.split_once('/')?;
+                let gh = BoundedGhRunner {
+                    cwd: cwd.into(),
+                    // forgectl reads github.com only, so ask the same server.
+                    env: vec![("GH_HOST".into(), "github.com".into())],
+                };
+                let repo = QueryRepo::Named {
+                    owner: owner.into(),
+                    name: name.into(),
+                };
+                findings_are_open(&gh, &repo, number, head)
+            }),
             None => Verdict::Unknown("forgectl's answer did not parse".into()),
         };
         match verdict {
             Verdict::Clear => CheckResult::allow(),
+            Verdict::ImpUnread => CheckResult::nudge(format!(
+                "guard-gh-merge: a cadence-review marker at the head of {pr} reports important \
+                 findings, and the reviews could not be read to see whether that reviewer has \
+                 cleared them. Before merging, check that each reviewer's newest marker says \
+                 `crit=0 imp=0`."
+            )),
             Verdict::Unknown(why) => CheckResult::nudge(format!(
                 "guard-gh-merge: {why}, so checks and review at the head were not checked before \
                  this merge. Run `forgectl events poll --once`, then merge again."
@@ -390,11 +456,71 @@ mod tests {
             review: Some(Review {
                 at_head: 1,
                 crit: 0,
-                imp: 2,
+                imp: 0,
             }),
             citl: false,
             polled_at: POLLED.into(),
         }
+    }
+
+    /// [`judge`] for a snapshot the guard must not need GitHub for.
+    fn judged(s: &Snapshot, match_head: Option<&str>, now: i64) -> Verdict {
+        judge(s, match_head, now, |_| panic!("asked GitHub"))
+    }
+
+    fn reviewed(at_head: u32, crit: u32, imp: u32) -> Snapshot {
+        let mut s = snap();
+        s.review = Some(Review { at_head, crit, imp });
+        s
+    }
+
+    #[test]
+    fn one_marker_with_an_important_finding_is_unsafe() {
+        assert_eq!(
+            problems(judged(&reviewed(1, 0, 1), None, NOW)),
+            ["the review at the head found crit=0 imp=1"]
+        );
+    }
+
+    #[test]
+    fn several_markers_are_read_before_an_important_finding_counts() {
+        let s = reviewed(2, 0, 1);
+        let ask = |answer| {
+            judge(&s, None, NOW, move |head| {
+                assert_eq!(head, HEAD);
+                answer
+            })
+        };
+        assert_eq!(
+            problems(ask(Some(true))),
+            ["the review at the head found crit=0 imp=1"]
+        );
+        // The reviewer replaced its finding at this same head.
+        assert_eq!(ask(Some(false)), Verdict::Clear);
+        assert_eq!(ask(None), Verdict::ImpUnread);
+    }
+
+    #[test]
+    fn an_unread_finding_does_not_hide_another_problem() {
+        let mut s = reviewed(2, 0, 1);
+        s.checks = Some("FAILURE".into());
+        assert_eq!(
+            problems(judge(&s, None, NOW, |_| None)),
+            ["checks at the head are FAILURE"]
+        );
+    }
+
+    #[test]
+    fn github_is_not_asked_about_a_closed_or_stale_pr() {
+        let mut s = reviewed(2, 0, 1);
+        assert!(matches!(
+            judged(&s, None, NOW + STALE_SECS + 1),
+            Verdict::Unknown(_)
+        ));
+        s.state = "MERGED".into();
+        assert_eq!(judged(&s, None, NOW), Verdict::Clear);
+        // `crit` blocks on the sum alone, as before.
+        assert_eq!(problems(judged(&reviewed(2, 1, 1), None, NOW)).len(), 1);
     }
 
     fn problems(v: Verdict) -> Vec<String> {
@@ -411,8 +537,8 @@ mod tests {
 
     #[test]
     fn green_reviewed_pr_is_clear() {
-        assert_eq!(judge(&snap(), None, NOW), Verdict::Clear);
-        assert_eq!(judge(&snap(), Some(HEAD), NOW), Verdict::Clear);
+        assert_eq!(judged(&snap(), None, NOW), Verdict::Clear);
+        assert_eq!(judged(&snap(), Some(HEAD), NOW), Verdict::Clear);
     }
 
     #[test]
@@ -420,13 +546,13 @@ mod tests {
         let mut s = snap();
         s.checks = Some("FAILURE".into());
         assert_eq!(
-            problems(judge(&s, None, NOW)),
+            problems(judged(&s, None, NOW)),
             ["checks at the head are FAILURE"]
         );
 
         let mut s = snap();
         s.review = None;
-        assert!(problems(judge(&s, None, NOW))[0].contains("no cadence-review marker"));
+        assert!(problems(judged(&s, None, NOW))[0].contains("no cadence-review marker"));
 
         let mut s = snap();
         s.review = Some(Review {
@@ -434,7 +560,7 @@ mod tests {
             crit: 0,
             imp: 0,
         });
-        assert!(problems(judge(&s, None, NOW))[0].contains("no cadence-review marker"));
+        assert!(problems(judged(&s, None, NOW))[0].contains("no cadence-review marker"));
 
         let mut s = snap();
         s.review = Some(Review {
@@ -443,16 +569,16 @@ mod tests {
             imp: 0,
         });
         assert_eq!(
-            problems(judge(&s, None, NOW)),
+            problems(judged(&s, None, NOW)),
             ["the review at the head found crit=1 imp=0"]
         );
 
         let mut s = snap();
         s.citl = true;
-        assert!(problems(judge(&s, None, NOW))[0].contains("CITL"));
+        assert!(problems(judged(&s, None, NOW))[0].contains("CITL"));
 
         let moved = "b".repeat(40);
-        assert!(problems(judge(&snap(), Some(&moved), NOW))[0].starts_with("the head moved"));
+        assert!(problems(judged(&snap(), Some(&moved), NOW))[0].starts_with("the head moved"));
     }
 
     #[test]
@@ -460,28 +586,28 @@ mod tests {
         let mut s = snap();
         s.state = "MERGED".into();
         s.polled_at = "2020-01-01T00:00:00Z".into();
-        assert_eq!(judge(&s, None, NOW), Verdict::Clear);
+        assert_eq!(judged(&s, None, NOW), Verdict::Clear);
     }
 
     #[test]
     fn a_snapshot_with_no_head_is_unknown() {
         let mut s = snap();
         s.head = None;
-        assert!(matches!(judge(&s, None, NOW), Verdict::Unknown(_)));
+        assert!(matches!(judged(&s, None, NOW), Verdict::Unknown(_)));
     }
 
     #[test]
     fn an_abbreviated_head_is_compared_as_a_prefix() {
-        assert_eq!(judge(&snap(), Some("aaaaaaa"), NOW), Verdict::Clear);
-        assert_eq!(judge(&snap(), Some("AAAAAAAAAA"), NOW), Verdict::Clear);
-        assert!(problems(judge(&snap(), Some("bbbbbbb"), NOW))[0].starts_with("the head moved"));
+        assert_eq!(judged(&snap(), Some("aaaaaaa"), NOW), Verdict::Clear);
+        assert_eq!(judged(&snap(), Some("AAAAAAAAAA"), NOW), Verdict::Clear);
+        assert!(problems(judged(&snap(), Some("bbbbbbb"), NOW))[0].starts_with("the head moved"));
     }
 
     #[test]
     fn a_head_value_it_cannot_read_is_skipped() {
         // Too short, or not hex: not read exactly, so not a fact (rule 3).
         for want in ["aaaa", "HEAD", "main", "$SHA"] {
-            assert_eq!(judge(&snap(), Some(want), NOW), Verdict::Clear, "{want}");
+            assert_eq!(judged(&snap(), Some(want), NOW), Verdict::Clear, "{want}");
         }
     }
 
@@ -489,7 +615,7 @@ mod tests {
     fn no_checks_is_not_a_failure() {
         let mut s = snap();
         s.checks = None;
-        assert_eq!(judge(&s, None, NOW), Verdict::Clear);
+        assert_eq!(judged(&s, None, NOW), Verdict::Clear);
     }
 
     #[test]
@@ -497,14 +623,14 @@ mod tests {
         let mut s = snap();
         s.checks = Some("FAILURE".into());
         assert!(matches!(
-            judge(&s, None, NOW - 60 + STALE_SECS + 1),
+            judged(&s, None, NOW - 60 + STALE_SECS + 1),
             Verdict::Unknown(_)
         ));
         s.polled_at = "yesterday".into();
-        assert!(matches!(judge(&s, None, NOW), Verdict::Unknown(_)));
+        assert!(matches!(judged(&s, None, NOW), Verdict::Unknown(_)));
         let mut s = snap();
         s.checks = Some("GREEN".into());
-        assert!(matches!(judge(&s, None, NOW), Verdict::Unknown(_)));
+        assert!(matches!(judged(&s, None, NOW), Verdict::Unknown(_)));
     }
 
     #[test]
@@ -512,7 +638,7 @@ mod tests {
         let mut s = snap();
         s.state = "MERGED".into();
         s.checks = Some("FAILURE".into());
-        assert_eq!(judge(&s, None, NOW), Verdict::Clear);
+        assert_eq!(judged(&s, None, NOW), Verdict::Clear);
     }
 
     #[test]
