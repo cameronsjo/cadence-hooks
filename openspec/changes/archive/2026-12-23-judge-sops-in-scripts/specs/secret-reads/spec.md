@@ -31,6 +31,14 @@
 - **WHEN** the script calls `get` as `$(get a)` and also as a plain `get b`, and `get` holds a bare `sops -d`
 - **THEN** the hook exits 2
 
+#### Scenario: Decrypt after another command in the script
+- **WHEN** the script runs `command -v x && sops -d s.yaml` or `./up || sops -d s.yaml`
+- **THEN** the hook allows, because the decrypt may not run
+
+#### Scenario: Function whose body is redirected
+- **WHEN** the script defines `render() { sops -d s.yaml; } > out.yaml` and calls `render`
+- **THEN** the hook allows
+
 #### Scenario: Script written by the same command
 - **WHEN** a Bash command writes `probe.sh` through a redirect and then runs `bash probe.sh`
 - **THEN** the hook does not judge the older file on disk

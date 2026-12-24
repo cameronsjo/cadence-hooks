@@ -406,7 +406,7 @@ fn unsafe_script_run(command: &str, cwd: &str) -> Option<String> {
     // `T=$(./get-token.sh)` and `./render.sh | kubectl apply -f -` keep a
     // script's output off the transcript, so only what this command prints
     // counts.
-    let printed = printed_segments(command, &[], 0);
+    let printed = printed_segments(command, &[], 0, true);
     let printed_scripts: std::collections::HashSet<String> = printed
         .iter()
         .filter_map(|segment| script_operand(&segment.outer))
@@ -440,7 +440,7 @@ fn unsafe_script_run(command: &str, cwd: &str) -> Option<String> {
             if !text.contains("sops") {
                 return None;
             }
-            let found = printed_segments(&text, &printed_calls, 0)
+            let found = printed_segments(&text, &printed_calls, 0, false)
                 .into_iter()
                 .find(|segment| certainly_decrypts_to_stdout(&segment.argv))?;
             // The list that counts is the one in the script's own repo, which
@@ -633,7 +633,8 @@ fn prints_its_input(argv: &[String]) -> bool {
             ]
             .iter()
             .any(|quiet| long.starts_with(quiet)),
-            None => w.contains(['c', 'l', 'L', 'o', 'q']),
+            // `-r` replaces the match in `rg`, and makes `grep` read files.
+            None => w.contains(['c', 'l', 'L', 'o', 'q', 'r']),
         }),
         "jq" | "yq" => argv[1..].iter().any(|w| VALUE_PATH.is_match(w)),
         word => COPIERS.contains(&word),
@@ -798,8 +799,9 @@ struct Group {
 }
 
 /// The groups of a script, and for each segment the innermost group holding it
-/// and whether it may not run.
-fn groups(segments: &[Segment]) -> (Vec<Group>, Vec<(Option<usize>, bool)>) {
+/// and whether it may not run. In a `typed` command, `cd x && bash f.sh` is taken
+/// to run; in a script file, nothing after `&&` is.
+fn groups(segments: &[Segment], typed: bool) -> (Vec<Group>, Vec<(Option<usize>, bool)>) {
     let mut all: Vec<Group> = Vec::new();
     let mut places: Vec<(Option<usize>, bool)> = Vec::with_capacity(segments.len());
     let mut current: Option<usize> = None;
@@ -807,14 +809,16 @@ fn groups(segments: &[Segment]) -> (Vec<Group>, Vec<(Option<usize>, bool)>) {
     let mut header: Option<String> = None;
     let mut guarded = false;
     for (index, segment) in segments.iter().enumerate() {
-        // `[ -n "$DEBUG" ] && sops -d f` and `run || sops -d f` may not run.
+        // `command -v x && sops -d f` and `run || sops -d f` may not run, nor
+        // may the later stages of a pipe that starts there.
         let before = index.checked_sub(1).map(|at| &segments[at]);
         guarded = before.is_some_and(|before| match before.op {
             Some("||") => true,
             Some("&&") => {
                 let word = before.argv.first().map_or("", String::as_str);
-                guarded || matches!(word, "[" | "[[" | "test")
+                !typed || guarded || matches!(word, "[" | "[[" | "test")
             }
+            Some("|") => guarded,
             _ => false,
         });
         let open = |all: &mut Vec<Group>, parent: Option<usize>, end, function: Option<String>| {
@@ -935,17 +939,20 @@ const MAX_CALL_PASSES: usize = 32;
 /// call to it prints. A substitution is followed only through a command that
 /// prints it (`echo "$(…)"`, `cat <(…)`), so a stored `x=$(…)` is not here.
 /// Everything the reading is unsure of is left out (ADR-0046 rule 3).
-/// `called` names functions the script's caller runs and prints.
-fn printed_segments(script: &str, called: &[String], depth: usize) -> Vec<Segment> {
+/// `called` names functions the script's caller runs and prints. `typed` marks
+/// the Bash command itself, for [`groups`].
+fn printed_segments(script: &str, called: &[String], depth: usize, typed: bool) -> Vec<Segment> {
     let mut segments = segments_of(script);
-    // `exec > log` moves everything after it.
-    if segments
-        .iter()
-        .any(|s| s.redirected && s.bare.split_whitespace().any(|w| w == "exec"))
-    {
+    // `exec > log` moves everything after it, also in `(exec > log; …)`.
+    if segments.iter().any(|s| {
+        s.redirected
+            && s.bare
+                .split_whitespace()
+                .any(|w| w.trim_start_matches('(') == "exec")
+    }) {
         return Vec::new();
     }
-    let (groups, places) = groups(&segments);
+    let (groups, places) = groups(&segments, typed);
     let mut called: std::collections::HashSet<String> = called.iter().cloned().collect();
     let mut prints = vec![false; segments.len()];
     let mut inner: Vec<Segment> = Vec::new();
@@ -965,7 +972,13 @@ fn printed_segments(script: &str, called: &[String], depth: usize) -> Vec<Segmen
                     .is_some_and(|next| prints_its_input(&next.argv) && prints[index + 1])
             } else {
                 place.is_none_or(|at| match &groups[at].function {
-                    Some(name) => called.contains(name),
+                    // `f() { …; } > out` sends every call's output to `out`.
+                    Some(name) => {
+                        called.contains(name)
+                            && groups[at]
+                                .closer
+                                .is_some_and(|closer| !segments[closer].redirected)
+                    }
                     None => groups[at].closer.is_some_and(|closer| prints[closer]),
                 })
             };
@@ -976,7 +989,7 @@ fn printed_segments(script: &str, called: &[String], depth: usize) -> Vec<Segmen
             called.extend(segment.argv.first().cloned());
             if depth < MAX_WRAPPER_DEPTH {
                 for child in printed_children(&segments[index..]) {
-                    for found in printed_segments(&child, &[], depth + 1) {
+                    for found in printed_segments(&child, &[], depth + 1, typed) {
                         called.extend(found.argv.first().cloned());
                         inner.push(found);
                     }
@@ -2272,6 +2285,8 @@ mod tests {
             "get() {\n  sops -d \"$1\"\n}\nT=$(get a)\nFOO=1 get b\n",
             "get() {\n  sops -d \"$1\"\n}\nmain() {\n  get a | head\n}\nmain\n",
             "get() {\n  sops -d s\n}\ntrap get EXIT\n",
+            "get() {\n  sops -d s\n} 2>/dev/null\nget\n",
+            "sops -d s.yaml && echo ok\n",
             // Captured once and also called directly, or only in a comment.
             "get() {\n  sops -d \"$1\"\n}\nT=$(get a)\nget b | grep url\n",
             "# x=$(main)\nmain() {\n  sops -d s | grep url\n}\nmain\n",
@@ -2334,12 +2349,20 @@ mod tests {
             "render() { sops -d s; }\nrender | kubectl apply -f -\nrender > out\n",
             "render() ( cd x; sops -d s )\nrender | kubectl apply -f -\nT=$(render)\n",
             "exec > log 2>&1\nsops -d s.yaml\n",
+            "(exec > log; sops -d s.yaml)\n",
+            "render() { sops -d s.yaml; } > out.yaml\nrender\n",
+            "render() {\n  sops -d s.yaml\n} >> log 2>&1\nrender\n",
+            "render() ( cd x; sops -d s.yaml ) > out.yaml\nrender\n",
+            "render() { if true; then :; fi; sops -d s; } > out\necho \"$(render)\"\n",
+            "sops -d s.yaml | rg '(token):.*' -r '$1'\n",
             "get() { sops -d s; }\necho \"$(get)\" > out\n",
             "get() { sops -d s; }\ndiff <(get) other\n",
             // A branch that may not run.
             "case $1 in\n  show) sops -d s.yaml ;;\n  up) ./up ;;\nesac\n",
             "if [ \"$1\" = show ]; then\n  sops -d s.yaml\nfi\n",
             "[ \"$1\" = show ] && sops -d s.yaml\n",
+            "command -v x && sops -d s.yaml\n",
+            "[ -f s.yaml ] && cat s.yaml | sops -d /dev/stdin\n",
             "./up || sops -d s.yaml\n",
             "[[ $1 == show ]] && { cd x; sops -d s.yaml; }\n",
             // Its arguments could name an output file, or it is only words.
