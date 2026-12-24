@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Offline tests for scripts/generate-rea-local-tools.py.
+"""Offline tests for generate-rea-local-tools.py and print-rea-tool-effects.mjs.
 
-Every source is an inline string shaped like rea's `toolEffects.ts`. Run with
+The generator reads inline JSON; the printer runs under `node` against a fake
+package in a temp dir. Run with
 ``python3 scripts/test_generate_rea_local_tools.py``.
 """
 
+from __future__ import annotations
+
+import contextlib
 import importlib.util
+import io
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+PRINTER = HERE / "print-rea-tool-effects.mjs"
 _spec = importlib.util.spec_from_file_location(
     "generate_rea", HERE / "generate-rea-local-tools.py"
 )
@@ -18,208 +27,209 @@ assert _spec and _spec.loader
 gen = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(gen)
 
-INTERFACE = """\
-export interface ToolEffects {
-  readonly mutatesSession: boolean;
-  readonly writesFilesystem: boolean;
-  readonly launchesProcess: boolean;
-  readonly accessesNetwork: boolean;
-  readonly executesForeignCode: boolean;
-  readonly mutatesDevice: boolean;
-  readonly idempotent: boolean;
-}
-"""
 
-DEFAULTS = """\
-const effects = (overrides: Partial<ToolEffects> = {}): ToolEffects => ({
-  mutatesSession: false,
-  writesFilesystem: false,
-  launchesProcess: false,
-  accessesNetwork: false,
-  executesForeignCode: false,
-  mutatesDevice: false,
-  idempotent: true,
-  ...overrides,
-});
-"""
-
-PRELUDE = (
-    INTERFACE
-    + DEFAULTS
-    + """
-
-const evidence = effects({ mutatesSession: true });
-const nativeEvidence = effects({ mutatesSession: true, launchesProcess: true });
-"""
-)
+def effects(**overrides: object) -> dict[str, object]:
+    """A tool's full flag set, every flag false but `idempotent`."""
+    flags = dict.fromkeys((*gen.FLAGS, *gen.REVIEWED_UNJUDGED), False)
+    return {**flags, "idempotent": True, **overrides}
 
 
-def table(*entries: str, prelude: str = PRELUDE) -> str:
-    return prelude + "\nexport const TOOL_EFFECTS = {\n" + "".join(entries) + "};\n"
+def run_main(*args: str) -> tuple[int, str, str]:
+    """`main`'s exit code, stdout and stderr."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = gen.main(["generate-rea-local-tools.py", *args])
+    return code, out.getvalue(), err.getvalue()
 
 
 class ParseTest(unittest.TestCase):
-    def test_reads_calls_constants_and_comments(self) -> None:
-        source = table(
-            "  list_strings: effects(),\n",
-            "  set_comment: evidence,\n",
-            "  gdb_console: nativeEvidence,\n",
-            "  export_evidence_bundle: effects({\n    writesFilesystem: true, // a file\n  }),\n",
-            "  read_bytes: effects({\n    idempotent: false,\n  }),\n",
-        )
+    def refuses(self, tools: object, pattern: str) -> None:
+        source = tools if isinstance(tools, str) else json.dumps(tools)
+        with self.assertRaisesRegex(gen.Unreadable, pattern):
+            gen.parse(source)
+
+    def test_each_judged_flag_alone_makes_a_tool_scanned(self) -> None:
+        for flag in gen.FLAGS:
+            with self.subTest(flag):
+                tools = {"a": effects(**{flag: True}), "b": effects()}
+                self.assertEqual(gen.parse(json.dumps(tools)), {"a": True, "b": False})
+
+    def test_reviewed_flags_do_not_decide(self) -> None:
+        on = dict.fromkeys(gen.REVIEWED_UNJUDGED, True)
         self.assertEqual(
-            gen.parse(source),
-            {
-                "list_strings": False,
-                "set_comment": False,
-                "gdb_console": True,
-                "export_evidence_bundle": True,
-                "read_bytes": False,
-            },
+            gen.parse(json.dumps({"set_comment": effects(**on)})),
+            {"set_comment": False},
         )
 
-    def test_a_spread_fails_loud(self) -> None:
-        source = table("  fetch_page: effects({\n    ...BASE,\n  }),\n")
-        with self.assertRaisesRegex(
-            gen.Unreadable, r"fetch_page: cannot read '\.\.\.BASE'"
+    def test_a_tool_that_omits_a_judged_flag_fails_loud(self) -> None:
+        for flag in gen.FLAGS:
+            with self.subTest(flag):
+                flags = effects()
+                del flags[flag]
+                self.refuses({"a": flags}, f"a: does not state '{flag}'")
+
+    def test_a_flag_nobody_reviewed_fails_loud(self) -> None:
+        # Even at false: a new flag is reviewed once, not per tool.
+        for value in (True, False):
+            with self.subTest(value):
+                self.refuses(
+                    {"ping": effects(sendsTelemetry=value)},
+                    "ping: 'sendsTelemetry' is neither judged",
+                )
+
+    def test_a_value_that_is_not_a_boolean_fails_loud(self) -> None:
+        for value in (0, None, "", "false", [], {}):
+            with self.subTest(value):
+                self.refuses(
+                    {"a": effects(launchesProcess=value)},
+                    "a: 'launchesProcess' is not true or false",
+                )
+
+    def test_a_repeated_key_fails_loud(self) -> None:
+        flags = json.dumps(effects(launchesProcess=True))
+        self.refuses(
+            '{"a": ' + flags[:-1] + ', "launchesProcess": false}}',
+            "'launchesProcess' appears twice",
+        )
+        self.refuses(
+            '{"a": ' + flags + ', "a": ' + json.dumps(effects()) + "}",
+            "'a' appears twice",
+        )
+
+    def test_another_shape_fails_loud(self) -> None:
+        self.refuses("", "not JSON")
+        self.refuses("export const TOOL_EFFECTS = {};", "not JSON")
+        self.refuses({}, "at least one tool")
+        self.refuses([effects()], "at least one tool")
+        self.refuses({"a": True}, "a: effects are not an object")
+
+    def test_a_name_that_is_not_a_tool_name_fails_loud(self) -> None:
+        # It would be printed into a Rust string literal.
+        for name in ('a", "gdb_console', "a\n", "", "Ping"):
+            with self.subTest(name):
+                self.refuses({name: effects()}, "is not a tool name")
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def write(self, name: str, text: str) -> str:
+        path = self.dir / name
+        path.write_text(text)
+        return str(path)
+
+    def test_prints_the_local_tools_sorted(self) -> None:
+        tools = {
+            "xrefs": effects(),
+            "gdb_console": effects(launchesProcess=True),
+            "comment": effects(),
+        }
+        path = self.write("effects.json", json.dumps(tools))
+        self.assertEqual(run_main(path), (0, '    "comment",\n    "xrefs",\n', ""))
+
+    def test_a_dash_reads_stdin(self) -> None:
+        for source, want in (
+            (json.dumps({"xrefs": effects()}), (0, '    "xrefs",\n')),
+            ("", (2, "")),  # the printer failed upstream in the pipe
         ):
-            gen.parse(source)
+            with self.subTest(source[:10]):
+                got = subprocess.run(
+                    [sys.executable, str(HERE / "generate-rea-local-tools.py"), "-"],
+                    input=source,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual((got.returncode, got.stdout), want)
 
-    def test_a_shorthand_flag_fails_loud(self) -> None:
-        source = table("  run_tool: effects({\n    launchesProcess,\n  }),\n")
-        with self.assertRaisesRegex(
-            gen.Unreadable, r"run_tool: cannot read 'launchesProcess'"
-        ):
-            gen.parse(source)
-
-    def test_an_unknown_constant_fails_loud(self) -> None:
-        source = table("  open_url: networkEvidence,\n")
-        with self.assertRaisesRegex(gen.Unreadable, r"open_url: cannot read"):
-            gen.parse(source)
-
-    def test_a_renamed_flag_in_an_entry_fails_loud(self) -> None:
-        # Read as an unknown field, a misspelled flag would leave the real one
-        # at its false default and exempt a process launcher.
-        source = table("  gdb_console: effects({\n    launchesProces: true,\n  }),\n")
-        with self.assertRaisesRegex(
-            gen.Unreadable, r"gdb_console: unknown effect flag 'launchesProces'"
-        ):
-            gen.parse(source)
-
-    def test_a_flag_the_interface_no_longer_declares_fails_loud(self) -> None:
-        # Renamed across the whole file: every entry would read the old name
-        # as false.
-        renamed = (INTERFACE + DEFAULTS).replace("accessesNetwork", "usesNetwork")
-        source = table(
-            "  fetch_page: effects({\n    usesNetwork: true,\n  }),\n",
-            prelude=renamed + "\n",
+    def test_check_lists_both_differences(self) -> None:
+        path = self.write(
+            "effects.json", json.dumps({"comment": effects(), "xrefs": effects()})
         )
-        with self.assertRaisesRegex(
-            gen.Unreadable, r"ToolEffects does not declare 'accessesNetwork'"
-        ):
-            gen.parse(source)
+        rust = 'const REA_LOCAL_TOOLS: &[&str] = &[\n    "comment",\n    "%s",\n];\n'
+        same = self.write("same.rs", rust % "xrefs")
+        self.assertEqual(run_main(path, "--check", same), (0, "", ""))
+        other = self.write("other.rs", rust % "gone")
+        code, out, _ = run_main(path, "--check", other)
+        self.assertEqual(code, 1)
+        self.assertIn("missing (local in rea's effects): xrefs", out)
+        self.assertIn("extra (not local, or gone, in rea's effects): gone", out)
 
-    def test_a_flag_without_a_default_fails_loud(self) -> None:
-        missing = INTERFACE + DEFAULTS.replace("  writesFilesystem: false,\n", "")
-        source = table("  list_strings: effects(),\n", prelude=missing + "\n")
-        with self.assertRaisesRegex(
-            gen.Unreadable, r"defaults do not set 'writesFilesystem'"
-        ):
-            gen.parse(source)
+    def test_unreadable_input_exits_2_and_prints_no_list(self) -> None:
+        bad = self.write("bad.json", json.dumps({"a": {}}))
+        latin = self.dir / "latin.json"
+        latin.write_bytes(b'{"\xe9": {}}')
+        for path in (bad, str(latin), str(self.dir / "absent.json")):
+            with self.subTest(path):
+                code, out, err = run_main(path)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("generate-rea-local-tools: ", err)
 
-    def test_a_declared_flag_nobody_reviewed_fails_loud(self) -> None:
-        # A new flag rea adds (sendsTelemetry) is set true; ignoring it would
-        # exempt the tool.
-        added = (
-            (INTERFACE + DEFAULTS)
-            .replace(
-                "  readonly idempotent: boolean;\n",
-                "  readonly idempotent: boolean;\n  readonly sendsTelemetry: boolean;\n",
-            )
-            .replace(
-                "  idempotent: true,\n",
-                "  idempotent: true,\n  sendsTelemetry: false,\n",
-            )
-        )
-        source = table(
-            "  ping: effects({\n    sendsTelemetry: true,\n  }),\n",
-            prelude=added + "\n",
-        )
-        with self.assertRaisesRegex(
-            gen.Unreadable, r"declares 'sendsTelemetry', which is neither judged"
-        ):
-            gen.parse(source)
 
-    def test_foreign_code_and_device_changes_are_judged(self) -> None:
-        source = table(
-            "  instrument: effects({\n    executesForeignCode: true,\n  }),\n",
-            "  push_file: effects({\n    mutatesDevice: true,\n  }),\n",
-        )
-        self.assertEqual(gen.parse(source), {"instrument": True, "push_file": True})
-
-    def test_a_block_comment_marker_in_a_line_comment_keeps_the_flags(self) -> None:
-        # Stripping /* */ first, `lib/*.so` would open a comment that runs to
-        # the next `*/` and deletes `launchesProcess: true`.
-        source = table(
-            "  run_tool: effects({\n    launchesProcess: true, // see lib/*.so\n  }),\n",
-            "  list_strings: effects(), /* local */\n",
-        )
-        self.assertEqual(gen.parse(source), {"run_tool": True, "list_strings": False})
-
-    def test_a_comment_marker_in_a_string_is_text(self) -> None:
-        # No `//` in the string, so only string tracking keeps it text: read as
-        # code, its `/*` would run to the `*/` below and swallow the table
-        # header with it.
-        source = table(
-            "  fetch_page: effects({\n    accessesNetwork: true, /* remote */\n  }),\n",
-            prelude=PRELUDE + 'const LIBS = "lib/*.so";\n',
-        )
-        self.assertEqual(gen.parse(source), {"fetch_page": True})
-
-    def test_an_escaped_quote_does_not_end_a_string(self) -> None:
-        # Without the backslash skip, `\"` would end the string and its
-        # `/*` would open a comment running to the `*/` below.
-        source = table(
-            "  fetch_page: effects({\n    accessesNetwork: true, /* remote */\n  }),\n",
-            prelude=PRELUDE + 'const NOTE = "a \\" /* b";\n',
-        )
-        self.assertEqual(gen.parse(source), {"fetch_page": True})
-
-    def test_an_unterminated_string_fails_loud(self) -> None:
-        source = table(
-            "  list_strings: effects(),\n",
-            prelude=PRELUDE + 'const NOTE = "never closed;\n',
-        )
-        with self.assertRaisesRegex(gen.Unreadable, r'unterminated " string'):
-            gen.parse(source)
-
-    def test_an_unterminated_block_comment_fails_loud(self) -> None:
-        source = table("  list_strings: effects(), /* never closed\n")
-        with self.assertRaisesRegex(gen.Unreadable, r"unterminated /\* comment"):
-            gen.parse(source)
-
-    def test_the_table_name_is_matched_exactly(self) -> None:
-        older = (
-            PRELUDE
-            + "export const TOOL_EFFECTS_V1 = {\n  gdb_console: effects(),\n};\n"
-        )
-        source = table("  gdb_console: nativeEvidence,\n", prelude=older)
-        self.assertEqual(gen.parse(source), {"gdb_console": True})
-        twice = (
-            table("  a: effects(),\n")
-            + "export const TOOL_EFFECTS = {\n  b: effects(),\n};\n"
-        )
-        with self.assertRaisesRegex(gen.Unreadable, r"found 2"):
-            gen.parse(twice)
-        with self.assertRaisesRegex(gen.Unreadable, r"found 0"):
-            gen.parse(PRELUDE)
-
-    def test_the_cli_exits_2_and_names_the_entry(self) -> None:
-        source = table("  fetch_page: effects({ ...BASE }),\n")
+class PrinterTest(unittest.TestCase):
+    def run_printer(self, module: str | None) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d) / "toolEffects.ts"
-            path.write_text(source)
-            self.assertEqual(gen.main(["generate-rea-local-tools.py", str(path)]), 2)
+            package = Path(d)
+            (package / "package.json").write_text('{"type": "module"}')
+            contracts = package / "dist" / "contracts"
+            contracts.mkdir(parents=True)
+            if module is not None:
+                (contracts / "toolContracts.js").write_text(module)
+            return subprocess.run(
+                ["node", str(PRINTER), d], capture_output=True, text=True, timeout=60
+            )
+
+    def test_prints_evaluated_effects_the_generator_reads(self) -> None:
+        # A spread, a merged constant and a later assignment: the shapes the
+        # old text matcher could not follow arrive as plain values.
+        module = f"""
+            const base = {json.dumps(effects())};
+            const remote = {{ ...base, accessesNetwork: true }};
+            export const TOOL_CONTRACTS = [
+              {{ name: "xrefs", effects: base }},
+              {{ name: "fetch_page", effects: {{ ...remote }} }},
+              {{ name: "run_tool", effects: {{ ...base }} }},
+            ];
+            TOOL_CONTRACTS[2].effects.launchesProcess = true;
+        """
+        got = self.run_printer(module)
+        self.assertEqual((got.returncode, got.stderr), (0, ""))
+        self.assertEqual(
+            gen.parse(got.stdout),
+            {"xrefs": False, "fetch_page": True, "run_tool": True},
+        )
+
+    def test_the_full_effects_decide_not_the_session_ones(self) -> None:
+        # rea's `sessionEffects` leaves out what a provider may do.
+        contract = {
+            "name": "list_strings",
+            "effects": effects(launchesProcess=True),
+            "sessionEffects": effects(),
+        }
+        got = self.run_printer(
+            f"export const TOOL_CONTRACTS = [{json.dumps(contract)}];"
+        )
+        self.assertEqual(gen.parse(got.stdout), {"list_strings": True})
+
+    def test_a_contract_it_cannot_vouch_for_exits_2_with_no_output(self) -> None:
+        cases = {
+            "cannot load": None,
+            "exports no TOOL_CONTRACTS": "export const OTHER = [];",
+            "has no name": "export const TOOL_CONTRACTS = [{ effects: {} }];",
+            "a: no effects object": 'export const TOOL_CONTRACTS = [{ name: "a" }];',
+            "a: sendsTelemetry is not a boolean": "export const TOOL_CONTRACTS = "
+            '[{ name: "a", effects: { sendsTelemetry: undefined } }];',
+            "a: listed twice": "export const TOOL_CONTRACTS = "
+            '[{ name: "a", effects: {} }, { name: "a", effects: {} }];',
+        }
+        for message, module in cases.items():
+            with self.subTest(message):
+                got = self.run_printer(module)
+                self.assertEqual((got.returncode, got.stdout), (2, ""))
+                self.assertIn(message, got.stderr)
 
 
 if __name__ == "__main__":

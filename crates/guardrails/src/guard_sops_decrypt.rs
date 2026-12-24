@@ -644,6 +644,12 @@ fn hides_a_decrypt_behind_a_prefix(argv: &[String]) -> bool {
     (1..argv.len()).any(|index| decrypts_to_stdout(&argv[index..]))
 }
 
+/// `command` holds the text `sops`, in any case, since [`command_word`] folds
+/// case too.
+fn mentions_sops(command: &str) -> bool {
+    command.to_ascii_lowercase().contains("sops")
+}
+
 /// This token tells sops to write its output somewhere other than stdout.
 /// Both separate (`-o out.yaml`) and `=`-joined (`--output=out.yaml`) spellings
 /// count; the value itself is never inspected, since its presence is the whole
@@ -750,11 +756,11 @@ impl SopsDecryptGuard {
 
         // A brace word past the tokenizer's expansion bounds reaches the walk
         // unexpanded, so a decrypt it builds (`{sops,-d,…}`) is invisible:
-        // refuse rather than judge a command this guard cannot see
-        // (cadence-hooks#1096). No real command comes near the bounds.
+        // refuse it (cadence-hooks#1096), but only beside `sops`. Ordinary
+        // commands do pass the bounds (`./x.sh {1..5000}`).
         let vouched = load_vouch(input.cwd.as_deref(), command);
         let found = first_unsafe_decrypt(command, 0, &vouched).or_else(|| {
-            (command.contains('{') && brace_expansion_overflows(command)).then(|| {
+            (mentions_sops(command) && brace_expansion_overflows(command)).then(|| {
                 "a brace expansion too large to model, which can hide a decrypt".to_string()
             })
         });
@@ -1309,10 +1315,41 @@ mod tests {
             ] {
                 assert_eq!(outcome(command), Outcome::Block, "{command:?}");
             }
-            // Past the expansion bound the word is unseen, so it refuses.
-            let product = "{a,b}".repeat(13);
-            assert_eq!(outcome(&format!("echo {product}")), Outcome::Block);
         });
+    }
+
+    #[test]
+    fn a_brace_overflow_blocks_only_beside_sops() {
+        without_escape(|| {
+            let product = "{a,b}".repeat(13);
+            for command in [
+                "./x.sh {1..5000}".to_string(),
+                "bash x.sh {1..5000}".to_string(),
+                "touch {a..z}{a..z}{0..9}.sh".to_string(),
+                "for i in {1..5000}; do ./x.sh $i; done".to_string(),
+                format!("echo {product}"),
+            ] {
+                assert_eq!(outcome(&command), Outcome::Allow, "{command:?}");
+            }
+            // Past the expansion bound the word is unseen, so beside `sops`,
+            // in any case the command word folds, it still refuses.
+            for command in [
+                "{sops,-d,s{1..5000}.yaml}".to_string(),
+                "{SOPS,-d,s{1..5000}.yaml}".to_string(),
+                "./x.sh {1..5000}; sops edit s.yaml".to_string(),
+                format!("sops {product}"),
+            ] {
+                assert_eq!(outcome(&command), Outcome::Block, "{command:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_script_run_with_a_large_range_is_still_read_for_a_decrypt() {
+        let dir = script_dir("sops -d s.yaml | grep token\n");
+        let mut input = make_bash("bash probe.sh {1..5000}");
+        input.cwd = Some(dir.path().to_string_lossy().into_owned());
+        assert_eq!(run_unescaped(&input).outcome, Outcome::Nudge);
     }
 
     #[test]

@@ -159,6 +159,8 @@ pub(crate) const SUPPORTED_VERSION: u32 = 1;
 #[derive(Debug, Clone, Default)]
 struct Compiled {
     terms: Vec<Option<Regex>>,
+    /// [`dotted_pattern`] of each multi-word term.
+    dotted_terms: Vec<Option<Regex>>,
     /// Pre-filter over every valid term pattern so a clean text (the common
     /// case) runs one combined DFA pass and skips all per-term and allow
     /// regexes.
@@ -189,13 +191,17 @@ impl IdentityList {
     fn compiled(&self) -> &Compiled {
         self.compiled.get_or_init(|| {
             let mut terms = Vec::with_capacity(self.terms.len());
+            let mut dotted_terms = Vec::with_capacity(self.terms.len());
             let mut patterns = Vec::with_capacity(self.terms.len());
             let mut set_to_term = Vec::with_capacity(self.terms.len());
             for (i, t) in self.terms.iter().enumerate() {
+                let dotted_pat = dotted_pattern(&t.term);
+                dotted_terms.push(dotted_pat.as_deref().and_then(cached_regex));
                 if let Some(pat) = term_pattern(&t.term) {
                     let re = cached_regex(&pat);
                     if re.is_some() {
-                        patterns.push(pat);
+                        // The dotted pattern matches every plain spelling too.
+                        patterns.push(dotted_pat.unwrap_or(pat));
                         set_to_term.push(i);
                     }
                     terms.push(re);
@@ -206,6 +212,7 @@ impl IdentityList {
             let term_set = RegexSet::new(&patterns).ok();
             Compiled {
                 terms,
+                dotted_terms,
                 term_set,
                 set_to_term,
                 term_allows: self
@@ -309,6 +316,12 @@ pub(crate) struct IdentityHit {
     pub snippet: String,
     #[allow(dead_code)]
     pub offset: usize,
+    /// A dot joins two of the term's words here (`acme.widget`). An edit's old
+    /// side counts these apart from the other spellings.
+    pub dotted: bool,
+    /// Another term of the same id already hit this offset, in a text that
+    /// also has a rendered view. Only [`scan_every_term_in`] returns these.
+    pub repeat: bool,
 }
 
 /// Why the tier is not scanning, when it is not.
@@ -610,7 +623,9 @@ pub(crate) fn validate(list: &IdentityList) -> Vec<String> {
 /// (an unconditional `\b` around a term starting with `.` or `/` would never
 /// match). Multi-word terms match across any run of whitespace, hyphens, and
 /// underscores, because that is how the same name is spelled in prose (wrapped
-/// or not), in a hostname, and in a slug.
+/// or not), in a hostname, and in a slug. A dot between the words is
+/// [`dotted_pattern`]'s job. Words with nothing between them (`AcmeWidget`)
+/// need their own term (cameronsjo/cadence-hooks#1774).
 ///
 /// An underscore outside the term ends a word too, so `acme` matches in
 /// `ACME_TOKEN` and `my_acme` (cameronsjo/cadence-hooks#1774): `\b` alone never
@@ -626,29 +641,52 @@ fn term_pattern(term: &str) -> Option<String> {
     // `regex::escape` leaves spaces untouched (they are not regex metachars),
     // so a single replace on the bare space is the whole job — an earlier
     // version also replaced `"\\ "`, which never matched anything.
-    let body = regex::escape(t).replace(' ', r"[\s_-]+");
+    Some(bounded(t, &regex::escape(t).replace(' ', r"[\s_-]+")))
+}
+
+/// [`term_pattern`] for a multi-word term, where one dot directly between two
+/// words also joins them (`acme.widget`, a hostname or a package name). A dot
+/// with a space or another dot beside it is a sentence break or an ellipsis.
+/// Each joining dot is a capture group after group 1.
+///
+/// It is a second pattern, not a wider first one, so that a dotted match can
+/// never use up text that a plain match needs (`go.go go` for the term `go go`).
+fn dotted_pattern(term: &str) -> Option<String> {
+    let t = term.trim();
+    let words: Vec<String> = t
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(regex::escape)
+        .collect();
+    (words.len() > 1).then(|| bounded(t, &words.join(r"(?:[\s_-]+|(\.))")))
+}
+
+/// `body` as capture group 1, between the word boundaries `term`'s edges need.
+fn bounded(term: &str, body: &str) -> String {
     let edge = |c: Option<char>| match c {
         Some('_') => r"\b",
         Some(c) if c.is_alphanumeric() => r"(?:\b|_)",
         _ => "",
     };
-    Some(format!(
+    format!(
         "(?i){}({body}){}",
-        edge(t.chars().next()),
-        edge(t.chars().next_back()),
-    ))
+        edge(term.chars().next()),
+        edge(term.chars().next_back()),
+    )
 }
 
 /// Every occurrence of a [`term_pattern`] term in `text`, without the `_` the
-/// pattern may consume beside it. Each search restarts at the end of the term,
-/// not of the whole match, so the one `_` in `acme_acme` can close the first
-/// occurrence and open the second.
-fn term_matches<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> {
+/// pattern may consume beside it, and whether a [`dotted_pattern`] dot joins
+/// two of its words. Each search restarts at the end of the term, not of the
+/// whole match, so the one `_` in `acme_acme` can close the first occurrence
+/// and open the second.
+fn term_matches<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = (regex::Match<'t>, bool)> {
     let mut from = 0;
     std::iter::from_fn(move || {
-        let term = re.captures_at(text, from)?.get(1)?;
+        let caps = re.captures_at(text, from)?;
+        let term = caps.get(1)?;
         from = term.end();
-        Some(term)
+        Some((term, caps.iter().skip(2).flatten().next().is_some()))
     })
 }
 
@@ -870,6 +908,21 @@ pub(crate) fn scan_identity_in(
     destination: Option<&str>,
     scratch_cwd: Option<&Path>,
 ) -> Vec<IdentityHit> {
+    let mut hits = scan_every_term_in(text, list, file_path, destination, scratch_cwd);
+    hits.retain(|h| !h.repeat);
+    hits
+}
+
+/// [`scan_identity_in`], keeping the hits it drops as [`IdentityHit::repeat`].
+/// With them, nested terms under one id (`acme` and `acme corp`) count the same
+/// whether or not the text has a rendered view.
+pub(crate) fn scan_every_term_in(
+    text: &str,
+    list: &IdentityList,
+    file_path: Option<&str>,
+    destination: Option<&str>,
+    scratch_cwd: Option<&Path>,
+) -> Vec<IdentityHit> {
     if !list.is_armed() {
         return Vec::new();
     }
@@ -881,11 +934,15 @@ pub(crate) fn scan_identity_in(
     let mut hits = scan_terms(text, None, list, &scope);
     if let Some((view, map)) = crate::text_view::scan_view(text) {
         hits.extend(scan_terms(text, Some((&view, &map)), list, &scope));
-        let mut seen = std::collections::HashSet::new();
-        hits.retain(|h| seen.insert((h.id.clone(), h.offset)));
+        let mut seen_id = std::collections::HashSet::new();
+        let mut seen_term = std::collections::HashSet::new();
+        hits.retain_mut(|(term, h)| {
+            h.repeat = !seen_id.insert((h.id.clone(), h.offset, h.dotted));
+            seen_term.insert((*term, h.offset, h.dotted))
+        });
     }
-    hits.sort_by_key(|h| h.offset);
-    hits
+    hits.sort_by_key(|(_, h)| h.offset);
+    hits.into_iter().map(|(_, h)| h).collect()
 }
 
 /// What a scan knows about where its text sits and goes, for the allows.
@@ -903,12 +960,13 @@ struct Scope<'a> {
 /// a match is excused when covered in the view or (mapped back to `raw`) in
 /// `raw`, so an allow written against the text as posted keeps covering that
 /// occurrence without excusing unrelated occurrences elsewhere in the body.
+/// Each hit comes with the index of its term in `list`.
 fn scan_terms(
     raw: &str,
     view: Option<(&str, &[usize])>,
     list: &IdentityList,
     scope: &Scope<'_>,
-) -> Vec<IdentityHit> {
+) -> Vec<(usize, IdentityHit)> {
     let Scope {
         file_path,
         destination,
@@ -917,7 +975,7 @@ fn scan_terms(
     let text = view.map_or(raw, |(v, _)| v);
     let map = view.map(|(_, m)| m);
     let compiled = list.compiled();
-    let mut hits: Vec<IdentityHit> = Vec::new();
+    let mut hits: Vec<(usize, IdentityHit)> = Vec::new();
     let mut check_term = |i: usize| {
         let term = &list.terms[i];
         let Some(re) = compiled.terms[i].as_ref() else {
@@ -949,7 +1007,11 @@ fn scan_terms(
                 view_allow_spans.extend(allow_re.find_iter(text).map(|m| (m.start(), m.end())));
             }
         }
-        for m in term_matches(re, text) {
+        let dotted_matches = compiled.dotted_terms[i]
+            .iter()
+            .flat_map(|re| term_matches(re, text))
+            .filter(|(_, dotted)| *dotted);
+        for (m, dotted) in term_matches(re, text).chain(dotted_matches) {
             let excused = match map {
                 Some(map) => {
                     is_covered((m.start(), m.end()), &view_allow_spans)
@@ -965,11 +1027,16 @@ fn scan_terms(
                 Some(map) => map.get(m.start()).copied().unwrap_or(m.start()),
                 None => m.start(),
             };
-            hits.push(IdentityHit {
-                id: term.id.clone(),
-                snippet: m.as_str().to_string(),
-                offset,
-            });
+            hits.push((
+                i,
+                IdentityHit {
+                    id: term.id.clone(),
+                    snippet: m.as_str().to_string(),
+                    offset,
+                    dotted,
+                    repeat: false,
+                },
+            ));
         }
     };
     if let Some(set) = compiled.term_set.as_ref() {
@@ -1098,6 +1165,76 @@ mod tests {
                 "should match: {spelling}"
             );
         }
+    }
+
+    #[test]
+    fn one_dot_joins_the_words_of_a_term() {
+        let l = list_of(&[("T9", "acme widget"), ("T3", "acme widget co")]);
+        for (text, ids) in [
+            ("acme.widget", &["T9"][..]),
+            ("com.Acme.Widget.internal", &["T9"]),
+            ("https://acme.widget/x", &["T9"]),
+            ("ACME.WIDGET_URL", &["T9"]),
+            ("acme.widget-co", &["T9", "T3"]),
+        ] {
+            let mut got: Vec<_> = scan_identity(text, &l, None, None)
+                .into_iter()
+                .map(|h| h.id)
+                .collect();
+            got.sort_by_key(|id| std::cmp::Reverse(id.clone()));
+            assert_eq!(got, ids, "{text:?}");
+        }
+        // A sentence break, an ellipsis, a longer word and a camelCase join are
+        // not the term.
+        for text in [
+            "We met Acme. Widget sales rose.",
+            "We met Acme.\nWidget sales rose.",
+            "acme .widget",
+            "acme..widget",
+            "acme...widget",
+            "acme_.widget",
+            "acme.widgets",
+            "myacme.widget",
+            "AcmeWidget",
+        ] {
+            assert!(
+                scan_identity(text, &l, None, None).is_empty(),
+                "should not match: {text:?}"
+            );
+        }
+        // A doubled space in the term does not let a sentence break in.
+        let l = list_of(&[("T9", "acme  widget")]);
+        assert_eq!(scan_identity("acme.widget", &l, None, None).len(), 1);
+        assert!(scan_identity("Acme. Widget", &l, None, None).is_empty());
+    }
+
+    #[test]
+    fn whitespace_at_a_terms_edge_is_ignored() {
+        // A TOML multi-line string leaves a newline at the end of the term.
+        for term in ["acme widget\n", "\tacme widget", "acme widget\u{a0}"] {
+            let l = list_of(&[("T9", term)]);
+            for text in ["the acme widget today", "the acme.widget today"] {
+                assert_eq!(
+                    scan_identity(text, &l, None, None).len(),
+                    1,
+                    "{term:?} in {text:?}"
+                );
+            }
+        }
+        let l = list_of(&[("T1", "acme \n")]);
+        assert_eq!(scan_identity("the acme tool", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn a_dotted_match_never_hides_a_plain_one() {
+        let mut l = list_of(&[("T1", "go go")]);
+        l.terms[0].allow.push(AllowEntry {
+            pattern: Some(r"go\.go".to_string()),
+            ..Default::default()
+        });
+        let hits = scan_identity("go.go go", &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].snippet.as_str(), hits[0].dotted), ("go go", false));
     }
 
     #[test]

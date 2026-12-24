@@ -1,6 +1,6 @@
 //! Prevent writing or deleting secret files.
 //!
-//! Blocks Write/Edit on .env files, credentials, private keys, and keystores.
+//! Blocks Write, Edit, MultiEdit and NotebookEdit on .env files, credentials, private keys, and keystores.
 //! Blocks Bash commands that redirect to a `.env`-family file or hand one to
 //! a writer verb (`tee`, `cp`/`mv`/`install`/`ln`, `dd`, `truncate`, `touch`,
 //! `rm`/`shred`/`unlink`) (#76, #816), behind any command runner core peels.
@@ -22,8 +22,8 @@ use cadence_hooks_core::shell::{
     skip_git_global_options, split_segments_with_ops, strip_group_wrappers, tokenize,
     unescape_word,
 };
-use cadence_hooks_core::{Check, CheckResult, HookInput};
-use std::collections::HashSet;
+use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
@@ -900,7 +900,8 @@ fn matched_secret_write_target_at(
     None
 }
 
-/// Blocks writing, editing, or deleting secret files via Write, Edit, or Bash.
+/// Blocks writing, editing, or deleting secret files via Write, Edit, MultiEdit,
+/// NotebookEdit, or Bash.
 pub struct SecretWritesGuard {
     /// Is `forgectl` installed? Injected rather than called directly so unit
     /// tests pin both answers without touching the process `PATH` — the
@@ -917,6 +918,81 @@ impl Default for SecretWritesGuard {
     }
 }
 
+/// The text a NotebookEdit adds: the lines of the new cell source that the
+/// replaced cell does not already hold, plus the whole of any private-key
+/// block that gains key text.
+///
+/// The payload always carries the whole cell, so scanning all of it would
+/// block an unrelated change to a cell that already holds a secret. A replaced
+/// token sits on a changed line, so it is still scanned. Lines are compared
+/// without their indentation and counted, so a second copy of a held line is
+/// added text. A swapped private key changes only its body, and only its
+/// header matches the scan, so the header is scanned with the new body.
+fn notebook_added_text(input: &HookInput) -> Option<String> {
+    let new = input.notebook_new_source()?;
+    let Some(old) = input.notebook_replaced_source() else {
+        return Some(new.to_string());
+    };
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for line in old.lines() {
+        *held.entry(line.trim()).or_default() += 1;
+    }
+    let lines: Vec<&str> = new.lines().collect();
+    let mut added: Vec<bool> = lines
+        .iter()
+        .map(|line| match held.get_mut(line.trim()) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    for start in 0..lines.len() {
+        let end = start + private_key_block_len(&lines[start..]);
+        if (start..end).any(|i| added[i] && is_key_text(lines[i])) {
+            added[start..end].fill(true);
+        }
+    }
+    let added: Vec<&str> = lines
+        .into_iter()
+        .zip(added)
+        .filter_map(|(line, added)| added.then_some(line))
+        .collect();
+    Some(added.join("\n"))
+}
+
+/// How many of `lines` the PEM private key opening on the first one spans: to
+/// its END line, or through the key text right under the header when it has
+/// none. 0 when no private key opens there.
+fn private_key_block_len(lines: &[&str]) -> usize {
+    let Some((header, body)) = lines.split_first() else {
+        return 0;
+    };
+    if !(header.contains("-----BEGIN ") && header.contains("PRIVATE KEY-----")) {
+        return 0;
+    }
+    let boundary = body
+        .iter()
+        .position(|line| line.contains("-----BEGIN ") || line.contains("-----END "));
+    match boundary {
+        Some(i) if body[i].contains("-----END ") => i + 2,
+        _ => 1 + body.iter().take_while(|line| is_key_text(line)).count(),
+    }
+}
+
+/// Could `line` be a line of a PEM body, bare or as a string literal? One
+/// unbroken base64 word. Code between two PEM markers is not.
+fn is_key_text(line: &str) -> bool {
+    let quoting = |c: char| c.is_whitespace() || "\"'`,+()#\\".contains(c);
+    let word = line.trim_matches(quoting);
+    let word = word.strip_suffix("\\n").unwrap_or(word);
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(c))
+}
+
 impl Check for SecretWritesGuard {
     fn name(&self) -> &str {
         "prevent-secret-writes"
@@ -926,8 +1002,11 @@ impl Check for SecretWritesGuard {
         let tool = input.normalized_tool_name().unwrap_or("");
 
         match tool {
-            "Write" | "Edit" => {
-                let Some(path) = input.file_path() else {
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+                let Some(path) = input
+                    .file_path()
+                    .or_else(|| input.notebook_path().map(normalize_path))
+                else {
                     return CheckResult::allow();
                 };
 
@@ -938,11 +1017,14 @@ impl Check for SecretWritesGuard {
                 // a secret — or editing elsewhere in a file that already holds
                 // one — is never blocked. Skips this repo's own fixtures only
                 // (see is_secret_scan_exempt). The matched value is never echoed.
-                if !is_secret_scan_exempt(&path)
-                    && let Some(fragments) = input.edit_fragments()
-                {
-                    for (introduced, _removed) in &fragments {
-                        if let Some(kind) = scan_secret_values(introduced) {
+                if !is_secret_scan_exempt(&path) {
+                    let edits = input.edit_fragments().unwrap_or_default();
+                    let introduced = edits
+                        .iter()
+                        .map(|(introduced, _removed)| introduced.clone())
+                        .chain(notebook_added_text(input));
+                    for introduced in introduced {
+                        if let Some(kind) = scan_secret_values(&introduced) {
                             return CheckResult::block(format!(
                                 "🚫 BLOCKED: prevent-secret-writes: the content introduces what looks \
                                  like a live secret ({kind}).\n\
@@ -1056,7 +1138,239 @@ impl Check for SecretWritesGuard {
 mod tests {
     use super::*;
     use cadence_hooks_core::Outcome;
-    use cadence_hooks_core::test_builders::make_bash;
+    use cadence_hooks_core::test_builders::{make_bash, make_multi_edit, make_notebook_edit};
+
+    /// The guard's verdict and message for one call, `forgectl` absent.
+    fn verdict(input: &HookInput) -> (Outcome, String) {
+        let r = SecretWritesGuard { detect: || false }.run(input);
+        (r.outcome, r.message.unwrap_or_default())
+    }
+
+    /// A GitHub-token-shaped value, built so this file holds none.
+    fn token() -> String {
+        format!("ghp_{}", "a".repeat(36))
+    }
+
+    #[test]
+    fn multi_edit_is_judged_like_edit() {
+        let live = format!("token = {}", token());
+        for (why, input, want) in [
+            (
+                "a token in the second edit",
+                make_multi_edit("/p/notes.md", &[("a", "b"), ("c", &live)]),
+                Outcome::Block,
+            ),
+            (
+                "a protected file",
+                make_multi_edit("/p/.env", &[("A=1", "A=2")]),
+                Outcome::Block,
+            ),
+            (
+                "an ambiguous key file",
+                make_multi_edit("/p/server.pem", &[("a", "b")]),
+                Outcome::Nudge,
+            ),
+            (
+                "an ordinary edit",
+                make_multi_edit("/p/src/lib.rs", &[("a", "b"), ("c", "d")]),
+                Outcome::Allow,
+            ),
+            (
+                "removing a token",
+                make_multi_edit("/p/notes.md", &[(&live, "token = $TOKEN")]),
+                Outcome::Allow,
+            ),
+            (
+                "a safe template",
+                make_multi_edit("/p/.env.example", &[("A=", "A=changeme")]),
+                Outcome::Allow,
+            ),
+        ] {
+            let (outcome, message) = verdict(&input);
+            assert_eq!(outcome, want, "{why}: {message}");
+            assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
+
+    #[test]
+    fn notebook_edit_is_judged_like_write() {
+        let live = format!("token = '{}'", token());
+        for (why, input, want) in [
+            (
+                "a token in a replaced cell",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "replace", &live),
+                Outcome::Block,
+            ),
+            (
+                "a token in a new cell",
+                make_notebook_edit("/p/a.ipynb", None, "insert", &live),
+                Outcome::Block,
+            ),
+            (
+                "a notebook with a protected name",
+                make_notebook_edit("/p/.env.ipynb", Some("c1"), "replace", "x = 1"),
+                Outcome::Block,
+            ),
+            (
+                "an ordinary cell",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "replace", "x = 1"),
+                Outcome::Allow,
+            ),
+            (
+                "a cell reading the token from the environment",
+                make_notebook_edit(
+                    "/p/a.ipynb",
+                    Some("c1"),
+                    "replace",
+                    "token = os.environ['GITHUB_TOKEN']",
+                ),
+                Outcome::Allow,
+            ),
+            (
+                "deleting a cell, whose new_source is not written",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "delete", &live),
+                Outcome::Allow,
+            ),
+        ] {
+            let (outcome, message) = verdict(&input);
+            assert_eq!(outcome, want, "{why}: {message}");
+            assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
+
+    #[test]
+    fn notebook_edit_of_a_cell_that_already_holds_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        let (first, second) = (token(), format!("ghp_{}", "b".repeat(36)));
+        let cell = format!("a = '{first}'\nb = '{second}'\nx = 1");
+        std::fs::write(
+            &path,
+            serde_json::json!({"cells": [{"id": "c1", "source": cell}]}).to_string(),
+        )
+        .unwrap();
+        let other = format!("ghp_{}", "c".repeat(36));
+        for (why, mode, source, want) in [
+            (
+                "changing another line",
+                "replace",
+                cell.replace("x = 1", "x = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "removing one of two",
+                "replace",
+                format!("a = '{first}'\nx = 1"),
+                Outcome::Allow,
+            ),
+            (
+                "swapping one for another",
+                "replace",
+                cell.replace(&first, &other),
+                Outcome::Block,
+            ),
+            (
+                "copying it into a new cell",
+                "insert",
+                cell.clone(),
+                Outcome::Block,
+            ),
+        ] {
+            let input = make_notebook_edit(path.to_str().unwrap(), Some("c1"), mode, &source);
+            assert_eq!(verdict(&input).0, want, "{why}");
+        }
+    }
+
+    /// The verdict on replacing a cell that holds `old` with `new`.
+    fn replace_cell(old: &str, new: &str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        let notebook = serde_json::json!({"cells": [{"id": "c1", "source": old}]});
+        std::fs::write(&path, notebook.to_string()).unwrap();
+        verdict(&make_notebook_edit(
+            path.to_str().unwrap(),
+            Some("c1"),
+            "replace",
+            new,
+        ))
+        .0
+    }
+
+    #[test]
+    fn notebook_edit_counts_copies_of_a_held_token_line() {
+        let line = format!("a = '{}'", token());
+        let twice = format!("{line}\n{line}");
+        assert_eq!(replace_cell(&line, &twice), Outcome::Block);
+        assert_eq!(replace_cell(&twice, &twice), Outcome::Allow);
+        assert_eq!(replace_cell(&twice, &line), Outcome::Allow);
+    }
+
+    #[test]
+    fn notebook_edit_may_reindent_a_held_token_line() {
+        let line = format!("a = '{}'", token());
+        let indented = format!("if x:\n    {line}");
+        assert_eq!(replace_cell(&line, &indented), Outcome::Allow);
+        assert_eq!(
+            replace_cell(&line, &format!("{indented}\n    {line}")),
+            Outcome::Block
+        );
+    }
+
+    #[test]
+    fn notebook_edit_that_changes_a_private_key_body() {
+        let header = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+        let footer = format!("-----END RSA {} KEY-----", "PRIVATE");
+        let body = |c: &str| format!("{}\n{}", c.repeat(64), c.repeat(20));
+        let key = |c| format!("k = \"\"\"{header}\n{}\n{footer}\"\"\"\nx = 1", body(c));
+        let literal = |c: &str| {
+            format!(
+                "k = (\"{header}\\n\"\n  \"{}\\n\"\n  \"{footer}\")",
+                c.repeat(64)
+            )
+        };
+        let code = |middle| format!("a = s.find('{header}')\n{middle}\nb = s.find('{footer}')");
+        for (why, old, new, want) in [
+            ("a key swap", key("A"), key("B"), Outcome::Block),
+            (
+                "a key swap in string literals",
+                literal("A"),
+                literal("B"),
+                Outcome::Block,
+            ),
+            (
+                "a body pasted under a bare header",
+                format!("{header}\nx = 1"),
+                format!("{header}\n{}\nx = 1", body("B")),
+                Outcome::Block,
+            ),
+            (
+                "a line outside the key",
+                key("A"),
+                key("A").replace("x = 1", "x = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "a line after a header with no key",
+                format!("s.find('{header}')\nx = 1"),
+                format!("s.find('{header}')\nx = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "code between two markers",
+                code("s = s.strip()"),
+                code("s = s.lstrip()"),
+                Outcome::Allow,
+            ),
+            (
+                "taking the body out",
+                key("A"),
+                key("A").replace(&body("A"), "..."),
+                Outcome::Allow,
+            ),
+        ] {
+            assert_eq!(replace_cell(&old, &new), want, "{why}");
+        }
+    }
 
     #[test]
     fn env_files_blocked() {
