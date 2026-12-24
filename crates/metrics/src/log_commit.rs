@@ -54,14 +54,11 @@ impl Logger for LogCommit {
         // The snapshot from the PreToolUse partner. Consume it (the bash hook
         // `rm`s it) so a later non-commit Bash call can't reuse a stale SHA.
         let before_file = common::state_dir().join(format!("{session_id}.before"));
-        let Ok(marker) = std::fs::read_to_string(&before_file) else {
+        // Two `hooks.json` entries can match one call (`git commit` and
+        // `git -C`); only the process that takes the marker writes the row.
+        let Some(marker) = common::take_state_marker(&before_file) else {
             return;
         };
-        // Two `hooks.json` entries can match one call (`git commit` and
-        // `git -C`); only the process that removes the marker writes the row.
-        if std::fs::remove_file(&before_file).is_err() {
-            return;
-        }
         let Some(common::BeforeMarker {
             sha: sha_before,
             dir: marker_dir,
