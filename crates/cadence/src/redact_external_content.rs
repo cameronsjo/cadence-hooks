@@ -2212,7 +2212,8 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
 }
 
 /// The identity hits each `(new, old)` pair introduces: each term's matches in
-/// `new` beyond that term's matches in `old`.
+/// `new` beyond that term's matches in `old`, where a dotted spelling in `old`
+/// (`acme.widget`) offsets only dotted ones.
 ///
 /// Scan only what the edit introduces. A term already present in `old` is
 /// pre-existing: it is not this edit's doing, and blocking on it would make
@@ -6006,6 +6007,45 @@ term = "acmecorp"
                 assert_eq!(r.outcome, want, "{old:?} -> {new:?}");
             }
         });
+    }
+
+    #[test]
+    fn dotted_matches_do_not_disturb_the_plain_count_of_an_edit() {
+        // Two spellings under one id, in both orders, and a term whose first
+        // and last words repeat. `\n` is a literal escape, which adds the
+        // rendered view on that side only.
+        for (terms, cases) in [
+            (
+                &["acme corp", "acme"][..],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                ][..],
+            ),
+            (
+                &["acme", "acme corp"],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                ],
+            ),
+            (&["go go"], &[("go.go x", "go.go go", Outcome::Block)]),
+        ] {
+            let source = terms.iter().fold("version = 1\n".to_string(), |s, t| {
+                s + &format!("[[terms]]\nid = \"T1\"\nterm = \"{t}\"\n")
+            });
+            with_terms(&source, || {
+                for (old, new, want) in cases {
+                    let r = run_mcp_call(
+                        "mcp__fs__edit_file",
+                        serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                    );
+                    assert_eq!(r.outcome, *want, "{terms:?}: {old:?} -> {new:?}");
+                }
+            });
+        }
     }
 
     #[test]

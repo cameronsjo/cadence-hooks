@@ -159,6 +159,8 @@ pub(crate) const SUPPORTED_VERSION: u32 = 1;
 #[derive(Debug, Clone, Default)]
 struct Compiled {
     terms: Vec<Option<Regex>>,
+    /// [`dotted_pattern`] of each multi-word term.
+    dotted_terms: Vec<Option<Regex>>,
     /// Pre-filter over every valid term pattern so a clean text (the common
     /// case) runs one combined DFA pass and skips all per-term and allow
     /// regexes.
@@ -189,13 +191,17 @@ impl IdentityList {
     fn compiled(&self) -> &Compiled {
         self.compiled.get_or_init(|| {
             let mut terms = Vec::with_capacity(self.terms.len());
+            let mut dotted_terms = Vec::with_capacity(self.terms.len());
             let mut patterns = Vec::with_capacity(self.terms.len());
             let mut set_to_term = Vec::with_capacity(self.terms.len());
             for (i, t) in self.terms.iter().enumerate() {
+                let dotted_pat = dotted_pattern(&t.term);
+                dotted_terms.push(dotted_pat.as_deref().and_then(cached_regex));
                 if let Some(pat) = term_pattern(&t.term) {
                     let re = cached_regex(&pat);
                     if re.is_some() {
-                        patterns.push(pat);
+                        // The dotted pattern matches every plain spelling too.
+                        patterns.push(dotted_pat.unwrap_or(pat));
                         set_to_term.push(i);
                     }
                     terms.push(re);
@@ -206,6 +212,7 @@ impl IdentityList {
             let term_set = RegexSet::new(&patterns).ok();
             Compiled {
                 terms,
+                dotted_terms,
                 term_set,
                 set_to_term,
                 term_allows: self
@@ -613,18 +620,16 @@ pub(crate) fn validate(list: &IdentityList) -> Vec<String> {
 /// (an unconditional `\b` around a term starting with `.` or `/` would never
 /// match). Multi-word terms match across any run of whitespace, hyphens, and
 /// underscores, because that is how the same name is spelled in prose (wrapped
-/// or not), in a hostname, and in a slug. One dot directly between two words
-/// joins them too (`acme.widget`, a hostname or a package name); a dot with a
-/// space or another dot beside it is a sentence break or an ellipsis. Words
-/// with nothing between them (`AcmeWidget`) need their own term
-/// (cameronsjo/cadence-hooks#1774).
+/// or not), in a hostname, and in a slug. A dot between the words is
+/// [`dotted_pattern`]'s job. Words with nothing between them (`AcmeWidget`)
+/// need their own term (cameronsjo/cadence-hooks#1774).
 ///
 /// An underscore outside the term ends a word too, so `acme` matches in
 /// `ACME_TOKEN` and `my_acme` (cameronsjo/cadence-hooks#1774): `\b` alone never
 /// fires there, because the regex engine counts `_` as a word character. A side
 /// where the term's own edge is `_` keeps the plain `\b`. The pattern can
 /// consume that outer `_`, so the term itself is capture group 1 and callers
-/// iterate with [`term_matches`]. Each later group is a joining dot.
+/// iterate with [`term_matches`].
 fn term_pattern(term: &str) -> Option<String> {
     let t = term.trim();
     if t.is_empty() {
@@ -633,23 +638,44 @@ fn term_pattern(term: &str) -> Option<String> {
     // `regex::escape` leaves spaces untouched (they are not regex metachars),
     // so a single replace on the bare space is the whole job — an earlier
     // version also replaced `"\\ "`, which never matched anything.
-    let body = regex::escape(t).replace(' ', r"(?:[\s_-]+|(\.))");
+    Some(bounded(t, &regex::escape(t).replace(' ', r"[\s_-]+")))
+}
+
+/// [`term_pattern`] for a multi-word term, where one dot directly between two
+/// words also joins them (`acme.widget`, a hostname or a package name). A dot
+/// with a space or another dot beside it is a sentence break or an ellipsis.
+/// Each joining dot is a capture group after group 1.
+///
+/// It is a second pattern, not a wider first one, so that a dotted match can
+/// never use up text that a plain match needs (`go.go go` for the term `go go`).
+fn dotted_pattern(term: &str) -> Option<String> {
+    let words: Vec<String> = term
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .map(regex::escape)
+        .collect();
+    (words.len() > 1).then(|| bounded(term.trim(), &words.join(r"(?:[\s_-]+|(\.))")))
+}
+
+/// `body` as capture group 1, between the word boundaries `term`'s edges need.
+fn bounded(term: &str, body: &str) -> String {
     let edge = |c: Option<char>| match c {
         Some('_') => r"\b",
         Some(c) if c.is_alphanumeric() => r"(?:\b|_)",
         _ => "",
     };
-    Some(format!(
+    format!(
         "(?i){}({body}){}",
-        edge(t.chars().next()),
-        edge(t.chars().next_back()),
-    ))
+        edge(term.chars().next()),
+        edge(term.chars().next_back()),
+    )
 }
 
 /// Every occurrence of a [`term_pattern`] term in `text`, without the `_` the
-/// pattern may consume beside it, and whether a dot joins two of its words.
-/// Each search restarts at the end of the term, not of the whole match, so the
-/// one `_` in `acme_acme` can close the first occurrence and open the second.
+/// pattern may consume beside it, and whether a [`dotted_pattern`] dot joins
+/// two of its words. Each search restarts at the end of the term, not of the
+/// whole match, so the one `_` in `acme_acme` can close the first occurrence
+/// and open the second.
 fn term_matches<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = (regex::Match<'t>, bool)> {
     let mut from = 0;
     std::iter::from_fn(move || {
@@ -890,7 +916,7 @@ pub(crate) fn scan_identity_in(
     if let Some((view, map)) = crate::text_view::scan_view(text) {
         hits.extend(scan_terms(text, Some((&view, &map)), list, &scope));
         let mut seen = std::collections::HashSet::new();
-        hits.retain(|h| seen.insert((h.id.clone(), h.offset)));
+        hits.retain(|h| seen.insert((h.id.clone(), h.offset, h.dotted)));
     }
     hits.sort_by_key(|h| h.offset);
     hits
@@ -957,7 +983,11 @@ fn scan_terms(
                 view_allow_spans.extend(allow_re.find_iter(text).map(|m| (m.start(), m.end())));
             }
         }
-        for (m, dotted) in term_matches(re, text) {
+        let dotted_matches = compiled.dotted_terms[i]
+            .iter()
+            .flat_map(|re| term_matches(re, text))
+            .filter(|(_, dotted)| *dotted);
+        for (m, dotted) in term_matches(re, text).chain(dotted_matches) {
             let excused = match map {
                 Some(map) => {
                     is_covered((m.start(), m.end()), &view_allow_spans)
@@ -1144,6 +1174,22 @@ mod tests {
                 "should not match: {text:?}"
             );
         }
+        // A doubled space in the term does not let a sentence break in.
+        let l = list_of(&[("T9", "acme  widget")]);
+        assert_eq!(scan_identity("acme.widget", &l, None, None).len(), 1);
+        assert!(scan_identity("Acme. Widget", &l, None, None).is_empty());
+    }
+
+    #[test]
+    fn a_dotted_match_never_hides_a_plain_one() {
+        let mut l = list_of(&[("T1", "go go")]);
+        l.terms[0].allow.push(AllowEntry {
+            pattern: Some(r"go\.go".to_string()),
+            ..Default::default()
+        });
+        let hits = scan_identity("go.go go", &l, None, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].snippet.as_str(), hits[0].dotted), ("go go", false));
     }
 
     #[test]
