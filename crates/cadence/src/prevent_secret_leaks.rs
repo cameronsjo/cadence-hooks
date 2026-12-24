@@ -3773,6 +3773,17 @@ mod tests {
                     "{cmd}"
                 );
             }
+            // The Grep tool, and a shell sitting in the file's own folder.
+            let grep = make_grep_input(abs.to_str().unwrap());
+            assert_eq!(outcome(&grep), Outcome::Allow);
+            let deploy = fx.work.join("deploy");
+            assert_eq!(
+                outcome(&make_bash_with_cwd(
+                    "cat pins.env",
+                    deploy.to_str().unwrap()
+                )),
+                Outcome::Allow
+            );
         }
 
         #[test]

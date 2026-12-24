@@ -14,8 +14,9 @@ use crate::secret_patterns::{
     is_key_material_name,
 };
 use cadence_hooks_core::paths::find_git_root;
-use cadence_hooks_core::shell::{GitOutput, git_output_detailed};
-use std::path::Path;
+use cadence_hooks_core::shell::{GitOutput, GitSpawn, git_output_detailed, run_git_bounded};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The repository's list of reviewed non-secret paths, at the repo root of
 /// each outbound commit's tree.
@@ -153,101 +154,140 @@ pub(crate) fn listing_hint(name: &str) -> String {
     if listable(&name, &name) && !bare_env_stem(&name) {
         format!(
             "\nIf this file holds only public values (versions, digests), add its \
-             repo-relative path to `{EXCEPTIONS_FILE}` on the default branch; reads are then \
-             allowed while its content holds no secret."
+             repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. A listed file can \
+             be read while it matches the pushed copy; after a local edit, push it first."
         )
     } else {
         String::new()
     }
 }
 
-/// The refs [`published_listing`] reads the list from, first found wins: the
-/// remote's default branch as the clone recorded it, then the usual names.
-/// Spelled in full: a short `origin/main` resolves a LOCAL branch of that
-/// name first, so one `git checkout -b origin/main` would make an unpushed
-/// list look published.
-const PUBLISHED_REFS: &[&str] = &[
+/// The refs that can stand for the remote default branch; the first that exists
+/// is the only one read. The default branch as the clone recorded it, then the
+/// usual names. Spelled in full: a short `origin/main` resolves a LOCAL branch
+/// of that name first, so one `git checkout -b origin/main` would make an
+/// unpushed list look published.
+const DEFAULT_BRANCH_REFS: &[&str] = &[
     "refs/remotes/origin/HEAD",
     "refs/remotes/origin/main",
     "refs/remotes/origin/master",
 ];
 
-/// May a read of `path` go ahead because the repository lists it as a
-/// reviewed non-secret file? All of these must hold:
+/// Largest listed file compared with its published blob.
+const MAX_LISTED_FILE_BYTES: u64 = 1 << 20;
+
+/// A file the published exceptions list names.
+struct Listed {
+    /// The file itself, links resolved.
+    real: PathBuf,
+    /// Its checkout's root.
+    root: String,
+    /// `<commit>:<repo-relative path>` on the remote default branch.
+    blob: String,
+}
+
+/// The published list's entry for `path`. All of these must hold:
 ///
 /// - the name is [`listable`] and its stem is not only an environment name
 ///   ([`bare_env_stem`]: `production.env` keeps blocking);
 /// - the file sits inside a git checkout, and its canonical path is that
 ///   checkout's root joined with the repo-relative path (no symlink out);
-/// - the list on the remote default branch ([`PUBLISHED_REFS`]) names that
-///   repo-relative path. A working-tree or unpushed entry counts for nothing;
-/// - the file's current content is byte-for-byte the blob that same ref
-///   holds at that path, so what the read shows is already published. A local
-///   edit, even a version bump, blocks until it is pushed; a secret typed into
-///   the file locally (a password, a hex key no token scan knows) never
-///   reaches the context.
+/// - the list on the remote default branch ([`DEFAULT_BRANCH_REFS`]) names
+///   that repo-relative path. A working-tree or unpushed entry counts for
+///   nothing, and an entry removed there stops counting even if an old branch
+///   still has it.
 ///
-/// Any failure (no checkout, git unavailable, unreadable file) answers
-/// `false`, which keeps the block the name already earned.
-pub(crate) fn published_listing(path: &Path) -> bool {
-    let Ok(real) = path.canonicalize() else {
-        return false;
-    };
-    // The name of the file read, not of a link to it: a `pins.env` link to
+/// Any failure (no checkout, git unavailable) answers `None`, which keeps the
+/// block the name already earned.
+fn published_entry(path: &Path) -> Option<Listed> {
+    let real = path.canonicalize().ok()?;
+    // The name of the file itself, not of a link to it: a `pins.env` link to
     // `production.env` is judged as `production.env`.
-    let Some(name) = real.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let name = name.to_lowercase();
+    let name = real.file_name()?.to_str()?.to_lowercase();
     if bare_env_stem(&name) {
-        return false;
+        return None;
     }
-    let Some(parent) = path.parent().and_then(|p| p.to_str()) else {
-        return false;
-    };
-    let Some(root) = find_git_root(parent) else {
-        return false;
-    };
-    let Ok(real_root) = root.canonicalize() else {
-        return false;
-    };
-    let Ok(rel) = real.strip_prefix(&real_root) else {
-        return false;
-    };
-    let Some(rel) = rel
-        .to_str()
-        .map(|r| r.replace(std::path::MAIN_SEPARATOR, "/"))
-    else {
-        return false;
-    };
+    let root = find_git_root(path.parent()?.to_str()?)?;
+    let rel = real
+        .strip_prefix(root.canonicalize().ok()?)
+        .ok()?
+        .to_str()?
+        .replace(std::path::MAIN_SEPARATOR, "/");
     if !listable(&name, &rel) {
-        return false;
+        return None;
     }
-    let Some(root) = root.to_str() else {
-        return false;
+    let root = root.to_str()?.to_string();
+    let commit = default_branch_commit(&root)?;
+    let list = match git_output_detailed(
+        &root,
+        &["cat-file", "blob", &format!("{commit}:{EXCEPTIONS_FILE}")],
+    ) {
+        GitOutput::Ok(body) if body.len() <= MAX_EXCEPTIONS_BYTES => body,
+        _ => return None,
     };
-    let Some((r, list)) = PUBLISHED_REFS.iter().find_map(|r| {
-        match git_output_detailed(
-            root,
-            &["cat-file", "blob", &format!("{r}:{EXCEPTIONS_FILE}")],
-        ) {
-            GitOutput::Ok(body) if body.len() <= MAX_EXCEPTIONS_BYTES => Some((*r, body)),
-            _ => None,
-        }
-    }) else {
-        return false;
-    };
-    if !parse_exceptions(&list).contains(&rel) {
-        return false;
-    }
-    let published = git_output_detailed(
+    parse_exceptions(&list).contains(&rel).then(|| Listed {
+        real,
         root,
-        &["rev-parse", "--verify", "--quiet", &format!("{r}:{rel}")],
-    );
-    // Hashed by its repo-relative path from the root, not the canonical path:
-    // on Windows that is a `\\?\` verbatim path git does not open.
-    let local = git_output_detailed(root, &["hash-object", "--no-filters", "--", &rel]);
-    matches!((published, local), (GitOutput::Ok(a), GitOutput::Ok(b)) if !a.is_empty() && a == b)
+        blob: format!("{commit}:{rel}"),
+    })
+}
+
+/// The commit of the first of [`DEFAULT_BRANCH_REFS`] that exists. A git that
+/// did not answer is not a missing ref, so it stops the search.
+fn default_branch_commit(root: &str) -> Option<String> {
+    for r in DEFAULT_BRANCH_REFS {
+        let commit = format!("{r}^{{commit}}");
+        match git_output_detailed(root, &["rev-parse", "--verify", "--quiet", &commit]) {
+            GitOutput::Ok(sha) => return Some(sha),
+            GitOutput::Failed => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// May a read of `path` go ahead because the repository lists it as a
+/// reviewed non-secret file ([`published_entry`])?
+///
+/// The file must also still hold what the remote default branch holds at that
+/// path, so what the read shows is already published. A local edit, even a
+/// version bump, blocks until it is pushed; a secret typed into the file
+/// locally (a password, a hex key no token scan knows) never reaches the
+/// context. Line endings do not count: a Windows checkout turns LF into CRLF.
+/// Nothing else a git filter does is undone, so a file git stores encrypted
+/// never matches its decrypted copy.
+pub(crate) fn published_listing(path: &Path) -> bool {
+    published_entry(path).is_some_and(|listed| matches_published_blob(&listed))
+}
+
+/// Does the file on disk hold its published blob, line endings aside?
+fn matches_published_blob(listed: &Listed) -> bool {
+    if !std::fs::metadata(&listed.real).is_ok_and(|m| m.len() <= MAX_LISTED_FILE_BYTES) {
+        return false;
+    }
+    let Ok(local) = std::fs::read(&listed.real) else {
+        return false;
+    };
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(&listed.root)
+        .args(["cat-file", "blob", &listed.blob]);
+    match run_git_bounded(&mut cmd) {
+        GitSpawn::Completed(out) if out.status.success() => {
+            local == out.stdout || crlf_to_lf(&local) == out.stdout
+        }
+        _ => false,
+    }
+}
+
+fn crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (i, b) in bytes.iter().enumerate() {
+        if *b != b'\r' || bytes.get(i + 1) != Some(&b'\n') {
+            out.push(*b);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -362,6 +402,44 @@ mod tests {
         assert!(!published_listing(&fx.work.join(PINS)));
     }
 
+    #[test]
+    fn a_checkout_with_windows_line_endings_matches() {
+        let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        write(&fx.work, &[(PINS, &PINS_BODY.replace('\n', "\r\n"))]);
+        assert!(published_listing(&fx.work.join(PINS)));
+        // A bare CR is content, not a line ending.
+        write(&fx.work, &[(PINS, &format!("{PINS_BODY}\r"))]);
+        assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn a_list_removed_from_the_default_branch_stops_counting() {
+        let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        // An old branch keeps the list the default branch drops.
+        git(&fx.work, &["push", "-q", "origin", "HEAD:master"]);
+        git(&fx.work, &["rm", "-q", EXCEPTIONS_FILE]);
+        git(&fx.work, &["commit", "-qm", "drop"]);
+        git(&fx.work, &["push", "-q", "origin", "HEAD:main"]);
+        assert!(!published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn the_usual_names_stand_in_for_an_unrecorded_default_branch() {
+        let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        git(&fx.work, &["remote", "set-head", "origin", "-d"]);
+        assert!(published_listing(&fx.work.join(PINS)));
+        git(&fx.work, &["push", "-q", "origin", "HEAD:master"]);
+        git(&fx.work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert!(published_listing(&fx.work.join(PINS)));
+    }
+
+    #[test]
+    fn a_linked_worktree_reads_the_same_list() {
+        let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+        git(&fx.work, &["worktree", "add", "-q", "../linked"]);
+        assert!(published_listing(&fx._tmp.path().join("linked").join(PINS)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_is_judged_by_the_name_it_points_at() {
@@ -374,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_value_in_the_file_keeps_the_block() {
+    fn a_token_added_locally_keeps_the_block() {
         let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
         let token = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
         write(&fx.work, &[(PINS, &format!("{PINS_BODY}GH={token}\n"))]);
