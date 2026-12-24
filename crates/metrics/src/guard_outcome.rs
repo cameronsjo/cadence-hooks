@@ -14,9 +14,9 @@
 //! later let the call through, and on a bypass?) and never sees a nudge.
 //!
 //! **How a fire is matched to the next call.** Many hook processes serve one
-//! tool call, so any of them can settle a fire, and removing its marker is the
-//! claim: only one process wins the unlink, so one row is written. Two calls
-//! are told apart by `tool_use_id`. Calls sent in one assistant message are not
+//! tool call, so any of them can settle a fire. Only the one that takes its
+//! marker ([`common::take_state_marker`]) writes the row. Two calls are told
+//! apart by `tool_use_id`. Calls sent in one assistant message are not
 //! "next": the model wrote them before it saw the guard's message. The
 //! transcript gives the message id, and is read only while a fire is pending.
 //! When it does not hold the new call yet, the fired call's result decides: the
@@ -160,7 +160,7 @@ pub fn settle_ended(metrics: &Path, session: &str) {
     };
     // No cap: every subagent whose last call fired has left one here.
     for (path, pending) in read_pending(&dir, None) {
-        if std::fs::remove_file(&path).is_ok() {
+        if common::take_state_marker(&path).is_some() {
             write_row(metrics, session, &pending, "none", None, None);
         }
     }
@@ -193,8 +193,8 @@ fn settle(
         if sent_together(&transcript, &pending.call, call) {
             continue;
         }
-        // The unlink is the claim: a sibling process that lost it writes nothing.
-        if std::fs::remove_file(&path).is_err() {
+        // Not a bare delete: on Windows two siblings can both see it succeed.
+        if common::take_state_marker(&path).is_none() {
             continue;
         }
         let found = outcome(&pending, tool, &digest, now);
@@ -497,6 +497,28 @@ mod tests {
         bench.next(&bash("t3", "b"), 3);
         let found: Vec<Value> = bench.rows().iter().map(|r| r["outcome"].clone()).collect();
         assert_eq!(found, ["retried-same", "changed"]);
+    }
+
+    /// On Windows two hooks can both delete one marker, and both deletes report
+    /// success. A second name for the file lets that happen on any platform.
+    #[test]
+    fn a_marker_that_can_be_deleted_twice_is_settled_once() {
+        type Settle = fn(&Bench);
+        let by_next_call: Settle = |bench| bench.next(&bash("t2", "b"), 2);
+        let by_session_end: Settle = |bench| settle_ended(bench.0.path(), SID);
+        for settle in [by_next_call, by_session_end] {
+            let bench = Bench::new();
+            bench.fire(&bash("t1", "a"), 1);
+            let dir = bench.0.path().join("state").join(KIND).join(SID);
+            let (marker, _) = read_pending(&dir, None).remove(0);
+            let kept = bench.0.path().join("kept");
+            std::fs::hard_link(&marker, &kept).unwrap();
+            settle(&bench);
+            assert_eq!(bench.rows().len(), 1);
+            std::fs::rename(&kept, &marker).unwrap();
+            settle(&bench);
+            assert_eq!(bench.rows().len(), 1);
+        }
     }
 
     #[test]

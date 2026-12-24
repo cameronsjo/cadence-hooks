@@ -746,6 +746,45 @@ impl BeforeMarker {
     }
 }
 
+/// Take the state marker at `path` for this process alone: its text, with the
+/// file removed, or `None` when it is missing, already taken, or being taken.
+///
+/// A successful unlink does not prove a claim. On macOS, two `log-commit`
+/// processes racing for one marker both wrote a row, which needs both unlinks
+/// to report success. So the claim is a lock on the open file, and the winner
+/// empties the file before unlinking it: a process that opened it earlier and
+/// gets the lock later reads nothing.
+///
+/// The lock is only tried, never waited for, so a hook cannot hang on it. Where
+/// the filesystem has no locks, the unlink decides, as it did before the lock;
+/// emptying the file first only narrows the race.
+pub(crate) fn take_state_marker(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).ok()?;
+    let locked = match file.try_lock() {
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => return None,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    // Emptied under the lock, the marker is taken even if the unlink fails: a
+    // leftover empty file reads as no marker, and `snapshot` overwrites it.
+    let emptied = file.set_len(0).is_ok();
+    let unlinked = std::fs::remove_file(path).is_ok();
+    ((locked && emptied) || unlinked).then_some(text)
+}
+
 /// Whether two directories are in one repository, any of its worktrees
 /// included. `false` when they differ and either is in no readable repo. Reads
 /// files only; it never runs git.
@@ -1354,6 +1393,63 @@ mod tests {
     }
 
     use super::*;
+
+    /// The second name stands in for a racing process whose unlink of the same
+    /// file also succeeds.
+    #[test]
+    fn a_state_marker_is_taken_once_even_when_a_second_unlink_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s1.before");
+        let racing = tmp.path().join("racing.before");
+        std::fs::write(&path, "abc").unwrap();
+        std::fs::hard_link(&path, &racing).unwrap();
+
+        assert_eq!(take_state_marker(&path).as_deref(), Some("abc"));
+        assert!(!path.exists());
+        assert_eq!(take_state_marker(&racing), None);
+        assert_eq!(take_state_marker(&path), None);
+    }
+
+    #[test]
+    fn a_state_marker_another_process_is_taking_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s1.before");
+        std::fs::write(&path, "abc").unwrap();
+        let holder = std::fs::File::open(&path).unwrap();
+        holder.lock().unwrap();
+
+        // Returns at once instead of waiting for the holder.
+        assert_eq!(take_state_marker(&path), None);
+        // Not `drop`: a child another test forked can hold the descriptor, and
+        // with it the lock, until it execs.
+        holder.unlock().unwrap();
+        assert_eq!(take_state_marker(&path).as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn racing_takers_of_one_state_marker_have_one_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        for round in 0..100 {
+            let path = tmp.path().join(format!("{round}.before"));
+            std::fs::write(&path, "abc").unwrap();
+            let start = std::sync::Barrier::new(8);
+            let winners = std::thread::scope(|scope| {
+                let takers: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            take_state_marker(&path).is_some()
+                        })
+                    })
+                    .collect();
+                takers
+                    .into_iter()
+                    .filter_map(|t| t.join().unwrap().then_some(()))
+                    .count()
+            });
+            assert_eq!(winners, 1, "round {round}");
+        }
+    }
 
     #[test]
     fn before_marker_parses_each_shape() {
