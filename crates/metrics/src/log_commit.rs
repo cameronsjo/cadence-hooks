@@ -155,7 +155,7 @@ impl Logger for LogCommit {
 /// One segment back is enough, since a session never writes a cap's worth of
 /// commit rows.
 fn previous_message_id(commits_path: &std::path::Path, session_id: &str) -> Option<String> {
-    common::read_ledger_recent(commits_path)
+    crate::test_rows::read_recent_for(commits_path, session_id)
         .and_then(|contents| parse_last_message_id(&contents, session_id))
 }
 

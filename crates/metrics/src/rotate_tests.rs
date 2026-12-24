@@ -467,21 +467,22 @@ fn a_concurrent_appender_during_rotate_loses_no_row() {
 }
 
 /// Append denial rows through the real `log_denial` path from two threads
-/// while `during` runs, half from a UUID session and half from a test session.
+/// while `during` runs, half from a UUID session and half with no session id, the
+/// only new rows the quarantine still finds in the live file.
 /// Returns every appended line. The caller holds `ENV_LOCK` with
 /// `CADENCE_METRICS_DIR` pointing at `dir`.
 fn append_concurrently(dir: &Path, during: impl FnOnce()) -> Vec<String> {
     use cadence_hooks_core::{HookEvent, HookInput, Outcome};
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicUsize::new(0));
-    let handles: Vec<_> = [UUID, "sess-test"]
+    let handles: Vec<_> = [Some(UUID), None]
         .into_iter()
         .map(|session| {
             let stop = Arc::clone(&stop);
             let written = Arc::clone(&written);
             std::thread::spawn(move || {
                 let input = HookInput {
-                    session_id: Some(session.to_string()),
+                    session_id: session.map(str::to_string),
                     cwd: Some("/".into()),
                     ..Default::default()
                 };
@@ -819,6 +820,44 @@ fn cat_prints_archives_then_segments_then_live() {
         ]
     );
     assert_eq!(cat_rows(dir, "commits", None, false), ["{\"c\":1}"]);
+}
+
+/// A side file is archived under its own name, and `cat` prints all of it only
+/// when asked (cameronsjo/cadence-hooks#1751).
+#[test]
+fn cat_prints_the_test_row_side_file_only_when_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    quarantined(dir);
+    for ledger in ["denials", "hooks"] {
+        let side = format!("{ledger}.testrows");
+        let old = denial(1, Some("s"));
+        let recent = denial(2, Some("probe-1"));
+        write_segment(dir, &side, &days_ago(200), 0, std::slice::from_ref(&old));
+        write_segment(dir, &side, &days_ago(1), 0, std::slice::from_ref(&recent));
+        let file = format!("{ledger}.jsonl");
+        let live_test: Value = serde_json::from_str(&denial(3, Some("x"))).unwrap();
+        let live: Value = serde_json::from_str(&denial(4, Some(UUID))).unwrap();
+        assert!(common::append_row(dir, &file, &live_test));
+        assert!(common::append_row(dir, &file, &live));
+        run_ok(dir);
+        assert!(
+            !dir.join(format!("{side}.{}-000.jsonl", days_ago(200)))
+                .exists()
+        );
+
+        assert_eq!(cat_rows(dir, ledger, None, false), [live.to_string()]);
+        let all: Vec<Value> = cat_rows(dir, ledger, None, true)
+            .iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        let order: Vec<_> = all.iter().map(|row| row["i"].as_u64().unwrap()).collect();
+        assert_eq!(order, [1, 2, 3, 4], "{ledger}");
+    }
+    assert!(
+        rollup_segments(dir).is_empty(),
+        "side-file rows stay out of the denials rollup"
+    );
 }
 
 #[test]

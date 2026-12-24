@@ -1422,7 +1422,11 @@ mod tests {
     fn sweep_logs_reaped_file_identity_and_trigger() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("sessions");
-        write_record(&dir, &record("old-timer", "old-session")).unwrap();
+        write_record(
+            &dir,
+            &record("old-timer", "00000000-0000-4000-8000-000000000001"),
+        )
+        .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1100));
 
         let metrics_dir = tmp.path().join("metrics");
@@ -1430,11 +1434,14 @@ mod tests {
             sweep_stale(&dir, 0, "", "heartbeat");
         });
 
-        assert!(find_own(&dir, "old-session").is_none(), "stale file reaped");
+        assert!(
+            find_own(&dir, "00000000-0000-4000-8000-000000000001").is_none(),
+            "stale file reaped"
+        );
         let rows = read_sweep_lines(&metrics_dir);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["trigger"], "heartbeat");
-        assert_eq!(rows[0]["sessionId"], "old-session");
+        assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert!(rows[0].get("name").is_none(), "schema 2 drops name");
     }
 

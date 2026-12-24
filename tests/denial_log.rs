@@ -41,7 +41,7 @@ fn run_blocking_edit(
             "new_string": format!("A={new_private_content}\n"),
             "old_string": format!("A={old_private_content}\n"),
         },
-        "session_id": "itsess",
+        "session_id": "00000000-0000-4000-8000-000000000001",
         "cwd": payload_cwd,
     })
     .to_string();
@@ -125,7 +125,7 @@ fn block_writes_one_privacy_safe_deny_row() {
     assert_eq!(row["decision"], "deny");
     assert_eq!(row["event"], "PreToolUse");
     assert_eq!(row["tool"], "Edit");
-    assert_eq!(row["sessionId"], "itsess");
+    assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
     assert!(row["ts"].is_string());
     assert!(row["repo"].is_string());
 
@@ -168,7 +168,7 @@ fn nudge_writes_one_row_by_default() {
     let payload = serde_json::json!({
         "tool_name": "Bash",
         "tool_input": {"command": "git checkout -b probe-branch probe-base"},
-        "session_id": "itnudge",
+        "session_id": "00000000-0000-4000-8000-000000000002",
         "cwd": cwd,
     })
     .to_string();
@@ -253,7 +253,7 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
     assert_eq!(out.status.code(), Some(2), "the .env edit blocks");
     let pending = metrics
         .path()
-        .join("state/blocks/itsess/prevent-secret-writes");
+        .join("state/blocks/00000000-0000-4000-8000-000000000001/prevent-secret-writes");
     assert!(pending.is_file(), "the block leaves a pending marker");
 
     // The session reworks the call: a plain file, allowed.
@@ -264,7 +264,7 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
             "old_string": "a",
             "new_string": "b",
         },
-        "session_id": "itsess",
+        "session_id": "00000000-0000-4000-8000-000000000001",
         "cwd": cwd.path(),
     })
     .to_string();
@@ -293,7 +293,7 @@ fn a_block_then_a_changed_call_writes_one_changed_verdict() {
     assert_eq!(rows.len(), 1, "{text}");
     assert_eq!(rows[0]["hook"], "prevent-secret-writes");
     assert_eq!(rows[0]["verdict"], "changed");
-    assert_eq!(rows[0]["sessionId"], "itsess");
+    assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
     assert!(rows[0]["afterMs"].is_u64());
     assert!(!pending.exists(), "a verdict clears the marker");
     for secret in [old.as_str(), new.as_str(), ".env", "notes.md"] {
@@ -314,7 +314,7 @@ fn denials_and_metrics_cat_carry_harness_and_machine_id() {
             "old_string": "A=1\n",
             "new_string": "A=2\n",
         },
-        "session_id": "itsess-hm",
+        "session_id": "00000000-0000-4000-8000-000000000003",
         "cwd": cwd.path(),
     })
     .to_string();

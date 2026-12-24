@@ -178,7 +178,7 @@ mod tests {
                 ..Default::default()
             }),
             cwd: Some("/tmp".into()),
-            session_id: Some("sess-1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("agent-9".into()),
             ..Default::default()
         }
@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(rec["event"], "PreToolUse");
         assert_eq!(rec["decision"], "deny");
         assert_eq!(rec["tool"], "Edit");
-        assert_eq!(rec["sessionId"], "sess-1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rec["agentId"], "agent-9");
         assert!(rec["ts"].is_string());
         assert!(rec["repo"].is_string());
