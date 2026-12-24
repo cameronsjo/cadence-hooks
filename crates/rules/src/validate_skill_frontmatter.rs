@@ -62,9 +62,9 @@ const ENUM_FIELDS: &[(&str, &[&str])] = &[
 //
 // IF THE PLATFORM FLIPS BACK — de-duplication is requested upstream in
 // anthropics/claude-code#80631; watch that issue — the order matters:
-// relax this pattern and SHIP A RELEASE FIRST, then
+// relax this pattern and ship a release first, then
 // sweep the corpus with `cadence/scripts/skill-names.py --prefixed`. Tightened
-// as it stands, this check blocks every edit to a prefixed SKILL.md — including
+// as it stands, this check nudges on every edit to a prefixed SKILL.md — including
 // the sweep that would undo it. Restoring the old form means re-adding the
 // optional trailing group `(:[a-z0-9]+(-[a-z0-9]+)*)?` and the `rsplit_once`
 // suffix comparison in `run` below.
@@ -698,7 +698,7 @@ fn scan_tokens(text: &str, refs: &mut Vec<String>) {
 }
 
 /// `@skills/` references the resulting document has that the on-disk one did
-/// not. A file already carrying one stays editable; only an introduction blocks.
+/// not. A file already carrying one stays editable; only an introduction nudges.
 fn introduced_force_loads(path: &str, content: &str) -> Vec<String> {
     let now = force_load_refs(content);
     if now.is_empty() {
@@ -931,6 +931,11 @@ fn check_plan(path: &str, content: &str) -> CheckResult {
     }
 }
 
+/// A key or value from the file, safe to put in a nudge the model reads.
+fn shown(text: &str) -> String {
+    cadence_hooks_core::display::sanitize_field(text, 100)
+}
+
 /// Validates YAML frontmatter in skill and command markdown files.
 pub struct ValidateSkillFrontmatter;
 
@@ -978,19 +983,20 @@ impl Check for ValidateSkillFrontmatter {
         // Check for unknown fields
         for (key, _) in &fields {
             if !VALID_FIELDS.contains(&key.as_str()) {
-                errors.push(format!("Unknown frontmatter field: '{key}'"));
+                errors.push(format!("Unknown frontmatter field: '{}'", shown(key)));
             }
         }
 
         // Boolean fields: exactly `true` or `false` — house strictness, one
         // rule for all three (the platform accepts yes/no/on/off/1/0). A
         // trailing inline comment is not part of the value; quoted values
-        // (`"true"`) stay blocked — unquoted is the house spelling.
+        // (`"true"`) stay invalid — unquoted is the house spelling.
         for (key, value) in &fields {
             let bare = strip_inline_comment(value);
             if BOOLEAN_FIELDS.contains(&key.as_str()) && bare != "true" && bare != "false" {
                 errors.push(format!(
-                    "'{key}' must be exactly 'true' or 'false' (got: '{bare}') — the platform accepts yes/no/on/off/1/0, cadence house style does not"
+                    "'{key}' must be exactly 'true' or 'false' (got: '{}') — the platform accepts yes/no/on/off/1/0, cadence house style does not",
+                    shown(bare)
                 ));
             }
         }
@@ -1002,7 +1008,8 @@ impl Check for ValidateSkillFrontmatter {
                 && !allowed.contains(&bare)
             {
                 errors.push(format!(
-                    "'{key}' must be one of {allowed:?} (got: '{bare}')"
+                    "'{key}' must be one of {allowed:?} (got: '{}')",
+                    shown(bare)
                 ));
             }
         }
@@ -1025,7 +1032,8 @@ impl Check for ValidateSkillFrontmatter {
                     // declared prefix doubles in the slash menu.
                     if !NAME_PATTERN.is_match(name_value) {
                         errors.push(format!(
-                            "name must be the bare skill directory — only lowercase letters, numbers, and hyphens, no 'plugin:' prefix (got: '{name_value}')"
+                            "name must be the bare skill directory — only lowercase letters, numbers, and hyphens, no 'plugin:' prefix (got: '{}')",
+                            shown(name_value)
                         ));
                     }
 
@@ -1036,7 +1044,9 @@ impl Check for ValidateSkillFrontmatter {
                         && name_value.as_str() != dir_name
                     {
                         errors.push(format!(
-                            "name '{name_value}' must match directory '{dir_name}'"
+                            "name '{}' must match directory '{}'",
+                            shown(name_value),
+                            shown(dir_name)
                         ));
                     }
                 }
@@ -1666,8 +1676,23 @@ mod tests {
     }
 
     #[test]
+    fn file_text_in_a_nudge_is_cleaned_and_cut() {
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use when testing\nbad\u{202e}key: x\n{}: y\n---\n",
+            "k".repeat(5000)
+        );
+        let message = ValidateSkillFrontmatter
+            .run(&make_write_input(SKILL_PATH, &content))
+            .message
+            .expect("an unknown key nudges");
+        assert!(message.contains("Unknown frontmatter field"), "{message}");
+        assert!(!message.contains('\u{202e}'), "{message}");
+        assert!(message.len() < 1000, "{} bytes", message.len());
+    }
+
+    #[test]
     fn run_skill_namespaced_name_suffix_mismatch_nudges() {
-        // Still blocks, now for two reasons rather than one: the colon fails
+        // Still a failure, now for two reasons rather than one: the colon fails
         // the format check AND `cadence:wrong` is not the directory `my-skill`.
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
@@ -2311,7 +2336,7 @@ mod tests {
         let ok =
             ValidateSkillFrontmatter.run(&make_edit(&path, "Body line.", "Body line, edited."));
         assert_eq!(ok.outcome, cadence_hooks_core::Outcome::Allow);
-        // Introducing a DIFFERENT violation (length) on top still blocks.
+        // Introducing a DIFFERENT violation (length) on top still nudges.
         let long = "x".repeat(DESCRIPTION_MAX_CHARS + 1);
         let (_dir2, path2) = on_disk_skill(VALID_SKILL);
         let bad = ValidateSkillFrontmatter.run(&make_edit(
@@ -2589,7 +2614,7 @@ mod tests {
         assert_eq!(classify_path(&path), FileType::Plan);
         let tick = ValidateSkillFrontmatter.run(&make_edit(&path, "- [ ] task", "- [x] task"));
         assert_eq!(tick.outcome, cadence_hooks_core::Outcome::Allow);
-        // Adding a different violation to the same file still blocks.
+        // Adding a different violation to the same file still nudges.
         let bad = ValidateSkillFrontmatter.run(&make_edit(
             &path,
             "status: planned",

@@ -107,7 +107,7 @@ def check_root(root: Path) -> None:
         )
 
 
-def setup(root: Path) -> tuple[Path, Path, Path]:
+def setup(root: Path) -> tuple[Path, Path]:
     primary = root / "primary"
     primary.mkdir()
     git(primary, "init", "-q", "-b", "main")

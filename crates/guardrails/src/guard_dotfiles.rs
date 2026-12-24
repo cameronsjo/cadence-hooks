@@ -190,7 +190,7 @@ mod tests {
     // --- edge cases ---
 
     #[test]
-    fn all_protected_files_blocked_when_enabled() {
+    fn all_protected_files_nudge_when_enabled() {
         let protected = [
             ".zshrc",
             ".zprofile",

@@ -571,8 +571,8 @@ pub(crate) fn template_shaped_plan_without_concessions() -> String {
 /// stanzas `body` lacks, the `Panel:` line first and the rest in template
 /// order (`## Loop`, `## Workarounds`, Alternatives declined,
 /// `## Global Constraints`, `## Orchestrator`, `## Tasks`, checkbox tasks).
-/// Only the `Panel:` line blocks at call time;
-/// the rest nudge, `## Loop` and `## Workarounds` included
+/// At call time a missing `Panel:` line leads the nudge and the rest are
+/// advisory, `## Loop` and `## Workarounds` included
 /// (cadence-hooks#1019, cadence-hooks#1281, cadence-hooks#1450). Empty for a template-shaped
 /// plan. Two scanners drifted once already (the #675 polish), which is why
 /// persist-time and call-time share this single entry point rather than

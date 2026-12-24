@@ -195,11 +195,23 @@ mod tests {
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
+    /// The nudge for a write that takes MEMORY.md past the limit, told apart
+    /// from the lower tier (`n/200 lines`) and from a shrinking edit (`down
+    /// from`) by its text.
+    fn assert_over_limit(result: CheckResult, lines: usize) {
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        let message = result.message.unwrap_or_default();
+        assert!(
+            message.contains(&format!("MEMORY.md is {lines} lines (limit: 200).")),
+            "{message}"
+        );
+    }
+
     #[test]
     fn memory_md_over_hard_limit_nudges() {
         let input = make_input("/home/user/.claude/projects/foo/memory/MEMORY.md", 250);
         let result = MemoryGuard.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        assert_over_limit(result, 250);
     }
 
     #[test]
@@ -235,7 +247,7 @@ mod tests {
     fn memory_md_at_201_nudges() {
         let input = make_input("/home/user/.claude/projects/foo/memory/MEMORY.md", 201);
         let result = MemoryGuard.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+        assert_over_limit(result, 201);
     }
 
     #[test]
@@ -406,8 +418,8 @@ mod tests {
 
     #[test]
     fn edit_pushing_near_limit_file_over_hard_limit_nudges() {
-        // 195-line MEMORY.md + an Edit appending 30 lines = 225 → Block.
-        // Old code measured the 30-line fragment → Allow (the bypass).
+        // 195-line MEMORY.md + an Edit appending 30 lines = 225, over the limit.
+        // Old code measured the 30-line fragment and said nothing.
         let (_dir, path) = on_disk_memory(195);
         let appended: String = (0..30).map(|i| format!("New {i}\n")).collect();
         let input = HookInput {
@@ -420,10 +432,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(
-            MemoryGuard.run(&input).outcome,
-            cadence_hooks_core::Outcome::Nudge
-        );
+        assert_over_limit(MemoryGuard.run(&input), 225);
     }
 
     #[test]
@@ -448,7 +457,7 @@ mod tests {
     #[test]
     fn multi_edit_pushing_file_over_hard_limit_nudges() {
         // content() is None for MultiEdit → old code measured the PRE-edit file
-        // (195 → Allow). effective_content() simulates edits[] → Block.
+        // (195 lines, the lower tier). effective_content() simulates edits[].
         let (_dir, path) = on_disk_memory(195);
         let grown: String = (0..35).map(|i| format!("Grown {i}\n")).collect();
         let input = HookInput {
@@ -464,10 +473,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(
-            MemoryGuard.run(&input).outcome,
-            cadence_hooks_core::Outcome::Nudge
-        );
+        assert_over_limit(MemoryGuard.run(&input), 229);
     }
 
     // --- #1922: an over-limit MEMORY.md can still be shrunk, moved or renamed ---
@@ -489,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_shrinking_over_limit_memory_md_is_not_nudges() {
+    fn edit_shrinking_over_limit_memory_md_says_what_it_came_down_from() {
         let (_dir, path) = on_disk_memory(250);
         let result = MemoryGuard.run(&edit_removing(&path, 10, 10));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
@@ -537,10 +543,7 @@ mod tests {
                 .contains("down from 250"),
             "a shorter Write is the remedy"
         );
-        assert_eq!(
-            MemoryGuard.run(&make_input(&path, 260)).outcome,
-            cadence_hooks_core::Outcome::Nudge
-        );
+        assert_over_limit(MemoryGuard.run(&make_input(&path, 260)), 260);
     }
 
     #[test]
@@ -556,10 +559,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(
-            MemoryGuard.run(&input).outcome,
-            cadence_hooks_core::Outcome::Nudge
-        );
+        assert_over_limit(MemoryGuard.run(&input), 251);
     }
 
     #[test]
