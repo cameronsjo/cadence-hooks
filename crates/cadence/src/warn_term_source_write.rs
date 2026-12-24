@@ -11,6 +11,10 @@
 //! `sed -i`. A path reached by `cd`, a glob, a directory or a variable the
 //! command does not set passes (cadence-ecosystem ADR-0046 rule 3). Nothing reads the file or the filesystem.
 //!
+//! **Quotes are ignored.** A single-quoted `'~/…'` or `'$HOME/…'` path nudges
+//! too, although the shell never expands it and the real file is untouched.
+//! That is accepted: the nudge costs one reminder and blocks nothing.
+//!
 //! What a command writes comes from the parser `prevent-secret-writes` uses
 //! ([`segment_write_targets`]). That parser names only a move's destination,
 //! so the file `mv` takes away is read here.

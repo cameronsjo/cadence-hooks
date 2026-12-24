@@ -4274,6 +4274,13 @@ mod tests {
         RedactExternalContent.run(&make_bash(cmd))
     }
 
+    /// Run the hook on `input` with no term source set. Without the lock, a
+    /// concurrent test's malformed or missing source turns the verdict into a
+    /// Block.
+    fn run_input(input: &HookInput) -> CheckResult {
+        with_terms_cleared(|| RedactExternalContent.run(input))
+    }
+
     #[test]
     fn a_nested_hold_clears_and_restores_no_ambient_post_env() {
         let outer = lock_terms_env();
@@ -4792,7 +4799,7 @@ mod tests {
         let repo = temp_repo_with_config("{}");
         let cmd = "gh pr create --body \"rename tool_input everywhere\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        assert_eq!(run_input(&input).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -4805,7 +4812,7 @@ mod tests {
         let repo = temp_repo_with_config("{}");
         let cmd = "gh pr create --body \"the test harness needs work\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4815,7 +4822,7 @@ mod tests {
         let repo = temp_repo_with_config("{}");
         let cmd = "gh pr create --body \"parse the transcript correctly\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4892,7 +4899,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence:writing-skills"]}"#);
         let cmd = "gh issue create --body \"document cadence:writing-skills\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4901,7 +4908,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence:writing-skills"]}"#);
         let cmd = "gh issue create --body \"see cadence:writing-skills and cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("cadence:attune"));
@@ -4915,7 +4922,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence-forge"]}"#);
         let cmd = "gh pr create --body \"ran cadence-forge:polish then cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(
@@ -4935,7 +4942,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence"]}"#);
         let cmd = "gh pr create --body \"ran cadence-forge:polish\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         assert!(result.message.unwrap().contains("cadence-forge:polish"));
     }
@@ -4949,7 +4956,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["tool_input"]}"#);
         let cmd = "gh pr create --body \"rename tool_input everywhere\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4959,7 +4966,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["tool_input"]}"#);
         let cmd = "gh pr create --body \"the tool_response payload changed\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        assert_eq!(run_input(&input).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -4970,7 +4977,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["/Users/alice/x"]}"#);
         let cmd = "gh pr create --body \"edit /Users/alice/x\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     /// Meta-repo `meta/` gitignoring `nested/`, an independent repo; each
@@ -5189,7 +5196,7 @@ mod tests {
         );
         let cmd = "gh pr create --body \"deployed for ACME-INC today\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("ACME-INC"));
@@ -5204,7 +5211,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         let cmd = "gh pr create --body \"plain clean text\"";
         let input = make_bash_with_cwd(cmd, dir.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -5213,7 +5220,7 @@ mod tests {
         // Universal scan still works despite the broken config.
         let cmd = "gh pr create --body \"see cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        assert_eq!(run_input(&input).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -5227,7 +5234,7 @@ mod tests {
         );
         let cmd = "gh pr create --body \"rename tool_input everywhere\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         // The suppression works (no harness-noun hit), and the drop is named
         // in the transcript instead of silent: outcome is a Nudge carrying
         // the config warning, not a clean Allow.
@@ -5250,7 +5257,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"additionalPatterns":["zorblax"]}"#);
         let cmd = "gh pr create --body \"see cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("cadence:attune"));
