@@ -62,11 +62,12 @@ Always pass `--event`: older Antigravity releases do not name the event in the p
 | `Stop` block | `{"decision":"continue","reason":…}` |
 | anything else | `{}` |
 
-The command always exits 0 and always prints an answer. Some Antigravity releases deny a tool call when its hook exits non-zero or prints nothing, so a failure of the hook itself answers allow. `CADENCE_BYPASS` and `CADENCE_DISABLE` work as usual.
+The command always exits 0 and always prints an answer. Some Antigravity releases deny a tool call when its hook exits non-zero or prints nothing, so a failure of the hook itself answers allow. Antigravity's docs say `allow` hands the call on to its normal permission checks. `CADENCE_BYPASS` and `CADENCE_DISABLE` work as usual.
 
 ## Limits
 
-- **`PostToolUse` messages do not reach the model.** Antigravity has no field for them, so a nudge or block there goes to stderr. Replacing a command's output needs a release that sends the tool's `result` as text (CLI 1.5.22 or later).
+- **An older release may skip its own permission prompt on `allow`.** An October 2026 copy of Antigravity's hook docs said `allow` approves the call outright. Before relying on this, run a command your settings would prompt for and check that the prompt still appears.
+- **`PostToolUse` messages do not reach the model.** Antigravity has no field for them, so a nudge or block there goes to stderr. Replacing a command's output needs a release that sends the tool's `result` as text (CLI 1.5.22 or later). Any other kind of result is not redacted, and stderr says so.
 - **`PreInvocation` and `PostInvocation` run no hook.** Claude Code has no matching event.
 - **Hooks do not see the session transcript.** Antigravity's has another format, so its path is not passed on. A hook that needs it says nothing, except `guard-read-model` with `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block`: it finds the model only there, so it would deny every read. Do not wire it.
 - **Checked against published descriptions of the contract, not a live `agy`.** If a guard stays silent, look for "no command this adapter can read" in the hook's stderr.

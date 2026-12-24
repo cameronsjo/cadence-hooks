@@ -42,6 +42,10 @@ On `PreToolUse` the answer SHALL always carry a `decision`: `deny` for a block, 
 - **WHEN** `cadence/redact-secret-output` receives a `PostToolUse` `run_command` whose `result` holds a GitHub token
 - **THEN** `overwriteResult` holds the output with the token masked
 
+#### Scenario: Result that is not text
+- **WHEN** a `PostToolUse` `run_command` arrives whose `result` is present, not null and not a string
+- **THEN** stderr says the output could not be read or redacted
+
 ### Requirement: The adapter always answers
 Given a payload on stdin, the adapter SHALL exit 0 with one JSON object on stdout on every path. An unknown hook, arguments that do not parse, a payload that is not JSON, a hook that fails, and `CADENCE_BYPASS=1` MUST answer as an allow. The answer SHALL be printed before any note on stderr. JSON nested too deeply to inspect SHALL be denied when a security-critical hook is named, as it is for Claude Code.
 

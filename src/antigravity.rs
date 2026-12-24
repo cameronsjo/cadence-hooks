@@ -13,8 +13,14 @@
 //! Antigravity release, a `PreToolUse` hook that exits non-zero, prints
 //! nothing, or prints `{}` either denies the call or is ignored. So a block
 //! must be spelled `"decision":"deny"` and an allow `"decision":"allow"`, and
-//! this command's own failures answer allow (ADR-0001). `"allow"` leaves
-//! Antigravity's own permission rules in force.
+//! this command's own failures answer allow (ADR-0001).
+//!
+//! Antigravity's hook docs now say `"allow"` hands the call on to its normal
+//! permission checks, and that `"auto_approve"` is what skips the prompt.
+//! `"ask"` is not used for an unblocked call: it asks for a prompt the user's
+//! own settings may not want. An October 2026 copy of the same page said
+//! `"allow"` approves the call outright, so an older release may skip its own
+//! prompt. No live run has confirmed either.
 
 use crate::sigpipe;
 use clap::ValueEnum;
@@ -275,7 +281,8 @@ fn run_child(
 const PATH_KEYS: &[&str] = &["TargetFile", "AbsolutePath", "FilePath", "Path", "File"];
 
 /// The Claude Code payload for `payload`, and a note when a tool this adapter
-/// knows arrived without the argument its guards read.
+/// knows arrived without the argument its guards read, or a command's result
+/// is not text.
 ///
 /// `transcriptPath` is left out: Antigravity's transcript is not in Claude
 /// Code's format, and a hook that read it would conclude that nothing it
@@ -301,7 +308,7 @@ fn to_claude(event: &str, payload: &Value) -> (Value, Option<String>) {
     }
 
     let mut cwd = session_cwd(payload);
-    let mut note = None;
+    let mut notes: Vec<String> = Vec::new();
     if let Some(call) = payload.get("toolCall") {
         // Some releases send `args` as a JSON string rather than an object.
         let args = match call.get("args") {
@@ -315,15 +322,24 @@ fn to_claude(event: &str, payload: &Value) -> (Value, Option<String>) {
         let tool = to_claude_tool(name, &args);
         if tool.name == "Bash" {
             cwd = command_cwd(cwd, args.get("Cwd").and_then(path_text));
-            if let Some(result) = payload.get("result").and_then(Value::as_str) {
-                out.insert(
-                    "tool_response".into(),
-                    json!({ "stdout": result, "stderr": "", "interrupted": false, "isImage": false }),
-                );
+            match payload.get("result") {
+                Some(Value::String(result)) => {
+                    out.insert(
+                        "tool_response".into(),
+                        json!({ "stdout": result, "stderr": "", "interrupted": false, "isImage": false }),
+                    );
+                }
+                None | Some(Value::Null) => {}
+                Some(_) => {
+                    notes.push(format!(
+                        "cadence-hooks: this {name} call's result is not text, so hooks could \
+                         not read the output and any secret in it was not redacted."
+                    ));
+                }
             }
         }
         if let Some(missing) = tool.missing {
-            note = Some(format!(
+            notes.push(format!(
                 "cadence-hooks: this {name} call has no {missing} this adapter can read, so \
                  guards could not judge it. Antigravity may have renamed the argument."
             ));
@@ -341,6 +357,7 @@ fn to_claude(event: &str, payload: &Value) -> (Value, Option<String>) {
     if let Some(cwd) = cwd {
         out.insert("cwd".into(), cwd.into());
     }
+    let note = (!notes.is_empty()).then(|| notes.join("\n"));
     (Value::Object(out), note)
 }
 
@@ -737,6 +754,28 @@ mod tests {
         }
         let other = json!({ "toolCall": { "name": "browser_open", "args": { "Url": "x" } } });
         assert_eq!(to_claude("PreToolUse", &other).1, None);
+    }
+
+    #[test]
+    fn a_result_that_is_not_text_is_noted() {
+        let post = |result: Value| {
+            let call = json!({ "name": "run_command", "args": { "CommandLine": "env" } });
+            to_claude(
+                "PostToolUse",
+                &json!({ "toolCall": call, "result": result }),
+            )
+        };
+        for result in [json!({ "output": "x" }), json!(["x"]), json!(7)] {
+            let (out, note) = post(result.clone());
+            assert!(out.get("tool_response").is_none(), "{result}");
+            assert!(
+                note.is_some_and(|n| n.contains("result is not text")),
+                "{result}"
+            );
+        }
+        for result in [json!("x"), json!(""), json!(null)] {
+            assert_eq!(post(result.clone()).1, None, "{result}");
+        }
     }
 
     #[test]
