@@ -388,7 +388,7 @@ pub enum CappedReadError {
     NotRegular,
     /// The bytes are not valid UTF-8.
     NotUtf8,
-    /// The content exceeds the cap.
+    /// The content exceeds the cap, whatever its bytes are.
     OverCap,
 }
 
@@ -479,9 +479,8 @@ pub fn read_capped_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
 /// implementation — `read_capped` is a projection of it, so the two can never
 /// drift on where the cap sits or what counts as a readable file.
 ///
-/// The non-UTF-8 case is distinguished by `ErrorKind::InvalidData`, which is
-/// exactly what `read_to_string` raises for bytes that are not valid UTF-8;
-/// every other IO error is [`CappedReadError::Unreadable`].
+/// Every IO error is [`CappedReadError::Unreadable`]; bytes within the cap that
+/// are not valid UTF-8 are [`CappedReadError::NotUtf8`].
 pub fn read_capped_detailed(path: &Path, max_bytes: u64) -> Result<String, CappedReadError> {
     let meta = std::fs::metadata(path).map_err(|_| CappedReadError::Unreadable)?;
     if !meta.is_file() {
@@ -510,17 +509,40 @@ fn read_opened_capped(file: std::fs::File, max_bytes: u64) -> Result<String, Cap
     {
         return Err(CappedReadError::NotRegular);
     }
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     file.take(max_bytes + 1)
-        .read_to_string(&mut buf)
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::InvalidData => CappedReadError::NotUtf8,
-            _ => CappedReadError::Unreadable,
-        })?;
+        .read_to_end(&mut buf)
+        .map_err(|_| CappedReadError::Unreadable)?;
+    // Length first: the read can stop inside a character, and that is a file
+    // that is too long, not one that is not UTF-8.
     if buf.len() as u64 > max_bytes {
         return Err(CappedReadError::OverCap);
     }
-    Ok(buf)
+    String::from_utf8(buf).map_err(|_| CappedReadError::NotUtf8)
+}
+
+/// The first `max_bytes` of a regular file, for a scanner that would rather
+/// judge the start of an over-long file than nothing
+/// ([`CappedReadError::OverCap`]). A character the cut splits is dropped.
+/// `None` for a file that cannot be read, is not a regular file, or holds
+/// bytes that are not UTF-8 in that part: a long binary is no more text than
+/// a short one, which [`read_capped_detailed`] refuses.
+pub fn read_head(path: &Path, max_bytes: u64) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = open_nonblocking(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    if let Err(e) = std::str::from_utf8(&buf)
+        && e.error_len().is_none()
+    {
+        buf.truncate(e.valid_up_to());
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Resolve a checkout's git **common directory** — the shared `.git` that holds
@@ -1114,6 +1136,32 @@ mod tests {
         let path = tmp.path().join("over.txt");
         std::fs::write(&path, vec![b'z'; 513]).unwrap();
         assert_eq!(read_capped(&path, 512), None);
+    }
+
+    #[test]
+    fn an_over_cap_file_is_over_cap_even_when_the_cut_splits_a_character() {
+        // `take(cap + 1)` can end inside a multi-byte character. That is a
+        // file that is too long, not one that is not UTF-8.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("over.txt");
+        std::fs::write(&path, "é".repeat(300)).unwrap();
+        assert_eq!(
+            read_capped_detailed(&path, 512),
+            Err(CappedReadError::OverCap)
+        );
+    }
+
+    #[test]
+    fn read_head_stops_at_the_cap_on_a_character_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("over.txt");
+        std::fs::write(&path, format!("a{}", "é".repeat(300))).unwrap();
+        let head = read_head(&path, 512).expect("reads");
+        assert_eq!(head, format!("a{}", "é".repeat(255)));
+        assert_eq!(read_head(&path, 4096).map(|h| h.len()), Some(601));
+        std::fs::write(&path, b"ab\xffcd").unwrap();
+        assert_eq!(read_head(&path, 512), None, "a binary is not text");
+        assert_eq!(read_head(tmp.path(), 512), None);
     }
 
     #[test]

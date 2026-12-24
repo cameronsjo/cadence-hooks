@@ -8,6 +8,10 @@
 //!    directory while the current `<config_dir>/cadence/metrics` directory is
 //!    active (excluding the migration compatibility symlink).
 //!
+//! 3. A metrics directory, or its `failopen.jsonl`, that cannot be written, so
+//!    a lost row leaves no record either ([`write_blocker`],
+//!    cameronsjo/cadence-hooks#1697).
+//!
 //! Unpriced models are judged by [`crate::health`], which re-checks each
 //! listed model against the current price table (#1741).
 //!
@@ -99,6 +103,82 @@ pub fn scan(
     report
 }
 
+/// Why hooks cannot write ledgers under `metrics_dir`, or `None` when nothing
+/// stands in the way. Covers the case the hooks cannot record themselves: with
+/// `failopen.jsonl` unwritable, a failed append leaves no row anywhere.
+///
+/// Read-only: it checks permissions and file types and creates nothing. A
+/// directory that does not exist yet is judged by its nearest existing parent,
+/// since the first write creates it. A full disk is not detected.
+pub fn write_blocker(metrics_dir: &Path) -> Option<String> {
+    use std::io::ErrorKind;
+
+    let existing = metrics_dir.ancestors().find_map(|path| {
+        // A bare relative path ends in the empty path, which is the cwd.
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Some(Ok(path)),
+            Ok(_) => Some(Err(format!("{} is not a directory", path.display()))),
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                // `metadata` follows links, so a link that is there but leads
+                // nowhere also reads as not found, and `mkdir` fails on it.
+                std::fs::symlink_metadata(path)
+                    .is_ok()
+                    .then(|| Err(format!("{} is a broken symlink", path.display())))
+            }
+            Err(err) => Some(Err(format!("{}: {err}", path.display()))),
+        }
+    })?;
+    let existing = match existing {
+        Ok(path) => path,
+        Err(why) => return Some(why),
+    };
+    if let Err(err) = check_access(existing, true) {
+        return Some(format!("{}: {err}", existing.display()));
+    }
+
+    let failopen = metrics_dir.join("failopen.jsonl");
+    match std::fs::symlink_metadata(&failopen) {
+        // Writers open a ledger with `O_NOFOLLOW`, so a symlink fails too.
+        Ok(meta) if !meta.is_file() => {
+            Some(format!("{} is not a regular file", failopen.display()))
+        }
+        Ok(_) => check_access(&failopen, false)
+            .err()
+            .map(|err| format!("{}: {err}", failopen.display())),
+        Err(_) => None,
+    }
+}
+
+/// Whether this user may write `path` (and enter it, for a directory).
+#[cfg(unix)]
+fn check_access(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mode = if is_dir {
+        libc::W_OK | libc::X_OK
+    } else {
+        libc::W_OK
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+    if unsafe { libc::access(path.as_ptr(), mode) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Windows has no `access`, and a directory's read-only attribute there does
+/// not stop writes, so only the file-type checks apply.
+#[cfg(not(unix))]
+fn check_access(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
 fn count_rows_since(contents: &str, cutoff: &str) -> u64 {
     contents
         .lines()
@@ -163,6 +243,52 @@ fn scan_legacy_recent_writes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_blocker_is_silent_for_a_usable_or_absent_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(write_blocker(tmp.path()), None);
+        assert_eq!(write_blocker(&tmp.path().join("not/yet/there")), None);
+        assert!(!tmp.path().join("not").exists(), "it creates nothing");
+        std::fs::write(tmp.path().join("failopen.jsonl"), "").unwrap();
+        assert_eq!(write_blocker(tmp.path()), None);
+    }
+
+    #[test]
+    fn write_blocker_names_a_file_in_the_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for dir in [file.clone(), file.join("metrics")] {
+            let why = write_blocker(&dir).expect("blocked");
+            assert!(why.contains("file is not a directory"), "{why}");
+        }
+        std::fs::create_dir(tmp.path().join("failopen.jsonl")).unwrap();
+        let why = write_blocker(tmp.path()).expect("blocked");
+        assert!(
+            why.contains("failopen.jsonl is not a regular file"),
+            "{why}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_blocker_names_a_broken_link_and_a_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path().join("gone"), &link).unwrap();
+        let why = write_blocker(&link).expect("blocked");
+        assert!(why.contains("broken symlink"), "{why}");
+
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // Root passes every permission check, so ask the filesystem first.
+        let root = std::fs::write(locked.join("probe"), "").is_ok();
+        assert_eq!(write_blocker(&locked).is_none(), root);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 

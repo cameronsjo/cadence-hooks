@@ -12,7 +12,6 @@ use crate::session_commits;
 use crate::transcript::{TranscriptFileScan, TranscriptScan, UsageScan, scan_transcript_file};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
 
 /// Appends a cost-per-commit line to `commits.jsonl`. Holds the optional price
@@ -73,9 +72,6 @@ impl Logger for LogCommit {
         }
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
         let commits_path = dir.join("commits.jsonl");
 
         let state = common::state_dir();
@@ -141,21 +137,13 @@ impl Logger for LogCommit {
 
         mark_partial(&mut record, partial);
 
-        if let Ok(mut file) = common::open_ledger(&commits_path) {
-            // Build the whole line (record + newline) and write it in a single
-            // `write_all`, so concurrent appends from other sessions can't
-            // interleave a record with its trailing newline. `record` is compact
-            // JSON, so this is one line with no embedded newlines.
-            let mut line = record.to_string();
-            line.push('\n');
-            if file.write_all(line.as_bytes()).is_ok() {
-                session_commits::record_with_offset(
-                    &state,
-                    session_id,
-                    record.get("lastMessageId").and_then(Value::as_str),
-                    last_offset,
-                );
-            }
+        if common::append_row(&dir, "commits.jsonl", &record) {
+            session_commits::record_with_offset(
+                &state,
+                session_id,
+                record.get("lastMessageId").and_then(Value::as_str),
+                last_offset,
+            );
         }
     }
 }

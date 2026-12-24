@@ -15,8 +15,9 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
+/// Group 1 is the whole `git` word, any path included.
 const GIT_PREFIX_SRC: &str =
-    r#"(?:^|[;&|`$(\s"'])(?:command\s+|env\s+|nohup\s+)?\\?(?:[\w.\-/]*/)?git\s"#;
+    r#"(?:^|[;&|`$(\s"'])(?:command\s+|env\s+|nohup\s+)?\\?((?:[\w.\-/]*/)?git)\s"#;
 
 static OVERRIDE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -33,7 +34,7 @@ static GIT_PREFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(GIT_PREFIX_SRC).expect("valid git prefix regex"));
 
 static GIT_INVOKE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&GIT_PREFIX_SRC.replace(r"git\s", r"git\s+")).expect("valid git invoke regex")
+    Regex::new(&GIT_PREFIX_SRC.replace(r"git)\s", r"git)\s+")).expect("valid git invoke regex")
 });
 
 static CD_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -630,6 +631,18 @@ const COMMAND_PREFIXES: &[&str] = &[
     "!",
 ];
 
+/// Whether a `#` right after `prev` starts a comment: at the start of the
+/// text, or after a blank, a newline or an operator. A brace is neither, so
+/// `${#files[@]}` counts an array and `${name}#1` is one word (#1962).
+fn comment_can_follow(prev: Option<u8>) -> bool {
+    prev.is_none_or(|b| {
+        matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'`'
+        )
+    })
+}
+
 fn word_base(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
@@ -667,6 +680,8 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
         },
         Single,
         Double,
+        /// Inside `${ … }`, where a `#` never starts a comment.
+        Expansion,
     }
     struct Heredoc {
         marker: String,
@@ -731,6 +746,9 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                     }
                     text_in_quote_at = Some(stack.len());
                 }
+                Frame::Expansion => {
+                    return !path_spelled || s[word_start..].starts_with('/');
+                }
                 Frame::Code { words, .. } => {
                     return !path_spelled
                         || s[word_start..].starts_with('/')
@@ -755,6 +773,24 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                     stack.pop();
                 }
             }
+            Frame::Expansion => match b {
+                b'\\' => i += 1,
+                b'}' => {
+                    stack.pop();
+                }
+                b'\'' => stack.push(Frame::Single),
+                b'"' => stack.push(Frame::Double),
+                b'`' => stack.push(code(Some(b'`'))),
+                b'$' if next == Some(b'(') => {
+                    i += 1;
+                    stack.push(code(Some(b')')));
+                }
+                b'$' if next == Some(b'{') => {
+                    i += 1;
+                    stack.push(Frame::Expansion);
+                }
+                _ => {}
+            },
             Frame::Double => {
                 if b == b'\\' {
                     i += 1;
@@ -787,7 +823,7 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                             i += 1;
                         }
                     }
-                    b'#' if !*in_word => {
+                    b'#' if !*in_word && comment_can_follow(i.checked_sub(1).map(|p| bytes[p])) => {
                         // A comment runs to the end of the line; a `git` in
                         // it ran nothing.
                         let line_end = s[i..].find('\n').map_or(s.len(), |rel| i + rel);
@@ -865,6 +901,14 @@ fn git_word_is_call(s: &str, word_start: usize, path_spelled: bool) -> bool {
                         *in_word = true;
                         i += 1;
                         stack.push(code(Some(b')')));
+                    }
+                    b'$' if next == Some(b'{') => {
+                        // Ends the words before it, as a bare `{` does.
+                        *in_word = true;
+                        end_word(words, cur, in_word);
+                        words.clear();
+                        i += 1;
+                        stack.push(Frame::Expansion);
                     }
                     b'`' if *closer == Some(b'`') => {
                         stack.pop();
@@ -1100,15 +1144,10 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
 
     let mut violations: Vec<(String, String)> = Vec::new();
 
-    for m in GIT_INVOKE_RE.find_iter(scrubbed) {
-        let matched = m.as_str();
-        let git_at = matched.rfind("git").expect("match holds git");
-        let word_start = m.start()
-            + matched[..git_at]
-                .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '/')))
-                .map_or(0, |idx| idx + 1);
-        let path_spelled = matched[..git_at].ends_with('/');
-        if !git_word_is_call(scrubbed, word_start, path_spelled) {
+    for caps in GIT_INVOKE_RE.captures_iter(scrubbed) {
+        let m = caps.get(0).expect("group 0");
+        let word = caps.get(1).expect("match holds the git word");
+        if !git_word_is_call(scrubbed, word.start(), word.as_str() != "git") {
             continue;
         }
 
@@ -1691,6 +1730,67 @@ mod tests {
             "perl -e 'alarm 60; exec @ARGV' /usr/bin/git add .",
         ] {
             assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hash_inside_a_word_or_expansion_is_not_a_comment() {
+        // #1962: `${#files[@]}` counts an array; the rest of the line runs.
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-1962");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "[ ${#files[@]} -gt 0 ] && git add .",
+            "[[ ${#files[@]} -gt 0 ]] && git add .",
+            "(( ${#files[@]} > 0 )) && git add .",
+            "echo ${#name}; git commit -am wip",
+            "echo ${name}#1 && git add .",
+            "line=${line%% #*}; git add .",
+            "x=${y/ #/}; git add .",
+            "echo ${a:-${b%% #*}} && git add .",
+            "echo ${a:-$(git add .)}",
+            "echo ${a:-\"}\"} && git add .",
+        ] {
+            assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        // Real comments, after each kind of byte that lets one start.
+        for cmd in [
+            "ls # git add .",
+            "ls\t# git add .",
+            "ls;# git add .",
+            "ls &&# git add .\nls notes",
+            "ls |# git add .\ncat",
+            "(# git add .\nls)",
+            "(ls)# git add .",
+            "[ ${#files[@]} -gt 0 ] && ls # then git add .",
+            "echo ${line%% #*} # then git add .",
+            // A folder named `git` in a default is text, not a call.
+            "ls ${DIR:-my notes/git stuff}",
+            "x=${T:-see Tech/git notes}",
+        ] {
+            assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_path_with_a_combining_accent_is_read_whole() {
+        // #1962: the word's start used to land inside the accent and panic,
+        // so the guard failed open.
+        let dir = std::env::temp_dir().join("vault-git-guard-unit-1962b");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "ls Cafe\u{301}/git x && git add .",
+            "Cafe\u{301}/git add .",
+            "/opt/Cafe\u{301}/git add .",
+        ] {
+            assert!(is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
+        }
+        // A folder named `git` is an operand, as in `ls Tech/git x`.
+        for cmd in ["ls Cafe\u{301}/git x", "ls Caf\u{e9}/git x"] {
+            assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

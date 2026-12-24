@@ -64,7 +64,7 @@
 
 use cadence_hooks_core::gh_bodies::{
     ApiField, ApiRequest, BodyFileError, BodyRead, BodySource, extract_body_reads, flag_values,
-    parse_gh_api, read_body_file, read_body_flag, strip_flag_prefix,
+    parse_gh_api, read_body_file, read_body_file_head, read_body_flag, strip_flag_prefix,
 };
 use cadence_hooks_core::shell::{
     command_segments, command_word, executable_tokens, executable_tokens_marked, gh_command_path,
@@ -359,7 +359,7 @@ type Posted = (String, BodySource);
 #[derive(Default)]
 struct Sink {
     texts: Vec<Posted>,
-    /// One stderr line per text the identity scan could not read
+    /// One stderr line per text the identity scan could not read in full
     /// (cadence-hooks#1171). Never a verdict: the scan still fails open.
     notes: Vec<String>,
     /// Set while collecting one segment: a flag names standard input.
@@ -377,33 +377,52 @@ impl Sink {
     }
 
     /// Fold one body flag's outcome in: text kept, standard input flagged,
-    /// an unread file reported.
-    fn read(&mut self, read: BodyRead) {
+    /// an unread file reported, with the start of an over-long one scanned.
+    fn read(&mut self, read: BodyRead, base_dir: &str) {
         match read {
             BodyRead::Text(text, source) => self.texts.push((text, source)),
             BodyRead::Stdin => self.stdin = true,
-            BodyRead::Unread { path, why } => self.notes.push(unread_note(&path, why)),
+            BodyRead::Unread { path, why } => {
+                self.notes.push(unread_note(&path, why));
+                self.head(&path, why, base_dir);
+            }
+        }
+    }
+
+    /// The start of a file refused only for its size, scanned as posted text:
+    /// a term in it is in the post, while what lies past the cap is the note's
+    /// to say (cadence-hooks#1876). An over-long `--input` JSON is cut
+    /// mid-document, so it is scanned as raw text with its escapes in place.
+    fn head(&mut self, path: &str, why: BodyFileError, base_dir: &str) {
+        if why == BodyFileError::OverCap
+            && let Some(text) = read_body_file_head(path, base_dir)
+        {
+            self.texts.push((text, BodySource::File));
         }
     }
 
     /// A file-valued flag's contents (`-` is standard input).
     fn file(&mut self, path: &str, base_dir: &str) {
-        self.read(read_body_flag(path, base_dir));
+        self.read(read_body_flag(path, base_dir), base_dir);
     }
 }
 
-/// The stderr line for a file the identity scan could not read. The path is
-/// the operator's own text, so it goes through [`stderr_safe`] like every
-/// other value this guard prints.
+/// The stderr line for a file the identity scan could not read, or was too
+/// long to read past its start. The path is the operator's own text, so it
+/// goes through [`stderr_safe`] like every other value this guard prints.
 fn unread_note(path: &str, why: BodyFileError) -> String {
     let why = match why {
         BodyFileError::Unreadable => "missing or unreadable".to_string(),
         BodyFileError::NotRegular => "not a regular file".to_string(),
         BodyFileError::NotUtf8 => "not valid UTF-8".to_string(),
-        BodyFileError::OverCap => format!(
-            "over {} bytes",
-            cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES
-        ),
+        BodyFileError::OverCap => {
+            return format!(
+                "redact-external-content: identity scan covers at most the first {} bytes \
+                 of {}; the rest is not checked",
+                cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES,
+                stderr_safe(path)
+            );
+        }
     };
     format!(
         "redact-external-content: identity scan could not read {}: {why}",
@@ -455,7 +474,7 @@ fn posted_texts(
         api_texts(&req, base_dir, sink);
     } else {
         for read in extract_body_reads(segment, base_dir) {
-            sink.read(read);
+            sink.read(read, base_dir);
         }
         headline_texts(argv, base_dir, sink);
     }
@@ -655,6 +674,8 @@ fn literal_path(path: &str) -> Option<String> {
 /// is, never a block: no guard refuses a command for being hard to read
 /// (ADR-0046 rule 3). The notes say which file and why.
 ///
+/// One over the read cap is scanned up to it ([`Sink::head`]).
+///
 /// A file the same command writes before posting it (`cat > F <<EOF … &&
 /// gh … "$(cat F)"`) may not exist yet, or may still hold an older draft,
 /// when the hook runs. So the text that writes it is scanned too: the
@@ -721,9 +742,14 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
     }
     match read_body_file(&literal, &reads.dir) {
         Ok(text) => sink.texts.push((text, BodySource::File)),
-        // A file the command writes first, from text in view above.
-        Err(_) if covered => {}
-        Err(why) => sink.notes.push(unread_note(&literal, why)),
+        Err(why) => {
+            // No note for a file the command writes first, from text in view
+            // above. One that is there and too long still gets its note.
+            if !covered || why == BodyFileError::OverCap {
+                sink.notes.push(unread_note(&literal, why));
+            }
+            sink.head(&literal, why, &reads.dir);
+        }
     }
 }
 
@@ -1336,7 +1362,7 @@ fn api_texts(req: &ApiRequest, base_dir: &str, sink: &mut Sink) {
                 }
                 Err(_) => sink.texts.push((raw, BodySource::File)),
             },
-            other => sink.read(other),
+            other => sink.read(other, base_dir),
         },
         Some(ApiField::Stdin) => sink.stdin = true,
         _ => {}
@@ -4330,7 +4356,8 @@ mod tests {
 
     #[test]
     fn body_file_oversized_fails_open() {
-        // One byte over the 1 MiB cap → rejected, same as read_untrusted_config.
+        // One byte over the 1 MiB cap: its size alone never blocks. A term in
+        // the part that is read does (an_oversized_file_is_scanned_up_to_the_cap).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.md");
         std::fs::write(&path, vec![b'x'; (1024 * 1024) + 1]).unwrap();
@@ -5514,6 +5541,111 @@ mode = "warn"
 id = "T1"
 term = "acmecorp"
 "#;
+
+    /// A file over the 1 MiB read cap: `head`, then filler to `cap + 1` bytes
+    /// (`é` so the cap lands inside a character), then `tail`.
+    fn oversized_file(path: &std::path::Path, head: &str, tail: &str) {
+        let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+        let mut text = format!("{head}\n");
+        if text.len().is_multiple_of(2) {
+            text.push(' ');
+        }
+        while text.len() <= cap {
+            text.push('é');
+        }
+        assert!(
+            !text.is_char_boundary(cap),
+            "the cap must split a character"
+        );
+        text.push_str(tail);
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_file_is_scanned_up_to_the_cap() {
+        // cadence-hooks#1876: a file over the cap used to post with none of it
+        // scanned. What fits the cap is read; what lies past it is not, and
+        // that alone never blocks (ADR-0046 rule 3).
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let named = dir.path().join("named.md");
+            let past = dir.path().join("past.md");
+            oversized_file(&named, "about acmecorp", "");
+            oversized_file(&past, "clean", " acmecorp ");
+            let (named, past) = (named.display(), past.display());
+            for cmd in [
+                format!("gh pr create --body-file {named}"),
+                format!("gh pr create --body-file={named}"),
+                format!("git commit -F {named}"),
+                format!("git commit --file={named}"),
+                format!("gh api repos/o/r/issues -F body=@{named}"),
+                format!("gh api repos/o/r/issues --input {named}"),
+                format!("gh issue create --title t --body \"$(cat {named})\""),
+                format!("gh issue create --title t --body \"$(< {named})\""),
+                format!("gh pr create --body-file - < {named}"),
+                format!("cat {named} | gh pr create --body-file -"),
+            ] {
+                assert_eq!(run(&cmd).outcome, Outcome::Block, "must block: {cmd}");
+            }
+            for cmd in [
+                format!("gh pr create --body-file {past}"),
+                format!("gh pr create --body-file - < {past}"),
+                format!("gh secret set N --body-file {named}"),
+            ] {
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_oversized_file_does_not_block_on_a_split_word_or_a_binary() {
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+            // The cap lands inside `acmecorporate`, right after the term.
+            let split = dir.path().join("split.md");
+            let mut text = "- ".repeat(cap / 2);
+            text.truncate(cap - "acmecorp".len());
+            text.push_str("acmecorporate");
+            std::fs::write(&split, text).unwrap();
+            // A binary does not block for its size: a small one is not read.
+            let binary = dir.path().join("big.bin");
+            let mut bytes = b"\xff\xfe acmecorp ".to_vec();
+            bytes.resize(cap + 1, 0xff);
+            std::fs::write(&binary, bytes).unwrap();
+            for path in [split, binary] {
+                let cmd = format!("gh api repos/o/r/issues --input {}", path.display());
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_oversized_file_the_scan_cut_short_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.md");
+        oversized_file(&path, "clean", "");
+        let cwd = dir.path().to_str().unwrap();
+        for cmd in [
+            "gh pr create --body-file big.md",
+            "gh pr create --body \"$(cat big.md)\"",
+            "gh api repos/o/r/issues --input big.md",
+            // An append is in view, but the text already there posts too.
+            "printf 'more' >> big.md && gh pr create --body \"$(cat big.md)\"",
+        ] {
+            let (texts, notes) = gather_posted(cmd, cwd);
+            assert!(
+                texts.iter().any(|(t, _)| t.starts_with("clean")),
+                "the head is read: {cmd}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("big.md") && n.contains("at most the first 1048576 bytes")),
+                "the note names the file and the limit: {notes:?}"
+            );
+        }
+    }
 
     #[test]
     fn quoted_or_escaped_posting_subcommand_still_reaches_identity_block() {
@@ -7692,7 +7824,6 @@ term = "acmecorp"
     fn a_file_the_identity_scan_cannot_read_is_named_on_stderr_and_still_allows() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().to_str().unwrap();
-        std::fs::write(dir.path().join("big.md"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
         std::fs::write(dir.path().join("bin.md"), [0xff, 0xfe, 0xfd]).unwrap();
         std::fs::write(dir.path().join("ok.md"), "clean text").unwrap();
         std::fs::create_dir(dir.path().join("adir")).unwrap();
@@ -7706,7 +7837,6 @@ term = "acmecorp"
                 "missing or unreadable",
             ),
             ("gh pr create -F missing.md", "missing or unreadable"),
-            ("gh pr create --body-file big.md", "over 1048576 bytes"),
             ("gh pr create --body-file bin.md", "not valid UTF-8"),
             ("gh pr create --body-file adir", "not a regular file"),
             (
@@ -7716,10 +7846,6 @@ term = "acmecorp"
             (
                 "gh api repos/o/r/issues --input missing.json",
                 "missing or unreadable",
-            ),
-            (
-                "gh api repos/o/r/issues --input big.md",
-                "over 1048576 bytes",
             ),
             ("git commit -F missing.md", "missing or unreadable"),
             (
@@ -7737,7 +7863,10 @@ term = "acmecorp"
                     && notes[0].ends_with(why),
                 "{cmd:?}: {notes:?}"
             );
-            assert!(texts.iter().all(|(t, _)| !t.contains("aaaa")), "{cmd:?}");
+            assert!(
+                texts.iter().all(|(_, source)| *source == BodySource::Word),
+                "{cmd:?}"
+            );
             // The verdict is unchanged: the same command with the term armed
             // still allows, because there is nothing to scan.
             with_terms(FIXTURE, || {
@@ -8430,6 +8559,8 @@ destinations = ["me/*", "them/exact"]
             ("Write", "/tmp/.pr-body.md".into(), Outcome::Nudge),
             ("Write", "/tmp/commit.msg".into(), Outcome::Nudge),
             ("Write", "/tmp/notes.md.bak".into(), Outcome::Nudge),
+            // The name alone is not a worker's folder.
+            ("Write", "/tmp/herdr-worker-notes.md".into(), Outcome::Nudge),
             // A patch is made to enter a repo.
             ("Write", "/tmp/fix.patch".into(), Outcome::Block),
             ("Write", "/tmp/fix.diff".into(), Outcome::Block),
@@ -9247,6 +9378,23 @@ destinations = ["me/*", "them/exact"]
                 Outcome::Block
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_name_linked_to_a_patch_still_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        for (target, want) in [("out.patch", Outcome::Block), ("out.md", Outcome::Nudge)] {
+            if want == Outcome::Nudge && !context::scratch_counts_as_system_temp(root.path()) {
+                continue;
+            }
+            let link = root.path().join(format!("{target}-link.md"));
+            std::fs::write(root.path().join(target), "x").unwrap();
+            std::os::unix::fs::symlink(root.path().join(target), &link).unwrap();
+            with_env(FIXTURE, &[], || {
+                assert_eq!(draft_write(&link, None).outcome, want, "{target}");
+            });
+        }
     }
 
     #[cfg(unix)]

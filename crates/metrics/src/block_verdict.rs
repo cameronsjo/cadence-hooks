@@ -22,7 +22,6 @@ use crate::common;
 use cadence_hooks_core::{HookInput, Outcome};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The state subdirectory that holds each session's pending blocks.
@@ -148,9 +147,6 @@ fn read_marker(marker: &Path) -> Option<(String, u64)> {
 
 fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
     let row = json!({
         "ts": common::utc_timestamp(),
         "hook": hook,
@@ -160,11 +156,7 @@ fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
         "harness": common::harness(),
         "machineId": common::machine_id(),
     });
-    if let Ok(mut file) = common::open_ledger(dir.join("block-verdicts.jsonl")) {
-        let mut line = row.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, "block-verdicts.jsonl", &row);
 }
 
 #[cfg(test)]

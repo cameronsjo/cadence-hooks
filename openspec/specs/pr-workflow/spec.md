@@ -1,7 +1,7 @@
 # pr-workflow Specification
 
 ## Purpose
-PR workflow is the set of advisory hooks and the one CLI action that sit on a pull request's path from create to merge: the polish gate `cadence-hooks cadence nudge-polish-before-pr` and its marker writer `cadence-hooks cadence record-polish`, `cadence-hooks cadence warn-docs-update`, `cadence-hooks cadence warn-changelog-entry`, `cadence-hooks guardrails warn-pr-issue-link`, `cadence-hooks guardrails verify-pr-autoclose`, `cadence-hooks guardrails verify-pr-autoclose-wait`, `cadence-hooks guardrails warn-gh-merge-preflight`, `cadence-hooks guardrails warn-unreviewed-ready-flip` and `cadence-hooks guardrails warn-stale-pr-body`.
+PR workflow is the set of advisory hooks and the one CLI action that sit on a pull request's path from create to merge: the polish gate `cadence-hooks cadence nudge-polish-before-pr` and its marker writer `cadence-hooks cadence record-polish`, `cadence-hooks cadence warn-docs-update`, `cadence-hooks cadence warn-changelog-entry`, `cadence-hooks guardrails warn-pr-issue-link`, `cadence-hooks guardrails verify-pr-autoclose`, `cadence-hooks guardrails verify-pr-autoclose-wait`, `cadence-hooks guardrails warn-gh-merge-preflight`, `cadence-hooks guardrails warn-unreviewed-ready-flip`, `cadence-hooks guardrails warn-stale-pr-body` and `cadence-hooks guardrails warn-post-provenance`.
 
 ## Requirements
 
@@ -174,12 +174,23 @@ At the end of the wait, `verify-pr-autoclose-wait` SHALL check each ref again an
 `warn-unreviewed-ready-flip` (PreToolUse, Bash) SHALL nudge on `gh pr ready` or `gh pr merge` when the PR head has no reviewed signal: an APPROVED review on that head by a human other than the author, or a review whose first line, untrimmed, is `<!-- cadence-review: <reviewer> head=<40-hex SHA> crit=0 imp=0 -->` naming the current head. It SHALL also nudge when a reviewer's latest decisive review is CHANGES_REQUESTED, naming the dismissal command.
 
 #### Scenario: Clean marker at head
-- **WHEN** `gh pr ready 5` runs and a review on PR 5 has first line `<!-- cadence-review: code-reviewer head=<current head> crit=0 imp=0 -->`
+- **WHEN** `gh pr ready 5` runs and a review on PR 5 has first line `<!-- cadence-review: pr-reviewer head=<current head> crit=0 imp=0 -->`
 - **THEN** the hook exits 0 with no output
 
 #### Scenario: Marker for an older head
 - **WHEN** the only clean marker names a SHA that is not PR 5's current head
 - **THEN** the hook nudges `PR #5 is not reviewed at head <short sha>`
+
+### Requirement: Which review marker counts
+In `warn-unreviewed-ready-flip`, a clean marker SHALL count only when `<reviewer>`, or one of its `+`-joined seats, is `pr-reviewer` or `security-reviewer`, optionally with a `cadence` or `cadence-forge` prefix or a `-generic` suffix. When a clean marker at the head names only other seats, the nudge SHALL say so and MUST NOT echo the name.
+
+#### Scenario: Clean marker from a specialist only
+- **WHEN** the only marker at PR 5's head is `<!-- cadence-review: agent-experience-reviewer head=<current head> crit=0 imp=0 -->`
+- **THEN** the hook nudges that only a `pr-reviewer` or `security-reviewer` marker counts as a code review
+
+#### Scenario: Combined marker with a code seat
+- **WHEN** the only marker at PR 5's head is clean and names `agent-experience-reviewer+pr-reviewer`
+- **THEN** the hook exits 0 with no output
 
 ### Requirement: Flip PR resolution
 The flip checks (`warn-unreviewed-ready-flip`, `warn-stale-pr-body`) SHALL resolve the PR as gh would: a URL, a number with `-R` or in the cwd's repository, or a branch or no selector through `gh pr view`. They MUST NOT send a request to a host other than `github.com` or `origin`'s host, and SHALL stay silent for such a host, a repo flag with no selector, conflicting repo values or an unreadable selector. The unreviewed nudge SHALL say a marker posted earlier in the same command is not seen.
@@ -218,7 +229,7 @@ GitHub applies closing keywords only on a merge into the repository's default br
 - **THEN** `verify-pr-autoclose-wait` closes nothing and its message names PR 7, issue 3 and the unread default branch
 
 ### Requirement: Closing keyword reminder reads the PR's own body file
-`warn-pr-issue-link` SHALL read only the `--body-file`/`-F` of the `gh pr create` segment, never a `-F` of another command in the same Bash call. It SHALL resolve a relative body-file path against the payload `cwd` and any `cd` before that segment. A closing keyword typed anywhere in the command SHALL count, except one in a `git commit` segment, which counts only when the body may come from the commit (`--fill`, or a `git log`/`git show` in the command).
+`warn-pr-issue-link` SHALL read only the `--body-file`/`-F` of the `gh pr create` segment, never a `-F` of another command in the same Bash call. It SHALL resolve a relative body-file path against the payload `cwd` and any `cd` before that segment. A closing keyword typed anywhere in the command SHALL count, except one in a commit message, which counts only when the body may come from the commit (`--fill`, or a `git log`/`git show` in the command).
 
 #### Scenario: Commit message file before the create
 - **WHEN** the command is `git commit -F msg.txt && gh pr create --title t --body-file body.md`, `msg.txt` has no closing keyword and `body.md` says `Closes #5`
@@ -232,10 +243,54 @@ GitHub applies closing keywords only on a merge into the repository's default br
 - **WHEN** the command is `BODY="Closes #5"; gh pr create --title t --body "$BODY"`, or `echo "Closes #5" >> body.md && gh pr create --title t -F body.md`
 - **THEN** the hook exits 0 with no output
 
+### Requirement: Which text is a commit message
+For the closing keyword reminder, `warn-pr-issue-link` SHALL read as a commit message the text of a `git commit` segment and the body of a heredoc that feeds one: `git commit -F - <<EOF`, or `cat <<EOF | git commit -F -` when the `cat` writes no file.
+
 #### Scenario: Keyword only in a commit message
 - **WHEN** the command is `git commit -m "Fixes #3" && gh pr create --title t --body "tidy"`
 - **THEN** the hook nudges that the PR body has no closing keyword
 
 #### Scenario: Commit message fed by a heredoc
 - **WHEN** the command is `git commit -F - <<'EOF'`, a body line `Fixes #3`, `EOF`, then `gh pr create --title t --body tidy`
-- **THEN** the hook exits 0 with no output, since a heredoc body is in no segment and counts like other text in the command
+- **THEN** the hook nudges that the PR body has no closing keyword
+
+#### Scenario: Heredoc that writes the body file
+- **WHEN** the command is `cat > body.md <<'EOF'`, a body line `Closes #5`, `EOF`, then `gh pr create --title t -F body.md`
+- **THEN** the hook exits 0 with no output
+
+### Requirement: Provenance format in posted bodies
+`warn-post-provenance` (PreToolUse, Bash) SHALL nudge when a PR or issue body that `gh pr create`, `gh issue create`, `gh pr edit`, `gh issue edit` or the matching `gh api` POST or PATCH sends to an owned repo shows bare `Session-Id:` lines or `>>> Provenance`. Text in an HTML comment or a code block MUST NOT count. The nudge SHALL print this session's block in the right format. It MUST NOT block, and a body it cannot read draws nothing.
+
+#### Scenario: Bare lines in an issue
+- **WHEN** `gh issue create -R acme/app -t t --body-file b.md` runs, `acme` is an allowed owner, and `b.md` ends with a bare `Session-Id: abc` line
+- **THEN** the hook exits 0 with a nudge holding `<!-- provenance`, this session's `Session-Id:` line and `-->`, and asks GitHub nothing
+
+#### Scenario: Body on standard input
+- **WHEN** `gh issue create -R acme/app -t t -F - <<'EOF'` passes the same lines in its heredoc
+- **THEN** the hook nudges as it does for a file, and stays silent when the text is piped in or its heredoc holds an expansion
+
+#### Scenario: Hidden block
+- **WHEN** the same lines sit inside `<!-- provenance … -->`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Repo that is not owned
+- **WHEN** the target's owner is in neither `CADENCE_ALLOWED_OWNERS` nor `CADENCE_ALLOWED_REPOS`
+- **THEN** the hook exits 0 with no output
+
+### Requirement: Provenance check stays off uncertain targets
+With no repo in the command, `warn-post-provenance` SHALL judge `GH_REPO` from its environment, else `origin`. It MUST stay silent and send no request when the command sets `GH_HOST=`, `GH_REPO=` or `--hostname`, when a `gh api` endpoint is a full URL, or when gh may use another remote than `origin` (an `upstream` or `github` remote, or a `gh repo set-default` that is not `origin`).
+
+#### Scenario: Fork checkout
+- **WHEN** `gh issue create -t t -b "$BODY"` posts bare lines from a checkout with an owned `origin` and an `upstream` remote
+- **THEN** the hook exits 0 with no output
+
+### Requirement: Provenance follows the squash setting
+Before it nudges on a PR body, `warn-post-provenance` SHALL ask GitHub for the repo's `squash_merge_commit_message`. On `PR_BODY`, or when GitHub does not answer, bare lines MUST draw no nudge. The Linear form SHALL draw one either way, printing bare lines for `PR_BODY` and the hidden comment otherwise. A REST edit of `issues/N` SHALL first ask whether N is a PR. No other issue body, and no body without a fault, MUST cause a request.
+
+#### Scenario: Squash takes the PR body
+- **WHEN** a PR body ends with bare `Session-Id:` lines and the repo's setting is `PR_BODY`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Squash takes the commit messages
+- **WHEN** the same body goes to a repo whose setting is `COMMIT_MESSAGES`
+- **THEN** the hook nudges with the hidden-comment block

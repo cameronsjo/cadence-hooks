@@ -7,13 +7,14 @@
 # takes over an hour on a loaded machine; --no-test skips it for a fast check
 # (fmt, clippy, scripts).
 #
-# Needs cargo, rustfmt, clippy, git, python3, node and npm. It names a missing
-# one and does not run the steps that use it.
+# Needs cargo, rustfmt, clippy, git, python3, node, npm and shasum. It names a
+# missing one and does not run the steps that use it.
 #
 # Runs (ci.yml job in brackets):
 #   fmt             cargo fmt --all -- --check                      [check]
 #   clippy          cargo clippy --workspace --all-targets -- -D warnings  [check]
 #   test            cargo test --workspace --no-fail-fast (not with --no-test)  [check]
+#   check-test      scripts/test-check.sh, this script's own test      [openspec]
 #   metrics-check-test  scripts/test-check-metrics-isolation.sh     [check]
 #   changelog-test  scripts/test-check-changelog-sections.sh        [changelog]
 #   changelog       scripts/check-changelog-sections.sh <base>      [changelog]
@@ -32,13 +33,13 @@
 #
 # Usage: scripts/check.sh [--no-test] [BASE]
 #   BASE is the changelog check's base ref, default origin/main.
-# Exit 0 when every step passed, 1 when any failed, 69 when none failed but a
-# missing tool kept some from running. `session stop-check` reads 69 as "this
-# machine cannot run the check" and lets the worker stop.
+# Exit 0 when every step passed, 1 when any failed, 2 on a usage error, 69 when
+# none failed but a missing tool kept some from running. `session stop-check`
+# reads 69 as "this machine cannot run the check" and lets the worker stop.
 set -uo pipefail
 
 run_test_suite=1
-base=origin/main
+base=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h | --help | help)
@@ -50,10 +51,17 @@ while [[ $# -gt 0 ]]; do
       echo "check.sh: unknown option: $1 (see --help)" >&2
       exit 2
       ;;
-    *) base="$1" ;;
+    *)
+      if [[ -n "$base" ]]; then
+        echo "check.sh: only one BASE is allowed, got: $base $1 (see --help)" >&2
+        exit 2
+      fi
+      base="$1"
+      ;;
   esac
   shift
 done
+base="${base:-origin/main}"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root" || exit 1
@@ -104,7 +112,7 @@ has_component() {
 
 find_missing_tools() {
   local tool
-  for tool in cargo git python3 node npm; do
+  for tool in cargo git python3 node npm shasum; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   if command -v cargo >/dev/null 2>&1; then
@@ -133,12 +141,17 @@ check_changelog() {
 
 # CI runs the localize script on a clean checkout and fails on any diff. Here
 # the tree may hold uncommitted or untracked work, so compare a snapshot of the
-# tracked diff plus untracked file contents before and after.
+# tracked diff plus untracked file contents before and after. git lists a nested
+# checkout (a worktree under .claude) as one directory, which has no content to
+# hash. A hashing error fails the step: an empty snapshot would match itself.
 localize_snapshot() {
+  local file
   git diff --no-ext-diff -- .claude .agents/skills || return 1
   git ls-files -o --exclude-standard -z -- .claude .agents/skills |
-    xargs -0 shasum -- 2>/dev/null
-  return 0
+    while IFS= read -r -d '' file; do
+      if [[ -f "$file" ]]; then printf '%s\0' "$file"; fi
+    done |
+    xargs -0 shasum --
 }
 
 check_openspec_localize() {
@@ -161,6 +174,7 @@ if [[ $run_test_suite -eq 1 ]]; then
 else
   printf '==> test\n    skipped (--no-test)\n'
 fi
+step_with "git shasum" check-test bash scripts/test-check.sh
 step_with "git" metrics-check-test bash scripts/test-check-metrics-isolation.sh
 step_with "git" changelog-test bash scripts/test-check-changelog-sections.sh
 step_with "git python3" changes-test bash scripts/test-prepare-release.sh
@@ -168,7 +182,7 @@ step_with "git python3" changes python3 scripts/fold-changes.py --check
 step_with "git" changelog check_changelog
 step_with "node npm" openspec bash scripts/openspec.sh validate --all --strict --no-interactive
 step_with "python3" rea-generator python3 -I scripts/test_generate_rea_local_tools.py
-step_with "git" openspec-localize check_openspec_localize
+step_with "git shasum" openspec-localize check_openspec_localize
 
 echo
 if [[ ${#not_run[@]} -gt 0 ]]; then

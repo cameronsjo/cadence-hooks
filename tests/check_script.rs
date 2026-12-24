@@ -7,7 +7,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 
-const STEP_SCRIPTS: [&str; 5] = [
+const STEP_SCRIPTS: [&str; 6] = [
+    "test-check.sh",
     "test-check-metrics-isolation.sh",
     "test-check-changelog-sections.sh",
     "test-prepare-release.sh",
@@ -36,7 +37,7 @@ fn exit_code(tools: &[&str], cargo_fails: &str) -> (Option<i32>, String) {
     for step in STEP_SCRIPTS.iter().chain(&["openspec-localize.sh"]) {
         write_executable(&scripts.join(step), "exit 0\n");
     }
-    for util in ["bash", "dirname", "env"] {
+    for util in ["bash", "dirname", "env", "xargs"] {
         let real = ["/bin", "/usr/bin"]
             .map(|dir| Path::new(dir).join(util))
             .into_iter()
@@ -69,7 +70,7 @@ fn exit_code(tools: &[&str], cargo_fails: &str) -> (Option<i32>, String) {
 
 #[test]
 fn a_missing_tool_exits_69_only_when_nothing_failed() {
-    let all = ["cargo", "git", "python3", "node", "npm"];
+    let all = ["cargo", "git", "python3", "node", "npm", "shasum"];
     let without = |tool: &str| -> Vec<&str> { all.into_iter().filter(|t| *t != tool).collect() };
     for (tools, cargo_fails, expected) in [
         (all.to_vec(), "", 0),
@@ -79,6 +80,7 @@ fn a_missing_tool_exits_69_only_when_nothing_failed() {
         (without("python3"), "", 69),
         (without("python3"), "test", 1),
         (without("cargo"), "", 69),
+        (without("shasum"), "", 69),
     ] {
         let (code, output) = exit_code(&tools, cargo_fails);
         assert_eq!(

@@ -65,9 +65,9 @@ marked **unverified** could not be confirmed in this repository's code.
 | The release pipeline and its dependencies | Trusted, with controls | Supply chain; see `SECURITY.md`. |
 
 A cooperative actor gets nudges and blocks for the costly cases. An adversarial actor's
-content is parsed as data and is never run, with one exception: `stop-check` runs the
-`scripts/check.sh` of a checkout whose `HEAD` opted in (boundary 18, and Known gaps for
-branches from outsiders).
+content is parsed as data and is never run, with one exception: `stop-check` runs a
+checkout's `scripts/check.sh` when the `HEAD` of the session's project opted in (boundary
+18, and Known gaps for branches from outsiders).
 
 ## Trust boundaries
 
@@ -207,7 +207,7 @@ Each line names where the control is enforced.
     or SIGHUP. Two variables weaken it: any `CADENCE_STOP_CHECK_RUNNING` value skips the
     check (the hook sets it so a check cannot start itself again), and
     `CADENCE_STOP_CHECK_DEADLINE_MS` shortens the limit, never lengthens it; a check cut
-    short lets the worker stop, recorded as unknown. Output is masked and stripped of control characters before the model sees
+    short lets the worker stop, recorded as `timed out`. Output is masked and stripped of control characters before the model sees
     it. It writes `~/.local/state/cadence/stop-check.jsonl` (mode 0600, no symlink
     followed) and, with `FORGECTL_LEDGER` set, sends the coordinator a message through
     `forgectl surface send`.
