@@ -106,7 +106,7 @@ A Bash redirect or writer verb targeting `.envrc` SHALL block whatever it writes
 - **THEN** the hook blocks and stderr says the Write tool can write a pure-loader `.envrc`
 
 ### Requirement: Writer verbs targeting a secret file block
-`prevent-secret-writes` SHALL block a Bash command whose writer verb would create, overwrite, or delete a secret file (but see "A git rm that leaves the file on disk is allowed" and "A template copy onto a missing .env is allowed"), after peeling command runners (`sudo`, `env`, `nice`, `timeout`, `xargs`, `command`, `exec`, `time`). A copy from a secret file to a non-secret destination SHALL be allowed by this guard, since the read is `prevent-secret-leaks`' concern, and a quoted filename that only mentions a secret word MUST be allowed.
+`prevent-secret-writes` SHALL block a Bash command whose writer verb would create, overwrite, or delete a secret file (but see the `git rm` and template copy exemptions), after peeling command runners (`sudo`, `env`, `nice`, `timeout`, `xargs`, `command`, `exec`, `time`). A copy from a secret file to a non-secret destination SHALL be allowed by this guard, since the read is `prevent-secret-leaks`' concern, and a quoted filename that only mentions a secret word MUST be allowed.
 
 #### Scenario: Deleting, truncating, and teeing
 - **WHEN** a Bash command runs `sudo rm ~/.ssh/id_rsa`, `truncate -s0 .env`, `tee .pgpass`, `shred .env`, or `git rm .env`
@@ -225,7 +225,7 @@ A redirect glued to an operand of `rm`, `tee`, `shred` or `unlink` SHALL end the
 - **THEN** the hook blocks
 
 ### Requirement: A template copy onto a missing .env is allowed
-`prevent-secret-writes` SHALL allow a Bash `cp` from a safe template to a file named `.env` or `.env.<name>` when the guard confirms, in every directory the command may run in, that the template is a regular file and the target does not exist. The `cp` MUST be a plain command with no runner, exactly two operands, and only the options `-a`, `-f`, `-i`, `-n`, `-p`, `-v`, `-T` or their long forms. A symlink at the target counts as existing. A template that the same command also writes, a copy that also appears in a nested script, a payload with no working directory, and any path the guard cannot read exactly MUST fall back to the block. Every other write in the command SHALL still be judged.
+`prevent-secret-writes` SHALL allow a Bash `cp` from a safe template to a file named `.env` or `.env.<name>` when it confirms, in every directory the command may run in, that the template is a regular file and the target does not exist. A symlink at the target counts as existing. Every other write in the command SHALL still be judged.
 
 #### Scenario: First-time setup
 - **WHEN** a Bash command runs `cp .env.example .env` or `cp -n .env.example .env.local` in a directory that holds the template and not the target
@@ -241,4 +241,11 @@ A redirect glued to an operand of `rm`, `tee`, `shred` or `unlink` SHALL end the
 
 #### Scenario: Another verb or source
 - **WHEN** a Bash command runs `mv .env.example .env`, `install .env.example .env`, or `cp notes.txt .env` and `.env` does not exist
+- **THEN** the hook blocks
+
+### Requirement: The template copy exemption applies only to a plain cp
+The template copy exemption SHALL apply only to a plain `cp` with no runner, exactly two operands, and no option but `-a`, `-f`, `-i`, `-n`, `-p`, `-v`, `-T` or its long form. It MUST NOT apply when the payload has no working directory, when a path cannot be read exactly, or when the command writes the template, repeats the copy in a nested script, or holds a substitution, heredoc, function or loop.
+
+#### Scenario: Shapes that still block
+- **WHEN** a Bash command runs `cp .env.example $D/.env`, `cp .env.example .env 2>/dev/null`, `env -C app cp .env.example .env` `sh -c 'cp .env.example .env'`, `out=$(cd app && cp .env.example .env)` or `for d in a b; do cp .env.example .env; cd ../$d; done`, and `.env` does not exist
 - **THEN** the hook blocks

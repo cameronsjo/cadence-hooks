@@ -704,6 +704,25 @@ fn template_copy_operands(segment: &str) -> Option<(String, String)> {
     .then(|| (source.clone(), target.clone()))
 }
 
+/// Does `command` hold a shape that can run a `cp` in a directory
+/// [`segment_work_dirs`] does not report, or feed a script it does not read: a
+/// substitution, a heredoc, a function, or a loop, whose next pass starts
+/// where the last one ended? Read from the text, so a quoted mention counts
+/// too and the command blocks as it always did.
+fn hides_a_directory_change<'a>(
+    command: &str,
+    mut segments: impl Iterator<Item = &'a str>,
+) -> bool {
+    ["$(", "`", "<(", ">(", "<<", "()", "( )", "function "]
+        .iter()
+        .any(|shape| command.contains(shape))
+        || segments.any(|raw| {
+            tokenize(strip_group_wrappers(raw))
+                .first()
+                .is_some_and(|word| ["for", "while", "until", "select"].contains(&word.as_str()))
+        })
+}
+
 /// The segments of `command` that copy a safe template to a `.env` file that
 /// does not exist yet, the usual setup step (`cp .env.example .env`). It
 /// destroys nothing and types no value into the command, so the owner ruled it
@@ -716,12 +735,19 @@ fn template_copy_operands(segment: &str) -> Option<(String, String)> {
 /// same command writes does not count: its content may be a value typed into
 /// the command. Neither does a copy that also appears in a nested script,
 /// which can run in a directory this does not follow.
+///
+/// The directory walk only ever adds a verdict for its other callers, while
+/// here it removes one, so a command holding a shape the walk does not follow
+/// ([`hides_a_directory_change`]) excuses nothing.
 fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
     let mut fresh = HashSet::new();
     if !Path::new(cwd).is_absolute() {
         return fresh;
     }
     let located = segment_work_dirs(command, cwd);
+    if hides_a_directory_change(command, located.iter().map(|s| s.raw.as_str())) {
+        return fresh;
+    }
     let mut stale = HashSet::new();
     for segment in &located {
         let raw = segment.raw.trim();
@@ -747,6 +773,20 @@ fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
     let mut written = Vec::new();
     collect_write_targets(command, 0, &mut written);
     let written: HashSet<String> = written.iter().map(|t| name(&unescape_word(t))).collect();
+    // An interpreter's own code can write the template (`python3 -c
+    // "open('.env.example', 'w')…"`), so any other segment that names it has to
+    // be a plain command, whose writes are in `written`, or a `[ … ]` test.
+    let unread: Vec<&str> = located
+        .iter()
+        .map(|segment| segment.raw.trim())
+        .filter(|raw| {
+            !fresh.contains(*raw)
+                && !is_plain_command(raw)
+                && !executable_tokens(raw)
+                    .first()
+                    .is_some_and(|word| word == "[" || word == "[[")
+        })
+        .collect();
     let nested: HashSet<String> = located
         .iter()
         .map(|segment| segment.raw.trim())
@@ -756,8 +796,13 @@ fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
         .collect();
     fresh.retain(|raw| {
         !nested.contains(raw)
-            && template_copy_operands(raw)
-                .is_some_and(|(source, _)| !written.contains(&name(&source)))
+            && template_copy_operands(raw).is_some_and(|(source, _)| {
+                let source = name(&source);
+                !written.contains(&source)
+                    && !unread
+                        .iter()
+                        .any(|raw| raw.to_lowercase().contains(&source))
+            })
     });
     fresh
 }
@@ -3280,10 +3325,10 @@ mod tests {
     // --- A template copy onto a missing `.env` (cadence-hooks#1761) ---
 
     /// `app/` and `other/` hold templates; `other/` also has a real `.env`.
-    fn template_dirs() -> cadence_hooks_core::git_fixtures::Scratch {
+    fn template_dirs(tag: &str) -> cadence_hooks_core::git_fixtures::Scratch {
         let scratch = cadence_hooks_core::git_fixtures::Scratch::outside_checkout(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/secretwrites-scratch"),
-            "template-copy",
+            tag,
         );
         for dir in ["app", "other"] {
             let dir = scratch.path().join(dir);
@@ -3307,7 +3352,7 @@ mod tests {
 
     #[test]
     fn a_template_copy_onto_a_missing_env_is_allowed() {
-        let scratch = template_dirs();
+        let scratch = template_dirs("template-fresh");
         let app = scratch.path().join("app");
         let absolute = format!("cp {0}/.env.example {0}/.env", app.display());
         for command in [
@@ -3317,6 +3362,8 @@ mod tests {
             "cp --no-clobber example.env .env",
             "cp '.env.example' \".env\"",
             "[ -f .env ] || cp .env.example .env",
+            "[ -f .env.example ] && cp .env.example .env",
+            "cat .env.example && cp .env.example .env",
             "if [ ! -f .env ]; then cp .env.example .env; fi",
             "cp .env.example .env && cp .env.example .env.local && npm install",
             "cd ../app && cp .env.example .env",
@@ -3332,7 +3379,7 @@ mod tests {
 
     #[test]
     fn a_template_copy_over_an_existing_env_blocks() {
-        let scratch = template_dirs();
+        let scratch = template_dirs("template-existing");
         let app = scratch.path().join("app");
         let other = scratch.path().join("other");
         for command in ["cp .env.example .env", "cp -n .env.example .env"] {
@@ -3347,6 +3394,15 @@ mod tests {
             "sh -c 'cd ../other && cp .env.example .env'",
             "cp .env.example .env; sh -c 'cd ../other && cp .env.example .env'",
             "env -C ../other cp .env.example .env",
+            // A directory change the walk does not follow.
+            "out=$(cd ../other && cp -v .env.example .env) && echo \"$out\"",
+            "cp .env.example .env; echo `cd ../other && cp .env.example .env`",
+            "cat <(cd ../other && cp .env.example .env)",
+            "for i in 1 2; do cp .env.example .env; cd ../other; done",
+            "while true; do cp .env.example .env; cd ../other; done",
+            "(for i in 1 2; do cp .env.example .env; cd ../other; done)",
+            "setup() { cp .env.example .env; }; cd ../other; setup",
+            "cp .env.example .env; bash <<'EOF'\ncd ../other\ncp .env.example .env\nEOF",
         ] {
             assert_eq!(outcome_in(&app, command), Outcome::Block, "{command}");
         }
@@ -3355,7 +3411,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_template_copy_onto_a_symlink_blocks() {
-        let scratch = template_dirs();
+        let scratch = template_dirs("template-symlink");
         let app = scratch.path().join("app");
         std::os::unix::fs::symlink("nowhere", app.join(".env")).unwrap();
         assert_eq!(outcome_in(&app, "cp .env.example .env"), Outcome::Block);
@@ -3363,7 +3419,7 @@ mod tests {
 
     #[test]
     fn only_a_plain_template_copy_is_excused() {
-        let scratch = template_dirs();
+        let scratch = template_dirs("template-shapes");
         let app = scratch.path().join("app");
         for command in [
             // Values typed into the command, directly or through the template.
@@ -3371,6 +3427,8 @@ mod tests {
             "cp .env.example .env && echo KEY=x >> .env",
             "echo KEY=x > .env.example && cp .env.example .env",
             "sed -i s/a/b/ .env.example; cp .env.example .env",
+            "python3 -c \"open('.env.example','w').write('KEY=x')\" && cp .env.example .env",
+            "bash <<'EOF'\necho KEY=x > .env.example\nEOF\ncp .env.example .env",
             // Not a template, or one that is not there.
             "cp notes.txt .env",
             "cp .env.sample .env",
