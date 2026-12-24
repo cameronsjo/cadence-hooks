@@ -379,6 +379,33 @@ fn concurrent_log_commits_write_one_row() {
     assert_eq!(commit_rows(&f.metrics).len(), 1);
 }
 
+/// `concurrent_log_commits_write_one_row` failed on macOS with two rows, which
+/// needs two processes to unlink one marker. Keeping a second name for the file
+/// lets a second process unlink it too, on any platform.
+#[test]
+fn a_second_successful_unlink_of_the_marker_writes_no_second_row() {
+    let f = fixture();
+    let command = "git -C inner commit -m two";
+    run_metrics(
+        &f.metrics,
+        "snapshot",
+        &payload(&f, "PreToolUse", command, &f.outer),
+    );
+    let before = f.metrics.join("state").join(format!("{SESSION}.before"));
+    let kept = f.metrics.join("state").join("kept");
+    std::fs::hard_link(&before, &kept).unwrap();
+    git(&f.inner, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let post = payload(&f, "PostToolUse", command, &f.outer);
+    run_metrics(&f.metrics, "log-commit", &post);
+    assert_eq!(commit_rows(&f.metrics).len(), 1);
+    // A racing process reads the ledger before that row lands. Without this the
+    // second run finds no new usage and writes nothing whatever it claims.
+    std::fs::remove_file(f.metrics.join("commits.jsonl")).unwrap();
+    std::fs::rename(&kept, &before).unwrap();
+    run_metrics(&f.metrics, "log-commit", &post);
+    assert!(commit_rows(&f.metrics).is_empty());
+}
+
 /// The command removed the directory the snapshot read. git given a missing
 /// directory would run in the hook process's own, so no row is written.
 #[test]

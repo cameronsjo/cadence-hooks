@@ -746,6 +746,41 @@ impl BeforeMarker {
     }
 }
 
+/// Take the state marker at `path` for this process alone: its text, with the
+/// file removed, or `None` when it is missing, already taken, or being taken.
+///
+/// A successful unlink does not prove a claim. On macOS, two `log-commit`
+/// processes racing for one marker both wrote a row, which needs both unlinks
+/// to report success. So the claim is a lock on the open file, and the winner
+/// empties the file before unlinking it: a process that opened it earlier and
+/// gets the lock later reads nothing.
+///
+/// The lock is only tried, never waited for, so a hook cannot hang on it. Where
+/// the filesystem has no locks, emptying and unlinking still decide.
+pub(crate) fn take_state_marker(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).ok()?;
+    if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    if text.is_empty() {
+        return None;
+    }
+    // A failed truncate leaves the unlink as the claim.
+    let _ = file.set_len(0);
+    std::fs::remove_file(path).ok()?;
+    Some(text)
+}
+
 /// Whether two directories are in one repository, any of its worktrees
 /// included. `false` when they differ and either is in no readable repo. Reads
 /// files only; it never runs git.
@@ -1354,6 +1389,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// The second name stands in for a racing process whose unlink of the same
+    /// file also succeeds.
+    #[test]
+    fn a_state_marker_is_taken_once_even_when_a_second_unlink_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s1.before");
+        let racing = tmp.path().join("racing.before");
+        std::fs::write(&path, "abc").unwrap();
+        std::fs::hard_link(&path, &racing).unwrap();
+
+        assert_eq!(take_state_marker(&path).as_deref(), Some("abc"));
+        assert!(!path.exists());
+        assert_eq!(take_state_marker(&racing), None);
+        assert_eq!(take_state_marker(&path), None);
+    }
+
+    #[test]
+    fn a_state_marker_another_process_is_taking_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s1.before");
+        std::fs::write(&path, "abc").unwrap();
+        let holder = std::fs::File::open(&path).unwrap();
+        holder.lock().unwrap();
+
+        // Returns at once instead of waiting for the holder.
+        assert_eq!(take_state_marker(&path), None);
+        drop(holder);
+        assert_eq!(take_state_marker(&path).as_deref(), Some("abc"));
+    }
 
     #[test]
     fn before_marker_parses_each_shape() {
