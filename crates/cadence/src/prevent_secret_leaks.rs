@@ -1127,7 +1127,7 @@ fn peel_env<'a>(tokens: &'a [&'a str]) -> Option<EnvPeel<'a>> {
 /// - `env -S 'cd /x; …'`, which the `-S` posture stops the walk on — measured,
 ///   it does not chdir on macOS anyway.
 ///
-fn command_changes_directory(command: &str) -> bool {
+pub(crate) fn command_changes_directory(command: &str) -> bool {
     // The runner search reads the RAW segments first, before wrapper
     // expansion: `su - root -c 'cat .envrc'` and `sudo -D /x sh -c '…'` hand
     // the read to a `-c` string that expansion splits into a segment of its
@@ -3531,7 +3531,7 @@ fn bash_leaks_secrets(
 /// `path`) — NOT [`HookInput::file_path`], whose normalization strips trailing
 /// whitespace, converts backslashes, and removes null bytes. The carve-out must
 /// classify the exact file the Read/Grep tool opens, not a normalized sibling.
-fn raw_file_path(input: &HookInput) -> Option<&str> {
+pub(crate) fn raw_file_path(input: &HookInput) -> Option<&str> {
     let ti = input.tool_input.as_ref()?;
     ti.file_path.as_deref().or(ti.path.as_deref())
 }
@@ -3542,19 +3542,9 @@ fn raw_file_path(input: &HookInput) -> Option<&str> {
 /// literal tool-input path, as for the `.envrc` carve-out; a relative one
 /// resolves against the session's `cwd`.
 fn listed_read_allowed(raw_path: Option<&str>, cwd: Option<&str>) -> bool {
-    let Some(raw) = raw_path else {
-        return false;
-    };
-    let path = Path::new(raw);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match cwd {
-            Some(dir) => Path::new(dir).join(path),
-            None => return false,
-        }
-    };
-    crate::secret_name_exceptions::published_listing(&resolved)
+    raw_path
+        .and_then(|raw| crate::secret_name_exceptions::resolve(raw, cwd))
+        .is_some_and(|path| crate::secret_name_exceptions::published_listing(&path))
 }
 
 /// The Bash form of [`listed_read_allowed`]. A relative operand after a `cd`

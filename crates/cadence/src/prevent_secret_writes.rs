@@ -4,10 +4,14 @@
 //! Blocks Bash commands that redirect to a `.env`-family file or hand one to
 //! a writer verb (`tee`, `cp`/`mv`/`install`/`ln`, `dd`, `truncate`, `touch`,
 //! `rm`/`shred`/`unlink`) (#76, #816), behind any command runner core peels.
-//! Safe templates (.env.example, .env.test) are always allowed.
+//! Safe templates (.env.example, .env.test) are always allowed, and so is a
+//! `<stem>.env` the published `.cadence/secret-name-exceptions` lists (#1905).
 
 use crate::forgectl_hint::{HintKind, with_forgectl_hint};
-use crate::prevent_secret_leaks::{argv_program_opens, unquoted_substitution_bodies};
+use crate::prevent_secret_leaks::{
+    argv_program_opens, command_changes_directory, raw_file_path, unquoted_substitution_bodies,
+};
+use crate::secret_name_exceptions::{listed_for_edit, listing_hint, resolve};
 use crate::secret_patterns::{
     Filename, ProgramOpen, curl_write_targets, envrc_carveout_allows, is_ambiguous, is_blocked,
     is_dangerous_secret_token_at, is_safe_template, is_secret_scan_exempt, scan_secret_values,
@@ -20,6 +24,7 @@ use cadence_hooks_core::shell::{
     tokenize, unescape_word,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput};
+use std::path::Path;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
@@ -621,7 +626,7 @@ fn find_writes(args: &[String]) -> bool {
 /// suite that reads as a predicate table; production takes the matched token.
 #[cfg(test)]
 fn bash_targets_env_file(command: &str) -> bool {
-    matched_secret_write_target(command).is_some()
+    matched_secret_write_target(command, None).is_some()
 }
 
 /// The first deny-set file this command would write or delete, or `None`.
@@ -632,12 +637,50 @@ fn bash_targets_env_file(command: &str) -> bool {
 /// without a second parse that could disagree with the first. The token is
 /// used only for that classification; it is never echoed into the message,
 /// because it comes out of the agent's own command text.
-fn matched_secret_write_target(command: &str) -> Option<String> {
-    matched_secret_write_target_at(command, 0)
+///
+/// A target the repository's published exceptions list names is passed over
+/// ([`listed_write_allowed`]).
+fn matched_secret_write_target(command: &str, cwd: Option<&str>) -> Option<String> {
+    let has_cd = std::cell::LazyCell::new(|| command_changes_directory(command));
+    matched_secret_write_target_at(command, 0, &|segment, target| {
+        listed_write_allowed(segment, target, cwd, || *has_cd)
+    })
+}
+
+/// May this segment write `target` because the repository's published
+/// exceptions list names it (#1905)?
+///
+/// A relative target after a `cd` in the same command is not resolved, so it
+/// keeps blocking, as for reads (#308). So does a segment that names another
+/// secret file: `cp .env deploy/pins.env` would put the secret in a file a
+/// push then publishes.
+fn listed_write_allowed(
+    segment: &str,
+    target: &str,
+    cwd: Option<&str>,
+    command_has_cd: impl Fn() -> bool,
+) -> bool {
+    let listed = |word: &str| {
+        word.to_ascii_lowercase().ends_with(".env")
+            && resolve(word, cwd).is_some_and(|path| listed_for_edit(&path))
+            && (Path::new(word).is_absolute() || !command_has_cd())
+    };
+    listed(target)
+        && tokenize(segment)
+            .iter()
+            // `>x.env` and `A>x.env` are one word here; the file follows the
+            // last operator.
+            .filter_map(|word| word.rsplit(['>', '<']).next())
+            .filter(|word| is_dangerous_secret_token_at(word, Filename::Known))
+            .all(|word| word == target || listed(word))
 }
 
 /// [`matched_secret_write_target`] at a program-command nesting depth.
-fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String> {
+fn matched_secret_write_target_at(
+    command: &str,
+    depth: usize,
+    listed: &dyn Fn(&str, &str) -> bool,
+) -> Option<String> {
     // No raw-substring prefilter here, deliberately (#655). A quote-split
     // target (`.en''v`) resolves to `.env` only AFTER tokenizing, so any gate
     // that reads the raw command text vetoes the resolver that would have
@@ -657,14 +700,14 @@ fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String>
             // Every token here is a redirection target or a writer verb's
             // operand, so the shell has already told us it names a file — the
             // `<name>.env` shape applies without further qualification.
-            .find(|t| is_dangerous_secret_token_at(t, Filename::Known))
+            .find(|t| is_dangerous_secret_token_at(t, Filename::Known) && !listed(&segment, t))
         {
             return Some(target);
         }
         if depth < PROGRAM_COMMAND_DEPTH
             && let Some(target) = program_commands(&segment)
                 .iter()
-                .find_map(|inner| matched_secret_write_target_at(inner, depth + 1))
+                .find_map(|inner| matched_secret_write_target_at(inner, depth + 1, listed))
         {
             return Some(target);
         }
@@ -745,11 +788,20 @@ impl Check for SecretWritesGuard {
                     if envrc_carveout_allows(filename, input.effective_content().as_deref()) {
                         return CheckResult::allow();
                     }
+                    // The content scan above has already run, so a live
+                    // credential blocks in a listed file too.
+                    if raw_file_path(input)
+                        .and_then(|raw| resolve(raw, input.cwd.as_deref()))
+                        .is_some_and(|file| listed_for_edit(&file))
+                    {
+                        return CheckResult::allow();
+                    }
 
                     let blocked = with_forgectl_hint(
                         format!(
                             "🚫 BLOCKED: '{filename}' is a protected file (secrets/credentials). \
-                             Modify manually outside Claude Code."
+                             Modify manually outside Claude Code.{}",
+                            listing_hint(filename)
                         ),
                         HintKind::Write,
                         Some(&path),
@@ -775,7 +827,7 @@ impl Check for SecretWritesGuard {
                     return CheckResult::allow();
                 };
 
-                if let Some(target) = matched_secret_write_target(command) {
+                if let Some(target) = matched_secret_write_target(command, input.cwd.as_deref()) {
                     // The matched target classifies the shape; it is never
                     // rendered. The hint's path is the literal `<path>`
                     // placeholder, so nothing derived from the command text
@@ -809,6 +861,9 @@ impl Check for SecretWritesGuard {
                             "\nNote: a pure-loader .envrc (dotenv, source_env, use …, layout …, watch_file lines only) can be written with the Write tool instead.",
                         );
                     }
+                    // The hint is fixed text: the target only decides whether
+                    // it shows.
+                    message.push_str(&listing_hint(target.rsplit('/').next().unwrap_or(&target)));
                     let blocked =
                         with_forgectl_hint(message, HintKind::Write, None, &target, self.detect);
                     return CheckResult::block(format!(
@@ -828,6 +883,104 @@ impl Check for SecretWritesGuard {
 mod tests {
     use super::*;
     use cadence_hooks_core::test_builders::make_bash;
+
+    // #1905: a pins file the repository's published exceptions list names can
+    // be edited; nothing else changes.
+    mod listed_pins {
+        use super::*;
+        use crate::secret_name_exceptions::EXCEPTIONS_FILE;
+        use crate::secret_name_exceptions::fixtures::{PINS, PINS_BODY, fixture, write};
+        use cadence_hooks_core::Outcome;
+        use cadence_hooks_core::test_builders::{make_bash_with_cwd, make_edit, make_write};
+
+        fn outcome(input: &HookInput) -> Outcome {
+            SecretWritesGuard { detect: || false }.run(input).outcome
+        }
+
+        #[test]
+        fn a_listed_pins_file_can_be_edited_again_and_again() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let cwd = fx.work.to_str().unwrap();
+            let abs = fx.work.join(PINS).to_string_lossy().replace('\\', "/");
+            for _ in 0..2 {
+                assert_eq!(outcome(&make_edit(&abs, "1.0.0", "1.1.0")), Outcome::Allow);
+                assert_eq!(outcome(&make_write(&abs, "A=2\n")), Outcome::Allow);
+                for cmd in [
+                    format!("sed -i 's/1.0.0/1.1.0/' {PINS}"),
+                    format!("echo A=2 > {PINS}"),
+                    format!("echo A=2 >>{PINS}"),
+                    format!("cp {PINS} {PINS}"),
+                    format!("echo A=2 | tee {abs}"),
+                    format!("cd /tmp && echo A=2 > {abs}"),
+                ] {
+                    assert_eq!(
+                        outcome(&make_bash_with_cwd(&cmd, cwd)),
+                        Outcome::Allow,
+                        "{cmd}"
+                    );
+                }
+                // The second round sees a file that no longer matches its
+                // pushed copy.
+                write(&fx.work, &[(PINS, "CHART_VERSION=1.1.0\n")]);
+            }
+        }
+
+        #[test]
+        fn everything_else_still_blocks() {
+            let listed = format!("{PINS}\n.env\nproduction.env\n");
+            let fx = fixture(&[
+                (PINS, PINS_BODY),
+                (".env", "A=1\n"),
+                ("production.env", "A=1\n"),
+                ("other.env", "A=1\n"),
+                (EXCEPTIONS_FILE, &listed),
+            ]);
+            let cwd = fx.work.to_str().unwrap();
+            for cmd in [
+                "echo A=2 > .env".to_string(),
+                "echo A=2 > production.env".to_string(),
+                "echo A=2 > other.env".to_string(),
+                "echo A=2 > deploy/new.env".to_string(),
+                format!("cp .env {PINS}"),
+                format!("echo A=2 | tee {PINS} other.env"),
+                format!("echo A=2 > {PINS}; rm .env"),
+                format!("cd deploy && echo A=2 > ../{PINS}"),
+            ] {
+                assert_eq!(
+                    outcome(&make_bash_with_cwd(&cmd, cwd)),
+                    Outcome::Block,
+                    "{cmd}"
+                );
+            }
+            for name in [".env", "production.env", "other.env"] {
+                let path = fx.work.join(name);
+                let edit = make_edit(path.to_str().unwrap(), "A=1", "A=2");
+                assert_eq!(outcome(&edit), Outcome::Block, "{name}");
+            }
+            // A live credential blocks in a listed file too.
+            let token = format!("ghp_{}", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5");
+            let path = fx.work.join(PINS);
+            let edit = make_edit(path.to_str().unwrap(), "A=1", &format!("GH={token}"));
+            assert_eq!(outcome(&edit), Outcome::Block);
+        }
+
+        #[test]
+        fn an_unpublished_entry_blocks_and_the_message_names_the_list() {
+            let fx = fixture(&[(PINS, PINS_BODY)]);
+            write(&fx.work, &[(EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            let guard = SecretWritesGuard { detect: || false };
+            let edit = guard.run(&make_edit(path.to_str().unwrap(), "A=1", "A=2"));
+            let bash = guard.run(&make_bash_with_cwd(
+                &format!("echo A=2 > {PINS}"),
+                fx.work.to_str().unwrap(),
+            ));
+            for r in [edit, bash] {
+                assert_eq!(r.outcome, Outcome::Block);
+                assert!(r.message.unwrap_or_default().contains(EXCEPTIONS_FILE));
+            }
+        }
+    }
 
     #[test]
     fn env_files_blocked() {
