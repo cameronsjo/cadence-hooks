@@ -242,3 +242,14 @@ A redirect glued to an operand of `rm`, `tee`, `shred` or `unlink` SHALL end the
 #### Scenario: A cell that already holds a token
 - **WHEN** a NotebookEdit changes another line of a cell that already holds a GitHub token
 - **THEN** the hook allows
+
+### Requirement: Which notebook lines count as added
+When it compares a cell with the source it replaces, `prevent-secret-writes` SHALL ignore indentation and count repeats, so another copy of a held line is added. When key text is added inside a PEM private-key block, the whole block SHALL count as added.
+
+#### Scenario: A second copy of a held token
+- **WHEN** a NotebookEdit repeats a line of the cell that holds a GitHub token
+- **THEN** the hook exits 2
+
+#### Scenario: A swapped private key
+- **WHEN** a NotebookEdit replaces the body of a PEM private key in a cell and keeps its BEGIN line
+- **THEN** the hook exits 2

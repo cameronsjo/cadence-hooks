@@ -21,7 +21,7 @@ use cadence_hooks_core::shell::{
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
@@ -694,19 +694,78 @@ impl Default for SecretWritesGuard {
 }
 
 /// The text a NotebookEdit adds: the lines of the new cell source that the
-/// replaced cell does not already hold.
+/// replaced cell does not already hold, plus the whole of any private-key
+/// block that gains key text.
 ///
 /// The payload always carries the whole cell, so scanning all of it would
 /// block an unrelated change to a cell that already holds a secret. A replaced
-/// secret sits on a changed line, so it is still scanned.
+/// token sits on a changed line, so it is still scanned. Lines are compared
+/// without their indentation and counted, so a second copy of a held line is
+/// added text. A swapped private key changes only its body, and only its
+/// header matches the scan, so the header is scanned with the new body.
 fn notebook_added_text(input: &HookInput) -> Option<String> {
     let new = input.notebook_new_source()?;
     let Some(old) = input.notebook_replaced_source() else {
         return Some(new.to_string());
     };
-    let held: HashSet<&str> = old.lines().collect();
-    let added: Vec<&str> = new.lines().filter(|line| !held.contains(line)).collect();
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for line in old.lines() {
+        *held.entry(line.trim()).or_default() += 1;
+    }
+    let lines: Vec<&str> = new.lines().collect();
+    let mut added: Vec<bool> = lines
+        .iter()
+        .map(|line| match held.get_mut(line.trim()) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    for start in 0..lines.len() {
+        let end = start + private_key_block_len(&lines[start..]);
+        if (start..end).any(|i| added[i] && is_key_text(lines[i])) {
+            added[start..end].fill(true);
+        }
+    }
+    let added: Vec<&str> = lines
+        .into_iter()
+        .zip(added)
+        .filter_map(|(line, added)| added.then_some(line))
+        .collect();
     Some(added.join("\n"))
+}
+
+/// How many of `lines` the PEM private key opening on the first one spans: to
+/// its END line, or through the key text right under the header when it has
+/// none. 0 when no private key opens there.
+fn private_key_block_len(lines: &[&str]) -> usize {
+    let Some((header, body)) = lines.split_first() else {
+        return 0;
+    };
+    if !(header.contains("-----BEGIN ") && header.contains("PRIVATE KEY-----")) {
+        return 0;
+    }
+    let boundary = body
+        .iter()
+        .position(|line| line.contains("-----BEGIN ") || line.contains("-----END "));
+    match boundary {
+        Some(i) if body[i].contains("-----END ") => i + 2,
+        _ => 1 + body.iter().take_while(|line| is_key_text(line)).count(),
+    }
+}
+
+/// Could `line` be a line of a PEM body, bare or as a string literal? One
+/// unbroken base64 word. Code between two PEM markers is not.
+fn is_key_text(line: &str) -> bool {
+    let quoting = |c: char| c.is_whitespace() || "\"'`,+()#\\".contains(c);
+    let word = line.trim_matches(quoting);
+    let word = word.strip_suffix("\\n").unwrap_or(word);
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(c))
 }
 
 impl Check for SecretWritesGuard {
@@ -993,6 +1052,97 @@ mod tests {
         ] {
             let input = make_notebook_edit(path.to_str().unwrap(), Some("c1"), mode, &source);
             assert_eq!(verdict(&input).0, want, "{why}");
+        }
+    }
+
+    /// The verdict on replacing a cell that holds `old` with `new`.
+    fn replace_cell(old: &str, new: &str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        let notebook = serde_json::json!({"cells": [{"id": "c1", "source": old}]});
+        std::fs::write(&path, notebook.to_string()).unwrap();
+        verdict(&make_notebook_edit(
+            path.to_str().unwrap(),
+            Some("c1"),
+            "replace",
+            new,
+        ))
+        .0
+    }
+
+    #[test]
+    fn notebook_edit_counts_copies_of_a_held_token_line() {
+        let line = format!("a = '{}'", token());
+        let twice = format!("{line}\n{line}");
+        assert_eq!(replace_cell(&line, &twice), Outcome::Block);
+        assert_eq!(replace_cell(&twice, &twice), Outcome::Allow);
+        assert_eq!(replace_cell(&twice, &line), Outcome::Allow);
+    }
+
+    #[test]
+    fn notebook_edit_may_reindent_a_held_token_line() {
+        let line = format!("a = '{}'", token());
+        let indented = format!("if x:\n    {line}");
+        assert_eq!(replace_cell(&line, &indented), Outcome::Allow);
+        assert_eq!(
+            replace_cell(&line, &format!("{indented}\n    {line}")),
+            Outcome::Block
+        );
+    }
+
+    #[test]
+    fn notebook_edit_that_changes_a_private_key_body() {
+        let header = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+        let footer = format!("-----END RSA {} KEY-----", "PRIVATE");
+        let body = |c: &str| format!("{}\n{}", c.repeat(64), c.repeat(20));
+        let key = |c| format!("k = \"\"\"{header}\n{}\n{footer}\"\"\"\nx = 1", body(c));
+        let literal = |c: &str| {
+            format!(
+                "k = (\"{header}\\n\"\n  \"{}\\n\"\n  \"{footer}\")",
+                c.repeat(64)
+            )
+        };
+        let code = |middle| format!("a = s.find('{header}')\n{middle}\nb = s.find('{footer}')");
+        for (why, old, new, want) in [
+            ("a key swap", key("A"), key("B"), Outcome::Block),
+            (
+                "a key swap in string literals",
+                literal("A"),
+                literal("B"),
+                Outcome::Block,
+            ),
+            (
+                "a body pasted under a bare header",
+                format!("{header}\nx = 1"),
+                format!("{header}\n{}\nx = 1", body("B")),
+                Outcome::Block,
+            ),
+            (
+                "a line outside the key",
+                key("A"),
+                key("A").replace("x = 1", "x = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "a line after a header with no key",
+                format!("s.find('{header}')\nx = 1"),
+                format!("s.find('{header}')\nx = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "code between two markers",
+                code("s = s.strip()"),
+                code("s = s.lstrip()"),
+                Outcome::Allow,
+            ),
+            (
+                "taking the body out",
+                key("A"),
+                key("A").replace(&body("A"), "..."),
+                Outcome::Allow,
+            ),
+        ] {
+            assert_eq!(replace_cell(&old, &new), want, "{why}");
         }
     }
 
