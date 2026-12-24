@@ -9,15 +9,18 @@
 //! - `billed`: the ids of the messages the session's commit rows counted
 //!   tokens for, one per line, appended per commit. A message with lines on
 //!   both sides of a commit is then billed once (cameronsjo/cadence-hooks#1786).
+//!   Unlike the others it needs no `count` and outlives `SessionEnd`, because a
+//!   resumed session has neither.
 //!
 //! `log-session-start` creates an empty `count` when a session starts fresh
 //! (`source` `startup` or `clear`), so a session that never commits reads as
 //! zero without a ledger read. Any other session (started before this state
 //! existed, a resume after its SessionEnd, a `compact`, no `source`) has no
 //! `count`; `record` never creates one, and its readers fall back to the
-//! bounded ledger read. `log-session` removes the directory at `SessionEnd`, after
-//! reading it. Every step is fail-open (ADR-0001): a write that fails leaves
-//! the fallback in charge.
+//! bounded ledger read. `log-session` clears the directory at `SessionEnd`, after
+//! reading it, and leaves only `billed`, which `metrics rotate` sweeps once
+//! untouched for 7 days. Every step is fail-open (ADR-0001): a write that fails
+//! leaves the fallback in charge.
 
 use crate::common;
 use std::collections::HashSet;
@@ -114,8 +117,9 @@ pub fn record_with_offset(
     }
 }
 
-/// Remember the messages a commit row counted tokens for. Like [`record`], only
-/// for a session whose counter [`start`] created.
+/// Remember the messages a commit row counted tokens for. Unlike [`record`],
+/// also for a session with no counter: a resumed one bills commits too, and
+/// `billed` alone creates no counter, so the ledger fallback still applies.
 pub fn record_billed(state_dir: &Path, session_id: &str, ids: &[String]) {
     let Some(dir) = session_dir(state_dir, session_id) else {
         return;
@@ -126,7 +130,7 @@ pub fn record_billed(state_dir: &Path, session_id: &str, ids: &[String]) {
         .filter(|id| !id.is_empty() && !id.contains(['\n', '\r']))
         .map(|id| format!("{id}\n"))
         .collect();
-    if lines.is_empty() || count(state_dir, session_id).is_none() {
+    if lines.is_empty() || common::create_private_dir(&dir).is_err() {
         return;
     }
     if let Ok(mut file) = open_count(&dir.join(BILLED_FILE), true) {
@@ -141,6 +145,30 @@ pub fn billed_ids(state_dir: &Path, session_id: &str) -> HashSet<String> {
         .and_then(|dir| read_tail_nofollow(&dir.join(BILLED_FILE), BILLED_READ_BYTES).ok())
         .map(|text| text.lines().map(String::from).collect())
         .unwrap_or_default()
+}
+
+/// Clear the session's commit state at `SessionEnd`, all but `billed`: a resume
+/// of the session must not bill those messages again. With no `billed` file the
+/// whole directory goes.
+pub fn end(state_dir: &Path, session_id: &str) {
+    let Some(dir) = session_dir(state_dir, session_id) else {
+        return;
+    };
+    // `symlink_metadata`, so a symlink is removed and never cleared through.
+    let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+    let has_billed = std::fs::symlink_metadata(dir.join(BILLED_FILE)).is_ok_and(|m| m.is_file());
+    if !(is_dir && has_billed) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() != BILLED_FILE {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Read the cached transcript byte offset for `expected_message_id`, if one
@@ -291,19 +319,58 @@ mod tests {
     }
 
     #[test]
-    fn billed_ids_accumulate_and_need_a_counter() {
+    fn billed_ids_accumulate_and_create_no_counter() {
         let tmp = tempfile::tempdir().unwrap();
         let ids = |ids: &[&str]| ids.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        record_billed(tmp.path(), "s1", &ids(&["m0"]));
-        assert!(!tmp.path().join("commits").exists(), "no counter, no state");
+        record_billed(tmp.path(), "s1", &[]);
+        assert!(!tmp.path().join("commits").exists(), "no ids, no state");
         assert!(billed_ids(tmp.path(), "s1").is_empty());
 
-        start(tmp.path(), "s1");
         record_billed(tmp.path(), "s1", &ids(&["m1", "", "bad\nid"]));
         record_billed(tmp.path(), "s1", &ids(&["m2"]));
+        assert_eq!(count(tmp.path(), "s1"), None);
+        assert_eq!(last_message_id(tmp.path(), "s1"), LastMessage::Unknown);
         let want: HashSet<String> = ids(&["m1", "m2"]).into_iter().collect();
         assert_eq!(billed_ids(tmp.path(), "s1"), want);
         assert!(billed_ids(tmp.path(), "../s1").is_empty());
+    }
+
+    #[test]
+    fn the_end_keeps_only_the_billed_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let billed = ["m1".to_string()];
+        for session in ["s1", "s2"] {
+            start(tmp.path(), session);
+            record_with_offset(tmp.path(), session, Some("m1"), Some(9));
+            record_billed(tmp.path(), session, &billed);
+        }
+        end(tmp.path(), "s1");
+        let left: Vec<_> = std::fs::read_dir(tmp.path().join("commits/s1"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [BILLED_FILE]);
+        assert_eq!(billed_ids(tmp.path(), "s1"), HashSet::from(billed));
+        assert_eq!(last_message_id(tmp.path(), "s1"), LastMessage::Unknown);
+        assert_eq!(count(tmp.path(), "s2"), Some(1), "another session is left");
+
+        start(tmp.path(), "s3");
+        end(tmp.path(), "s3");
+        assert!(!tmp.path().join("commits/s3").exists(), "nothing billed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_end_does_not_clear_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        for file in [BILLED_FILE, "keep"] {
+            std::fs::write(other.path().join(file), "x").unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join("commits")).unwrap();
+        std::os::unix::fs::symlink(other.path(), tmp.path().join("commits/s1")).unwrap();
+        end(tmp.path(), "s1");
+        assert!(other.path().join("keep").exists());
     }
 
     #[test]

@@ -574,11 +574,13 @@ fn log_commit_without_a_counter_uses_the_ledger_and_creates_none() {
     let rows = commit_rows(&metrics);
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[1]["sinceMarker"], "m1");
-    assert!(
-        !metrics
-            .join("state/commits/00000000-0000-4000-8000-000000000010")
-            .exists()
-    );
+    // Only the billed ids are kept, so a later commit still reads the ledger.
+    let state = metrics.join("state/commits/00000000-0000-4000-8000-000000000010");
+    let left: Vec<_> = std::fs::read_dir(state)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["billed"]);
 }
 
 /// A row that fails to write leaves the counter where it was.
@@ -871,20 +873,37 @@ fn hook_runs_roll_up_onto_the_session_row() {
 /// second range repeats `m1`, which is not its marker (`m2` is).
 #[test]
 fn a_message_split_by_a_commit_is_billed_once() {
+    split_messages_are_billed_once("00000000-0000-4000-8000-000000000020", &[]);
+}
+
+/// The same after a resume, which has no commit counter: an id billed before
+/// the resume (range 1) or since it (range 3) is not billed again.
+#[test]
+fn a_message_split_by_a_commit_is_billed_once_after_a_resume() {
+    split_messages_are_billed_once("00000000-0000-4000-8000-000000000021", &[1]);
+    split_messages_are_billed_once("00000000-0000-4000-8000-000000000022", &[1, 3]);
+}
+
+/// Commit after each of four ranges, ending and resuming the session before
+/// the ranges in `resume_before`, and compare the rows with the session's.
+fn split_messages_are_billed_once(session: &str, resume_before: &[usize]) {
     let dir = tempfile::tempdir().expect("tempdir");
     let (metrics, repo) = (dir.path().join("metrics"), dir.path().join("repo"));
     let transcript = dir.path().join("transcript.jsonl");
     git_repo(&repo);
-    let start = with_source(
-        &session_payload(
-            "00000000-0000-4000-8000-000000000020",
-            "SessionStart",
-            &transcript,
-            None,
-        ),
-        "startup",
-    );
-    run_metrics(&metrics, "log-session-start", &start);
+    let start = |source: &str| {
+        let payload = session_payload(session, "SessionStart", &transcript, None);
+        run_metrics(
+            &metrics,
+            "log-session-start",
+            &with_source(&payload, source),
+        );
+    };
+    let end = || {
+        let payload = session_payload(session, "SessionEnd", &transcript, Some("other"));
+        run_metrics(&metrics, "log-session", &payload);
+    };
+    start("startup");
 
     let line = |id: &str| {
         format!(
@@ -894,35 +913,28 @@ fn a_message_split_by_a_commit_is_billed_once() {
     let mut text = String::new();
     // The third range repeats its marker `m3` after the new `m4`. The last holds
     // only repeats: it keeps its row, at zero cost.
-    for range in [["m1", "m2"], ["m1", "m3"], ["m4", "m3"], ["m2", "m1"]] {
+    let ranges = [["m1", "m2"], ["m1", "m3"], ["m4", "m3"], ["m2", "m1"]];
+    for (i, range) in ranges.into_iter().enumerate() {
+        if resume_before.contains(&i) {
+            end();
+            start("resume");
+        }
         text.extend(range.map(line));
         std::fs::write(&transcript, &text).unwrap();
-        commit_and_log(
-            &metrics,
-            &repo,
-            "00000000-0000-4000-8000-000000000020",
-            &transcript,
-        );
+        commit_and_log(&metrics, &repo, session, &transcript);
     }
     let rows = commit_rows(&metrics);
     let tokens: Vec<_> = rows.iter().map(|r| r["tokens"]["input"].clone()).collect();
     assert_eq!(tokens, [2_000_000, 1_000_000, 1_000_000, 0], "{rows:?}");
 
-    let end = session_payload(
-        "00000000-0000-4000-8000-000000000020",
-        "SessionEnd",
-        &transcript,
-        Some("other"),
-    );
-    run_metrics(&metrics, "log-session", &end);
-    let session: serde_json::Value = serde_json::from_str(
-        std::fs::read_to_string(metrics.join("sessions.jsonl"))
-            .expect("session row")
-            .trim(),
-    )
-    .expect("parse");
+    end();
+    // A resumed session has a row per SessionEnd; the latest is its cost.
+    let sessions = std::fs::read_to_string(metrics.join("sessions.jsonl")).expect("session row");
+    let last: serde_json::Value =
+        serde_json::from_str(sessions.lines().last().unwrap()).expect("parse");
+    assert_eq!(last["commits"], 4, "every commit is counted");
     let commits: f64 = rows.iter().map(|r| r["costUsd"].as_f64().unwrap()).sum();
-    let session_cost = session["costUsd"].as_f64().unwrap();
+    let session_cost = last["costUsd"].as_f64().unwrap();
     assert!(session_cost > 0.0);
     assert!(
         (commits - session_cost).abs() < 1e-9,
