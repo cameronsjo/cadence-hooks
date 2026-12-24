@@ -25,6 +25,9 @@
 //!   uncommitted edit: fixing the script can be the worker's job.
 //! - **Three tries.** The third failure in a row is recorded and the stop goes
 //!   through, so a check that cannot pass never traps a worker.
+//! - **A check that cannot run here.** Exit 69 (`EX_UNAVAILABLE`) says a tool the
+//!   check needs is missing. The worker cannot fix the machine, so the stop goes
+//!   through and is recorded.
 //! - **Its own deadline.** Claude Code lets a stop through silently when a Stop
 //!   hook times out, so the hook ends the check first and says so.
 //!
@@ -63,6 +66,8 @@ const SCRIPT: &str = "scripts/check.sh";
 /// Under the 600 s hooks.json timeout, with room for the git reads before the
 /// check and the record after it.
 const MAX_DEADLINE: Duration = Duration::from_secs(540);
+/// `EX_UNAVAILABLE`: the check's own word that this machine lacks a tool it needs.
+const CHECK_UNAVAILABLE: i32 = 69;
 /// Failures in a row before the stop goes through.
 const MAX_FAILURES: u32 = 3;
 const MARKER_KIND: &str = "stop-check";
@@ -921,6 +926,12 @@ impl StopCheck {
                     },
                 )?;
                 return Ok(CheckResult::allow());
+            }
+            Ended::Exited(status) if status.code() == Some(CHECK_UNAVAILABLE) => {
+                let what = format!(
+                    "says a tool it needs is missing here ({status}), so its result is unknown"
+                );
+                ("unavailable", earlier, what)
             }
             Ended::Exited(status) => {
                 let failures = earlier.saturating_add(1);

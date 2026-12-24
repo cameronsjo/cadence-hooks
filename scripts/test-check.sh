@@ -89,7 +89,7 @@ check "a clean run passes" exits 0
 check "the default runs the test suite" called "cargo test --workspace --no-fail-fast"
 check "the default base is origin/main" called "check-changelog-sections.sh origin/main"
 
-want="tools fmt clippy test check-test metrics-check-test changelog-test changes-test changes changelog openspec rea-generator openspec-localize"
+want="fmt clippy test check-test metrics-check-test changelog-test changes-test changes changelog openspec rea-generator openspec-localize"
 check "every step runs, in order" test "$(sed -n 's/^==> //p' <<<"$out" | xargs)" = "$want"
 
 run CADENCE_DISABLE=x CADENCE_ALLOW_MAIN=1 CADENCE_BYPASS=1 --
@@ -158,7 +158,11 @@ for tool in bash env git dirname basename sed xargs; do
   ln -s "$(command -v "$tool")" "$bare/$tool"
 done
 run "PATH=$bin:$bare" -- --no-test
-check "a missing shasum fails the tools step" eval 'exits 1 && lists tools && says "missing tool: shasum"'
+check "a missing tool alone exits 69 and names the steps it kept from running" \
+  eval 'exits 69 && lists check-test && lists openspec-localize && says "missing tool: shasum"'
+check "and the steps that do not need it still run" called "openspec.sh"
+run "PATH=$bin:$bare" "STUB_FAIL=cargo clippy --workspace" -- --no-test
+check "a failure beside a missing tool still exits 1" eval 'exits 1 && lists clippy'
 
 echo
 if [[ "$fails" -gt 0 ]]; then
