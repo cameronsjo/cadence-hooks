@@ -111,6 +111,7 @@ cadence-hooks --help
 ## Documentation
 
 - [docs/hooks.md](docs/hooks.md) — full hook catalog (all 45 hooks + CLI actions)
+- [docs/antigravity.md](docs/antigravity.md) — running the hooks in Google Antigravity
 - [openspec/specs/](openspec/specs/) — what each hook and CLI action does, one spec per capability; new work is proposed under `openspec/changes/`
 - [docs/configuration.md](docs/configuration.md) — `hooks.json` wiring, environment variables, the `doctor` audit, snoozing `warn-main-branch`
 - [docs/testing.md](docs/testing.md) — run any hook against a sample payload by hand, including how to tell a real binary block from a wrapper fail-open

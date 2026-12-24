@@ -56,7 +56,12 @@ fn is_bypass_exempt(first: Option<&str>, second: Option<&str>) -> bool {
         (
             Some("list" | "manifest" | "configure" | "doctor" | "try" | "migrate-config"),
             _
-        ) | (Some("session"), Some("declare" | "status" | "plans" | "timer"))
+        )
+            // Not a hook but an adapter around one: each hook it runs is a
+            // child process that applies the bypass itself. Stopped here it
+            // would print nothing, which Antigravity can read as a denial.
+            | (Some("antigravity"), _)
+            | (Some("session"), Some("declare" | "status" | "plans" | "timer"))
             // `metrics grade` and `metrics price` are CLI actions, not hooks.
             // Bypassed they would exit 0 having printed nothing, and a caller
             // piping them to `jq` reads the absent output as "no cold
@@ -86,6 +91,7 @@ fn under_claude_code() -> bool {
         .unwrap_or(false)
 }
 
+mod antigravity;
 mod bypass_report;
 mod configure;
 mod configure_guardrails;
@@ -177,6 +183,20 @@ enum Commands {
     /// (cadence/platform-drift=<baseline.json>).
     Group {
         /// Checks to run, in order, as <namespace>/<hook> (e.g. cadence/terminology)
+        #[arg(required = true, value_name = "NAMESPACE/HOOK")]
+        members: Vec<String>,
+    },
+
+    /// Run hooks for Google Antigravity, translating its hook payload and answer
+    ///
+    /// Reads Antigravity's hook JSON on stdin, runs the named hooks as Claude
+    /// Code would, and prints Antigravity's answer. Always exits 0.
+    Antigravity {
+        /// The event this entry is wired on. Needed for Antigravity releases
+        /// that do not send `hookEventName`
+        #[arg(long, value_enum, value_name = "EVENT")]
+        event: Option<antigravity::Event>,
+        /// Hooks to run, as <namespace>/<hook> (e.g. cadence/git-safety)
         #[arg(required = true, value_name = "NAMESPACE/HOOK")]
         members: Vec<String>,
     },
@@ -991,6 +1011,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         }),
         Commands::Try { .. }
         | Commands::Group { .. }
+        | Commands::Antigravity { .. }
         | Commands::List
         | Commands::Manifest { .. }
         | Commands::Configure { .. }
@@ -1796,6 +1817,21 @@ fn main() {
                 // be interpreted as "block" by the hook protocol, so every arm here
                 // fails open (exit 1) instead.
                 let installed = env!("CARGO_PKG_VERSION");
+                // The adapter must print an answer even here: Antigravity can
+                // read an empty stdout as a denial, whatever the exit code.
+                if argv_head_lossy().0.as_deref() == Some("antigravity")
+                    && !matches!(
+                        e.kind(),
+                        clap::error::ErrorKind::DisplayHelp
+                            | clap::error::ErrorKind::DisplayVersion
+                    )
+                {
+                    log_clap_failopen(installed, e.kind());
+                    antigravity::run_unparsed(format!(
+                        "cadence-hooks v{installed}: could not parse the arguments, so no hook \
+                         ran.\n\nUnderlying error: {e}"
+                    ));
+                }
                 match e.kind() {
                     // No subcommand provided — bare `cadence-hooks`, or a namespace
                     // with no hook (e.g. `cadence-hooks cadence`). This is NOT a
@@ -1981,6 +2017,7 @@ fn main() {
             ));
         }
         Commands::Group { members } => group::run(&members),
+        Commands::Antigravity { event, members } => antigravity::run(event, &members),
         Commands::List => {
             print_hook_list();
             process::exit(0);
