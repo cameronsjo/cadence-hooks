@@ -2212,7 +2212,8 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
 }
 
 /// The identity hits each `(new, old)` pair introduces: each term's matches in
-/// `new` beyond that term's matches in `old`.
+/// `new` beyond that term's matches in `old`, where a dotted spelling in `old`
+/// (`acme.widget`) offsets only dotted ones.
 ///
 /// Scan only what the edit introduces. A term already present in `old` is
 /// pre-existing: it is not this edit's doing, and blocking on it would make
@@ -2233,7 +2234,7 @@ fn introduced_identity_hits<'a>(
     let mut identity_hits: Vec<identity::IdentityHit> = Vec::new();
     for (new, old) in fragments {
         let mut by_term: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
-        for hit in identity::scan_identity_in(new, identity_list, file_path, None, scratch_cwd) {
+        for hit in identity::scan_every_term_in(new, identity_list, file_path, None, scratch_cwd) {
             by_term.entry(hit.id.clone()).or_default().push(hit);
         }
         if by_term.is_empty() {
@@ -2242,18 +2243,33 @@ fn introduced_identity_hits<'a>(
         // Count `old` with the same term matcher, so a carried-through term
         // whose case or spelling variant changed is not "introduced" (the
         // matcher is case-insensitive; a literal substring count is not).
-        let mut already: HashMap<String, usize> = HashMap::new();
+        // A dotted spelling (`acme.widget`) in `old` covers only dotted ones in
+        // `new`: rewriting it as `acme widget` introduces the plain spelling.
+        // A plain one covers either. That exchange counts every term's hit on
+        // both sides: a literal `\n` on one side merges the hits of nested
+        // terms under one id there, and only there. Plain against plain keeps
+        // the merged count.
+        let mut already: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
         if !old.is_empty() {
-            for hit in identity::scan_identity_in(old, identity_list, file_path, None, scratch_cwd)
+            for hit in
+                identity::scan_every_term_in(old, identity_list, file_path, None, scratch_cwd)
             {
-                *already.entry(hit.id).or_default() += 1;
+                already.entry(hit.id.clone()).or_default().push(hit);
             }
         }
         for (id, found) in by_term {
             // Report only the surplus — the occurrences this edit added beyond
             // what was already there.
-            let skip = already.get(&id).copied().unwrap_or(0);
-            identity_hits.extend(found.into_iter().skip(skip));
+            let (old_dotted, old_plain): (Vec<_>, Vec<_>) = already
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|h| h.dotted);
+            let (dotted, plain): (Vec<_>, Vec<_>) = found.into_iter().partition(|h| h.dotted);
+            let spare = old_plain.len().saturating_sub(plain.len());
+            let old_merged = old_plain.iter().filter(|h| !h.repeat).count();
+            identity_hits.extend(plain.into_iter().filter(|h| !h.repeat).skip(old_merged));
+            identity_hits.extend(dotted.into_iter().skip(old_dotted.len() + spare));
         }
     }
     identity_hits
@@ -5975,6 +5991,81 @@ term = "acmecorp"
     }
 
     #[test]
+    fn an_edit_counts_dotted_spellings_of_a_term_apart() {
+        let terms = "version = 1\n[[terms]]\nid = \"T1\"\nterm = \"acme widget\"\n";
+        with_terms(terms, || {
+            for (old, new, want) in [
+                ("x acme.widget", "y acme.widget", Outcome::Allow),
+                ("acme.widget", "a client", Outcome::Allow),
+                ("acme widget", "acme.widget", Outcome::Allow),
+                (
+                    "acme widget acme.widget",
+                    "acme.widget acme.widget",
+                    Outcome::Allow,
+                ),
+                ("a client", "acme.widget", Outcome::Block),
+                ("acme.widget", "acme.widget acme.widget", Outcome::Block),
+                ("acme widget", "acme widget acme.widget", Outcome::Block),
+                // Blocked before a dotted spelling matched at all, and still.
+                ("acme.widget", "acme widget", Outcome::Block),
+            ] {
+                let r = run_mcp_call(
+                    "mcp__fs__edit_file",
+                    serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                );
+                assert_eq!(r.outcome, want, "{old:?} -> {new:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn dotted_matches_do_not_disturb_the_plain_count_of_an_edit() {
+        // Two spellings under one id, in both orders, and a term whose first
+        // and last words repeat. `\n` is a literal escape, which adds the
+        // rendered view on that side only.
+        for (terms, cases) in [
+            (
+                &["acme corp", "acme"][..],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
+                ][..],
+            ),
+            (
+                &["acme", "acme corp"],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
+                ],
+            ),
+            (&["go go"], &[("go.go x", "go.go go", Outcome::Block)]),
+        ] {
+            let source = terms.iter().fold("version = 1\n".to_string(), |s, t| {
+                s + &format!("[[terms]]\nid = \"T1\"\nterm = \"{t}\"\n")
+            });
+            with_terms(&source, || {
+                for (old, new, want) in cases {
+                    let r = run_mcp_call(
+                        "mcp__fs__edit_file",
+                        serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                    );
+                    assert_eq!(r.outcome, *want, "{terms:?}: {old:?} -> {new:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn mcp_old_side_text_excuses_only_its_new_side_pair() {
         // A published sibling of an edit (a commit message, a comment) is
         // scanned in full; only `new_string` is counted against `old_string`.
@@ -7584,6 +7675,8 @@ term = "acmecorp"
             id: "T\u{1b}1".to_string(),
             snippet: "acme\u{1b}[2J\u{9b}corp\r\u{7}".to_string(),
             offset: 0,
+            dotted: false,
+            repeat: false,
         }];
         let msg = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         let hit_line = msg.lines().nth(1).expect("one hit line");
@@ -7603,6 +7696,8 @@ term = "acmecorp"
             id: "T1".to_string(),
             snippet: "acmecorp".to_string(),
             offset: 0,
+            dotted: false,
+            repeat: false,
         }];
         let batch = "Other tool calls sent in the same message";
         let block = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
@@ -7639,6 +7734,8 @@ term = "acmecorp"
             id: "T1".to_string(),
             snippet: "acmecorp".to_string(),
             offset,
+            dotted: false,
+            repeat: false,
         }];
         let lines = identity_scan_lines(text, &hits, identity::Mode::Enforce, false);
         assert_eq!(lines.len(), 2, "one header plus one hit: {lines:?}");
@@ -7685,6 +7782,8 @@ term = "acmecorp"
                 id: id.to_string(),
                 snippet: snippet.clone(),
                 offset: 0,
+                dotted: false,
+                repeat: false,
             }];
             let lines = identity_scan_lines("x", &hits, identity::Mode::Enforce, false);
             assert_eq!(lines[1], want, "id={id:?} snippet={snippet:?}");
