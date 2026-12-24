@@ -1108,6 +1108,20 @@ fn exact_shape(command: &str, segments: &[(String, Option<&'static str>)]) -> Op
         .then(|| ExactShape::ExportThenGh(value.to_string()))
 }
 
+/// The script of a command that is exactly `bash -c '<script>'` or
+/// `sh -c '<script>'`, when that script is [`ExactShape::ExportThenGh`]: the
+/// child runs it as if it were typed, so gh writes to the exported repository
+/// and not the checkout's.
+fn exporting_child_script(command: &str) -> Option<&str> {
+    let command = command.trim();
+    let script = ["bash -c '", "sh -c '"]
+        .iter()
+        .find_map(|shell| command.strip_prefix(shell))?
+        .strip_suffix('\'')?;
+    let shape = exact_shape(script, &split_segments_with_ops(script));
+    (!script.contains('\'') && matches!(shape, Some(ExactShape::ExportThenGh(_)))).then_some(script)
+}
+
 /// True when the command names `GH_HOST` only in an inline prefix on the gh
 /// invocation in `segment`, where the guard reads it as that write's host.
 /// An exported `GH_HOST` moves a bare `GH_REPO` to a host the guard does not
@@ -1799,11 +1813,18 @@ const BEFORE_SUBSHELL: &[&str] = &[
     "do", "then", "else", "elif", "while", "until", "if", "!", "time", "{",
 ];
 
+/// The redirects after a subshell's closing paren: `) 2>&1`, `) > log`.
+static REDIRECTS_AFTER_SUBSHELL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\)(?:\s*(?:\d*|&)(?:>>?|<)[&|]?\s*(?:"[^"]*"|'[^']*'|[^\s<>()'"&|;])+)+\s*$"#)
+        .expect("pattern should compile")
+});
+
 /// [`tokenize`], past a subshell's opening paren: `(gh pr create)` starts with
 /// the word `(gh` otherwise, which no `gh` test matches
 /// (cameronsjo/cadence-hooks#1642). The words in [`BEFORE_SUBSHELL`] are
 /// skipped to find the paren; a segment that opens no subshell is tokenized as
-/// written.
+/// written. Redirects on the subshell are dropped, or its closing paren would
+/// stay on gh's last word (`-R me/x)`).
 fn subshell_tokens(segment: &str) -> Vec<String> {
     let mut rest = segment.trim_start();
     while let Some((word, after)) = rest.split_once(char::is_whitespace)
@@ -1812,7 +1833,8 @@ fn subshell_tokens(segment: &str) -> Vec<String> {
         rest = after.trim_start();
     }
     if rest.starts_with('(') {
-        tokenize(strip_group_wrappers(rest))
+        let group = REDIRECTS_AFTER_SUBSHELL.replace(rest, ")");
+        tokenize(strip_group_wrappers(&group))
     } else {
         tokenize(segment)
     }
@@ -3123,6 +3145,7 @@ impl Check for GhWriteGuard {
         let Some(command) = input.command() else {
             return CheckResult::allow();
         };
+        let command = exporting_child_script(command).unwrap_or(command);
 
         // Pre-filter on a folded copy, then judge the ORIGINAL text below. A
         // lowercase-only `contains` here silently defeated the folded verb
@@ -5802,8 +5825,13 @@ mod tests {
         ];
         with_env(&repo_only, || {
             let cwd = unowned.path().to_str().expect("utf-8 path");
-            let result = GhWriteGuard.run(&input_with("(gh pr merge 5 -R cameronsjo/x)", cwd));
-            assert!(!blocks(&result), "{}", msg(&result));
+            for redirects in ["", " 2>&1", " > log", " >>\"my log\" 2>&1", " &> log"] {
+                for (repo, want) in [("cameronsjo/x", false), ("evil/x", true)] {
+                    let command = format!("(gh pr merge 5 -R {repo}){redirects}");
+                    let result = GhWriteGuard.run(&input_with(&command, cwd));
+                    assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+                }
+            }
         });
     }
 
@@ -5849,10 +5877,21 @@ mod tests {
                     &owned,
                     false,
                 ),
-                // As before: only the exact whole-command shapes drop the
-                // checkout, and an export in a child shell is none of them.
+                // gh takes the exported repository, not the checkout's, where
+                // the child's script is the whole command.
                 (
                     "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'",
+                    &unowned,
+                    false,
+                ),
+                // Any other shape keeps the checkout.
+                (
+                    "bash -c 'export GH_REPO=cameronsjo/x; ls; gh pr merge 5'",
+                    &unowned,
+                    true,
+                ),
+                (
+                    "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'; gh pr merge 6",
                     &unowned,
                     true,
                 ),
@@ -5892,8 +5931,13 @@ mod tests {
                         msg(&result)
                     );
                 }
-                let named = GhWriteGuard.run(&input_with("gh pr merge 5 -R cameronsjo/x", cwd));
-                assert!(!blocks(&named), "{}", msg(&named));
+                for named in [
+                    "gh pr merge 5 -R cameronsjo/x",
+                    "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'",
+                ] {
+                    let result = GhWriteGuard.run(&input_with(named, cwd));
+                    assert!(!blocks(&result), "{named}: {}", msg(&result));
+                }
             });
         };
         check(&[("origin", OWNED), ("github", UNOWNED)], None, true);

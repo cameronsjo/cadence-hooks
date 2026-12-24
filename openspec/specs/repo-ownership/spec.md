@@ -539,15 +539,19 @@ When `guard-gh-write` fills a `gh api` `repos/{owner}/…` placeholder from `GH_
 - **THEN** `guard-gh-write` exits 2 naming `evil/x`
 
 #### Scenario: Owned write glued to the paren
-- **WHEN** the command is `(gh pr merge 5 -R cameronsjo/x)` and only the repository `cameronsjo/x` is allowed
+- **WHEN** the command is `(gh pr merge 5 -R cameronsjo/x)`, with or without a redirect such as `2>&1` after it, and only the repository `cameronsjo/x` is allowed
 - **THEN** `guard-gh-write` allows
 
 ### Requirement: GH_REPO exported inside a child shell
-`guard-gh-write` SHALL apply a literal `export GH_REPO=` in the script of a shell wrapper (`bash -c '…'`, `sh -c '…'`) to the later `gh` writes in that same script, beside the checkout. It MUST NOT apply it to a command after the wrapper.
+`guard-gh-write` SHALL apply a literal `export GH_REPO=` in the script of a shell wrapper (`bash -c '…'`, `sh -c '…'`) to the later `gh` writes in that same script, beside the checkout. It MUST NOT apply it to a command after the wrapper. When the whole command is one single-quoted `bash -c` or `sh -c` script that is the export followed only by plain `gh` commands, the checkout SHALL NOT be judged, as when that script is typed.
 
 #### Scenario: Export and write in one child shell
 - **WHEN** the command is `bash -c 'export GH_REPO=evil/x; gh issue comment 1 --body hi'`, in a checkout of `cameronsjo/tool`
 - **THEN** the hook exits 2 naming `evil/x`
+
+#### Scenario: Owned export over an unowned checkout
+- **WHEN** the command is `bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'`, in a checkout whose `github` or `origin` remote is `evil/x`
+- **THEN** the hook allows
 
 #### Scenario: Export in a subshell
 - **WHEN** the command is `(export GH_REPO=evil/x; gh pr merge 5)`, in a checkout of `cameronsjo/tool`
