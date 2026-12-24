@@ -18,7 +18,7 @@ In `warn-unreviewed-ready-flip`, a clean marker SHALL count only when the accoun
 ## ADDED Requirements
 
 ### Requirement: Open findings in review markers
-`warn-unreviewed-ready-flip` SHALL NOT count a clean marker while any reviewer's newest marker by the signed-in account, at any head, has `crit` or `imp` above 0. A joined marker is the newest marker of each seat it names, and a plugin prefix or `-generic` suffix names the same seat. A clean marker for an earlier head SHALL NOT replace a seat's marker at the current head.
+`warn-unreviewed-ready-flip` SHALL NOT count a clean marker while any reviewer's newest marker by the signed-in account, at any head, has `crit` or `imp` above 0. A joined marker is the newest marker of each seat it names, and a plugin prefix or `-generic` suffix names the same seat. A marker for an earlier head SHALL replace a seat's marker at the current head only when it has findings and that one is clean.
 
 #### Scenario: Another reviewer's finding
 - **WHEN** PR 5's head has a clean `pr-reviewer` marker and a `security-reviewer` marker with `crit=0 imp=1`

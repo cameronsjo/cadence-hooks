@@ -188,6 +188,8 @@ struct OpenFinding {
     crit: u32,
     imp: u32,
     head: String,
+    /// A code or security seat reported it ([`names_review_seat`]).
+    review_seat: bool,
 }
 
 /// Every marker by the signed-in account that is still some seat's newest one
@@ -197,8 +199,9 @@ struct OpenFinding {
 /// stays open until the seat that made it reviews again. A joined marker is
 /// the newest word of each seat it names. A seat's later marker at the same
 /// head replaces its earlier one, which is how a re-review or a dismissal the
-/// operator agreed to is recorded. A clean marker for an earlier `head` does
-/// not: a review started before a push can post after the one that followed it.
+/// operator agreed to is recorded. A review started before a push can post after
+/// the one that followed it, so a marker for an earlier `head` replaces one at
+/// `head` only to add a finding to a clean one.
 ///
 /// Only the newest 100 reviews are read ([`PR_STATE_QUERY`]), so a finding
 /// older than that is not seen.
@@ -209,14 +212,14 @@ fn open_findings(reviews: &[ParsedReview], head: &str) -> Vec<OpenFinding> {
         let Some(marker) = own_marker(review) else {
             continue;
         };
-        let late_and_clean = is_clean(&marker) && &marker["head"] != head;
+        let earlier = &marker["head"] != head;
         for seat in marker["reviewer"].split('+') {
             let seat = base_seat(seat).to_string();
-            let at_head = newest
+            let stands = newest
                 .get(&seat)
                 .and_then(|&j| own_marker(&reviews[j]))
-                .is_some_and(|m| &m["head"] == head);
-            if !(late_and_clean && at_head) {
+                .is_some_and(|m| &m["head"] == head && (is_clean(&marker) || !is_clean(&m)));
+            if !(earlier && stands) {
                 newest.insert(seat, i);
             }
         }
@@ -232,6 +235,7 @@ fn open_findings(reviews: &[ParsedReview], head: &str) -> Vec<OpenFinding> {
             crit: count(&marker["crit"]),
             imp: count(&marker["imp"]),
             head: marker["head"].to_string(),
+            review_seat: names_review_seat(&marker["reviewer"]),
         })
         .collect()
 }
@@ -1070,8 +1074,9 @@ pub fn evaluate(
         if !findings.is_empty() {
             msg.push_str(&open_findings_sentence(&findings, head));
         }
-        // A finding at this head means a review was posted here already.
-        if !has_clean_review_marker(&state.reviews, head) && findings.iter().all(|f| f.head != head)
+        // A code or security finding at this head is a posted review.
+        if !has_clean_review_marker(&state.reviews, head)
+            && !findings.iter().any(|f| f.review_seat && f.head == head)
         {
             msg.push_str(
                 " It has no approval signal on this SHA — neither a non-author human APPROVED \
@@ -3000,13 +3005,37 @@ mod tests {
     }
 
     #[test]
-    fn a_late_clean_marker_for_an_older_head_clears_nothing_here() {
-        let gh = marked(&[
+    fn a_late_marker_for_an_older_head_clears_nothing_here() {
+        let here = [
             (OPERATOR, "pr-reviewer", NOW, 0, 0),
             (OPERATOR, "security-reviewer", NOW, 0, 1),
-            (OPERATOR, "security-reviewer", EARLIER, 0, 0),
+        ];
+        let clean = (OPERATOR, "security-reviewer", EARLIER, 0, 0);
+        let same_finding = (OPERATOR, "security-reviewer", EARLIER, 0, 1);
+        for late in [vec![clean], vec![same_finding], vec![same_finding, clean]] {
+            let gh = marked(&[&here[..], &late[..]].concat());
+            let msg = eval("gh pr merge 5", &gh).expect("open finding");
+            assert!(msg.contains("at this SHA"), "{late:?}: {msg}");
+            assert_eq!(
+                findings_are_open(&gh, &QueryRepo::Placeholders, 5, NOW),
+                Some(true),
+                "{late:?}"
+            );
+        }
+        // A late finding still counts against a clean marker here.
+        let gh = marked(&[
+            (OPERATOR, "pr-reviewer", NOW, 0, 0),
+            (OPERATOR, "pr-reviewer", EARLIER, 0, 1),
         ]);
         assert!(eval("gh pr merge 5", &gh).is_some());
+    }
+
+    #[test]
+    fn a_specialists_finding_does_not_hide_the_missing_code_review() {
+        let gh = marked(&[(OPERATOR, "operability-reviewer", NOW, 0, 1)]);
+        let msg = eval("gh pr merge 5", &gh).expect("open finding");
+        assert!(msg.contains("still reports findings"), "{msg}");
+        assert!(msg.contains("no approval signal"), "{msg}");
     }
 
     #[test]
