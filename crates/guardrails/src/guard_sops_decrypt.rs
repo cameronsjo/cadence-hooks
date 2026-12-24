@@ -66,10 +66,12 @@
 //!   name. A file `sops` can decrypt holds secrets whatever it is called, a
 //!   name-shape gate is another enumeration of someone else's surface, and a
 //!   rename or a symlink would walk straight past it.
-//! - This reads the **Bash command text**, so `bash scripts/foo.sh` is opaque —
-//!   a script that decrypts into a shell variable internally is untouched. That
-//!   is the right split: the estate's safe scripts take this route, and the
-//!   incident shape is a decrypt typed directly at the Bash tool.
+//! - Only a decrypt in the **Bash command text** blocks. One inside a script
+//!   file the command runs (`bash scripts/foo.sh`) never does: following a
+//!   script's functions, branches and redirects is guesswork, and most scripts
+//!   store the secret or hand it on. The plain case, a top-level decrypt that
+//!   nothing takes off stdout, gets a nudge ([`script_nudge`],
+//!   cadence-hooks#1639); every other script passes in silence.
 //! - A decrypt piped to an allowed consumer *and* also carrying a redirect
 //!   (`sops -d f > /tmp/x | <allowed>`) is allowed. stdout goes to the file and
 //!   the consumer receives nothing, so the plaintext lands on disk unjudged.
@@ -91,9 +93,11 @@
 
 use cadence_hooks_core::gitstate::GitState;
 use cadence_hooks_core::shell::{
-    MAX_WRAPPER_DEPTH, basename, brace_expansion_overflows, child_scripts, command_segments,
-    command_word, peel_command_runners, resolved_readings, shell_option_takes_value,
-    skip_transparent_prefixes, split_segments_with_ops, strip_group_wrappers, tokenize,
+    MAX_WRAPPER_DEPTH, UNRESOLVABLE_DIR, basename, brace_expansion_overflows, child_scripts,
+    command_segments, command_segments_with_dirs, command_word, peel_command_runners,
+    resolved_readings, shell_option_takes_value, skip_transparent_prefixes,
+    split_segments_with_ops, split_segments_with_ops_joining_redirects, strip_group_wrappers,
+    tokenize,
 };
 use cadence_hooks_core::worktree::is_truthy;
 use cadence_hooks_core::{BypassKind, BypassProvenance, Check, CheckResult, HookInput};
@@ -347,6 +351,236 @@ fn first_unsafe_decrypt_in(script: &str, depth: usize, vouched: &Vouch) -> Optio
     None
 }
 
+/// Most bytes of a script file this guard reads. A larger file is not read.
+const MAX_SCRIPT_BYTES: u64 = 64 << 10;
+
+/// Most script files one command has read.
+const MAX_SCRIPTS: usize = 4;
+
+/// A shell text's commands, each with the operator after it.
+type Segments = [(String, Option<&'static str>)];
+
+/// The nudge for the first script file `command` runs that prints a decrypt in
+/// a plain way. It names the script and line and never quotes the script, so a
+/// script cannot speak through it.
+fn script_nudge(command: &str, cwd: &str, vouched: &Vouch) -> Option<String> {
+    let typed = split_segments_with_ops_joining_redirects(command);
+    let mut runs = printed_commands(&typed)
+        .into_iter()
+        .filter_map(|index| Some((index, script_operand(&typed[index].0)?)))
+        .take(MAX_SCRIPTS);
+    runs.find_map(|(index, operand)| {
+        // A command that names the script before running it may be writing it,
+        // and then the file on disk is not what runs.
+        let name = basename(&operand);
+        let may_be_rewritten = typed[..index].iter().any(|(earlier, _)| {
+            earlier.contains(name) && !earlier.trim_start().starts_with("chmod ")
+        });
+        if may_be_rewritten || vouched.vouches(&operand) {
+            return None;
+        }
+        // The directory this run starts in, after any `cd` before it. A
+        // heredoc's body is already gone, so its opener must go too.
+        let mut before: String = typed[..index]
+            .iter()
+            .filter(|(earlier, _)| !earlier.contains("<<"))
+            .flat_map(|(earlier, op)| [earlier.as_str(), op.unwrap_or("")])
+            .collect();
+        before.push_str("true");
+        let (_, dir) = command_segments_with_dirs(&before, cwd).pop()?;
+        if &*dir == UNRESOLVABLE_DIR {
+            return None;
+        }
+        let text = read_script(&std::path::Path::new(&*dir).join(&operand))?;
+        if !text.contains("sops") {
+            return None;
+        }
+        let script = split_segments_with_ops_joining_redirects(&text);
+        let decrypt = printed_commands(&script)
+            .into_iter()
+            .map(|at| script[at].0.trim())
+            .find(|segment| decrypts_to_stdout(peel_command_runners(&tokenize(segment))))?;
+        let line = line_of(&text, decrypt).map_or(String::new(), |n| format!(" line {n}"));
+        Some(format!(
+            "guard-sops-decrypt: {operand}{line} runs a sops decrypt that can print secret \
+             values into this session's transcript. The command was not blocked. To keep them \
+             out, store the value in the script (`x=$(sops -d …)`) and hand it to its consumer \
+             without printing it, or send the script's output to a file. If a value was \
+             printed, tell the operator so it can be rotated."
+        ))
+    })
+}
+
+/// The indexes of the plain top-level commands whose stdout stays on the
+/// text's own stdout. Left out: a command that is redirected, piped to
+/// anything but [`prints_its_input`], or inside a function, group,
+/// substitution, loop or branch, and everything after an unconditional
+/// `exit`, `return` or `exec`. Leaving one out only costs a nudge.
+fn printed_commands(segments: &Segments) -> Vec<usize> {
+    // Read from the end, so each stage already knows whether the next prints.
+    let mut kept = vec![false; segments.len()];
+    for index in (0..segments.len()).rev() {
+        let (segment, op) = &segments[index];
+        kept[index] = !segment
+            .replace("2>&1", "")
+            .replace("2>/dev/null", "")
+            .contains('>')
+            && (*op != Some("|")
+                || segments
+                    .get(index + 1)
+                    .is_some_and(|(next, _)| prints_its_input(next))
+                    && kept[index + 1]);
+    }
+    let mut found = Vec::new();
+    let mut open = Vec::new();
+    for (index, (segment, _)) in segments.iter().enumerate() {
+        let nested = !open.is_empty();
+        track_nesting(segment, &mut open);
+        if nested || !open.is_empty() || segment.contains(['(', '`']) {
+            continue;
+        }
+        let word = segment.split_whitespace().next().unwrap_or("");
+        let conditional = index > 0 && matches!(segments[index - 1].1, Some("&&" | "||" | "|"));
+        if !conditional && matches!(word, "exit" | "return" | "exec") {
+            break;
+        }
+        if kept[index] {
+            found.push(index);
+        }
+    }
+    found
+}
+
+/// Update `open`, the brackets and compound commands (`w`) still open, with
+/// `segment`. A closer that does not match the innermost one, such as a `case`
+/// label's `)`, closes nothing.
+fn track_nesting(segment: &str, open: &mut Vec<char>) {
+    let close = |opener: char, open: &mut Vec<char>| {
+        if open.last() == Some(&opener) {
+            open.pop();
+        }
+    };
+    for word in segment.split_whitespace() {
+        match word.trim_end_matches(')') {
+            "if" | "for" | "while" | "until" | "case" | "select" => open.push('w'),
+            "fi" | "done" | "esac" => close('w', open),
+            "then" | "do" | "else" | "elif" | "!" | "{" => continue,
+            // `f() for …`: a function whose body is the loop itself.
+            header if header.ends_with('(') => continue,
+            _ => {}
+        }
+        break;
+    }
+    for c in segment.chars() {
+        match c {
+            '(' | '{' => open.push(c),
+            ')' => close('(', open),
+            '}' => close('{', open),
+            _ => {}
+        }
+    }
+}
+
+/// Whether this pipeline stage plainly prints what it reads. An unknown
+/// command is a no: the reverse of [`consumer_is_allowed`], because a script
+/// that pipes a secret to `kubectl apply` prints nothing and earns no nudge.
+fn prints_its_input(segment: &str) -> bool {
+    let tokens = tokenize(segment);
+    let argv = peel_command_runners(&tokens);
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    match command_word(first).as_ref() {
+        "bat" | "cat" | "head" | "less" | "more" | "tail" | "tee" => true,
+        // Not when an option may print a count, a file name or a part.
+        "grep" | "egrep" | "rg" => !argv[1..].iter().any(|word| {
+            word.starts_with("--")
+                || (word.starts_with('-') && word.contains(['c', 'l', 'L', 'o', 'q', 'r']))
+        }),
+        // Only a program that is a bare path (`.`, `.db.password`) prints values.
+        "jq" | "yq" => argv[1..]
+            .iter()
+            .find(|word| !word.starts_with('-'))
+            .is_some_and(|program| {
+                program.starts_with('.')
+                    && program
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "._-[]\"".contains(c))
+            }),
+        _ => false,
+    }
+}
+
+/// The script file a segment runs, when spelled literally: `bash F`,
+/// `source F`, `. F`, or a command word holding a `/`.
+fn script_operand(segment: &str) -> Option<String> {
+    let tokens = tokenize(segment);
+    let argv = peel_command_runners(&tokens);
+    let first = argv.first()?;
+    let word = command_word(first);
+    let operand = if SHELL_WRAPPERS.contains(&word.as_ref()) {
+        let operand = shell_first_operand(&word, &argv[1..])?;
+        // `-c` takes its script inline, and `-n` only checks the syntax.
+        let runs_no_file = argv[1..]
+            .iter()
+            .take_while(|w| *w != operand)
+            .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(['c', 'n']));
+        if runs_no_file {
+            return None;
+        }
+        operand
+    } else if first == "source" || first == "." {
+        argv.get(1)?
+    } else if first.contains('/') {
+        first
+    } else {
+        return None;
+    };
+    // Only a leading `~` expands; Windows short names (`RUNNER~1`) hold one.
+    let is_literal = !operand.starts_with('~') && !operand.contains(['$', '`', '*', '?', '[', '<']);
+    is_literal.then(|| operand.clone())
+}
+
+/// The text of a script file. `None` when it is missing, not regular, too
+/// large, not UTF-8, or opens with a shebang for something other than a shell.
+fn read_script(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_SCRIPT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let is_shell = match text.lines().next().and_then(|line| line.strip_prefix("#!")) {
+        Some(shebang) => shebang
+            .split_whitespace()
+            .any(|word| SHELL_WRAPPERS.contains(&basename(word))),
+        None => true,
+    };
+    is_shell.then_some(text)
+}
+
+/// The 1-based line of `script` that `segment` starts, or else sits in.
+fn line_of(script: &str, segment: &str) -> Option<usize> {
+    let first = segment.lines().next()?;
+    script
+        .lines()
+        .position(|line| line.trim_start().starts_with(first))
+        .or_else(|| {
+            script
+                .lines()
+                .position(|line| !line.trim_start().starts_with('#') && line.contains(first))
+        })
+        .map(|index| index + 1)
+}
+
 /// This invocation writes decrypted plaintext to **stdout**.
 ///
 /// Three facts, all read from the already-prefix-stripped `argv`:
@@ -525,7 +759,12 @@ impl SopsDecryptGuard {
             })
         });
         let Some(found) = found else {
-            return CheckResult::allow();
+            // A script's decrypt only nudges, so the escape just silences it.
+            let cwd = input.cwd.as_deref().unwrap_or("");
+            return match script_nudge(command, cwd, &vouched) {
+                Some(message) if !is_truthy(escape) => CheckResult::nudge(message),
+                _ => CheckResult::allow(),
+            };
         };
 
         // The escape is evaluated only once the guard WOULD have blocked, so an
@@ -1475,5 +1714,158 @@ mod tests {
                 assert_eq!(outcome(command), Outcome::Allow, "{command}");
             }
         });
+    }
+
+    // --- script files the command runs (cadence-hooks#1639) ---
+
+    /// A directory holding `probe.sh` with this body.
+    fn script_dir(body: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("probe.sh"), body).unwrap();
+        dir
+    }
+
+    const LEAKY: &str = "#!/usr/bin/env bash\nset -euo pipefail\n# sops -d s.yaml\nsops -d s.yaml | grep -n 'ruleset'\n";
+
+    #[test]
+    fn a_script_run_that_prints_a_decrypt_nudges_with_script_and_line() {
+        let dir = script_dir(LEAKY);
+        // A Windows short name, as in a runner's temp directory.
+        std::fs::create_dir(dir.path().join("RUNNER~1")).unwrap();
+        std::fs::write(dir.path().join("RUNNER~1/probe.sh"), LEAKY).unwrap();
+        let abs = dir
+            .path()
+            .join("probe.sh")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for command in [
+            "bash probe.sh".to_string(),
+            "bash -euo pipefail probe.sh".to_string(),
+            "./probe.sh".to_string(),
+            "source probe.sh".to_string(),
+            ". ./probe.sh".to_string(),
+            "FOO=1 timeout 60 bash probe.sh 2>&1 | tail -5".to_string(),
+            "chmod +x probe.sh && ./probe.sh".to_string(),
+            "cat > other <<'EOF'\nhi\nEOF\nbash probe.sh".to_string(),
+            "bash RUNNER~1/probe.sh".to_string(),
+            format!("cd / && bash {abs}"),
+        ] {
+            let (outcome, message) = verdict(&dir, &command);
+            assert_eq!(outcome, Outcome::Nudge, "{command}");
+            assert!(message.contains("probe.sh line 4"), "{command}: {message}");
+            // The script's own text is not quoted.
+            assert!(!message.contains("ruleset"), "{command}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_plain_printed_decrypt_in_a_script_nudges() {
+        for body in [
+            "sops -d s.yaml\n",
+            "sops -d \"${FILE}\" 2>/dev/null || true\n",
+            "sops -d s.yaml \\\n  | jq -r .token\n",
+            "sops -d s.yaml | tee out.yaml\n",
+            "[ -t 1 ] || exit 1\nsudo sops -d s.yaml | head -3\n",
+            "get() { sops -d a; }\nx=$(get)\nsops -d s.yaml\n",
+        ] {
+            let (outcome, _) = verdict(&script_dir(body), "bash probe.sh");
+            assert_eq!(outcome, Outcome::Nudge, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_whose_decrypt_is_not_plainly_printed_is_silent() {
+        for body in [
+            "x=$(sops -d s.yaml)\n",
+            "x=$(\n  sops -d s.yaml | jq -r .t\n)\n",
+            "x=$(cd a; sops -d s.yaml)\n",
+            "m=$((1 << bits))\nx=$(sops -d s.yaml)\n",
+            "sops -d s.yaml > out.env\n",
+            "sops -d s.yaml | kubectl apply -f -\n",
+            "sops -d s.yaml | grep -q token\n",
+            "sops -d s.yaml | jq --arg k .a 'has($k)'\n",
+            "sops -d s.yaml | cat > out.env\n",
+            "sops -d -i s.yaml\n",
+            // Nested code may be redirected, captured or never run.
+            "get() {\n  case $1 in\n    a) x=1 ;;\n  esac\n  sops -d \"$1\"\n}\nT=$(get a)\n",
+            "f() for i in 1; do\n  sops -d s\ndone > out\nf\n",
+            "for f in a b; do\n  sops -d \"$f\"\ndone > out\n",
+            "{ echo a\n  sops -d s\n} > out\n",
+            "exit 0\nsops -d s.yaml\n",
+            "exec ./run\nsops -d s.yaml\n",
+            "cat <<'EOF'\nsops -d s.yaml\nEOF\n",
+            "#!/usr/bin/env python3\nsops -d s.yaml\n",
+        ] {
+            let (outcome, message) = verdict(&script_dir(body), "bash probe.sh");
+            assert_eq!(outcome, Outcome::Allow, "{body:?}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_does_not_run_to_the_transcript_is_silent() {
+        let dir = script_dir(LEAKY);
+        let big = format!("sops -d s\n{}", "#".repeat(MAX_SCRIPT_BYTES as usize));
+        std::fs::write(dir.path().join("big.sh"), big).unwrap();
+        // `~/probe.sh` is in the home directory, never this one.
+        std::fs::create_dir(dir.path().join("~")).unwrap();
+        std::fs::write(dir.path().join("~/probe.sh"), LEAKY).unwrap();
+        for command in [
+            "cat probe.sh",
+            "bash -n probe.sh",
+            "bash -c 'echo hi' probe.sh",
+            "bash missing.sh",
+            "bash big.sh",
+            "bash \"$SCRIPT\"",
+            "bash ~/probe.sh",
+            "T=$(./probe.sh)",
+            "./probe.sh > out.log",
+            "./probe.sh | kubectl apply -f -",
+            // Written by this command before it runs.
+            "cat > probe.sh <<'EOF'\necho hi\nEOF\nbash probe.sh",
+        ] {
+            let (outcome, message) = verdict(&dir, command);
+            assert_eq!(outcome, Outcome::Allow, "{command}: {message}");
+        }
+    }
+
+    /// Two scripts of one name are told apart by the directory each runs in.
+    #[test]
+    fn a_script_run_is_read_from_its_own_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        for (sub, body) in [("a", LEAKY), ("b", "echo ok\n")] {
+            std::fs::create_dir(dir.path().join(sub)).unwrap();
+            std::fs::write(dir.path().join(sub).join("deploy.sh"), body).unwrap();
+        }
+        let quiet = "cd a && ./deploy.sh > log; cd ../b && ./deploy.sh";
+        assert_eq!(verdict(&dir, quiet).0, Outcome::Allow);
+        assert_eq!(verdict(&dir, "cd b && ./deploy.sh").0, Outcome::Allow);
+        assert_eq!(verdict(&dir, "cd a && ./deploy.sh").0, Outcome::Nudge);
+    }
+
+    #[test]
+    fn a_typed_decrypt_still_blocks_beside_a_script_run() {
+        let (outcome, message) = verdict(&script_dir(LEAKY), "bash probe.sh; sops -d s.yaml");
+        assert_eq!(outcome, Outcome::Block);
+        assert!(!message.contains("probe.sh"), "{message}");
+    }
+
+    #[test]
+    fn a_listed_script_or_the_escape_silences_the_nudge() {
+        let listed = repo(Some("scripts/check.sh\n"), true);
+        std::fs::write(listed.path().join("scripts/check.sh"), LEAKY).unwrap();
+        let run = "bash scripts/check.sh";
+        // An uncommitted edit to a listed script loses the vouch.
+        assert_eq!(verdict(&listed, run).0, Outcome::Nudge);
+        git(listed.path(), &["commit", "-qam", "probe"]);
+        assert_eq!(verdict(&listed, run).0, Outcome::Allow);
+
+        let dir = script_dir(LEAKY);
+        let input = cadence_hooks_core::test_builders::make_bash_with_cwd(
+            "bash probe.sh",
+            dir.path().to_str().unwrap(),
+        );
+        let r = SopsDecryptGuard.run_with_escape(&input, Some("1"));
+        assert_eq!(r.outcome, Outcome::Allow);
+        assert!(r.bypass.is_none());
     }
 }

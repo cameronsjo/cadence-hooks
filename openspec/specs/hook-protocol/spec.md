@@ -189,8 +189,12 @@ In a cloud session `enforcement-status` SHALL add `cadence-hooks: ARMED v<versio
 Hooks SHALL append JSONL rows under the metrics directory (`CADENCE_METRICS_DIR` when non-empty, else `<config_dir>/cadence/metrics`, or an existing legacy `<config_dir>/metrics`). `denials.jsonl` gets a row per deny, ask or nudge; `bypasses.jsonl` a row when a switch or escape let an operation through (`CADENCE_ALLOW_MAIN` deduped as below); `failopen.jsonl` a row per fail-open; `hooks.jsonl` a row for a hook slower than `CADENCE_HOOK_TIMING_THRESHOLD_MS` (default 1000).
 
 #### Scenario: Denial row
-- **WHEN** `cadence git-safety` blocks `git reset --hard`
+- **WHEN** `cadence git-safety` blocks `git reset --hard` in a session whose id is a UUID
 - **THEN** `denials.jsonl` gains a row with `"hook":"git-safety"` and `"decision":"deny"`
+
+#### Scenario: Session id that is not a UUID
+- **WHEN** the same call carries `"session_id":"probe-1"`
+- **THEN** the row goes to `denials.testrows.jsonl` instead (`metrics` spec, "Test-row side file")
 
 #### Scenario: Nudge rows opted out
 - **WHEN** `CADENCE_LOG_NUDGES=0` is set and a hook nudges
@@ -433,3 +437,22 @@ A `Skill` or `AskUserQuestion` payload whose `tool_input` is a string, array, nu
 #### Scenario: Read input is a string
 - **WHEN** a `Read` payload's `tool_input` is a string
 - **THEN** no `schema_drift` row is written
+
+### Requirement: Denial rows name their rule
+Each `denials.jsonl` row SHALL have a `rule` field holding the name of the rule that produced its `decision`, or null when the hook names none. A name SHALL be short kebab-case, unique within its hook, and a fixed string in the source; it MUST NOT be built from the payload. `git-safety` and `warn-overshare` SHALL name a rule on every block and nudge.
+
+#### Scenario: Block by a named rule
+- **WHEN** `cadence git-safety` blocks `git push --force origin main` or `git push origin +main`
+- **THEN** the row has `"decision":"deny"` and `"rule":"force-push-protected"`
+
+#### Scenario: Several rules in one command
+- **WHEN** `cadence git-safety` judges `git rebase main && git reset --hard`
+- **THEN** the row has the block's rule, `reset-hard`
+
+#### Scenario: Several targets
+- **WHEN** one call has several targets and they get different decisions
+- **THEN** the row has the rule of the decision that won
+
+#### Scenario: Hook that names no rules
+- **WHEN** `cadence prevent-secret-leaks` blocks `cat .env`
+- **THEN** the row has `"rule":null`

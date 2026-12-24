@@ -6,6 +6,9 @@
 //!   two commits landing at once each add their byte (`O_APPEND`) and neither
 //!   increment is lost.
 //! - `last`: the newest commit row's `lastMessageId`, overwritten per commit.
+//! - `billed`: the ids of the messages the session's commit rows counted
+//!   tokens for, one per line, appended per commit. A message with lines on
+//!   both sides of a commit is then billed once (cameronsjo/cadence-hooks#1786).
 //!
 //! `log-session-start` creates an empty `count` when a session starts fresh
 //! (`source` `startup` or `clear`), so a session that never commits reads as
@@ -17,12 +20,18 @@
 //! the fallback in charge.
 
 use crate::common;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const COUNT_FILE: &str = "count";
 const LAST_FILE: &str = "last";
 const OFFSET_FILE: &str = "offset";
+const BILLED_FILE: &str = "billed";
+
+/// The most of `billed` a commit reads, from its end: over 30,000 message ids.
+/// The lines of one message sit close together, so only recent ids can repeat.
+const BILLED_READ_BYTES: u64 = 1024 * 1024;
 
 /// `<state>/commits/<session>`. `None` for a session id unsafe in a path. Pure.
 fn session_dir(state_dir: &Path, session_id: &str) -> Option<PathBuf> {
@@ -105,6 +114,35 @@ pub fn record_with_offset(
     }
 }
 
+/// Remember the messages a commit row counted tokens for. Like [`record`], only
+/// for a session whose counter [`start`] created.
+pub fn record_billed(state_dir: &Path, session_id: &str, ids: &[String]) {
+    let Some(dir) = session_dir(state_dir, session_id) else {
+        return;
+    };
+    // An id that cannot ride a one-per-line file is left out.
+    let lines: String = ids
+        .iter()
+        .filter(|id| !id.is_empty() && !id.contains(['\n', '\r']))
+        .map(|id| format!("{id}\n"))
+        .collect();
+    if lines.is_empty() || count(state_dir, session_id).is_none() {
+        return;
+    }
+    if let Ok(mut file) = open_count(&dir.join(BILLED_FILE), true) {
+        let _ = file.write_all(lines.as_bytes());
+    }
+}
+
+/// The message ids [`record_billed`] kept for this session; empty when there
+/// are none or the file cannot be read.
+pub fn billed_ids(state_dir: &Path, session_id: &str) -> HashSet<String> {
+    session_dir(state_dir, session_id)
+        .and_then(|dir| read_tail_nofollow(&dir.join(BILLED_FILE), BILLED_READ_BYTES).ok())
+        .map(|text| text.lines().map(String::from).collect())
+        .unwrap_or_default()
+}
+
 /// Read the cached transcript byte offset for `expected_message_id`, if one
 /// was recorded for this session and matches `expected_message_id`.
 ///
@@ -161,6 +199,29 @@ pub fn last_message_id(state_dir: &Path, session_id: &str) -> LastMessage {
 /// check-then-read gap.
 fn read_nofollow(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
+    let mut text = String::new();
+    open_nofollow(path)?.take(4096).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The whole lines in the last `max_bytes` of a state file.
+fn read_tail_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = open_nofollow(path)?;
+    let start = file.metadata()?.len().saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(match text.split_once('\n') {
+        // The first line may be cut, so it is dropped.
+        Some((_, rest)) if start > 0 => rest.to_string(),
+        _ => text.into_owned(),
+    })
+}
+
+/// Open a state file for reading, never through a symlink.
+fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -168,12 +229,11 @@ fn read_nofollow(path: &Path) -> std::io::Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut text = String::new();
-    options.open(path)?.take(4096).read_to_string(&mut text)?;
-    Ok(text)
+    options.open(path)
 }
 
-/// Append-only, `0600`, never through a symlink. `create` only from [`start`].
+/// Append-only, `0600`, never through a symlink. [`COUNT_FILE`] is created only
+/// from [`start`].
 fn open_count(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(create).append(true);
@@ -228,6 +288,31 @@ mod tests {
         record(tmp.path(), "s1", Some("m1"));
         assert_eq!(count(tmp.path(), "s1"), None);
         assert_eq!(last_message_id(tmp.path(), "s1"), LastMessage::Unknown);
+    }
+
+    #[test]
+    fn billed_ids_accumulate_and_need_a_counter() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ids = |ids: &[&str]| ids.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        record_billed(tmp.path(), "s1", &ids(&["m0"]));
+        assert!(!tmp.path().join("commits").exists(), "no counter, no state");
+        assert!(billed_ids(tmp.path(), "s1").is_empty());
+
+        start(tmp.path(), "s1");
+        record_billed(tmp.path(), "s1", &ids(&["m1", "", "bad\nid"]));
+        record_billed(tmp.path(), "s1", &ids(&["m2"]));
+        let want: HashSet<String> = ids(&["m1", "m2"]).into_iter().collect();
+        assert_eq!(billed_ids(tmp.path(), "s1"), want);
+        assert!(billed_ids(tmp.path(), "../s1").is_empty());
+    }
+
+    #[test]
+    fn a_long_billed_file_reads_only_whole_recent_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("billed");
+        std::fs::write(&path, "m1\nm2\nm3\n").unwrap();
+        assert_eq!(read_tail_nofollow(&path, 100).unwrap(), "m1\nm2\nm3\n");
+        assert_eq!(read_tail_nofollow(&path, 5).unwrap(), "m3\n");
     }
 
     #[test]

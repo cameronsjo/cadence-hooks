@@ -263,7 +263,7 @@ const STALE_HOOK_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 
 /// fewer commits. One segment back is enough: a session never writes a cap's
 /// worth of commit rows (cameronsjo/cadence-hooks#1589 replaces this read).
 fn commits_in_ledger(commits_path: &std::path::Path, session_id: &str) -> u64 {
-    common::read_ledger_recent(commits_path)
+    crate::test_rows::read_recent_for(commits_path, session_id)
         .map(|contents| count_commits(&contents, session_id))
         .unwrap_or(0)
 }
@@ -448,12 +448,10 @@ mod tests {
     #[test]
     fn session_record_carries_code_mode() {
         let prices = Prices::embedded();
-        let mut subagent = sample_input();
-        subagent.parent_session_id = Some("parent".into());
         for (input, mode, want) in [
             (sample_input(), Some(true), json!(true)),
             (sample_input(), None, Value::Null),
-            (subagent, Some(false), json!(false)),
+            (sample_input(), Some(false), json!(false)),
         ] {
             let record = build_session_record(
                 "ts",
@@ -546,7 +544,6 @@ mod tests {
             reason: Some("prompt_input_exit".into()),
             duration_ms: Some(4567),
             agent_id: Some("a1".into()),
-            parent_session_id: Some("ps1".into()),
             ..Default::default()
         }
     }
@@ -802,8 +799,8 @@ mod tests {
 
     /// cameronsjo/cadence-hooks#1591: `SessionEnd` fires only for main sessions
     /// and its payload carries no timer, so these keys were null on every row.
-    /// `sample_input` sets `duration_ms`, `agent_id` and `parent_session_id`,
-    /// so a key that came back would carry a value and fail here.
+    /// `sample_input` sets `duration_ms` and `agent_id`, so either key that came
+    /// back would carry a value and fail here.
     #[test]
     fn session_record_omits_payload_fields_session_end_never_carries() {
         let record = build_session_record(

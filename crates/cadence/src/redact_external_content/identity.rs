@@ -611,6 +611,13 @@ pub(crate) fn validate(list: &IdentityList) -> Vec<String> {
 /// match). Multi-word terms match across any run of whitespace, hyphens, and
 /// underscores, because that is how the same name is spelled in prose (wrapped
 /// or not), in a hostname, and in a slug.
+///
+/// An underscore outside the term ends a word too, so `acme` matches in
+/// `ACME_TOKEN` and `my_acme` (cameronsjo/cadence-hooks#1774): `\b` alone never
+/// fires there, because the regex engine counts `_` as a word character. A side
+/// where the term's own edge is `_` keeps the plain `\b`. The pattern can
+/// consume that outer `_`, so the term itself is capture group 1 and callers
+/// iterate with [`term_matches`].
 fn term_pattern(term: &str) -> Option<String> {
     let t = term.trim();
     if t.is_empty() {
@@ -620,20 +627,29 @@ fn term_pattern(term: &str) -> Option<String> {
     // so a single replace on the bare space is the whole job — an earlier
     // version also replaced `"\\ "`, which never matched anything.
     let body = regex::escape(t).replace(' ', r"[\s_-]+");
-    let starts_word = t
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let ends_word = t
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let edge = |c: Option<char>| match c {
+        Some('_') => r"\b",
+        Some(c) if c.is_alphanumeric() => r"(?:\b|_)",
+        _ => "",
+    };
     Some(format!(
-        "(?i){}{}{}",
-        if starts_word { r"\b" } else { "" },
-        body,
-        if ends_word { r"\b" } else { "" }
+        "(?i){}({body}){}",
+        edge(t.chars().next()),
+        edge(t.chars().next_back()),
     ))
+}
+
+/// Every occurrence of a [`term_pattern`] term in `text`, without the `_` the
+/// pattern may consume beside it. Each search restarts at the end of the term,
+/// not of the whole match, so the one `_` in `acme_acme` can close the first
+/// occurrence and open the second.
+fn term_matches<'t>(re: &Regex, text: &'t str) -> impl Iterator<Item = regex::Match<'t>> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let term = re.captures_at(text, from)?.get(1)?;
+        from = term.end();
+        Some(term)
+    })
 }
 
 /// Compile `pattern` once per process. A scan runs once per posted text, and
@@ -933,7 +949,7 @@ fn scan_terms(
                 view_allow_spans.extend(allow_re.find_iter(text).map(|m| (m.start(), m.end())));
             }
         }
-        for m in re.find_iter(text) {
+        for m in term_matches(re, text) {
             let excused = match map {
                 Some(map) => {
                     is_covered((m.start(), m.end()), &view_allow_spans)
@@ -1009,6 +1025,58 @@ mod tests {
         // `acmecorp` must not match the shorter standalone term.
         assert!(scan_identity("acmecorp tooling", &l, None, None).is_empty());
         assert_eq!(scan_identity("the acme tool", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn underscore_ends_a_word() {
+        let l = list_of(&[("T1", "acme")]);
+        for text in [
+            "ACME_TOKEN",
+            "my_acme",
+            "my_acme_token",
+            "__acme__",
+            "see _acme_ here",
+            "\x1b[31mACME_TOKEN",
+        ] {
+            let hits = scan_identity(text, &l, None, None);
+            assert_eq!(hits.len(), 1, "should match: {text:?}");
+            // The hit is the term alone, without the underscores beside it.
+            assert_eq!(hits[0].snippet.to_lowercase(), "acme");
+            assert_eq!(hits[0].offset, text.to_lowercase().find("acme").unwrap());
+        }
+        for text in ["acmecorp_token", "my_acmecorp", "myacme_token", "acme2_x"] {
+            assert!(
+                scan_identity(text, &l, None, None).is_empty(),
+                "should not match: {text:?}"
+            );
+        }
+        // Edit judging counts occurrences, so a shared `_` must not hide one.
+        assert_eq!(scan_identity("acme_acme acme", &l, None, None).len(), 3);
+        let l = list_of(&[("T9", "acme widget")]);
+        assert_eq!(scan_identity("ACME_WIDGET_URL", &l, None, None).len(), 1);
+    }
+
+    #[test]
+    fn a_term_edged_with_an_underscore_keeps_the_plain_boundary() {
+        let l = list_of(&[("T1", "_acme")]);
+        assert_eq!(scan_identity("x _acme", &l, None, None).len(), 1);
+        for text in ["x_acme", "x__acme"] {
+            assert!(scan_identity(text, &l, None, None).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn pattern_allow_excuses_a_term_beside_an_underscore() {
+        // The second allow does not cover the `_` that only marks the boundary,
+        // and need not.
+        for (allow, text) in [("acme_dev", "x_acme_dev"), ("acme", "x_acme_y")] {
+            let mut l = list_of(&[("T1", "acme")]);
+            l.terms[0].allow.push(AllowEntry {
+                pattern: Some(allow.to_string()),
+                ..Default::default()
+            });
+            assert!(scan_identity(text, &l, None, None).is_empty(), "{text}");
+        }
     }
 
     #[test]

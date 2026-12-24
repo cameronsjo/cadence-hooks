@@ -1908,9 +1908,6 @@ pub struct MetricsInput {
     pub tool_input: Option<ToolInput>,
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
-    pub parent_session_id: Option<String>,
-    pub parent_agent_id: Option<String>,
-    pub source_agent_id: Option<String>,
     pub duration_ms: Option<u64>,
     /// SessionEnd exit reason (e.g. `other`, `prompt_input_exit`, `resume`),
     /// when the payload carries it. Recorded on the `sessions.jsonl` row so a
@@ -2155,6 +2152,13 @@ pub struct CheckResult {
     /// what happens. A `group` does not render it; no hook that sets it can
     /// join one.
     pub system_message: Option<String>,
+    /// Which rule of the hook decided, recorded in the `rule` field of its
+    /// `denials.jsonl` row (cameronsjo/cadence-hooks#1754). A short kebab-case
+    /// name, unique within the hook: readers count by it, so renaming one
+    /// splits its history. `&'static str` keeps it a string in the source; it
+    /// must never be built from the payload, which the ledger does not record.
+    /// `None` for an allow, and for a hook that names no rules yet.
+    pub rule: Option<&'static str>,
 }
 
 impl CheckResult {
@@ -2166,6 +2170,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2177,6 +2182,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2188,6 +2194,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2202,6 +2209,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2217,6 +2225,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2232,6 +2241,7 @@ impl CheckResult {
             bypass: Some(bypass),
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2271,6 +2281,13 @@ impl CheckResult {
 
     pub fn with_bypass(mut self, bypass: BypassProvenance) -> Self {
         self.bypass = Some(bypass);
+        self
+    }
+
+    /// Name the rule of this hook that decided, for the `denials.jsonl` row
+    /// (cameronsjo/cadence-hooks#1754). See [`CheckResult::rule`].
+    pub fn with_rule(mut self, rule: &'static str) -> Self {
+        self.rule = Some(rule);
         self
     }
 }
@@ -4428,9 +4445,6 @@ mod tests {
             "tool_input": {"command": "git commit -m x"},
             "agent_id": "a1",
             "agent_type": "Explore",
-            "parent_session_id": "ps1",
-            "parent_agent_id": "pa1",
-            "source_agent_id": "src1",
             "duration_ms": 1234
         }"#;
         let input = MetricsInput::from_json(json).unwrap();

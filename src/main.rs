@@ -610,7 +610,8 @@ enum MetricsCommands {
         /// Only rows whose `ts` is at or after this ISO 8601 UTC time (or YYYY-MM-DD).
         #[arg(long, value_name = "ISO8601")]
         since: Option<String>,
-        /// For `denials`: also print the quarantined test rows first.
+        /// Also print the ledger's test rows first: rows with a session id that
+        /// is not a UUID, and for `denials` the quarantined ones.
         #[arg(long)]
         include_test_rows: bool,
     },
