@@ -716,7 +716,8 @@ fn introduced_force_loads(path: &str, content: &str) -> Vec<String> {
         })
         .map(|r| {
             format!(
-                "'{r}' force-loads a skill and bypasses conditional activation — name the skill (`plugin:skill`) instead of an @skills/ path"
+                "'{}' force-loads a skill and bypasses conditional activation — name the skill (`plugin:skill`) instead of an @skills/ path",
+                shown(&r)
             )
         })
         .collect()
@@ -1687,6 +1688,19 @@ mod tests {
             .expect("an unknown key nudges");
         assert!(message.contains("Unknown frontmatter field"), "{message}");
         assert!(!message.contains('\u{202e}'), "{message}");
+        assert!(message.len() < 1000, "{} bytes", message.len());
+
+        // An `@skills/` reference in the body is quoted too.
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use when testing\n---\n@skills/a\u{202e}\u{1b}b/{}\n",
+            "k".repeat(4000)
+        );
+        let message = ValidateSkillFrontmatter
+            .run(&make_write_input(SKILL_PATH, &content))
+            .message
+            .expect("an @skills/ reference nudges");
+        assert!(message.contains("force-loads a skill"), "{message}");
+        assert!(!message.contains(['\u{202e}', '\u{1b}']), "{message}");
         assert!(message.len() < 1000, "{} bytes", message.len());
     }
 

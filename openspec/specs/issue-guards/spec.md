@@ -32,10 +32,14 @@ Issue guards are the Bash hooks that police how issues are graded, closed, route
 - **THEN** the hook allows
 
 ### Requirement: Unreadable label value
-`guard-critical-grade` SHALL block only on a label it reads literally. A label value the shell computes (`$X`, `$(...)`, backticks) or a `gh api` label body it cannot read (`--input -`, a missing file) MUST be allowed. A literal Critical label beside a computed one MUST still block.
+`guard-critical-grade` SHALL block only on a label it reads literally. A label value the shell computes (`$X`, `$(...)`, backticks) or a `gh api` label body it cannot read (`--input -`, a missing file, a file that is not JSON) MUST be allowed. A JSON body SHALL be judged by its `labels` entries only. A literal Critical label beside a computed one MUST still block.
 
 #### Scenario: Computed label
 - **WHEN** the command is `gh issue edit 12 --add-label "impact:crit$X"`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Critical label named only in the issue text
+- **WHEN** the command is `gh api repos/o/r/issues --input b.json` and the file holds `{"body":"not impact:critical","labels":["bug"]}`
 - **THEN** the hook exits 0 with no output
 
 #### Scenario: Literal label beside a computed one

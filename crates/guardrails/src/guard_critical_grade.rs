@@ -74,13 +74,28 @@ fn critical_label(value: &str) -> Option<&'static str> {
     })
 }
 
-/// The critical grade a request body or `labels` field names, if any.
-fn critical_label_in(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    CRITICAL_LABELS
-        .iter()
-        .find(|label| lower.contains(*label))
-        .copied()
+/// The critical grade a JSON request body applies, if any: an exact entry of
+/// its `labels`, or of the bare array the `labels` endpoint also takes. A body
+/// that is not JSON is one the guard cannot read, and names none.
+fn critical_label_in_body(body: &str) -> Option<&'static str> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    critical_label_in_json(body.get("labels").unwrap_or(&body))
+}
+
+/// The critical grade among JSON `labels`, each a name or an object with one.
+fn critical_label_in_json(labels: &serde_json::Value) -> Option<&'static str> {
+    labels.as_array()?.iter().find_map(|entry| {
+        let name = entry.get("name").unwrap_or(entry).as_str()?;
+        CRITICAL_LABELS
+            .iter()
+            .find(|label| name.eq_ignore_ascii_case(label))
+            .copied()
+    })
+}
+
+/// The critical grade a `labels` field value names, as text or as a JSON array.
+fn critical_label_in_field(value: &str) -> Option<&'static str> {
+    critical_label(value).or_else(|| critical_label_in_json(&serde_json::from_str(value).ok()?))
 }
 
 /// Label values of a `gh issue|pr create|edit` argv.
@@ -232,12 +247,15 @@ fn api_finding(argv: &[String]) -> Option<&'static str> {
         if key != "labels" && !key.starts_with("labels[") {
             continue;
         }
-        if let Some(label) = field_text(value).as_deref().and_then(critical_label_in) {
+        if let Some(label) = field_text(value)
+            .as_deref()
+            .and_then(critical_label_in_field)
+        {
             return Some(label);
         }
     }
     let path = input.filter(|_| endpoint.is_some_and(endpoint_can_apply_labels))?;
-    critical_label_in(&std::fs::read_to_string(path).ok()?)
+    critical_label_in_body(&std::fs::read_to_string(path).ok()?)
 }
 
 /// The critical grade one segment applies, or `None` for anything else.
@@ -396,6 +414,8 @@ mod tests {
             "gh api repos/o/r/issues/12/labels --input -",
             "gh api repos/o/r/issues/12/labels --input /nonexistent/body.json",
             "gh api repos/o/r/issues/12/labels -f \"labels[]=$L\"",
+            "gh issue edit 12 --add-label \"impact:critical$X\"",
+            "gh api repos/o/r/issues/12/labels -f \"labels[]=impact:critical$X\"",
             "gh api repos/o/r/issues/12/labels -F labels=@/nonexistent/labels.json",
             // A flag's value is not a flag, even when it starts with `-` (#1919).
             "gh pr create --title Tidy --body \"- Only lint \\`src/\\` now\"",
@@ -406,6 +426,32 @@ mod tests {
         ] {
             assert!(!blocks(cmd), "must pass: {cmd}");
         }
+    }
+
+    /// A body file is judged by its `labels` entries, not by its text
+    /// (cameronsjo/cadence-hooks#1638).
+    #[test]
+    fn a_body_file_blocks_only_on_a_labels_entry() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("b.json");
+        let path = file.to_string_lossy().replace('\\', "/");
+        for (body, expected) in [
+            (r#"{"title":"x","labels":["bug","Impact:Critical"]}"#, true),
+            (r#"{"labels":[{"name":"likelihood:critical"}]}"#, true),
+            (r#"["impact:critical"]"#, true),
+            (r#"{"body":"not impact:critical","labels":["bug"]}"#, false),
+            (r#"{"body":"impact:critical"}"#, false),
+            (r#"{"labels":["not-impact:critical"]}"#, false),
+            // Not JSON: read like a body the guard cannot read.
+            (r#"{"labels":["impact:critical"]"#, false),
+        ] {
+            std::fs::write(&file, body).expect("write body");
+            let command = format!("gh api repos/o/r/issues --input '{path}'");
+            assert_eq!(blocks(&command), expected, "{body}");
+        }
+        std::fs::write(&file, r#"["impact:critical"]"#).expect("write labels");
+        let command = format!("gh api repos/o/r/issues/12/labels -F 'labels=@{path}'");
+        assert!(blocks(&command), "{command}");
     }
 
     #[test]
