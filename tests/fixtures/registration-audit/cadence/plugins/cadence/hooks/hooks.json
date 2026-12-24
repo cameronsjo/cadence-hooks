@@ -308,6 +308,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session stop-check || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session stop-check",
+            "timeout": 600
+          }
+        ]
       }
     ],
     "SessionEnd": [

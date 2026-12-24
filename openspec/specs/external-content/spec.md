@@ -35,6 +35,13 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** `notes.md` holds an identity term and the command is `gh pr create --body 'run $(cat notes.md)'`
 - **THEN** the hook exits 0 and opens no file
 
+### Requirement: Body files over the read cap
+When a file a post reads, named by a body flag or read by the shell, is over 1 MiB, `redact-external-content` SHALL scan its first 1 MiB, when that is UTF-8, as posted text and, where the tier is armed, say on stderr that no more than that was checked. An over-long `--input` JSON SHALL be scanned as raw text. Size alone MUST NOT block.
+
+#### Scenario: Body file over the read cap
+- **WHEN** a 2 MiB `big.md` holds an identity term in its first 1 MiB and the command is `gh pr create --body-file big.md` or `cat big.md | gh pr create --body-file -`
+- **THEN** the hook exits 2; when the term sits only past the first 1 MiB it exits 0 and stderr says at most the first 1048576 bytes are covered
+
 ### Requirement: A file the command writes first
 A file the same command writes before posting it SHALL also be judged by the text feeding that writing segment. When every such writer's text is in view, every writer replaces the file, and a write surely runs before the post, the file's older content on disk MUST NOT be read; otherwise it SHALL be read as well. A write surely runs first only when it is joined to the post by `;`, `&&`, a newline or a pipe into the post, sits outside any compound command, and has no `cd` after it.
 
@@ -107,10 +114,10 @@ A `scratch_cwd` allow entry SHALL match the session's canonical working director
 
 #### Scenario: Scratch working-directory allow requires a component boundary
 - **WHEN** the term source lists a term with allow `scratch_cwd = "/w/team"` and a scratch-tree draft is written from `/w/team2`
-- **THEN** the hook exits 2, while the same draft written from `/w/team/repo` is allowed
+- **THEN** the hook exits 0 with a warning, while the same draft written from `/w/team/repo` exits 0 with no message
 
 ### Requirement: Identity tier softening switches
-A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
+A term source with `mode = "warn"` SHALL turn identity findings into a nudge that says it is not blocking; a term source with no `mode` MUST block, except on a local note, which warns. `CADENCE_ALLOW_SENSITIVE_TERMS` set to any value other than empty or `0` SHALL downgrade an identity block to a nudge and MUST record a bypass row naming the switch. `redact-external-content` is a protected guard, so `CADENCE_DISABLE` MUST NOT turn it off.
 
 #### Scenario: Bypass switch armed
 - **WHEN** `CADENCE_ALLOW_SENSITIVE_TERMS=1` is in the hook's environment and a post carries an identity term
@@ -163,7 +170,7 @@ On Write and Edit calls, `redact-external-content` SHALL run the identity tier o
 
 #### Scenario: Prose draft in a temp directory
 - **WHEN** a Write to `/tmp/pr-body.md` introduces an identity term
-- **THEN** the hook exits 2
+- **THEN** the hook exits 0 with a warning
 
 #### Scenario: Term carried through an edit
 - **WHEN** an Edit's `old_string` holds an identity term once and its `new_string` holds it once
@@ -174,7 +181,7 @@ A `scratch_cwd` allow SHALL excuse a prose draft on Write or Edit only when the 
 
 #### Scenario: Scratch draft from an allowed working directory
 - **WHEN** the term source allows a term with `scratch_cwd = "~/work/team"` and a session working in `~/work/team/repo` writes `/private/tmp/claude-<uid>/s/<id>/issue.md` holding it
-- **THEN** the hook exits 0, while the same draft written to `~/.cache/issue.md` exits 2
+- **THEN** the hook exits 0 with no message, while the same draft written to `~/.cache/issue.md` exits 0 with a warning
 
 ### Requirement: SSH client config is the one exempt file under ~/.ssh
 `~/.ssh/config` SHALL count as a local config file for the file-write exemption only as that exact resolved path under the account home, read as config rather than a prose draft. No other path under `~/.ssh`, no path with a `..` component, and no `~/.ssh/config` that resolves elsewhere MUST be exempt by it; `~/.aws/config` and `~/.kube/config` MUST still be scanned.
@@ -502,6 +509,17 @@ Within one session, `warn-overshare` SHALL stay silent on a command when it has 
 - **WHEN** the marker directory cannot be created or the marker for the destination is not a regular file, and `git push` runs twice in a session
 - **THEN** each call exits 0 with a nudge
 
+### Requirement: Local notes warn
+On a term in a prose draft proven local, `redact-external-content` SHALL exit 0 with a warning that names the term and says the write was not blocked. A draft with a `herdr-worker-*` folder in its given or resolved path, and a `.patch`, `.diff` or `.mbox` file, MUST still block.
+
+#### Scenario: Worker brief
+- **WHEN** a Write to `/tmp/herdr-worker-a1/brief.md` introduces an identity term
+- **THEN** the hook exits 2
+
+#### Scenario: Post of a local note
+- **WHEN** `/tmp/n.md` holds an identity term and the command is `gh issue create --title t --body-file /tmp/n.md`
+- **THEN** the hook exits 2
+
 ### Requirement: Malformed term source blocks posts
 When the term source is read but does not parse as a term list, `redact-external-content` MUST block (exit 2) the same posts, commit messages and `mcp__*` calls that an unreadable one blocks, naming the path, the line of the error when the parser gives one, and the fix. The message MUST NOT carry the parser's own text, which can quote a value from the file. `redact-scan` MUST exit 1 with the same message, and `--validate-config` names the error in full.
 
@@ -516,3 +534,25 @@ When the term source is read but does not parse as a term list, `redact-external
 #### Scenario: redact-scan on a term source that does not parse
 - **WHEN** `redaction.toml` does not parse and `redact-scan` scans a clean body
 - **THEN** it exits 1 and stderr carries the same message
+
+### Requirement: An underscore ends a word beside an identity term
+`redact-external-content` and `redact-scan` SHALL match an identity term that has an underscore directly before or after it as they match one beside a space. A letter or digit there MUST still prevent the match. A term whose own first or last character is an underscore MUST NOT match when another word character is beside that underscore.
+
+#### Scenario: Term inside an identifier
+- **WHEN** the term source lists `acme` and a posted text carries `ACME_TOKEN` or `my_acme`
+- **THEN** the hook exits 2 and stderr names the term's id and the term without the underscore
+
+#### Scenario: Term that is part of a longer word
+- **WHEN** the term source lists `acme` and a posted text carries `acmecorp_token`
+- **THEN** the hook allows it
+
+### Requirement: An underscore does not hide a credential token
+`redact-external-content` and `redact-scan` SHALL match a credential token that has an underscore directly before it. A body there that reads as the rest of an identifier or as a placeholder (no digit in an AWS or Slack token; no mix of digits, upper and lower case in the others) MUST NOT match.
+
+#### Scenario: Token after an underscore
+- **WHEN** a posted text carries `X_` directly followed by a credential token
+- **THEN** the hook exits 2
+
+#### Scenario: Identifier that holds a token prefix
+- **WHEN** a posted text carries `test_github_pat_rejects_expired_tokens` or `REGION_ASIAPACIFICSOUTHEAST1`
+- **THEN** the hook allows it

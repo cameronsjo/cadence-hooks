@@ -18,7 +18,9 @@
 
 use crate::guard_op_vault_scan::executed_argv;
 use cadence_hooks_core::markers::{session_marker, write_marker};
-use cadence_hooks_core::shell::{command_segments, command_word, executable_tokens};
+use cadence_hooks_core::shell::{
+    command_segments, command_word, executable_tokens_without_redirects,
+};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
 const EMPTY: &str = "warn-hc-send: an empty `hc send` still presses Enter, so it runs whatever is \
@@ -51,7 +53,7 @@ enum Send {
 /// Read a segment as `hc send`; `None` when it is not one, or only asks for
 /// help.
 fn read_send(segment: &str) -> Option<Send> {
-    let tokens = executable_tokens(segment);
+    let tokens = executable_tokens_without_redirects(segment);
     let (head, operands) = executed_argv(&tokens).split_first()?;
     if command_word(head).as_ref() != "hc" {
         return None;
@@ -149,6 +151,8 @@ mod tests {
             "hc send t7 ' '",
             "hc send --wait --timeout 30 t7 ''",
             "cd /x && hc send t7 ''",
+            "hc send t7 '' >/dev/null",
+            "hc send t7 '' 2> /tmp/log",
         ] {
             assert_eq!(first(cmd), Some(Send::Empty), "{cmd}");
         }

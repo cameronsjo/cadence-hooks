@@ -308,11 +308,13 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
     ),
     // UserPromptSubmit wiring on the cadence plugin follows in a cadence PR.
     ("session nudge-desk-watch", "CAM-2555: cadence wiring PR"),
-    // Stop wiring on the cadence plugin follows in a cadence PR after release.
-    ("session stop-check", "cadence Stop wiring PR"),
     (
         "guardrails warn-shell-gate-traps",
         "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",
+    ),
+    (
+        "guardrails warn-post-provenance",
+        "cameronsjo/cadence-hooks#1966: cadence-guardrails wiring PR",
     ),
     (
         "guardrails guard-oauth-token",
@@ -465,6 +467,11 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
         "session nudge-afk-gap",
         "must ride the always-on cadence plugin; `session` is its clap namespace",
     ),
+    (
+        "cadence",
+        "session stop-check",
+        "must ride the always-on cadence plugin; `session` is its clap namespace",
+    ),
 ];
 
 /// Commands a plugin registers MORE THAN ONCE inside a single matcher block —
@@ -492,6 +499,9 @@ const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
     "guardrails warn-issue-tracker",
     // Wired as two single-rule `if:` entries (`Bash(glab *)`, `Bash(tea *)`).
     "guardrails guard-forge-write",
+    // Wired as two single-rule `if:` entries (`Bash(*gh pr merge*)`,
+    // `Bash(*gh api*/merge*)`).
+    "guardrails guard-gh-merge",
     "metrics log-polish-nudge",
     "session guard",
     // Wired as thirteen single-rule `if:` entries, one per secret-producing CLI

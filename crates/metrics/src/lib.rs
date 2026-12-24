@@ -74,6 +74,8 @@ pub mod session_grade;
 pub mod session_outcomes;
 /// Snapshot HEAD before a `git commit`.
 pub mod snapshot;
+/// Route rows with a non-UUID session id to a ledger's test-row side file.
+mod test_rows;
 /// Versioned Claude transcript usage scanner.
 pub mod transcript;
 /// Warn at SessionStart when metrics telemetry has gone stale.
@@ -85,8 +87,8 @@ pub mod warn_stale;
 /// this crate (e.g. `session persist-plan-approval`'s `plan-links.jsonl`) reuses the
 /// resolution instead of re-deriving it.
 pub use common::{
-    DEFAULT_LEDGER_MAX_BYTES, LEDGER_MAX_BYTES_ENV, is_ledger_segment, ledger_max_bytes,
-    ledger_segment_path, ledger_segments, metrics_dir, open_ledger, read_ledger,
+    DEFAULT_LEDGER_MAX_BYTES, LEDGER_MAX_BYTES_ENV, append_row, is_ledger_segment,
+    ledger_max_bytes, ledger_segment_path, ledger_segments, metrics_dir, open_ledger, read_ledger,
     read_ledger_recent, read_ledger_since, read_ledger_since_tail,
 };
 

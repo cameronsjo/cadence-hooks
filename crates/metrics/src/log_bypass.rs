@@ -21,7 +21,6 @@
 use crate::common;
 use cadence_hooks_core::{BypassKind, BypassProvenance, HookInput};
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// One bypass event, ready to serialize. Built via [`BypassEvent::used`] (at the
 /// dispatch seam) or [`BypassEvent::armed`] (at dismiss time). Fields the event
@@ -179,15 +178,7 @@ pub fn log_bypass(event: BypassEvent) {
         return;
     }
     let record = event.to_record();
-    let path = dir.join("bypasses.jsonl");
-
-    // One `write_all` of the record + newline, so a concurrent append from
-    // another session can't interleave a record with its trailing newline.
-    let mut line = record.to_string();
-    line.push('\n');
-    let written = common::open_ledger(&path)
-        .and_then(|mut file| file.write_all(line.as_bytes()))
-        .is_ok();
+    let written = common::append_row(&dir, "bypasses.jsonl", &record);
     // A claim whose row never landed is released, so the next use retries
     // instead of the session's only row being lost.
     if !written && let Some(marker) = marker {
@@ -415,7 +406,7 @@ mod tests {
                 ..Default::default()
             }),
             cwd: Some("/tmp".into()),
-            session_id: Some("sess-1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("agent-9".into()),
             ..Default::default()
         }
@@ -427,7 +418,7 @@ mod tests {
             mechanism: "dismiss-enforce-worktree".into(),
             reason: Some("dogfooding vault symlink".into()),
             expires_at: Some(2_000_000_000),
-            armed_by_session: Some("sess-1".into()),
+            armed_by_session: Some("00000000-0000-4000-8000-000000000001".into()),
         }
     }
 
@@ -440,7 +431,7 @@ mod tests {
         assert_eq!(rec["event"], "used");
         assert_eq!(rec["hook"], "enforce-worktree");
         assert_eq!(rec["tool"], "Edit");
-        assert_eq!(rec["sessionId"], "sess-1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rec["agentId"], "agent-9");
         assert_eq!(rec["kind"], "dismissal");
         assert_eq!(rec["mechanism"], "dismiss-enforce-worktree");
@@ -457,7 +448,7 @@ mod tests {
             "enforce-worktree",
             "dismiss-enforce-worktree",
             Some("plan doc on main"),
-            Some("sess-7"),
+            Some("00000000-0000-4000-8000-000000000003"),
             Some("/tmp"),
             1_700_000_000,
             1_700_003_600,
@@ -466,7 +457,7 @@ mod tests {
         assert_eq!(rec["event"], "armed");
         assert_eq!(rec["kind"], "dismissal");
         assert_eq!(rec["reason"], "plan doc on main");
-        assert_eq!(rec["sessionId"], "sess-7");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000003");
         assert_eq!(rec["armedAt"], 1_700_000_000_i64);
         assert_eq!(rec["expiresAt"], 1_700_003_600_i64);
         assert!(rec["tool"].is_null(), "arming is not a tool call");
@@ -503,13 +494,19 @@ mod tests {
                 "CADENCE_DISABLE",
             ),
         ] {
-            let rec = BypassEvent::global(kind, mech, Some("warn-x"), Some("s-1"), Some("/tmp"))
-                .to_record();
+            let rec = BypassEvent::global(
+                kind,
+                mech,
+                Some("warn-x"),
+                Some("00000000-0000-4000-8000-000000000004"),
+                Some("/tmp"),
+            )
+            .to_record();
             assert_eq!(rec["event"], "used");
             assert_eq!(rec["kind"], token);
             assert_eq!(rec["mechanism"], mech);
             assert_eq!(rec["hook"], "warn-x");
-            assert_eq!(rec["sessionId"], "s-1");
+            assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000004");
             assert!(rec["tool"].is_null() && rec["agentId"].is_null());
             assert!(rec["reason"].is_null() && rec["expiresAt"].is_null());
         }
@@ -756,7 +753,7 @@ mod tests {
         let allow = env_switch_prov("CADENCE_ALLOW_MAIN");
         let repo_settings = env_switch_prov("CADENCE_ALLOW_MAIN (repo settings)");
         let mut other_session = used_input();
-        other_session.session_id = Some("sess-2".into());
+        other_session.session_id = Some("00000000-0000-4000-8000-000000000002".into());
         let mut other_repo = used_input();
         other_repo.cwd = Some(tmp.path().join("other-repo").to_string_lossy().into_owned());
         std::fs::create_dir_all(tmp.path().join("other-repo")).unwrap();
@@ -800,42 +797,42 @@ mod tests {
         };
         let mut want = vec![
             row(
-                "sess-1",
+                "00000000-0000-4000-8000-000000000001",
                 "enforce-worktree",
                 "CADENCE_ALLOW_MAIN",
                 repo(&used_input()),
                 "agent-9",
             ),
             row(
-                "sess-1",
+                "00000000-0000-4000-8000-000000000001",
                 "guard-body-budget",
                 "CADENCE_ALLOW_MAIN",
                 repo(&used_input()),
                 "agent-9",
             ),
             row(
-                "sess-1",
+                "00000000-0000-4000-8000-000000000001",
                 "enforce-worktree",
                 "CADENCE_ALLOW_MAIN (repo settings)",
                 repo(&used_input()),
                 "agent-9",
             ),
             row(
-                "sess-2",
+                "00000000-0000-4000-8000-000000000002",
                 "enforce-worktree",
                 "CADENCE_ALLOW_MAIN",
                 repo(&used_input()),
                 "agent-9",
             ),
             row(
-                "sess-1",
+                "00000000-0000-4000-8000-000000000001",
                 "enforce-worktree",
                 "CADENCE_ALLOW_MAIN",
                 repo(&other_repo),
                 "agent-9",
             ),
             row(
-                "sess-1",
+                "00000000-0000-4000-8000-000000000001",
                 "enforce-worktree",
                 "CADENCE_ALLOW_MAIN",
                 repo(&used_input()),
@@ -919,7 +916,9 @@ mod tests {
         with_metrics_dir(tmp.path(), || {
             log_bypass(BypassEvent::used("enforce-worktree", &used_input(), &allow));
         });
-        let claims = tmp.path().join("state/bypass/sess-1");
+        let claims = tmp
+            .path()
+            .join("state/bypass/00000000-0000-4000-8000-000000000001");
         assert_eq!(
             std::fs::read_dir(&claims).map(|d| d.count()).unwrap_or(0),
             0,
@@ -964,7 +963,9 @@ mod tests {
                 ));
             }
         });
-        assert_eq!(read_lines(tmp.path()).len(), 2);
+        let side = tmp.path().join("bypasses.testrows.jsonl");
+        let rows = std::fs::read_to_string(side).unwrap();
+        assert_eq!(rows.lines().count(), 2, "an id that is not a UUID");
         assert!(!tmp.path().join("escape").exists());
     }
 
@@ -999,7 +1000,7 @@ mod tests {
                 "warn-main-branch",
                 "dismiss-main-branch-warn",
                 None,
-                Some("s"),
+                Some("00000000-0000-4000-8000-000000000001"),
                 Some("/tmp"),
                 100,
                 200,

@@ -70,7 +70,9 @@ echo '{"tool_name":"Bash","tool_input":{"command":"git status"}}' \
 
 Point `CADENCE_METRICS_DIR` at a scratch dir first, as above. A piped deny,
 ask, or nudge is logged like one from a session, so without it every probe
-lands in your real `denials.jsonl`, where it reads as a session outcome.
+lands in your real metrics directory. One with a made-up `session_id` goes to
+`denials.testrows.jsonl`; one with no `session_id`, like the example above, goes
+to `denials.jsonl`, where it reads as a session outcome.
 
 Writing or debugging a check? See
 [CONTRIBUTING.md → Reproducing a Check by Hand](../CONTRIBUTING.md#reproducing-a-check-by-hand)

@@ -47,7 +47,7 @@ The eight loggers MUST exit 0 with no stdout on every input, including an unpars
 - **THEN** `snapshot` and `log-commit` exit 0 and no ledger or marker is written
 
 ### Requirement: Commit detection and snapshot
-`snapshot` SHALL, on a PreToolUse Bash command that runs `git commit` (or `git -C <dir> commit`, but not `git commit-tree`), write HEAD's SHA to `state/<session_id>.before`. `log-commit` SHALL, after such a command, read and delete that marker and append a `commits.jsonl` row only when HEAD moved. Both MUST no-op when the session id is empty or holds anything but ASCII letters, digits, `-`, and `_`.
+`snapshot` SHALL, on a PreToolUse Bash command that runs `git commit` (or `git -C <dir> commit`, but not `git commit-tree`), write HEAD's SHA to `state/<session_id>.before`. `log-commit` SHALL, after such a command, read and delete that marker and append a `commits.jsonl` row only when HEAD moved. Only the process that deletes the marker SHALL write the row. Both MUST no-op when the session id is empty or holds anything but ASCII letters, digits, `-`, and `_`.
 
 #### Scenario: Nothing to commit
 - **WHEN** `git commit` runs and HEAD does not move
@@ -61,8 +61,12 @@ The eight loggers MUST exit 0 with no stdout on every input, including an unpars
 - **WHEN** the session id is `../../etc/passwd`
 - **THEN** no marker or row is written
 
+#### Scenario: Two entries match one command
+- **WHEN** two `log-commit` processes run for the same commit
+- **THEN** one row is written
+
 ### Requirement: Commit repo follows a leading cd
-When a commit command's unconditional leading `cd` chain lands in a repo inside the session's tree, `snapshot` SHALL read HEAD in that repo and record its directory on the `.before` marker's second line. `log-commit` SHALL read HEAD, `branch` and `repo` from the recorded directory, or from its own `cwd` when the marker records none.
+When a commit's unconditional leading `cd` chain, its `git -C <dir>`, or both land in a repo inside the session's tree, `snapshot` SHALL read HEAD there; with neither, in its `cwd`. The `.before` marker's second line SHALL name that directory, and `log-commit` SHALL read HEAD, `branch` and `repo` from it.
 
 #### Scenario: A persisted cd into a nested repo
 - **WHEN** `cd inner && git commit -m two` runs from repo `R`, the commit lands in `R/inner`, and the PostToolUse `cwd` is `R/inner`
@@ -78,7 +82,11 @@ When a commit command's unconditional leading `cd` chain lands in a repo inside 
 
 #### Scenario: A cd outside the session's tree
 - **WHEN** the command `cd`s into a repo outside the session's tree
-- **THEN** `snapshot` reads HEAD from its own `cwd` and writes a SHA-only marker
+- **THEN** `snapshot` reads HEAD from its own `cwd` and marks the marker `unresolved`
+
+#### Scenario: git -C into a nested repo
+- **WHEN** `git -C inner commit -m two` runs from repo `R` and the commit lands in `R/inner`
+- **THEN** one row is written with `inner`'s before and after HEADs and `repo` `inner`
 
 ### Requirement: Cost per commit
 A `commits.jsonl` row SHALL carry `commitHashBefore`, `commitHashAfter`, `branch`, `repo`, `tokens`, `byModel`, `unpricedModels`, `costUsd`, `lastMessageId`, and `sinceMarker`, pricing only transcript usage since the session's previous row. `sinceMarker` MUST be that previous row's `lastMessageId`, or `session-start` for the session's first commit.
@@ -107,7 +115,7 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 - **THEN** the override still loads and is used
 
 ### Requirement: Subagent lifecycle
-`log-subagent` SHALL append a `subagents.jsonl` row for each `SubagentStart` and each `SubagentStop` that names an agent type, with `event`, the session, agent, and parent ids, `cwd`, `transcriptPath`, and `durationMs`. A Stop with no payload `durationMs` SHALL take it from the Start. A Stop SHALL add `model`, `tokens`, `byModel`, `unpricedModels`, `costUsd` from `<parent transcript stem>/subagents/agent-<agentId>.jsonl`, `null` if missing, unreadable, not a regular file, or without usage.
+`log-subagent` SHALL append a `subagents.jsonl` row for each `SubagentStart` and each `SubagentStop` that names an agent type, with `event`, the session and agent ids, `cwd`, `transcriptPath`, and `durationMs`. A Stop with no payload `durationMs` SHALL take it from the Start. A Stop SHALL add `model`, `tokens`, `byModel`, `unpricedModels`, `costUsd` from `<parent transcript stem>/subagents/agent-<agentId>.jsonl`, `null` if missing, unreadable, not a regular file, or without usage.
 
 #### Scenario: Read-only reviewer finishes
 - **WHEN** a `SubagentStop` arrives and the agent's transcript has usage
@@ -187,7 +195,7 @@ Cost SHALL be computed per model from the table at `CADENCE_METRICS_PRICES` when
 - **THEN** the entry records that text verbatim with `matchedRecommended` false
 
 ### Requirement: Skill invocations without raw arguments
-`log-skill` SHALL append a `skills.jsonl` row for each PostToolUse `Skill` call and each `UserPromptSubmit` prompt starting with `/name` or `/plugin:name` (excluding built-in slash commands), marking slash rows `source: "slash"`. Rows carry `event` `skill`, `sessionId`, `repo`, `skill`, `argsHash`, `agentId`, `agentType`, and `parentSessionId`. Raw arguments MUST NOT be written; `argsHash` is 16 hex digits or `null`. Other events write nothing.
+`log-skill` SHALL append a `skills.jsonl` row for each PostToolUse `Skill` call and each `UserPromptSubmit` prompt starting with `/name` or `/plugin:name` (excluding built-in slash commands), marking slash rows `source: "slash"`. Rows carry `event` `skill`, `sessionId`, `repo`, `skill`, `argsHash`, `agentId`, and `agentType`. Raw arguments MUST NOT be written; `argsHash` is 16 hex digits or `null`. Other events write nothing.
 
 #### Scenario: Skill with arguments
 - **WHEN** a `Skill` call for `cadence:capture` carries args `secret idea`
@@ -411,7 +419,7 @@ Before archiving rows of a `denials` segment, `metrics rotate` SHALL append to `
 - **THEN** it still writes its record
 
 ### Requirement: Ledger cat
-`cadence-hooks metrics cat <ledger>` SHALL print the ledger's monthly archives in month order, then its segments in name order, then the live file, one row per line. A segment whose bytes a leftover manifest shows already archived MUST print once. `--since` keeps rows whose `ts` is at or after it. `--include-test-rows` prepends the test-row archive for `denials`. A name other than letters, digits, `-` and `_` exits 2.
+`cadence-hooks metrics cat <ledger>` SHALL print the ledger's monthly archives in month order, then its segments in name order, then the live file, one row per line. A segment whose bytes a leftover manifest shows already archived MUST print once. `--since` keeps rows whose `ts` is at or after it. `--include-test-rows` prints the ledger's test rows first. A name other than letters, digits, `-` and `_` exits 2.
 
 #### Scenario: History in order
 - **WHEN** a ledger has two monthly archives, two segments and a live file
@@ -420,6 +428,14 @@ Before archiving rows of a `denials` segment, `metrics rotate` SHALL append to `
 #### Scenario: Half-done move
 - **WHEN** a crash left a manifest whose archive already holds its segment
 - **THEN** `metrics cat` prints that segment's rows once
+
+#### Scenario: Test rows on request
+- **WHEN** `hooks.testrows.jsonl` holds a row
+- **THEN** `metrics cat hooks` does not print it, and `metrics cat hooks --include-test-rows` prints it before the rows of `hooks.jsonl`
+
+#### Scenario: Quarantined and side-file rows
+- **WHEN** `denials` has a quarantine archive and a side file with archives and segments
+- **THEN** `--include-test-rows` prints the quarantine archive, the side file's archives, its segments, its live file, then the ledger
 
 ### Requirement: A damaged archive is never appended to
 Before growing an archive, `metrics rotate` and `--quarantine-test-rows` SHALL decode it to the end. When that fails, the move MUST fail with a `metrics_rotate_failed` row naming the archive, the source segment MUST stay, and the archive MUST be left byte-identical. The message SHALL give commands that save the intact members under the archive's name, quote every path as one word, and stop without moving anything when `<name>.damaged` exists.
@@ -860,3 +876,72 @@ The `log-commit`, `log-session` and `log-subagent` transcript scans SHALL skip a
 #### Scenario: One bad line in a transcript
 - **WHEN** a transcript holds two assistant messages with a line of invalid UTF-8 between them
 - **THEN** the scan counts both messages and the row is written
+
+### Requirement: Failed ledger writes are recorded
+When a row cannot be appended to a ledger in the metrics directory, the writer SHALL append a `ledger_write_failed` row to `failopen.jsonl` with the ledger's file name in `subcommand` and the system error in `error`, about once per ledger per UTC day. It MUST NOT print anything or change the hook's result. The day is claimed under `state/` only after that row lands. When `failopen.jsonl` cannot be written either, nothing is recorded and `doctor` reports it.
+
+#### Scenario: Ledger is a directory
+- **WHEN** `skills.jsonl` is a directory and `metrics log-skill` runs three times on one day
+- **THEN** each run exits 0 with no output, and `failopen.jsonl` gains one `ledger_write_failed` row with `"subcommand":"skills.jsonl"`
+
+#### Scenario: Guard blocks with a broken ledger
+- **WHEN** `denials.jsonl` is a symlink and `cadence git-safety` blocks `git reset --hard`
+- **THEN** it exits 2 with its unchanged stderr, nothing is written through the link, and `failopen.jsonl` gains a row naming `denials.jsonl`
+
+### Requirement: A commit whose repo cannot be named writes no cross-repo row
+When a commit's `cd` or `git -C` is conditional or leaves the session's tree, `snapshot` SHALL read HEAD in its own `cwd`, MUST NOT run git in the named repo, and SHALL add a third marker line `unresolved`. `log-commit` SHALL then read from its own `cwd`, and SHALL write no row and leave the commit state alone when that is in another repo than the marker's directory. Linked worktrees of one repo count as the same repo.
+
+#### Scenario: A persisted cd outside the session's tree
+- **WHEN** the command `cd`s into a repo outside the session's tree and the PostToolUse `cwd` is that repo, whether or not a commit landed
+- **THEN** no row is written, and the session's next row prices usage since its previous row
+
+#### Scenario: git -C outside the session's tree
+- **WHEN** `git -C ../other commit -m two` names a repo outside the session's tree
+- **THEN** `snapshot` does not run git in `other` and no row is written
+
+### Requirement: A removed commit directory writes no row
+`log-commit` MUST NOT run git when the directory it would read no longer exists, and SHALL then write no row and leave the commit state alone.
+
+#### Scenario: Worktree removed after the commit
+- **WHEN** `git -C wt commit -m x && git worktree remove wt` commits and removes `wt`
+- **THEN** no row is written
+
+### Requirement: A commits flatline says script commits are not logged
+A flatline nudge that names `commits.jsonl` SHALL say that commits made by a script are not logged, so a quiet `commits.jsonl` can be normal. A flatline that does not name it MUST NOT say so.
+
+#### Scenario: Commits only from scripts
+- **WHEN** `sessions.jsonl` was written today and `commits.jsonl` 10 days ago because every commit since ran inside a script
+- **THEN** the nudge names `commits.jsonl (10d)` and says commits made by a script are not logged
+
+### Requirement: The session row is the authoritative cost
+A session's `sessions.jsonl` row SHALL be its authoritative cost, and its `commits.jsonl` rows a best-effort split of it. A resumed session writes a row per SessionEnd, each covering the whole transcript, so a reader SHALL take the latest and never the sum.
+
+#### Scenario: Resumed session
+- **WHEN** a session ends, is resumed, and ends again
+- **THEN** its cost is the second row's, which includes the first's
+
+### Requirement: Commit rows bill a message once
+For a session counted from its SessionStart, `log-commit` SHALL remember the ids of the messages its rows billed. A later line of one MUST add no tokens to a later row, MUST still count as scanned, and MAY be `lastMessageId`. Usage that grew after its message was billed MAY be missing from the commit rows.
+
+#### Scenario: Message lines on both sides of a commit
+- **WHEN** a transcript holds messages `m1 m2`, a commit, `m1` again and `m3`, and a second commit, all with equal usage
+- **THEN** the second row bills only `m3`, and the two rows add up to the session row
+
+#### Scenario: Only repeated lines since the last commit
+- **WHEN** every line after a commit belongs to messages already billed, and another commit lands
+- **THEN** its row is written with zero tokens
+
+### Requirement: Test-row side file
+A ledger row whose `sessionId` is present and not a UUID SHALL be appended to `<ledger>.testrows.jsonl` in the same directory instead of `<ledger>.jsonl`. A row whose `sessionId` is null or absent MUST stay in the live ledger. The side file SHALL have the private mode, the cap rotation and the archive age of an ordinary ledger, and its rows MUST NOT reach the `denials` rollup. `failopen.jsonl` keeps every row.
+
+#### Scenario: Hand-piped denial
+- **WHEN** a payload with `"session_id":"probe-1"` makes `cadence git-safety` block
+- **THEN** the hook exits 2 as before, `denials.testrows.jsonl` gains the row, and `denials.jsonl` does not
+
+#### Scenario: Payload without a session id
+- **WHEN** a payload with no `session_id` makes `cadence git-safety` block
+- **THEN** `denials.jsonl` gains a row with a null `sessionId`
+
+#### Scenario: Resumed session with a non-UUID id
+- **WHEN** such a session has no commit counter and its earlier commits are in `commits.testrows.jsonl`
+- **THEN** `log-commit` prices from its last row there, and `log-session` counts those commits

@@ -467,21 +467,22 @@ fn a_concurrent_appender_during_rotate_loses_no_row() {
 }
 
 /// Append denial rows through the real `log_denial` path from two threads
-/// while `during` runs, half from a UUID session and half from a test session.
+/// while `during` runs, half from a UUID session and half with no session id, the
+/// only new rows the quarantine still finds in the live file.
 /// Returns every appended line. The caller holds `ENV_LOCK` with
 /// `CADENCE_METRICS_DIR` pointing at `dir`.
 fn append_concurrently(dir: &Path, during: impl FnOnce()) -> Vec<String> {
     use cadence_hooks_core::{HookEvent, HookInput, Outcome};
     let stop = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicUsize::new(0));
-    let handles: Vec<_> = [UUID, "sess-test"]
+    let handles: Vec<_> = [Some(UUID), None]
         .into_iter()
         .map(|session| {
             let stop = Arc::clone(&stop);
             let written = Arc::clone(&written);
             std::thread::spawn(move || {
                 let input = HookInput {
-                    session_id: Some(session.to_string()),
+                    session_id: session.map(str::to_string),
                     cwd: Some("/".into()),
                     ..Default::default()
                 };
@@ -492,6 +493,7 @@ fn append_concurrently(dir: &Path, during: impl FnOnce()) -> Vec<String> {
                         HookEvent::PreToolUse,
                         &input,
                         &[Outcome::Block],
+                        None,
                     );
                     n += 1;
                     written.fetch_add(1, Ordering::SeqCst);
@@ -819,6 +821,44 @@ fn cat_prints_archives_then_segments_then_live() {
         ]
     );
     assert_eq!(cat_rows(dir, "commits", None, false), ["{\"c\":1}"]);
+}
+
+/// A side file is archived under its own name, and `cat` prints all of it only
+/// when asked (cameronsjo/cadence-hooks#1751).
+#[test]
+fn cat_prints_the_test_row_side_file_only_when_asked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    quarantined(dir);
+    for ledger in ["denials", "hooks"] {
+        let side = format!("{ledger}.testrows");
+        let old = denial(1, Some("s"));
+        let recent = denial(2, Some("probe-1"));
+        write_segment(dir, &side, &days_ago(200), 0, std::slice::from_ref(&old));
+        write_segment(dir, &side, &days_ago(1), 0, std::slice::from_ref(&recent));
+        let file = format!("{ledger}.jsonl");
+        let live_test: Value = serde_json::from_str(&denial(3, Some("x"))).unwrap();
+        let live: Value = serde_json::from_str(&denial(4, Some(UUID))).unwrap();
+        assert!(common::append_row(dir, &file, &live_test));
+        assert!(common::append_row(dir, &file, &live));
+        run_ok(dir);
+        assert!(
+            !dir.join(format!("{side}.{}-000.jsonl", days_ago(200)))
+                .exists()
+        );
+
+        assert_eq!(cat_rows(dir, ledger, None, false), [live.to_string()]);
+        let all: Vec<Value> = cat_rows(dir, ledger, None, true)
+            .iter()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        let order: Vec<_> = all.iter().map(|row| row["i"].as_u64().unwrap()).collect();
+        assert_eq!(order, [1, 2, 3, 4], "{ledger}");
+    }
+    assert!(
+        rollup_segments(dir).is_empty(),
+        "side-file rows stay out of the denials rollup"
+    );
 }
 
 #[test]
@@ -2732,6 +2772,32 @@ fn a_rollup_retry_from_the_old_to_the_recent_branch_counts_once() {
     append_row(&path, "\"}\n");
     run_ok(dir);
     assert_eq!(rollup_total(dir), 2, "the two parsed rows once");
+}
+
+/// An old-branch attempt rolls up a segment whose last row is still torn, then
+/// dies; the writer finishes that row before the retry. The archive holds the
+/// whole row, so the rollup counts it too (cameronsjo/cadence-hooks#1757).
+#[test]
+fn a_row_finished_between_a_killed_rollup_and_the_retry_is_counted() {
+    // Cut the last row at its start, middle and end: `cut` bytes were on disk
+    // when the first attempt read the segment.
+    let last = denial(2, Some(UUID));
+    for cut in [1, last.len() / 2, last.len() - 1, last.len()] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        quarantined(dir);
+        let seg = write_segment(dir, "denials", &days_ago(100), 0, &[denial(1, Some(UUID))]);
+        let path = dir.join(&seg);
+        append_row(&path, &last[..cut]);
+        age_file(&path, 3600);
+        assert!(rotate(dir, &opts(&fail_at(Step::AfterRollup))).is_err());
+        append_row(&path, &format!("{}\n", &last[cut..]));
+        // A second killed attempt must not count the finished row again.
+        assert!(rotate(dir, &opts(&fail_at(Step::AfterRollup))).is_err());
+        run_ok(dir);
+        assert_eq!(raw_rows(dir, &["denials"]).len(), 2, "cut {cut}");
+        assert_eq!(rollup_total(dir), 2, "cut {cut}: rollup");
+    }
 }
 
 /// A row from an earlier build with no moved range means the segment was

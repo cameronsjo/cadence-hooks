@@ -32,14 +32,12 @@ use crate::common;
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 /// Archive directory under the metrics dir.
@@ -291,14 +289,6 @@ pub(crate) fn archive_month(stem: &str, file_name: &str) -> Option<String> {
         .then(|| month.to_string())
 }
 
-fn uuid_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-            .expect("uuid regex must compile")
-    })
-}
-
 /// Whether a `denials` row is a test row: it parses as JSON and its
 /// `sessionId` is absent, null, not a string, or not a UUID. A line that does
 /// not parse is kept, since nothing proves it is a test row. Pure.
@@ -308,7 +298,7 @@ pub fn is_test_row(line: &str) -> bool {
     };
     !row.get("sessionId")
         .and_then(Value::as_str)
-        .is_some_and(|id| uuid_regex().is_match(id))
+        .is_some_and(crate::test_rows::is_uuid)
 }
 
 /// `bytes` with a final newline added when it has content and lacks one, so
@@ -1119,8 +1109,9 @@ fn rolled_up_segments(rollup: &Path) -> RolledUp {
 }
 
 /// How many of `bytes` (a segment's bytes as read) are already rolled up:
-/// the longest recorded range that is a prefix of them, or all of them when a
-/// row without a range covers the segment. Pure.
+/// the longest recorded range that is a prefix of them, less a torn last row
+/// that range could not count ([`counted_len`]), or all of them when a row
+/// without a range covers the segment. Pure.
 fn rolled_up_len(rolled: &RolledUp, segment: &str, bytes: &[u8]) -> usize {
     let Some(ranges) = rolled.get(segment) else {
         return 0;
@@ -1131,24 +1122,41 @@ fn rolled_up_len(rolled: &RolledUp, segment: &str, bytes: &[u8]) -> usize {
             None => usize::MAX,
             Some((sha, len)) => usize::try_from(*len)
                 .ok()
-                .filter(|len| bytes.get(..*len).is_some_and(|p| sha256_hex(p) == *sha))
-                .unwrap_or(0),
+                .and_then(|len| bytes.get(..len))
+                .filter(|covered| sha256_hex(covered) == *sha)
+                .map_or(0, counted_len),
         })
         .max()
         .unwrap_or(0)
 }
 
-/// Whether the file at `path`, `len` bytes long, ends without a newline.
-fn ends_mid_line(path: &Path, len: u64) -> std::io::Result<bool> {
-    use std::io::{Seek, SeekFrom};
-    if len == 0 {
-        return Ok(false);
+/// How much of `covered` (a rolled-up range) reached the counts. A range can
+/// end in a torn row that did not parse, so it was counted nowhere; when its
+/// writer finishes the row before the retry, the retry has to read it from its
+/// start (cameronsjo/cadence-hooks#1757). Pure.
+fn counted_len(covered: &[u8]) -> usize {
+    let whole = complete_len(covered);
+    match serde_json::from_slice::<Value>(&covered[whole..]) {
+        Ok(_) => covered.len(),
+        Err(_) => whole,
     }
-    let mut file = open_read_nofollow(path)?;
-    file.seek(SeekFrom::Start(len - 1))?;
-    let mut last = [0u8; 1];
-    file.read_exact(&mut last)?;
-    Ok(last[0] != b'\n')
+}
+
+/// Add `rows` (newline-terminated) to the denials rollup, all or none: a kill
+/// or a full disk partway leaves the old file, so a segment's range is never
+/// recorded without all of its counts (cameronsjo/cadence-hooks#1757).
+fn append_rollup(rollups: &Path, rows: &str) -> std::io::Result<()> {
+    let path = rollups.join(DENIALS_ROLLUP);
+    // Rotates a rollup past the size cap, creates a missing one, and refuses
+    // a symlink; the rows then go in through a rename.
+    drop(common::open_ledger(&path)?);
+    let mut bytes = read_regular(&path)?.unwrap_or_default();
+    // Close off a partial last line an earlier build left; never join onto it.
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(rows.as_bytes());
+    write_atomic(rollups, DENIALS_ROLLUP, &bytes)
 }
 
 fn archive_segment(
@@ -1192,15 +1200,7 @@ fn archive_segment(
             out.push('\n');
         }
         if !out.is_empty() {
-            // One write, so a kill rarely leaves half a segment's rollup; a
-            // partial last line from one is closed off, never joined onto.
-            let rollup = rollups.join(DENIALS_ROLLUP);
-            let mut file = common::open_ledger(&rollup)?;
-            if ends_mid_line(&rollup, file.metadata()?.len())? {
-                out.insert(0, '\n');
-            }
-            file.write_all(out.as_bytes())?;
-            file.sync_all()?;
+            append_rollup(&rollups, &out)?;
         }
         rolled_up
             .entry(name.to_string())

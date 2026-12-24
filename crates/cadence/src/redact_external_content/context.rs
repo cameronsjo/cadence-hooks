@@ -32,8 +32,8 @@ use std::path::{Component, Path, PathBuf};
 /// Such a file cannot leave the machine by itself. For code and config the
 /// caller skips the identity pass on it (cameronsjo/cadence#1708; this
 /// generalizes the temp-root code exemption of #1013, #716, #603); a prose
-/// draft keeps the pass ([`is_prose_draft`]), because some posts read a file
-/// in ways the post-time scan does not follow.
+/// draft keeps the pass ([`is_prose_draft`]) and warns ([`is_local_note`]),
+/// because some posts read a file in ways the post-time scan does not follow.
 ///
 /// All of these must hold, or the write is scanned as before:
 ///
@@ -75,6 +75,36 @@ use std::path::{Component, Path, PathBuf};
 /// a fourth. The leak-ledger scan is the net for all four.
 pub(super) fn is_provably_local(file_path: Option<&str>) -> bool {
     is_provably_local_in(file_path, &LocalRoots::current())
+}
+
+/// Is this a prose draft whose write stays on this machine, so a term in it
+/// warns instead of blocking? True for a draft proven local
+/// ([`is_provably_local`]) with no `herdr-worker-*` folder in its given or
+/// resolved path: a worker's brief can be read by another vendor's agent, and
+/// its folder does not say which (cameronsjo/cadence-hooks#1875). A patch file
+/// blocks too, also through a link: it exists to enter a repo, where file
+/// content is not scanned.
+pub(super) fn is_local_note(file_path: Option<&str>) -> bool {
+    let in_worker_dir = |p: &Path| {
+        p.parent().is_some_and(|dir| {
+            dir.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_none_or(|name| name.starts_with("herdr-worker-"))
+            })
+        })
+    };
+    let is_patch = |p: &Path| {
+        p.extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|e| ["patch", "diff", "mbox"].contains(&e.to_ascii_lowercase().as_str()))
+    };
+    is_prose_draft(file_path)
+        && is_provably_local(file_path)
+        && file_path.map(Path::new).is_some_and(|p| {
+            let warns = |p: &Path| !in_worker_dir(p) && !is_patch(p);
+            warns(p) && resolve_deepest(p).is_some_and(|r| warns(&r))
+        })
 }
 
 /// Is `path` a file in a system temp dir, with every other condition
@@ -139,7 +169,7 @@ impl LocalRoots {
         if let Some(home) = test_seam::HOME.with(|h| h.borrow().clone()) {
             return Self {
                 home: home.canonicalize().ok(),
-                system_temp: true,
+                system_temp: test_seam::SYSTEM_TEMP.with(|t| t.get()),
             };
         }
         Self {
@@ -153,13 +183,14 @@ impl LocalRoots {
 /// a fake home without touching the real one.
 #[cfg(test)]
 pub(super) mod test_seam {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     #[cfg(unix)]
     use std::path::Path;
     use std::path::PathBuf;
 
     thread_local! {
         pub(super) static HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        pub(super) static SYSTEM_TEMP: Cell<bool> = const { Cell::new(true) };
     }
 
     /// Run `f` with `home` as the account home on this thread.
@@ -179,6 +210,25 @@ pub(super) mod test_seam {
         HOME.with(|h| *h.borrow_mut() = Some(home.to_path_buf()));
         let _reset = Reset;
         f()
+    }
+
+    /// [`with_home`] with the temp dirs not counted as local, as for a real
+    /// home. A fake home sits in a temp dir, so without this every file in it
+    /// is local by the temp rule, whichever home folder it is in.
+    #[cfg(unix)]
+    pub(in crate::redact_external_content) fn with_home_outside_temp<R>(
+        home: &Path,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SYSTEM_TEMP.with(|t| t.set(true));
+            }
+        }
+        SYSTEM_TEMP.with(|t| t.set(false));
+        let _reset = Reset;
+        with_home(home, f)
     }
 }
 

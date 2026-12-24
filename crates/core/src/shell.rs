@@ -1689,6 +1689,55 @@ fn heredoc_bodies_where(command: &str, keep: impl Fn(&str) -> bool) -> Vec<Strin
     bodies
 }
 
+/// One heredoc of a command, with the text around its `<<WORD` operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeredocInContext {
+    /// The command line up to the operator.
+    pub before: String,
+    /// The rest of that command line, after the delimiter word.
+    pub after: String,
+    /// The body as written, without its terminator line.
+    pub body: String,
+}
+
+/// Every heredoc whose body [`strip_heredoc_bodies`] drops from `command`'s
+/// top level, in order: found by the same scan, so quoted text that looks like
+/// a heredoc is not one here either. An unterminated heredoc ends the list,
+/// because that function keeps its lines as code. A heredoc inside
+/// `"$( … )"` stays part of its segment and is not listed.
+pub fn heredocs_in_context(command: &str) -> Vec<HeredocInContext> {
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    let mut lex = HeredocLex::default();
+    let mut found = Vec::new();
+    let mut pos = 0;
+    while pos < chars.len() {
+        let scan = scan_command_line(&chars, pos, &mut lex, true);
+        let mut next = (scan.end + 1).min(chars.len());
+        let count = scan.introducers.len();
+        for (n, intro) in scan.introducers.iter().enumerate() {
+            let mut heredoc = PendingHeredoc::from(&intro.delimiter);
+            heredoc.joins |= intro.in_backticks;
+            let Some(end) = heredoc_body_end(&chars, next, &heredoc, intro.in_subst)
+                .filter(|end| end.at_line_start || n + 1 == count)
+            else {
+                return found;
+            };
+            found.push(HeredocInContext {
+                before: text(pos, intro.start),
+                after: text(intro.delimiter.end.min(scan.end), scan.end),
+                body: text(next, end.body_end),
+            });
+            next = end.resume;
+        }
+        pos = next;
+    }
+    found
+}
+
 /// Decode the body of one `$'…'` run (the text between the quotes) onto
 /// `out`, escapes resolved the way bash resolves them.
 fn decode_ansi_c_run(body: &str, out: &mut String) {
@@ -2531,6 +2580,26 @@ pub fn executable_tokens_marked(segment: &str) -> (Vec<String>, Vec<usize>) {
         None => vec![0; tokens.len()],
     };
     (tokens, unquoted_prefix_lens)
+}
+
+/// [`executable_tokens`] with redirections (`>log`, `2> log`, `</dev/null`) and
+/// their targets removed, so a reader of operands never takes one for an
+/// argument. A quoted `'>log'` is an ordinary word and stays.
+pub fn executable_tokens_without_redirects(segment: &str) -> Vec<String> {
+    let (tokens, unquoted) = executable_tokens_marked(segment);
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut words = tokens.into_iter().zip(unquoted);
+    while let Some((word, unquoted_len)) = words.next() {
+        match redirect_operator_span(&word) {
+            Some((len, bare)) if unquoted_len >= len => {
+                if bare {
+                    words.next();
+                }
+            }
+            _ => kept.push(word),
+        }
+    }
+    kept
 }
 
 /// A group opener (or an empty parameter list) standing as its own token, left
@@ -4033,6 +4102,23 @@ struct FlagGrammar {
     reads_head: bool,
 }
 
+impl FlagGrammar {
+    /// True when the shorthand `cluster` (no dash) cannot take the next token:
+    /// every letter is boolean, or a value letter has its value attached. An
+    /// unknown letter may take one, so it is not whole.
+    fn cluster_is_whole(&self, cluster: &str) -> bool {
+        for (idx, letter) in cluster.char_indices() {
+            if self.short_values.contains(letter) {
+                return idx + letter.len_utf8() < cluster.len();
+            }
+            if !self.short_bools.contains(letter) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 const CREATE_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "aBbFlmprTt",
     short_bools: "defhw",
@@ -4074,13 +4160,50 @@ const READY_FLAGS: FlagGrammar = FlagGrammar {
 
 /// `gh pr review`'s flags (gh 2.89.0 `--help`, and gh's trunk source). Not a
 /// ship anchor: only [`gh_repo_flags`] reads it, through [`repo_flag_grammar`],
-/// and it reads only the no-value halves (`short_bools`, `long_bools`). The
-/// value halves are listed so the table matches gh's; no code reads them.
+/// and it reads the no-value halves (`short_bools`, `long_bools`) and
+/// `short_values`, for a value attached to its letter. `long_values` is listed
+/// so the table matches gh's; no code reads it.
 const REVIEW_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "bF",
     short_bools: "achr",
     long_values: &["body", "body-file"],
     long_bools: &["approve", "comment", "help", "request-changes"],
+    reads_head: false,
+};
+
+/// The flags of `gh pr revert`, `gh run cancel`, `gh run rerun` and `gh cache
+/// delete` (gh 2.89.0 `--help`), read as [`REVIEW_FLAGS`] is, to decide
+/// whether a `-R` after one of them is certain. `gh run delete` has no flags
+/// of its own.
+const REVERT_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "bFt",
+    short_bools: "dh",
+    long_values: &["body", "body-file", "title"],
+    long_bools: &["draft", "help"],
+    reads_head: false,
+};
+
+const RUN_CANCEL_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "",
+    short_bools: "h",
+    long_values: &[],
+    long_bools: &["force", "help"],
+    reads_head: false,
+};
+
+const RUN_RERUN_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "j",
+    short_bools: "dh",
+    long_values: &["job"],
+    long_bools: &["debug", "failed", "help"],
+    reads_head: false,
+};
+
+const CACHE_DELETE_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "r",
+    short_bools: "ah",
+    long_values: &["ref"],
+    long_bools: &["all", "help", "succeed-on-no-caches"],
     reads_head: false,
 };
 
@@ -4644,6 +4767,10 @@ fn repo_flag_grammar(argv: &[String]) -> Option<&'static FlagGrammar> {
     match gh_command_path(argv, 2).as_slice() {
         ["pr", "review"] => Some(&REVIEW_FLAGS),
         ["pr", "ready"] => Some(&READY_FLAGS),
+        ["pr", "revert"] => Some(&REVERT_FLAGS),
+        ["run", "cancel"] => Some(&RUN_CANCEL_FLAGS),
+        ["run", "rerun"] => Some(&RUN_RERUN_FLAGS),
+        ["cache", "delete"] => Some(&CACHE_DELETE_FLAGS),
         _ => None,
     }
 }
@@ -4712,9 +4839,8 @@ pub fn gh_repo_flags(argv: &[String]) -> GhRepoFlags {
                 out.unattributable = true;
             }
             // A cluster of the verb's boolean letters (`-a`, `-ac`) takes
-            // nothing.
-            !cluster.contains('=')
-                && !grammar.is_some_and(|g| cluster.chars().all(|c| g.short_bools.contains(c)))
+            // nothing, nor does one that carries its value (`-j7`).
+            !cluster.contains('=') && !grammar.is_some_and(|g| g.cluster_is_whole(cluster))
         } else {
             false
         };
@@ -4840,6 +4966,7 @@ const GH_SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
     ("pr", "edit", GH_EDIT_VALUE_FLAGS, "tbFBm"),
     ("pr", "review", &["--body", "--body-file"], "bF"),
     ("pr", "ready", &[], ""),
+    ("pr", "revert", &["--body", "--body-file", "--title"], "bFt"),
     ("pr", "reopen", &["--comment"], "c"),
     ("pr", "lock", &["--reason"], "r"),
     ("pr", "unlock", &[], ""),
@@ -19465,6 +19592,22 @@ mod tests {
             // `gh pr review`'s booleans, long and short.
             ("gh pr review 1 --approve -R own/a", target("own/a")),
             ("gh pr review 1 -a -R own/a", target("own/a")),
+            ("gh pr revert 1 -d -R own/a", target("own/a")),
+            ("gh run cancel 1 --force -R own/a", target("own/a")),
+            ("gh run rerun 1 --failed -d -R own/a", target("own/a")),
+            ("gh cache delete -a -R own/a", target("own/a")),
+            // A value attached to its letter takes nothing more, and a value
+            // letter at the end of the cluster takes the next token.
+            ("gh run rerun -j7 -R own/a", target("own/a")),
+            ("gh run rerun 1 -dj7 -R own/a", target("own/a")),
+            (
+                "gh run rerun 1 -dj -Rown/a",
+                GhRepoFlag::TargetOrAbsent("own/a".to_string()),
+            ),
+            (
+                "gh cache delete --all --succeed-on-no-caches -R own/a",
+                target("own/a"),
+            ),
             ("gh pr review 1 --comment -R own/a", target("own/a")),
             ("gh pr review 1 -c -R own/a", target("own/a")),
             ("gh pr review 1 --request-changes -R own/a", target("own/a")),
@@ -21118,6 +21261,38 @@ mod tests {
         // An EVEN run of trailing backslashes is a literal backslash, not a
         // continuation — the parity rule `take_logical_line` applies.
         assert_eq!(logical_lines("a\\\\\nb"), vec!["a\\\\", "b"]);
+    }
+
+    #[test]
+    fn heredocs_in_context_pairs_each_body_with_its_command_line() {
+        let read = |command: &str| {
+            heredocs_in_context(command)
+                .into_iter()
+                .map(|h| (h.before, h.after, h.body))
+                .collect::<Vec<_>>()
+        };
+        let row = |b: &str, a: &str, t: &str| (b.to_string(), a.to_string(), t.to_string());
+        assert_eq!(
+            read("ls\ncat <<'A' && tee f <<-B | wc\none\n\ntwo\nA\n\tthree\n\tB\nls"),
+            vec![
+                row("cat ", " && tee f <<-B | wc", "one\n\ntwo\n"),
+                row("cat <<'A' && tee f ", " | wc", "\tthree\n"),
+            ]
+        );
+        assert_eq!(read("cat <<A\nA"), vec![row("cat ", "", "")]);
+        // A body that opens another heredoc is still data.
+        assert_eq!(read("cat <<A\nx <<B\nA"), vec![row("cat ", "", "x <<B\n")]);
+        for none in [
+            "ls",
+            "",
+            "cat <<<A\nA",
+            "echo \"cat <<A\nx\nA\n\"",
+            "git commit -m \"$(cat <<A\nx\nA\n)\"",
+            "cat <<A\nnever closed",
+            "ls # <<A\nx\nA",
+        ] {
+            assert_eq!(read(none), vec![], "{none}");
+        }
     }
 
     #[test]
@@ -27663,6 +27838,25 @@ mod tests {
         // cuts before `&>`.
         assert_eq!(split_segments_with_ops("a 2>&1").len(), 1);
         assert_eq!(split_segments_with_ops("a &>/dev/null").len(), 2);
+    }
+
+    #[test]
+    fn operands_are_read_without_redirections() {
+        for (cmd, want) in [
+            ("rm -rf /tmp/x 2> /tmp/log", "rm|-rf|/tmp/x"),
+            ("rm -rf /tmp/x 2>/tmp/log b", "rm|-rf|/tmp/x|b"),
+            ("rm >log 2>&1 a", "rm|a"),
+            ("rm &> 'a log' b", "rm|b"),
+            ("hc send t7 '>/dev/null'", "hc|send|t7|>/dev/null"),
+            ("hc send t7 '>' next", "hc|send|t7|>|next"),
+            ("hc send t7 '' >/dev/null", "hc|send|t7|"),
+        ] {
+            assert_eq!(
+                executable_tokens_without_redirects(cmd).join("|"),
+                want,
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,10 @@
 //! token usage since the last commit (or session start), compute cost, and
 //! append one line to `<metrics_dir>/commits.jsonl`.
 //!
+//! The rows are a best-effort split of the session's cost. The session's own
+//! `sessions.jsonl` row reads the whole transcript in one pass and is the
+//! authoritative total (cameronsjo/cadence-hooks#1786).
+//!
 //! Port of `log-commit.sh`. Silent no-op on any failure — never blocks.
 
 use crate::common;
@@ -12,7 +16,6 @@ use crate::session_commits;
 use crate::transcript::{TranscriptFileScan, TranscriptScan, UsageScan, scan_transcript_file};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
 
 /// Appends a cost-per-commit line to `commits.jsonl`. Holds the optional price
@@ -30,7 +33,7 @@ impl Logger for LogCommit {
         let Some(command) = input.command() else {
             return;
         };
-        if !common::is_git_commit(command) {
+        if !common::is_logged_commit(command) {
             return;
         }
 
@@ -54,8 +57,17 @@ impl Logger for LogCommit {
         let Ok(marker) = std::fs::read_to_string(&before_file) else {
             return;
         };
-        let _ = std::fs::remove_file(&before_file);
-        let Some((sha_before, marker_dir)) = common::parse_before_marker(&marker) else {
+        // Two `hooks.json` entries can match one call (`git commit` and
+        // `git -C`); only the process that removes the marker writes the row.
+        if std::fs::remove_file(&before_file).is_err() {
+            return;
+        }
+        let Some(common::BeforeMarker {
+            sha: sha_before,
+            dir: marker_dir,
+            unresolved,
+        }) = common::BeforeMarker::parse(&marker)
+        else {
             return;
         };
         // The repo `snapshot` read the before-SHA from. PostToolUse `cwd`
@@ -63,7 +75,26 @@ impl Logger for LogCommit {
         // the snapshot did, or the same old directory when the `cd` did not
         // persist; reading before and after from one directory avoids both
         // (cameronsjo/cadence-hooks#1734).
-        let repo_dir = marker_dir.as_deref().or(input.cwd.as_deref());
+        //
+        // An unresolved marker names only the directory before the command, so
+        // the after-SHA comes from this hook's own `cwd`. When that is in
+        // another repo the two SHAs are unrelated and the row is dropped
+        // (#1768). The commit state stays put, so the session's next row
+        // prices this commit's tokens.
+        let own_cwd = input.cwd.as_deref();
+        if unresolved
+            && let (Some(read_from), Some(own)) = (marker_dir.as_deref(), own_cwd)
+            && !common::same_repo(read_from, own)
+        {
+            return;
+        }
+        let repo_dir = marker_dir.as_deref().filter(|_| !unresolved).or(own_cwd);
+        // The command can remove the directory (`git -C wt commit && git
+        // worktree remove wt`). git would then run in this process's own
+        // directory, which can be any repo.
+        if repo_dir.is_some_and(|dir| !Path::new(dir).is_dir()) {
+            return;
+        }
 
         let Some(sha_after) = common::head_sha(repo_dir) else {
             return;
@@ -73,9 +104,6 @@ impl Logger for LogCommit {
         }
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
         let commits_path = dir.join("commits.jsonl");
 
         let state = common::state_dir();
@@ -93,10 +121,12 @@ impl Logger for LogCommit {
             scan,
             last_offset,
             partial,
+            counted_ids,
         }) = scan_transcript_file(
             Path::new(transcript_path),
             last_message_id.as_deref(),
             hint_offset,
+            &session_commits::billed_ids(&state, session_id),
         )
         else {
             return;
@@ -141,21 +171,14 @@ impl Logger for LogCommit {
 
         mark_partial(&mut record, partial);
 
-        if let Ok(mut file) = common::open_ledger(&commits_path) {
-            // Build the whole line (record + newline) and write it in a single
-            // `write_all`, so concurrent appends from other sessions can't
-            // interleave a record with its trailing newline. `record` is compact
-            // JSON, so this is one line with no embedded newlines.
-            let mut line = record.to_string();
-            line.push('\n');
-            if file.write_all(line.as_bytes()).is_ok() {
-                session_commits::record_with_offset(
-                    &state,
-                    session_id,
-                    record.get("lastMessageId").and_then(Value::as_str),
-                    last_offset,
-                );
-            }
+        if common::append_row(&dir, "commits.jsonl", &record) {
+            session_commits::record_billed(&state, session_id, &counted_ids);
+            session_commits::record_with_offset(
+                &state,
+                session_id,
+                record.get("lastMessageId").and_then(Value::as_str),
+                last_offset,
+            );
         }
     }
 }
@@ -167,7 +190,7 @@ impl Logger for LogCommit {
 /// One segment back is enough, since a session never writes a cap's worth of
 /// commit rows.
 fn previous_message_id(commits_path: &std::path::Path, session_id: &str) -> Option<String> {
-    common::read_ledger_recent(commits_path)
+    crate::test_rows::read_recent_for(commits_path, session_id)
         .and_then(|contents| parse_last_message_id(&contents, session_id))
 }
 
@@ -227,8 +250,6 @@ fn build_commit_record(
         "sinceMarker": since_marker,
         "agentId": input.agent_id,
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
-        "parentAgentId": input.parent_agent_id,
     });
     record["costUsd"] = json!(cost);
     record
@@ -361,8 +382,10 @@ mod tests {
         assert_eq!(record["lastMessageId"], "m9");
         assert_eq!(record["sinceMarker"], "m1");
         assert_eq!(record["agentType"], "Explore");
-        // Main-thread fields absent → null, not omitted.
-        assert!(record["parentSessionId"].is_null());
+        // No hook payload carries a parent id, so the row has no key for one.
+        for key in ["parentSessionId", "parentAgentId"] {
+            assert!(record.get(key).is_none(), "{key} is always null");
+        }
         // byModel is always present.
         assert!(record["byModel"].is_array());
         assert_eq!(record["byModel"].as_array().unwrap().len(), 1);

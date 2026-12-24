@@ -64,7 +64,7 @@
 
 use cadence_hooks_core::gh_bodies::{
     ApiField, ApiRequest, BodyFileError, BodyRead, BodySource, extract_body_reads, flag_values,
-    parse_gh_api, read_body_file, read_body_flag, strip_flag_prefix,
+    parse_gh_api, read_body_file, read_body_file_head, read_body_flag, strip_flag_prefix,
 };
 use cadence_hooks_core::shell::{
     command_segments, command_word, executable_tokens, executable_tokens_marked, gh_command_path,
@@ -359,7 +359,7 @@ type Posted = (String, BodySource);
 #[derive(Default)]
 struct Sink {
     texts: Vec<Posted>,
-    /// One stderr line per text the identity scan could not read
+    /// One stderr line per text the identity scan could not read in full
     /// (cadence-hooks#1171). Never a verdict: the scan still fails open.
     notes: Vec<String>,
     /// Set while collecting one segment: a flag names standard input.
@@ -377,33 +377,52 @@ impl Sink {
     }
 
     /// Fold one body flag's outcome in: text kept, standard input flagged,
-    /// an unread file reported.
-    fn read(&mut self, read: BodyRead) {
+    /// an unread file reported, with the start of an over-long one scanned.
+    fn read(&mut self, read: BodyRead, base_dir: &str) {
         match read {
             BodyRead::Text(text, source) => self.texts.push((text, source)),
             BodyRead::Stdin => self.stdin = true,
-            BodyRead::Unread { path, why } => self.notes.push(unread_note(&path, why)),
+            BodyRead::Unread { path, why } => {
+                self.notes.push(unread_note(&path, why));
+                self.head(&path, why, base_dir);
+            }
+        }
+    }
+
+    /// The start of a file refused only for its size, scanned as posted text:
+    /// a term in it is in the post, while what lies past the cap is the note's
+    /// to say (cadence-hooks#1876). An over-long `--input` JSON is cut
+    /// mid-document, so it is scanned as raw text with its escapes in place.
+    fn head(&mut self, path: &str, why: BodyFileError, base_dir: &str) {
+        if why == BodyFileError::OverCap
+            && let Some(text) = read_body_file_head(path, base_dir)
+        {
+            self.texts.push((text, BodySource::File));
         }
     }
 
     /// A file-valued flag's contents (`-` is standard input).
     fn file(&mut self, path: &str, base_dir: &str) {
-        self.read(read_body_flag(path, base_dir));
+        self.read(read_body_flag(path, base_dir), base_dir);
     }
 }
 
-/// The stderr line for a file the identity scan could not read. The path is
-/// the operator's own text, so it goes through [`stderr_safe`] like every
-/// other value this guard prints.
+/// The stderr line for a file the identity scan could not read, or was too
+/// long to read past its start. The path is the operator's own text, so it
+/// goes through [`stderr_safe`] like every other value this guard prints.
 fn unread_note(path: &str, why: BodyFileError) -> String {
     let why = match why {
         BodyFileError::Unreadable => "missing or unreadable".to_string(),
         BodyFileError::NotRegular => "not a regular file".to_string(),
         BodyFileError::NotUtf8 => "not valid UTF-8".to_string(),
-        BodyFileError::OverCap => format!(
-            "over {} bytes",
-            cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES
-        ),
+        BodyFileError::OverCap => {
+            return format!(
+                "redact-external-content: identity scan covers at most the first {} bytes \
+                 of {}; the rest is not checked",
+                cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES,
+                stderr_safe(path)
+            );
+        }
     };
     format!(
         "redact-external-content: identity scan could not read {}: {why}",
@@ -455,7 +474,7 @@ fn posted_texts(
         api_texts(&req, base_dir, sink);
     } else {
         for read in extract_body_reads(segment, base_dir) {
-            sink.read(read);
+            sink.read(read, base_dir);
         }
         headline_texts(argv, base_dir, sink);
     }
@@ -655,6 +674,8 @@ fn literal_path(path: &str) -> Option<String> {
 /// is, never a block: no guard refuses a command for being hard to read
 /// (ADR-0046 rule 3). The notes say which file and why.
 ///
+/// One over the read cap is scanned up to it ([`Sink::head`]).
+///
 /// A file the same command writes before posting it (`cat > F <<EOF … &&
 /// gh … "$(cat F)"`) may not exist yet, or may still hold an older draft,
 /// when the hook runs. So the text that writes it is scanned too: the
@@ -721,9 +742,14 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
     }
     match read_body_file(&literal, &reads.dir) {
         Ok(text) => sink.texts.push((text, BodySource::File)),
-        // A file the command writes first, from text in view above.
-        Err(_) if covered => {}
-        Err(why) => sink.notes.push(unread_note(&literal, why)),
+        Err(why) => {
+            // No note for a file the command writes first, from text in view
+            // above. One that is there and too long still gets its note.
+            if !covered || why == BodyFileError::OverCap {
+                sink.notes.push(unread_note(&literal, why));
+            }
+            sink.head(&literal, why, &reads.dir);
+        }
     }
 }
 
@@ -1336,7 +1362,7 @@ fn api_texts(req: &ApiRequest, base_dir: &str, sink: &mut Sink) {
                 }
                 Err(_) => sink.texts.push((raw, BodySource::File)),
             },
-            other => sink.read(other),
+            other => sink.read(other, base_dir),
         },
         Some(ApiField::Stdin) => sink.stdin = true,
         _ => {}
@@ -1659,6 +1685,12 @@ impl Check for RedactExternalContent {
         // table skips the identity tier only, so the term source is not even
         // loaded for it.
         if input.is_mcp() {
+            // The MCP counterpart of the `Write`/`Edit` refusal in
+            // `run_command_or_edit`: a write that only drops a term or sets
+            // `mode = "warn"` adds nothing the scan below would find (#1778).
+            if mcp_writes_term_source(input) {
+                return CheckResult::block(term_source_edit_message());
+            }
             let identity =
                 (!is_identity_exempt_mcp_tool(input.tool_name.as_deref())).then(identity::load);
             let verdict = run_mcp(input, identity.as_ref());
@@ -2109,7 +2141,8 @@ fn is_local_code_or_config(file_path: Option<&str>) -> bool {
 ///    post is scanned (cameronsjo/cadence#1708, cameronsjo/cadence-hooks#1429).
 ///    Anything the check cannot resolve is scanned
 ///    ([`context::is_provably_local`]). A prose draft is still scanned there
-///    ([`context::is_prose_draft`]).
+///    ([`context::is_prose_draft`]), and a term in it warns instead of
+///    blocking ([`context::is_local_note`]).
 ///
 /// The residual this accepts: content entering a file by some other route (a
 /// `sed -i`, an external editor) is not seen here. Named in ADR-0041; the
@@ -2129,8 +2162,9 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
     // the machine on its own (cameronsjo/cadence#1708). A prose draft keeps the scan even
-    // there: a later post can carry it by a route the post-time scan does not
-    // read (`head F`, `xargs`, a post inside a script file). A file inside a
+    // there, and a hit warns: a later post can carry it by a route the
+    // post-time scan does not read (`head F`, `xargs`, a post inside a script
+    // file). A file inside a
     // work tree keeps the scan, because the post-time scan never sees a
     // commit's file content. MCP calls never reach here: `run_mcp` exempts
     // no path, since the server that receives the call may not be local.
@@ -2150,6 +2184,16 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
         file_path,
         scratch_cwd.as_deref(),
     );
+    // A note proven local warns: writing it sends nothing. Warn mode and the
+    // operator's bypass keep their own message and bypass record, so they go
+    // through `combine`.
+    if !identity_hits.is_empty()
+        && identity_list.mode == identity::Mode::Enforce
+        && sensitive_terms_bypass().is_none()
+        && context::is_local_note(file_path)
+    {
+        return CheckResult::nudge(local_note_message(&identity_hits));
+    }
     combine(&identity_hits, &[], &[], &[], identity_list.mode)
 }
 
@@ -2482,6 +2526,123 @@ fn mcp_object_texts<'a>(
     }
 }
 
+/// Words in an MCP tool's own name that say it changes the file it is given.
+const FILE_WRITE_VERBS: &[&str] = &[
+    "append",
+    "create",
+    "delete",
+    "edit",
+    "insert",
+    "modify",
+    "move",
+    "overwrite",
+    "patch",
+    "remove",
+    "rename",
+    "replace",
+    "save",
+    "update",
+    "write",
+];
+
+/// First words of a tool name that make the whole tool a read, whatever verb
+/// follows: `get_last_update`, `view_edit_history`, `preview_edit`.
+const FILE_READ_LEADS: &[&str] = &["get", "list", "preview", "read", "view"];
+
+/// Keys an MCP file tool names its one file under. In a copy it is the source.
+const FILE_PATH_KEYS: &[&str] = &["path", "file_path", "filePath"];
+
+/// Keys a copy, move or rename names the file it replaces under.
+const FILE_DESTINATION_KEYS: &[&str] = &[
+    "destination",
+    "destination_path",
+    "destinationPath",
+    "new_path",
+    "newPath",
+    "target",
+    "target_path",
+    "targetPath",
+];
+
+/// Keys a move or rename names the file it takes away under.
+const FILE_SOURCE_KEYS: &[&str] = &["source", "source_path", "sourcePath", "old_path", "oldPath"];
+
+/// The `command` values that change the file in an editor tool shaped like
+/// Claude's own (`str_replace_based_edit_tool`), whose name covers `view` too.
+const EDITOR_WRITE_COMMANDS: &[&str] = &["create", "str_replace", "insert", "undo_edit"];
+
+/// The lower-cased words of a tool name: `write_file`, `write-file` and
+/// `writeFile` all give `write`, `file`.
+fn tool_name_words(tool: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut after_lower = false;
+    for c in tool.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && after_lower) {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.push(c.to_ascii_lowercase());
+        }
+        after_lower = c.is_ascii_lowercase();
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Whether this MCP call writes, moves or deletes the redaction term source.
+///
+/// Read from the tool's own name ([`FILE_WRITE_VERBS`]) and a top-level path
+/// key, so a read of the file, or a copy *of* it to another place, is not a
+/// write. Only an absolute path or the `~` spelling counts: a relative path
+/// belongs to the server (`.config/cadence/redaction.toml` in a GitHub
+/// dotfiles repo is not this file). A call shaped any other way goes on to the
+/// content scan (ADR-0046 rule 3).
+fn mcp_writes_term_source(input: &HookInput) -> bool {
+    let Some((_, tool)) = input.tool_name.as_deref().and_then(mcp_server_and_tool) else {
+        return false;
+    };
+    let Some(raw) = &input.mcp_tool_input else {
+        return false;
+    };
+    let words = tool_name_words(tool);
+    if words
+        .first()
+        .is_some_and(|lead| FILE_READ_LEADS.contains(&lead.as_str()))
+    {
+        return false;
+    }
+    let has = |verb: &str| words.iter().any(|w| w == verb);
+    let command = raw.get("command").and_then(serde_json::Value::as_str);
+    let writes = match command {
+        Some(command) if has("editor") || has("edit") => EDITOR_WRITE_COMMANDS.contains(&command),
+        _ => FILE_WRITE_VERBS.iter().any(|verb| has(verb)),
+    };
+    let dry_run = ["dryRun", "dry_run"]
+        .iter()
+        .any(|key| raw.get(*key).and_then(serde_json::Value::as_bool) == Some(true));
+    // A copy leaves its source alone, so only its destination counts.
+    let copies = !writes && has("copy");
+    if dry_run || !(writes || copies) {
+        return false;
+    }
+    let takes_source = has("move") || has("rename");
+    let keys = FILE_DESTINATION_KEYS
+        .iter()
+        .chain(FILE_PATH_KEYS.iter().filter(|_| !copies))
+        .chain(FILE_SOURCE_KEYS.iter().filter(|_| takes_source));
+    let listed = raw.get("paths").and_then(serde_json::Value::as_array);
+    keys.filter_map(|key| raw.get(*key))
+        .chain(listed.into_iter().flatten().filter(|_| !copies))
+        .filter_map(serde_json::Value::as_str)
+        .any(|path| {
+            path == "~/.config/cadence/redaction.toml"
+                || (std::path::Path::new(path).is_absolute()
+                    && identity::is_term_source(Some(path)))
+        })
+}
+
 /// The MCP surface: the identity and credential tiers over EVERY string the
 /// call carries.
 ///
@@ -2745,7 +2906,8 @@ fn combine(
     }
 }
 
-/// The block for an agent `Write`/`Edit` to the term source (#1627).
+/// The block for an agent `Write`/`Edit` (#1627) or MCP file write (#1778) to
+/// the term source.
 ///
 /// Prints the `~` form of the path, never the resolved account home: the
 /// message reaches the transcript, and the operator knows where their home is.
@@ -2756,6 +2918,46 @@ fn term_source_edit_message() -> String {
      (`$EDITOR ~/.config/cadence/redaction.toml`, then \
      `cadence-hooks cadence redact-scan --validate-config`)."
         .to_string()
+}
+
+/// List each matched term once, one per line.
+fn push_identity_terms(out: &mut String, hits: &[identity::IdentityHit]) {
+    // Identity DEDUPS by (id, snippet); the shaped renderer deliberately does
+    // not (a ruled decision: repeated shaped hits are real occurrences worth
+    // seeing). The tiers diverge because the messages do different jobs. A
+    // shaped nudge is a list of places to edit, so repetition is information.
+    // An identity block is a stop sign — the operator needs to know WHICH term
+    // tripped it, and printing one term forty times because a doc discusses it
+    // buries that. Do not "fix" one to match the other.
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for hit in hits {
+        if seen.insert((hit.id.as_str(), hit.snippet.as_str())) {
+            // The block message reaches the transcript: strip control
+            // characters and cap length, as the scan's stderr lines do (#828).
+            out.push_str(&format!(
+                "  [{}] {}\n",
+                stderr_safe(&hit.id),
+                stderr_safe(&hit.snippet)
+            ));
+        }
+    }
+}
+
+/// The warning for a term in a note proven local. It says the write went
+/// through, so the agent does not redo it, and names the posts that no later
+/// scan reads.
+fn local_note_message(hits: &[identity::IdentityHit]) -> String {
+    let mut out = String::from(
+        "⚠️  redact-external-content: work-identifiable terms in a local note. The write was \
+         not blocked:\n",
+    );
+    push_identity_terms(&mut out, hits);
+    out.push_str(
+        "Keep this file on this machine. Take the term out before you post it, copy it into a \
+         repo, attach it to a release or hand it to another vendor's agent (a Codex brief): a copied file, an upload, and a post made from a script, \
+         `head` or `xargs` are not scanned.",
+    );
+    out
 }
 
 /// Render the identity findings.
@@ -2783,25 +2985,7 @@ fn build_identity_message(
     };
     let mut out = String::from(header);
     out.push('\n');
-    // Identity DEDUPS by (id, snippet); the shaped renderer deliberately does
-    // not (a ruled decision: repeated shaped hits are real occurrences worth
-    // seeing). The tiers diverge because the messages do different jobs. A
-    // shaped nudge is a list of places to edit, so repetition is information.
-    // An identity block is a stop sign — the operator needs to know WHICH term
-    // tripped it, and printing one term forty times because a doc discusses it
-    // buries that. Do not "fix" one to match the other.
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
-    for hit in hits {
-        if seen.insert((hit.id.as_str(), hit.snippet.as_str())) {
-            // The block message reaches the transcript: strip control
-            // characters and cap length, as the scan's stderr lines do (#828).
-            out.push_str(&format!(
-                "  [{}] {}\n",
-                stderr_safe(&hit.id),
-                stderr_safe(&hit.snippet)
-            ));
-        }
-    }
+    push_identity_terms(&mut out, hits);
     out.push_str(
         "Remove the term. If this context is genuinely benign, ask the operator to add a \
          narrow `pattern` allow entry for it in the term source; do not edit the term source \
@@ -4296,7 +4480,8 @@ mod tests {
 
     #[test]
     fn body_file_oversized_fails_open() {
-        // One byte over the 1 MiB cap → rejected, same as read_untrusted_config.
+        // One byte over the 1 MiB cap: its size alone never blocks. A term in
+        // the part that is read does (an_oversized_file_is_scanned_up_to_the_cap).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.md");
         std::fs::write(&path, vec![b'x'; (1024 * 1024) + 1]).unwrap();
@@ -5481,6 +5666,111 @@ id = "T1"
 term = "acmecorp"
 "#;
 
+    /// A file over the 1 MiB read cap: `head`, then filler to `cap + 1` bytes
+    /// (`é` so the cap lands inside a character), then `tail`.
+    fn oversized_file(path: &std::path::Path, head: &str, tail: &str) {
+        let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+        let mut text = format!("{head}\n");
+        if text.len().is_multiple_of(2) {
+            text.push(' ');
+        }
+        while text.len() <= cap {
+            text.push('é');
+        }
+        assert!(
+            !text.is_char_boundary(cap),
+            "the cap must split a character"
+        );
+        text.push_str(tail);
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_file_is_scanned_up_to_the_cap() {
+        // cadence-hooks#1876: a file over the cap used to post with none of it
+        // scanned. What fits the cap is read; what lies past it is not, and
+        // that alone never blocks (ADR-0046 rule 3).
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let named = dir.path().join("named.md");
+            let past = dir.path().join("past.md");
+            oversized_file(&named, "about acmecorp", "");
+            oversized_file(&past, "clean", " acmecorp ");
+            let (named, past) = (named.display(), past.display());
+            for cmd in [
+                format!("gh pr create --body-file {named}"),
+                format!("gh pr create --body-file={named}"),
+                format!("git commit -F {named}"),
+                format!("git commit --file={named}"),
+                format!("gh api repos/o/r/issues -F body=@{named}"),
+                format!("gh api repos/o/r/issues --input {named}"),
+                format!("gh issue create --title t --body \"$(cat {named})\""),
+                format!("gh issue create --title t --body \"$(< {named})\""),
+                format!("gh pr create --body-file - < {named}"),
+                format!("cat {named} | gh pr create --body-file -"),
+            ] {
+                assert_eq!(run(&cmd).outcome, Outcome::Block, "must block: {cmd}");
+            }
+            for cmd in [
+                format!("gh pr create --body-file {past}"),
+                format!("gh pr create --body-file - < {past}"),
+                format!("gh secret set N --body-file {named}"),
+            ] {
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_oversized_file_does_not_block_on_a_split_word_or_a_binary() {
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+            // The cap lands inside `acmecorporate`, right after the term.
+            let split = dir.path().join("split.md");
+            let mut text = "- ".repeat(cap / 2);
+            text.truncate(cap - "acmecorp".len());
+            text.push_str("acmecorporate");
+            std::fs::write(&split, text).unwrap();
+            // A binary does not block for its size: a small one is not read.
+            let binary = dir.path().join("big.bin");
+            let mut bytes = b"\xff\xfe acmecorp ".to_vec();
+            bytes.resize(cap + 1, 0xff);
+            std::fs::write(&binary, bytes).unwrap();
+            for path in [split, binary] {
+                let cmd = format!("gh api repos/o/r/issues --input {}", path.display());
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_oversized_file_the_scan_cut_short_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.md");
+        oversized_file(&path, "clean", "");
+        let cwd = dir.path().to_str().unwrap();
+        for cmd in [
+            "gh pr create --body-file big.md",
+            "gh pr create --body \"$(cat big.md)\"",
+            "gh api repos/o/r/issues --input big.md",
+            // An append is in view, but the text already there posts too.
+            "printf 'more' >> big.md && gh pr create --body \"$(cat big.md)\"",
+        ] {
+            let (texts, notes) = gather_posted(cmd, cwd);
+            assert!(
+                texts.iter().any(|(t, _)| t.starts_with("clean")),
+                "the head is read: {cmd}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("big.md") && n.contains("at most the first 1048576 bytes")),
+                "the note names the file and the limit: {notes:?}"
+            );
+        }
+    }
+
     #[test]
     fn quoted_or_escaped_posting_subcommand_still_reaches_identity_block() {
         // cadence-hooks#817: the gate read `strip_quotes` while the extractor
@@ -6012,14 +6302,182 @@ term = "acmecorp"
     }
 
     #[test]
-    fn an_mcp_write_to_the_term_source_is_scanned() {
-        // A `Write`/`Edit` to the term source blocks by path (#1627). An MCP
-        // call naming that path, absolute or relative, is scanned by content.
+    fn an_mcp_write_to_the_term_source_is_blocked() {
+        // #1778: these add no listed term, so the content scan has nothing to
+        // find, yet each weakens the tier. Judged by path, like `Write`/`Edit`.
         with_terms(FIXTURE, || {
             let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
+            let weak = "mode = \"warn\"\n";
+            for (tool, input) in [
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": terms, "content": weak}),
+                ),
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": "~/.config/cadence/redaction.toml", "content": weak}),
+                ),
+                (
+                    "mcp__filesystem__edit_file",
+                    serde_json::json!({"path": terms, "edits": [{"oldText": "enforce", "newText": "warn"}]}),
+                ),
+                (
+                    "mcp__desktop-commander__edit_block",
+                    serde_json::json!({"file_path": terms, "old_string": "enforce", "new_string": "warn"}),
+                ),
+                (
+                    "mcp__filesystem__move_file",
+                    serde_json::json!({"source": terms, "destination": "/tmp/old.toml"}),
+                ),
+                (
+                    "mcp__filesystem__move_file",
+                    serde_json::json!({"source": "/tmp/new.toml", "destination": terms}),
+                ),
+                (
+                    "mcp__fs__copyFile",
+                    serde_json::json!({"source": "/tmp/new.toml", "destination": terms}),
+                ),
+                (
+                    "mcp__fs__deleteFile",
+                    serde_json::json!({"filePath": terms}),
+                ),
+                (
+                    "mcp__fs__delete",
+                    serde_json::json!({"paths": ["/tmp/a", terms]}),
+                ),
+                (
+                    "mcp__fs__rename_file",
+                    serde_json::json!({"old_path": terms, "new_path": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__rename_file",
+                    serde_json::json!({"old_path": "/tmp/n", "new_path": terms}),
+                ),
+                (
+                    "mcp__fs__renameFile",
+                    serde_json::json!({"oldPath": "/tmp/n", "newPath": terms}),
+                ),
+                (
+                    "mcp__fs__renameFile",
+                    serde_json::json!({"oldPath": terms, "newPath": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"sourcePath": terms, "destinationPath": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"sourcePath": "/tmp/n", "destinationPath": terms}),
+                ),
+                (
+                    "mcp__fs__move_file",
+                    serde_json::json!({"source": "/tmp/n", "target": terms}),
+                ),
+                (
+                    "mcp__fs__move_file",
+                    serde_json::json!({"source": "/tmp/n", "target_path": terms}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"source": "/tmp/n", "targetPath": terms}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"path": "/tmp/n", "new_path": terms}),
+                ),
+                (
+                    "mcp__filesystem__modify_file",
+                    serde_json::json!({"path": terms, "find": "enforce", "replace": "warn"}),
+                ),
+                (
+                    "mcp__text-editor__text_editor",
+                    serde_json::json!({"command": "str_replace", "path": terms, "old_str": "enforce", "new_str": "warn"}),
+                ),
+            ] {
+                let r = run_mcp_call(tool, input.clone());
+                assert_eq!(r.outcome, Outcome::Block, "{tool} {input}");
+                assert!(
+                    r.message.unwrap_or_default().contains("own terminal"),
+                    "{tool} {input}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn an_mcp_call_that_leaves_the_term_source_alone_is_not_blocked() {
+        with_terms(FIXTURE, || {
+            let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
+            for (tool, input) in [
+                (
+                    "mcp__filesystem__read_text_file",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__filesystem__get_file_info",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"source": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"path": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__fs__copyFile",
+                    serde_json::json!({"sourcePath": terms, "targetPath": "/tmp/backup.toml"}),
+                ),
+                // A leading read word outranks a write word after it.
+                (
+                    "mcp__fs__get_last_update",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__fs__view_edit_history",
+                    serde_json::json!({"path": terms}),
+                ),
+                ("mcp__fs__preview_edit", serde_json::json!({"path": terms})),
+                ("mcp__fs__list_move_log", serde_json::json!({"path": terms})),
+                (
+                    "mcp__fs__read_patch_log",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__ed__str_replace_based_edit_tool",
+                    serde_json::json!({"command": "view", "path": terms}),
+                ),
+                (
+                    "mcp__filesystem__edit_file",
+                    serde_json::json!({"path": terms, "edits": [], "dryRun": true}),
+                ),
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": format!("{terms}.bak"), "content": "x"}),
+                ),
+                (
+                    "mcp__github__create_or_update_file",
+                    serde_json::json!({"path": ".config/cadence/redaction.toml", "content": "x"}),
+                ),
+                (
+                    "mcp__github__create_issue",
+                    serde_json::json!({"title": "t", "body": format!("see {terms}")}),
+                ),
+            ] {
+                let r = run_mcp_call(tool, input.clone());
+                assert_eq!(r.outcome, Outcome::Allow, "{tool} {input}: {:?}", r.message);
+            }
+        });
+    }
+
+    #[test]
+    fn an_mcp_write_to_the_term_source_blocks_with_the_tier_unarmed() {
+        with_terms("mode = \"warn\"\n", || {
+            let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
             let r = run_mcp_call(
-                "mcp__fs__write_file",
-                serde_json::json!({"path": terms, "content": "[[terms]]\nterm = \"acmecorp\"\n"}),
+                "mcp__filesystem__write_file",
+                serde_json::json!({"path": terms, "content": ""}),
             );
             assert_eq!(r.outcome, Outcome::Block, "{:?}", r.message);
         });
@@ -7658,7 +8116,6 @@ term = "acmecorp"
     fn a_file_the_identity_scan_cannot_read_is_named_on_stderr_and_still_allows() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().to_str().unwrap();
-        std::fs::write(dir.path().join("big.md"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
         std::fs::write(dir.path().join("bin.md"), [0xff, 0xfe, 0xfd]).unwrap();
         std::fs::write(dir.path().join("ok.md"), "clean text").unwrap();
         std::fs::create_dir(dir.path().join("adir")).unwrap();
@@ -7672,7 +8129,6 @@ term = "acmecorp"
                 "missing or unreadable",
             ),
             ("gh pr create -F missing.md", "missing or unreadable"),
-            ("gh pr create --body-file big.md", "over 1048576 bytes"),
             ("gh pr create --body-file bin.md", "not valid UTF-8"),
             ("gh pr create --body-file adir", "not a regular file"),
             (
@@ -7682,10 +8138,6 @@ term = "acmecorp"
             (
                 "gh api repos/o/r/issues --input missing.json",
                 "missing or unreadable",
-            ),
-            (
-                "gh api repos/o/r/issues --input big.md",
-                "over 1048576 bytes",
             ),
             ("git commit -F missing.md", "missing or unreadable"),
             (
@@ -7703,7 +8155,10 @@ term = "acmecorp"
                     && notes[0].ends_with(why),
                 "{cmd:?}: {notes:?}"
             );
-            assert!(texts.iter().all(|(t, _)| !t.contains("aaaa")), "{cmd:?}");
+            assert!(
+                texts.iter().all(|(_, source)| *source == BodySource::Word),
+                "{cmd:?}"
+            );
             // The verdict is unchanged: the same command with the term armed
             // still allows, because there is nothing to scan.
             with_terms(FIXTURE, || {
@@ -8368,8 +8823,8 @@ destinations = ["me/*", "them/exact"]
     #[test]
     fn provably_local_writes_skip_the_identity_scan() {
         // (tool, path, expected). Outside every work tree, code and config
-        // cannot leave without a post (cadence#1708); a prose draft and
-        // anything inside a work tree keep the scan.
+        // cannot leave without a post (cadence#1708), and a prose draft
+        // warns; anything inside a work tree blocks.
         // A real home dir: macOS mounts `/home` by autofs, which is not a
         // local file system, so a literal `/home/u` is scanned there.
         let home = tempfile::tempdir().unwrap();
@@ -8388,15 +8843,30 @@ destinations = ["me/*", "them/exact"]
                 format!("{home}/.config/tool/config.toml"),
                 Outcome::Allow,
             ),
-            // A prose draft is what `--body "$(cat F)"` posts unscanned.
-            ("Write", "/tmp/notes.md".into(), Outcome::Block),
-            ("Write", "/tmp/draft".into(), Outcome::Block),
-            ("Edit", "/tmp/notes.md".into(), Outcome::Block),
-            ("Write", "/tmp/body.txt".into(), Outcome::Block),
-            ("Write", "/tmp/.pr-body.md".into(), Outcome::Block),
-            ("Write", "/tmp/commit.msg".into(), Outcome::Block),
-            ("Write", "/tmp/notes.md.bak".into(), Outcome::Block),
+            // A local note warns: writing it sends nothing.
+            ("Write", "/tmp/notes.md".into(), Outcome::Nudge),
+            ("Write", "/tmp/draft".into(), Outcome::Nudge),
+            ("Edit", "/tmp/notes.md".into(), Outcome::Nudge),
+            ("Write", "/tmp/body.txt".into(), Outcome::Nudge),
+            ("Write", "/tmp/.pr-body.md".into(), Outcome::Nudge),
+            ("Write", "/tmp/commit.msg".into(), Outcome::Nudge),
+            ("Write", "/tmp/notes.md.bak".into(), Outcome::Nudge),
+            // The name alone is not a worker's folder.
+            ("Write", "/tmp/herdr-worker-notes.md".into(), Outcome::Nudge),
+            // A patch is made to enter a repo.
             ("Write", "/tmp/fix.patch".into(), Outcome::Block),
+            ("Write", "/tmp/fix.diff".into(), Outcome::Block),
+            // A worker's brief may go to another vendor's agent (#1875).
+            (
+                "Write",
+                "/tmp/herdr-worker-a1/brief.md".into(),
+                Outcome::Block,
+            ),
+            (
+                "Write",
+                "/tmp/herdr-worker-a1/in/notes.md".into(),
+                Outcome::Block,
+            ),
             ("Write", in_repo("poll.sh"), Outcome::Block),
             ("Write", in_repo("notes.md"), Outcome::Block),
             ("Edit", in_repo("notes.md"), Outcome::Block),
@@ -8406,7 +8876,7 @@ destinations = ["me/*", "them/exact"]
         ];
         with_env(FIXTURE, &[], || {
             for (tool, path, want) in &table {
-                if *want == Outcome::Allow && !temp_ok {
+                if *want != Outcome::Block && !temp_ok {
                     continue;
                 }
                 let ti = cadence_hooks_core::ToolInput {
@@ -8605,16 +9075,16 @@ destinations = ["me/*", "them/exact"]
         // The operator's ruling on #1431's scope: `~/.ssh/config` is local
         // config; the AWS and Kubernetes configs stay scanned. Its name has no
         // extension, so only the exact-path rule can exempt it: the same name
-        // anywhere else reads as a prose draft and blocks. The fake home sits
-        // in a temp dir, where code-extension lookalikes are exempt by the
-        // temp rule; `context`'s tests pin those with the temp rule off.
+        // anywhere else reads as a prose draft and blocks. The temp rule is
+        // off, or the fake home, itself in a temp dir, would make all of these
+        // local.
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         for dir in [".ssh/config.d", ".aws", ".kube"] {
             std::fs::create_dir_all(home.join(dir)).unwrap();
         }
         std::fs::write(home.join(".ssh/config"), "label = \"x\"\n").unwrap();
-        context::test_seam::with_home(&home, || {
+        context::test_seam::with_home_outside_temp(&home, || {
             with_env(FIXTURE, &[], || {
                 assert_eq!(
                     term_edit(&home.join(".ssh/config")).outcome,
@@ -8651,14 +9121,14 @@ destinations = ["me/*", "them/exact"]
         std::fs::write(synced.join("config"), "label = \"x\"\n").unwrap();
         std::os::unix::fs::symlink(&synced, other_home.join(".ssh")).unwrap();
         with_env(FIXTURE, &[], || {
-            context::test_seam::with_home(&home, || {
+            context::test_seam::with_home_outside_temp(&home, || {
                 assert_eq!(
                     term_edit(&home.join(".ssh/config")).outcome,
                     Outcome::Block,
                     "link into a repo"
                 );
             });
-            context::test_seam::with_home(&other_home, || {
+            context::test_seam::with_home_outside_temp(&other_home, || {
                 assert_eq!(
                     term_edit(&other_home.join(".ssh/config")).outcome,
                     Outcome::Block,
@@ -9049,21 +9519,21 @@ destinations = ["me/*", "them/exact"]
                 (Some(at("team/repo/sub")), Outcome::Allow, "a dir below it"),
                 (
                     Some(at("team2")),
-                    Outcome::Block,
+                    Outcome::Nudge,
                     "a sibling sharing the prefix text",
                 ),
-                (Some(at("other")), Outcome::Block, "an unrelated dir"),
+                (Some(at("other")), Outcome::Nudge, "an unrelated dir"),
                 (
                     Some("team/repo".to_string()),
-                    Outcome::Block,
+                    Outcome::Nudge,
                     "a relative cwd",
                 ),
                 (
                     Some(at("team/missing")),
-                    Outcome::Block,
+                    Outcome::Nudge,
                     "a cwd that does not resolve",
                 ),
-                (None, Outcome::Block, "no cwd in the payload"),
+                (None, Outcome::Nudge, "no cwd in the payload"),
             ] {
                 assert_eq!(draft_write(&draft, cwd.as_deref()).outcome, want, "{why}");
             }
@@ -9089,7 +9559,7 @@ destinations = ["me/*", "them/exact"]
         with_env(&toml, &[], || {
             context::test_seam::with_home(&home, || {
                 let r = draft_write(&cache.join("draft.md"), team.to_str());
-                assert_eq!(r.outcome, Outcome::Block, "a draft under ~/.cache");
+                assert_eq!(r.outcome, Outcome::Nudge, "a draft under ~/.cache");
             });
         });
     }
@@ -9113,7 +9583,7 @@ destinations = ["me/*", "them/exact"]
                 assert_eq!(draft_write(&draft, inside.to_str()).outcome, Outcome::Allow);
                 assert_eq!(
                     draft_write(&draft, outside.to_str()).outcome,
-                    Outcome::Block
+                    Outcome::Nudge
                 );
             });
         });
@@ -9137,8 +9607,86 @@ destinations = ["me/*", "them/exact"]
             team.to_str().unwrap()
         );
         with_env(&toml, &[], || {
-            assert_eq!(draft_write(&draft, team.to_str()).outcome, Outcome::Block);
+            assert_eq!(draft_write(&draft, team.to_str()).outcome, Outcome::Nudge);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_note_warning_names_the_term_and_says_the_write_went_through() {
+        let dir = tempfile::tempdir().unwrap();
+        if !context::scratch_counts_as_system_temp(dir.path()) {
+            eprintln!("skipped: TMPDIR is not a system temp dir");
+            return;
+        }
+        let note = dir.path().join("notes.md");
+        with_env(FIXTURE, &[], || {
+            let r = draft_write(&note, None);
+            assert_eq!(r.outcome, Outcome::Nudge);
+            let msg = r.message.unwrap();
+            assert!(msg.contains("[T1] acmecorp"), "{msg}");
+            assert!(msg.contains("was not blocked"), "{msg}");
+            assert!(!msg.contains("BLOCKED"), "{msg}");
+        });
+        // The operator's bypass keeps its own message and record.
+        with_env(FIXTURE, &[("CADENCE_ALLOW_SENSITIVE_TERMS", "1")], || {
+            let r = draft_write(&note, None);
+            assert_eq!(r.outcome, Outcome::Nudge);
+            assert!(r.message.unwrap().contains("CADENCE_ALLOW_SENSITIVE_TERMS"));
+        });
+        // The post that carries the note still blocks.
+        std::fs::write(&note, "notes on acmecorp rollout").unwrap();
+        with_env(FIXTURE, &[], || {
+            for cmd in [
+                format!(
+                    "gh issue create -R o/r --title t --body-file {}",
+                    note.display()
+                ),
+                format!(
+                    "gh issue create -R o/r --title t --body \"$(cat {})\"",
+                    note.display()
+                ),
+            ] {
+                assert_eq!(
+                    RedactExternalContent.run(&make_bash(&cmd)).outcome,
+                    Outcome::Block,
+                    "{cmd}"
+                );
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_a_worker_dir_still_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let worker = root.path().join("herdr-worker-x");
+        std::fs::create_dir(&worker).unwrap();
+        let link = root.path().join("plain");
+        std::os::unix::fs::symlink(&worker, &link).unwrap();
+        with_env(FIXTURE, &[], || {
+            assert_eq!(
+                draft_write(&link.join("brief.md"), None).outcome,
+                Outcome::Block
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_note_name_linked_to_a_patch_still_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        for (target, want) in [("out.patch", Outcome::Block), ("out.md", Outcome::Nudge)] {
+            if want == Outcome::Nudge && !context::scratch_counts_as_system_temp(root.path()) {
+                continue;
+            }
+            let link = root.path().join(format!("{target}-link.md"));
+            std::fs::write(root.path().join(target), "x").unwrap();
+            std::os::unix::fs::symlink(root.path().join(target), &link).unwrap();
+            with_env(FIXTURE, &[], || {
+                assert_eq!(draft_write(&link, None).outcome, want, "{target}");
+            });
+        }
     }
 
     #[cfg(unix)]

@@ -19,7 +19,6 @@ use crate::transcript::{TranscriptScan, UsageScan, scan_transcript};
 use cadence_hooks_core::transcript::read_transcript_capped;
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Appends a line to `subagents.jsonl` for each subagent lifecycle event.
@@ -42,10 +41,6 @@ impl Logger for LogSubagent {
         }
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-
         let debug = std::env::var("CADENCE_METRICS_DEBUG").as_deref() == Ok("1");
         let mut record = build_subagent_record(input, &common::utc_timestamp(), debug);
         let marker = start_marker_path(
@@ -82,15 +77,7 @@ impl Logger for LogSubagent {
             }
         }
 
-        if let Ok(mut file) = common::open_ledger(dir.join("subagents.jsonl")) {
-            // Build the whole line (record + newline) and write it in one
-            // write_all, matching log_commit.rs — a single O_APPEND write is
-            // atomic, so concurrent appends from parallel subagents can't
-            // interleave a record with its trailing newline (#94).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "subagents.jsonl", &record);
     }
 }
 
@@ -147,7 +134,7 @@ fn write_start_marker(marker: &Path, ms: u64) {
         && common::create_private_dir(parent).is_ok()
         && let Ok(mut file) = common::open_state_marker(marker, false)
     {
-        let _ = file.write_all(ms.to_string().as_bytes());
+        let _ = std::io::Write::write_all(&mut file, ms.to_string().as_bytes());
     }
 }
 
@@ -168,9 +155,6 @@ fn build_subagent_record(input: &MetricsInput, ts: &str, include_keys: bool) -> 
         "harness": common::harness(),
         "machineId": common::machine_id(),
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
-        "parentAgentId": input.parent_agent_id,
-        "sourceAgentId": input.source_agent_id,
         "cwd": input.cwd,
         "transcriptPath": input.transcript_path,
         "durationMs": input.duration_ms,
@@ -293,7 +277,7 @@ mod tests {
     fn stop_event() -> MetricsInput {
         MetricsInput {
             hook_event_name: Some("SubagentStop".into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("a1".into()),
             agent_type: Some("Explore".into()),
             duration_ms: Some(4200),
@@ -315,7 +299,11 @@ mod tests {
         assert_eq!(record["durationMs"], 4200);
         assert_eq!(record["ts"], "2026-05-19T00:00:00Z");
         // Absent fields serialize as null, not omitted.
-        assert!(record["parentSessionId"].is_null());
+        assert!(record["cwd"].is_null() && record.get("cwd").is_some());
+        // No hook payload carries these, so the row has no key for them.
+        for key in ["parentSessionId", "parentAgentId", "sourceAgentId"] {
+            assert!(record.get(key).is_none(), "{key} is always null");
+        }
         assert!(record.get("_keys").is_none());
     }
 
@@ -362,7 +350,7 @@ mod tests {
     fn event(name: &str, agent_type: Option<&str>) -> MetricsInput {
         MetricsInput {
             hook_event_name: Some(name.into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("a1".into()),
             agent_type: agent_type.map(String::from),
             ..Default::default()
@@ -406,7 +394,9 @@ mod tests {
         assert!(rows[0]["durationMs"].is_null(), "Start has no duration");
         assert!(rows[1]["durationMs"].is_u64(), "{}", rows[1]);
         assert!(
-            !tmp.path().join("state/subagents/s1/a1.start").exists(),
+            !tmp.path()
+                .join("state/subagents/00000000-0000-4000-8000-000000000001/a1.start")
+                .exists(),
             "the marker is consumed"
         );
     }
@@ -416,7 +406,9 @@ mod tests {
     #[test]
     fn duration_is_measured_from_the_marker_time() {
         let tmp = tempfile::tempdir().unwrap();
-        let marker = tmp.path().join("state/subagents/s1/a1.start");
+        let marker = tmp
+            .path()
+            .join("state/subagents/00000000-0000-4000-8000-000000000001/a1.start");
         std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
         std::fs::write(&marker, (now_ms() - 10_000).to_string()).unwrap();
         with_metrics_dir(tmp.path(), || {
@@ -433,7 +425,11 @@ mod tests {
         with_metrics_dir(tmp.path(), || {
             LogSubagent.run(&event("SubagentStart", Some("")));
         });
-        assert!(!tmp.path().join("state/subagents/s1/a1.start").exists());
+        assert!(
+            !tmp.path()
+                .join("state/subagents/00000000-0000-4000-8000-000000000001/a1.start")
+                .exists()
+        );
     }
 
     /// A duration the payload already carries wins over the marker.
@@ -453,11 +449,24 @@ mod tests {
     fn start_marker_path_refuses_unsafe_ids() {
         let state = Path::new("/state");
         assert_eq!(
-            start_marker_path(state, Some("s1"), Some("a1")),
-            Some(PathBuf::from("/state/subagents/s1/a1.start"))
+            start_marker_path(
+                state,
+                Some("00000000-0000-4000-8000-000000000001"),
+                Some("a1")
+            ),
+            Some(PathBuf::from(
+                "/state/subagents/00000000-0000-4000-8000-000000000001/a1.start"
+            ))
         );
         assert_eq!(start_marker_path(state, Some("../x"), Some("a1")), None);
-        assert_eq!(start_marker_path(state, Some("s1"), Some("a/b")), None);
+        assert_eq!(
+            start_marker_path(
+                state,
+                Some("00000000-0000-4000-8000-000000000001"),
+                Some("a/b")
+            ),
+            None
+        );
         assert_eq!(start_marker_path(state, None, Some("a1")), None);
     }
 

@@ -28,7 +28,6 @@ use cadence_hooks_core::markers::{
 use cadence_hooks_core::transcript::{PolishScan, polish_run_in_transcripts};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// Appends a nudge-fire line to `polish_nudges.jsonl`.
 pub struct LogPolishNudge;
@@ -96,10 +95,6 @@ impl Logger for LogPolishNudge {
         let marker = combine_marker_lookups(&lookups);
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let path = dir.join("polish_nudges.jsonl");
 
         let mut record = build_polish_nudge_record(
             &common::utc_timestamp(),
@@ -113,13 +108,7 @@ impl Logger for LogPolishNudge {
 
         common::mark_partial(&mut record, partial);
 
-        if let Ok(mut file) = common::open_ledger(&path) {
-            // Single `write_all` of record + newline so concurrent appends from
-            // other sessions can't interleave (mirrors log_commit).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "polish_nudges.jsonl", &record);
     }
 }
 
@@ -170,7 +159,6 @@ fn build_polish_nudge_record(
         "markerPresent": marker.present,
         "markerTarget": marker.target,
         "agentId": input.agent_id,
-        "parentSessionId": input.parent_session_id,
         "harness": common::harness(),
         "machineId": common::machine_id(),
     })
@@ -187,7 +175,7 @@ mod tests {
 
     fn sample_input() -> MetricsInput {
         MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             transcript_path: Some("/tmp/t.jsonl".into()),
             agent_id: Some("a1".into()),
             ..Default::default()
@@ -213,7 +201,7 @@ mod tests {
         // branch can trip two anchors (#325) — a row without it cannot be told
         // apart from a second genuine ship of the same branch.
         assert_eq!(rec["anchor"], "ready");
-        assert_eq!(rec["sessionId"], "s1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rec["transcriptPath"], "/tmp/t.jsonl");
         assert_eq!(rec["branch"], "feat/x");
         assert_eq!(rec["repo"], "myrepo");
@@ -222,8 +210,8 @@ mod tests {
         assert_eq!(rec["markerPresent"], false);
         assert_eq!(rec["markerTarget"], "local");
         assert_eq!(rec["agentId"], "a1");
-        // Main-thread field absent → null, not omitted.
-        assert!(rec["parentSessionId"].is_null());
+        // No hook payload carries a parent id, so the row has no key for one.
+        assert!(rec.get("parentSessionId").is_none());
     }
 
     #[test]
@@ -359,7 +347,7 @@ mod tests {
             .into_owned();
 
         let input = |command: &str| MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             cwd: Some(repo.path().to_str().unwrap().to_string()),
             tool_input: Some(ToolInput {
                 command: Some(command.into()),
@@ -400,7 +388,7 @@ mod tests {
             &["remote", "add", "origin", "git@github-work:own/repo.git"],
         );
         let input = MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             cwd: Some(repo.path().to_str().unwrap().to_string()),
             tool_input: Some(ToolInput {
                 command: Some("gh pr merge -R own/repo".into()),
@@ -462,7 +450,7 @@ mod tests {
             i += 1;
         }
         let input = MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             cwd: Some(repo.path().to_str().unwrap().to_string()),
             tool_input: Some(ToolInput {
                 command: Some(command),

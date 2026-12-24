@@ -359,30 +359,49 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers webhook URLs
-`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`webhook.office.com/webhookb2/…/IncomingWebhook/`, the rest of the path) webhook URL, and the whole value of a name whose last segment is `webhook`, or `url`/`uri` after `webhook`. Scheme, host and ids SHALL stay readable.
+`redact-secret-output` SHALL mask the secret segment of a Slack (`hooks.slack.com` `/services/`, `/workflows/` or `/triggers/`, the last segment), Discord (`/api/webhooks/<id>/<secret>`) or Teams (`…/IncomingWebhook/`, the rest of the path) webhook URL, and the value of a name ending in `webhook`, `webhook_url` or `webhook_uri`. A name ending in `webhook` with no strong word before it SHALL leave only a lone plain setting word readable (`enabled`). Scheme, host and ids SHALL stay readable.
 
 #### Scenario: Webhook URLs
-- **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://hooks.slack.com/triggers/T0001/123456/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, a Teams `…/IncomingWebhook/<value>` URL, `WEBHOOK_URL=https://example.com/hook/<value>`, or `SLACK_WEBHOOK=https://example.com/x/<value>`
+- **WHEN** a Bash command prints `https://hooks.slack.com/services/T0001/B0002/<value>`, `https://hooks.slack.com/triggers/T0001/123456/<value>`, `https://discord.com/api/webhooks/123456789/<value>`, a Teams `…/IncomingWebhook/<value>` URL, `WEBHOOK_URL=https://example.com/hook/<value>`, `SLACK_WEBHOOK=https://example.com/x/<value>`, `webhook: [ "https://example.com/x/<value>" ]`, `webhook: Some("https://example.com/x/<value>")`, `SLACK_WEBHOOK=123456/<value>`, `AUTH_WEBHOOK=<value>`, or `SECRET_WEBHOOK=<value>`
 - **THEN** the hook masks `<value>`
 
 #### Scenario: Webhook metadata
-- **WHEN** a Bash command prints `webhook_id: 12345` or `WEBHOOK_NAME=deploys`
+- **WHEN** a Bash command prints `webhook_id: 12345`, `WEBHOOK_NAME=deploys`, `webhook: enabled`, or `webhook: cert-manager-webhook`
 - **THEN** the hook leaves the output unchanged
 
+#### Scenario: Plain webhook setting
+- **WHEN** a Bash command prints `webhook: cert-manager-webhook`, `{"webhook": "enabled"}` or `webhook: enabled  # set by helm`
+- **THEN** the hook leaves the output unchanged
+
+#### Scenario: Id-shaped webhook setting masks, as on main
+- **WHEN** a Bash command prints `webhook: v1alpha1` or `webhook: deploy2024` (a word with a letter-and-digit group of 8+ characters), or `webhook: enabled  # see charts/values.yaml` (a comment holding a `/` or an id-shaped word)
+- **THEN** the hook masks the value, as a strong name's value is masked
+
+#### Scenario: Webhook value that is not a lone setting
+- **WHEN** a Bash command prints `{"msg":"webhook: enabled, password: <value>"}`, `--set webhook=enabled,adminPassword=<value>`, `webhook: enabled;password: <value>`, `WEBHOOK=disabled # was https://example.com/h/<value>`, or a UUID `<value>`
+- **THEN** the hook masks from the webhook value to the end of the field, `<value>` included
+
 ### Requirement: Output masking covers XML-shaped secrets
-`redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
+`redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` or `<string>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
 
 #### Scenario: Element and attribute secrets
 - **WHEN** a Bash command prints `<password>V</password>`, `<password><![CDATA[V]]></password>`, Maven's `<server><id>x</id><password>V</password></server>`, NuGet's `<add key="ClearTextPassword" value="V" />`, or `<property name="password" value="V"/>`
 - **THEN** the hook masks `V`
 
 #### Scenario: Name and value split across elements
-- **WHEN** a Bash command prints `<entry key="db.password">V</entry>`, `<setting name="ApiKey"><value>V</value></setting>`, Hadoop's `<name>fs.s3a.secret.key</name><value>V</value>`, or plist's `<key>password</key><string>V</string>`
+- **WHEN** a Bash command prints `<entry key="db.password">V</entry>`, `<setting name="ApiKey"><value>V</value></setting>`, `<setting name="ApiKey"><string>V</string></setting>`, Hadoop's `<name>fs.s3a.secret.key</name><value>V</value>`, or plist's `<key>password</key><string>V</string>`
 - **THEN** the hook masks `V`
 
 #### Scenario: Ordinary XML
 - **WHEN** a Bash command prints `<user>name</user>`, `<Key>photos/a.jpg</Key>`, `<passwordFile>/etc/secret</passwordFile>`, `<property name="url">x</property>`, `<key>CFBundleName</key><string>App</string>`, or `<property name="password" value="${db.password}"/>`
 - **THEN** the hook leaves the output unchanged
+
+### Requirement: Output masking reads XML inside CDATA
+`redact-secret-output` SHALL read XML held inside a CDATA body that is not itself masked by the rules of the XML-shaped secrets requirement. A masked CDATA body SHALL stay one masked span.
+
+#### Scenario: XML inside CDATA
+- **WHEN** a Bash command prints `<config><![CDATA[<password>V</password>]]></config>` or a CDATA `<system-out>` holding NuGet's `<add key="ClearTextPassword" value="V" />`
+- **THEN** the hook masks `V`
 
 ### Requirement: Output masking escape and limits
 `redact-secret-output` SHALL pass output through unmasked when `CADENCE_ALLOW_SECRET_OUTPUT` is truthy (`1`, `true`, `yes`) in the hook's environment, recording a bypass row only when it would have masked something. It SHALL act on the Bash tool only, and a hook failure, a timeout, or a span it cannot map safely MUST leave the raw output in place (fail open).
@@ -562,6 +581,21 @@ When `redact-secret-output` reads several secret-named values on one line, a pla
 - **WHEN** a Bash command prints `Error: password: **** token: <secret>`
 - **THEN** the hook masks the token
 
+### Requirement: Reads honor the published exceptions list
+`prevent-secret-leaks` SHALL allow a Read, Grep or Bash read of a `<stem>.env` file whose stem names no secret and is not only an environment name, when the file lies inside its git checkout, the `.cadence/secret-name-exceptions` list on the remote-tracking default branch names its repo-relative path, and the file matches that branch's blob byte for byte. A working-tree or unpushed entry, a local edit, or a local branch named like the remote ref MUST NOT allow a read.
+
+#### Scenario: Published pins file
+- **WHEN** `origin/main`'s list names `deploy/pins.env` and the file holds only `CHART_VERSION=1.0.0`
+- **THEN** `cat deploy/pins.env` and a Read of it are allowed
+
+#### Scenario: Entry not yet pushed
+- **WHEN** the list naming `deploy/pins.env` is committed but not on the remote
+- **THEN** a Read of it blocks, and the message names `.cadence/secret-name-exceptions`
+
+#### Scenario: Local edit to a listed file
+- **WHEN** a listed file now holds `DB_PASSWORD=hunter2` that is not on the remote
+- **THEN** a read blocks until the edit is pushed
+
 ### Requirement: The scratch settings carve-out
 An absolute `<name>.env` that resolves into a system temp dir outside any repo SHALL be readable through Read, Grep or a Bash reader only when every line on disk is blank, a comment or `NAME=value` with nothing secret-shaped in it. `.env`, `.env.<x>`, a missing file, or a command with another segment that could replace the file MUST keep the block.
 
@@ -618,17 +652,33 @@ An absolute `<name>.env` that resolves into a system temp dir outside any repo S
 - **WHEN** a Bash command runs `grep -l FOO .env | xargs cat` or `cat $(grep -l FOO .env)`
 - **THEN** the hook blocks
 
-### Requirement: Reads honor the published exceptions list
-`prevent-secret-leaks` SHALL allow a Read, Grep or Bash read of a `<stem>.env` file whose stem names no secret and is not only an environment name, when the file lies inside its git checkout, the `.cadence/secret-name-exceptions` list on the remote-tracking default branch names its repo-relative path, and the file matches that branch's blob byte for byte. A working-tree or unpushed entry, a local edit, or a local branch named like the remote ref MUST NOT allow a read.
+### Requirement: Nudge on a sops decrypt inside a run script file
+When a Bash command runs a shell script by a literal path (`bash F`, `source F`, `./F`), its output stays on the transcript, and a plain top-level command in the script prints a decrypt (bare, or piped only to commands that print their input, such as `grep`), `guard-sops-decrypt` SHALL nudge, naming the script and line and not its text. A decrypt inside a script file MUST NOT block, and any less plain script or run MUST get no nudge.
 
-#### Scenario: Published pins file
-- **WHEN** `origin/main`'s list names `deploy/pins.env` and the file holds only `CHART_VERSION=1.0.0`
-- **THEN** `cat deploy/pins.env` and a Read of it are allowed
+#### Scenario: Printing pipe inside a script
+- **WHEN** `probe.sh` holds `sops -d s.yaml | grep token` and a Bash command runs `bash probe.sh`
+- **THEN** the hook exits 0 with a nudge naming `probe.sh` and the line
 
-#### Scenario: Entry not yet pushed
-- **WHEN** the list naming `deploy/pins.env` is committed but not on the remote
-- **THEN** a Read of it blocks, and the message names `.cadence/secret-name-exceptions`
+#### Scenario: The same pipe typed
+- **WHEN** a Bash command runs `sops -d s.yaml | grep token`, alone or beside `bash probe.sh`
+- **THEN** the hook exits 2
 
-#### Scenario: Local edit to a listed file
-- **WHEN** a listed file now holds `DB_PASSWORD=hunter2` that is not on the remote
-- **THEN** a read blocks until the edit is pushed
+#### Scenario: Script that stores the value or hands it on
+- **WHEN** the script holds `token=$(sops -d s.yaml)`, or pipes the decrypt to `kubectl apply -f -`, or redirects it to a file
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Decrypt that is nested or may not run
+- **WHEN** the decrypt sits in a function, group, substitution, loop or branch of the script, or after an unconditional `exit`, `return` or `exec`
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Script that is not judged
+- **WHEN** the script is on the repo's committed consumer list, is named by an earlier part of the command other than `chmod`, is over 64 KiB or is not readable shell, or `CADENCE_ALLOW_SOPS_DECRYPT` is set
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Script output kept off the transcript
+- **WHEN** a Bash command runs `T=$(./probe.sh)` or `./probe.sh > out`
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Two scripts of one name
+- **WHEN** a Bash command runs `cd a && ./deploy.sh > log; cd ../b && ./deploy.sh` and only `a/deploy.sh` prints a decrypt
+- **THEN** the hook allows without a nudge

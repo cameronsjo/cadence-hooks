@@ -18,7 +18,7 @@ use crate::transcript::{TranscriptScan, UsageScan};
 use cadence_hooks_core::transcript::{CappedLines, TRANSCRIPT_SCAN_MAX_BYTES, open_transcript};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 
 /// Appends a per-session cost line to `sessions.jsonl` at `SessionEnd`. Holds
 /// the optional price table override path supplied via `--prices`.
@@ -111,9 +111,6 @@ impl Logger for LogSession {
         let ts = common::utc_timestamp();
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
         let commits =
             counted.unwrap_or_else(|| commits_in_ledger(&dir.join("commits.jsonl"), session_id));
 
@@ -158,26 +155,7 @@ impl Logger for LogSession {
         // the row then covers the first 512 MiB of whole lines.
         common::mark_partial(&mut record, partial);
 
-        let sessions_path = dir.join("sessions.jsonl");
-
-        if let Ok(mut file) = common::open_ledger(&sessions_path) {
-            // Build the whole line (record + newline) and hand it to one
-            // `write_all`, so a concurrent append from another session is
-            // unlikely to interleave. `record` is compact JSON, so this is one
-            // line with no embedded newlines.
-            //
-            // `write_all` is a LOOP, not one syscall: it retries until the
-            // buffer drains, and each retry is a separate append-offset write.
-            // A short write therefore still admits interleaving. That was
-            // effectively unreachable while every field was bounded; the
-            // `grading` key makes record size input-dependent for the first
-            // time (~110 bytes per idle gap, uncapped), so the guarantee is
-            // now "regular-file writes do not return short except on signal or
-            // a space limit" rather than anything this code enforces.
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "sessions.jsonl", &record);
     }
 }
 
@@ -285,7 +263,7 @@ const STALE_HOOK_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 
 /// fewer commits. One segment back is enough: a session never writes a cap's
 /// worth of commit rows (cameronsjo/cadence-hooks#1589 replaces this read).
 fn commits_in_ledger(commits_path: &std::path::Path, session_id: &str) -> u64 {
-    common::read_ledger_recent(commits_path)
+    crate::test_rows::read_recent_for(commits_path, session_id)
         .map(|contents| count_commits(&contents, session_id))
         .unwrap_or(0)
 }
@@ -470,12 +448,10 @@ mod tests {
     #[test]
     fn session_record_carries_code_mode() {
         let prices = Prices::embedded();
-        let mut subagent = sample_input();
-        subagent.parent_session_id = Some("parent".into());
         for (input, mode, want) in [
             (sample_input(), Some(true), json!(true)),
             (sample_input(), None, Value::Null),
-            (subagent, Some(false), json!(false)),
+            (sample_input(), Some(false), json!(false)),
         ] {
             let record = build_session_record(
                 "ts",
@@ -568,7 +544,6 @@ mod tests {
             reason: Some("prompt_input_exit".into()),
             duration_ms: Some(4567),
             agent_id: Some("a1".into()),
-            parent_session_id: Some("ps1".into()),
             ..Default::default()
         }
     }
@@ -824,8 +799,8 @@ mod tests {
 
     /// cameronsjo/cadence-hooks#1591: `SessionEnd` fires only for main sessions
     /// and its payload carries no timer, so these keys were null on every row.
-    /// `sample_input` sets `duration_ms`, `agent_id` and `parent_session_id`,
-    /// so a key that came back would carry a value and fail here.
+    /// `sample_input` sets `duration_ms` and `agent_id`, so either key that came
+    /// back would carry a value and fail here.
     #[test]
     fn session_record_omits_payload_fields_session_end_never_carries() {
         let record = build_session_record(

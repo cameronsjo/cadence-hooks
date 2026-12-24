@@ -25,6 +25,13 @@ pub fn is_git_commit(command: &str) -> bool {
     commit_regex().is_match(command)
 }
 
+/// True when `snapshot` and `log-commit` act on `command`: [`is_git_commit`],
+/// or a `git -C` commit its pattern does not match, such as a quoted directory
+/// with a space (cameronsjo/cadence-hooks#1767).
+pub fn is_logged_commit(command: &str) -> bool {
+    is_git_commit(command) || cadence_hooks_core::target_repo::runs_git_dash_c_commit(command)
+}
+
 /// The metrics root directory.
 ///
 /// Resolution order:
@@ -114,6 +121,42 @@ pub fn open_ledger(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     open_ledger_capped(path.as_ref(), ledger_max_bytes())
 }
 
+/// Append `row` as one line to the ledger `file` in the metrics directory
+/// `dir`, creating the directory when it is missing. True when the row landed.
+///
+/// A row whose `sessionId` is present but not a UUID lands in the ledger's
+/// test-row side file instead ([`crate::test_rows`],
+/// cameronsjo/cadence-hooks#1751).
+///
+/// Every hook that writes a row goes through here, except the `failopen.jsonl`
+/// writers, so a lost row leaves a record (cameronsjo/cadence-hooks#1697): a
+/// failure adds a `ledger_write_failed` row to `failopen.jsonl`, once per
+/// ledger per UTC day while the day's marker can be written
+/// ([`crate::log_failopen::log_ledger_write_failure`]). It prints nothing and
+/// never changes the hook's result (ADR-0001).
+///
+/// The row and its newline go to one `write_all` on an `O_APPEND` handle, so
+/// an append from another session does not land between them (#94). That holds
+/// while the write is not short: `write_all` retries the rest as a second
+/// append, which a signal or a full disk can cause.
+pub fn append_row(dir: &Path, file: &str, row: &serde_json::Value) -> bool {
+    let file = &*crate::test_rows::file_for(file, row);
+    let append = || {
+        std::fs::create_dir_all(dir)?;
+        let mut line = row.to_string();
+        line.push('\n');
+        open_ledger(dir.join(file))?.write_all(line.as_bytes())
+    };
+    match append() {
+        Ok(()) => true,
+        Err(err) => {
+            let session = row.get("sessionId").and_then(serde_json::Value::as_str);
+            crate::log_failopen::log_ledger_write_failure(dir, file, &err, session);
+            false
+        }
+    }
+}
+
 /// Env var that sets the rotation cap, in bytes, for every `<metrics_dir>/*.jsonl`
 /// ledger. `0` turns rotation off; unset, empty, or unparsable keeps
 /// [`DEFAULT_LEDGER_MAX_BYTES`].
@@ -159,7 +202,7 @@ const MAX_SEGMENT_ATTEMPTS: u32 = 1000;
 /// `stamp` (compact UTC, `YYYYMMDDTHHMMSSZ`): `denials.jsonl` →
 /// `denials.<stamp>-<seq as 3 digits>.jsonl`, in the same directory. The fixed
 /// width makes byte order of the names equal their time order, so a script
-/// can read `<stem>.*.jsonl` sorted by name, then the live file.
+/// can read `<stem>.[0-9]*.jsonl` sorted by name, then the live file.
 pub fn ledger_segment_path(path: &Path, stamp: &str, seq: u32) -> PathBuf {
     let name = path
         .file_name()
@@ -645,33 +688,71 @@ pub fn open_state_marker(path: &Path, exclusive: bool) -> std::io::Result<std::f
     options.open(path)
 }
 
-/// The `.before` marker `snapshot` writes for `log-commit`: HEAD's SHA, then
-/// on a second line the repo directory HEAD was read from when the command's
-/// leading `cd` moved it (cameronsjo/cadence-hooks#1734). A SHA-only marker is
-/// the format before that, and still what `snapshot` writes when it reads HEAD
-/// from the hook's own cwd.
-pub fn format_before_marker(sha: &str, dir: Option<&str>) -> String {
-    match dir {
-        Some(dir) => format!("{sha}\n{dir}"),
-        None => sha.to_string(),
+/// The `.before` marker `snapshot` writes for `log-commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeforeMarker {
+    /// HEAD's SHA before the command ran.
+    pub sha: String,
+    /// The directory `sha` was read from. `None` in a SHA-only marker, which
+    /// older versions wrote and `snapshot` still writes when the payload has
+    /// no `cwd` or its path holds a newline.
+    pub dir: Option<String>,
+    /// `dir` is only the hook's own cwd: `snapshot` could not name the repo
+    /// the commit runs in (a `cd` or `git -C` that is conditional, or that
+    /// leaves the session's tree).
+    pub unresolved: bool,
+}
+
+/// Third line of a marker whose [`BeforeMarker::unresolved`] is set.
+const UNRESOLVED_LINE: &str = "unresolved";
+
+impl BeforeMarker {
+    /// The marker text: the SHA, then on a second line the directory it was
+    /// read from. That is the commit's own repo when the command's leading
+    /// `cd` or `git -C` names one (cameronsjo/cadence-hooks#1734, #1767), the
+    /// PreToolUse `cwd` when it has neither, and the `cwd` followed by an
+    /// `unresolved` line when the repo cannot be named (#1768).
+    pub fn format(&self) -> String {
+        let mut text = self.sha.clone();
+        if let Some(dir) = &self.dir {
+            text.push('\n');
+            text.push_str(dir);
+            if self.unresolved {
+                text.push('\n');
+                text.push_str(UNRESOLVED_LINE);
+            }
+        }
+        text
+    }
+
+    /// `None` when the SHA line is empty. The directory is kept only when it
+    /// is absolute and holds no NUL; anything else reads as a SHA-only marker,
+    /// so `log-commit` falls back to its own cwd.
+    pub fn parse(contents: &str) -> Option<Self> {
+        let mut lines = contents.lines();
+        let sha = lines.next()?.trim();
+        if sha.is_empty() {
+            return None;
+        }
+        let dir = lines
+            .next()
+            .filter(|d| !d.contains('\0') && Path::new(d).is_absolute())
+            .map(String::from);
+        Some(Self {
+            sha: sha.to_string(),
+            unresolved: dir.is_some() && lines.next() == Some(UNRESOLVED_LINE),
+            dir,
+        })
     }
 }
 
-/// Parse a `.before` marker into the SHA and the recorded repo directory.
-/// `None` when the SHA line is empty. The directory is kept only when it is
-/// absolute and holds no NUL; anything else reads as no directory, so
-/// `log-commit` falls back to its own cwd.
-pub fn parse_before_marker(contents: &str) -> Option<(String, Option<String>)> {
-    let mut lines = contents.lines();
-    let sha = lines.next()?.trim();
-    if sha.is_empty() {
-        return None;
-    }
-    let dir = lines
-        .next()
-        .filter(|d| !d.contains('\0') && Path::new(d).is_absolute())
-        .map(String::from);
-    Some((sha.to_string(), dir))
+/// Whether two directories are in one repository, any of its worktrees
+/// included. `false` when they differ and either is in no readable repo. Reads
+/// files only; it never runs git.
+pub fn same_repo(a: &str, b: &str) -> bool {
+    use cadence_hooks_core::gitstate::GitState;
+    let common_dir = |d: &str| GitState::resolve(Path::new(d)).map(|s| s.git_common_dir);
+    a == b || common_dir(a).is_some_and(|dir| common_dir(b) == Some(dir))
 }
 
 fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
@@ -739,9 +820,6 @@ fn append_transcript_diagnostic_to(
     code: &str,
     stream: &str,
 ) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
     let path = dir.join("diagnostics.jsonl");
     if std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() >= MAX_DIAGNOSTICS_BYTES) {
         return;
@@ -756,11 +834,7 @@ fn append_transcript_diagnostic_to(
         "stream": stream,
         "priced": false,
     });
-    if let Ok(mut file) = open_ledger(path) {
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    append_row(dir, "diagnostics.jsonl", &record);
 }
 
 /// The label `CADENCE_MACHINE_ID` may set: short, and safe to print anywhere.
@@ -1117,7 +1191,10 @@ pub fn filename_safe(s: &str, max_chars: usize) -> String {
 // `TOKEN_RECORD_SCHEMA_VERSION`; a `SubagentStart` row has no tokens and none.
 
 /// Schema version stamped on every `skills.jsonl` row.
-pub const SKILL_SCHEMA_VERSION: u32 = 1;
+///
+/// 2: the always-null `parentSessionId` key is no longer written; no hook
+/// payload carries it (cameronsjo/cadence-hooks#1752).
+pub const SKILL_SCHEMA_VERSION: u32 = 2;
 
 /// Schema version stamped on every `askuserquestion.jsonl` row (both
 /// `asked` and `answered` phases).
@@ -1280,35 +1357,48 @@ mod tests {
 
     #[test]
     fn before_marker_parses_each_shape() {
-        type Want<'a> = Option<(&'a str, Option<&'a str>)>;
+        type Want<'a> = Option<(&'a str, Option<&'a str>, bool)>;
         #[allow(unused_mut)] // pushed to only on Unix
         let mut cases: Vec<(&str, Want)> = vec![
-            ("abc", Some(("abc", None))),
-            ("abc\n", Some(("abc", None))),
-            ("abc\nrel/dir", Some(("abc", None))),
-            ("abc\n/x\0y", Some(("abc", None))),
+            ("abc", Some(("abc", None, false))),
+            ("abc\n", Some(("abc", None, false))),
+            ("abc\nrel/dir", Some(("abc", None, false))),
+            ("abc\nrel/dir\nunresolved", Some(("abc", None, false))),
+            ("abc\n/x\0y", Some(("abc", None, false))),
             ("", None),
             ("\n/x", None),
         ];
         // `/x/y` is absolute only on Unix; Windows needs a drive prefix.
         #[cfg(unix)]
-        cases.push(("abc\n/x/y\n", Some(("abc", Some("/x/y")))));
+        cases.extend([
+            ("abc\n/x/y\n", Some(("abc", Some("/x/y"), false))),
+            ("abc\n/x/y\nunresolved", Some(("abc", Some("/x/y"), true))),
+            ("abc\n/x/y\nother", Some(("abc", Some("/x/y"), false))),
+        ]);
         for (input, want) in cases {
-            let got = parse_before_marker(input);
-            let want = want.map(|(s, d)| (s.to_string(), d.map(String::from)));
-            assert_eq!(got, want, "input {input:?}");
+            let want = want.map(|(sha, dir, unresolved)| BeforeMarker {
+                sha: sha.into(),
+                dir: dir.map(String::from),
+                unresolved,
+            });
+            assert_eq!(BeforeMarker::parse(input), want, "input {input:?}");
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn before_marker_round_trips() {
-        for dir in [None, Some("/repo/inner")] {
-            let marker = format_before_marker("abc123", dir);
-            assert_eq!(
-                parse_before_marker(&marker),
-                Some(("abc123".to_string(), dir.map(String::from)))
-            );
+        for (dir, unresolved) in [
+            (None, false),
+            (Some("/repo/inner"), false),
+            (Some("/repo"), true),
+        ] {
+            let marker = BeforeMarker {
+                sha: "abc123".into(),
+                dir: dir.map(String::from),
+                unresolved,
+            };
+            assert_eq!(BeforeMarker::parse(&marker.format()), Some(marker));
         }
     }
 
@@ -1316,6 +1406,55 @@ mod tests {
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn append_row_lands_one_line_and_creates_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new/metrics");
+        assert!(append_row(&dir, "x.jsonl", &serde_json::json!({"a": 1})));
+        assert!(append_row(&dir, "x.jsonl", &serde_json::json!({"a": 2})));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.jsonl")).unwrap(),
+            "{\"a\":1}\n{\"a\":2}\n"
+        );
+        assert!(!dir.join("failopen.jsonl").exists());
+    }
+
+    #[test]
+    fn append_row_records_each_broken_ledger_once_a_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        for broken in ["a.jsonl", "b.jsonl"] {
+            std::fs::create_dir(tmp.path().join(broken)).unwrap();
+        }
+        let row = serde_json::json!({"sessionId": "00000000-0000-4000-8000-000000000001"});
+        for file in ["a.jsonl", "a.jsonl", "b.jsonl", "a.jsonl"] {
+            assert!(!append_row(tmp.path(), file, &row), "{file}");
+        }
+        let rows: Vec<serde_json::Value> =
+            std::fs::read_to_string(tmp.path().join("failopen.jsonl"))
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+        let named: Vec<_> = rows.iter().map(|r| r["subcommand"].as_str()).collect();
+        assert_eq!(named, [Some("a.jsonl"), Some("b.jsonl")]);
+        assert_eq!(rows[0]["reason"], "ledger_write_failed");
+        assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
+    }
+
+    #[test]
+    fn append_row_claims_no_day_when_the_failure_was_not_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        for broken in ["a.jsonl", "failopen.jsonl"] {
+            std::fs::create_dir(tmp.path().join(broken)).unwrap();
+        }
+        let row = serde_json::json!({});
+        assert!(!append_row(tmp.path(), "a.jsonl", &row));
+        std::fs::remove_dir(tmp.path().join("failopen.jsonl")).unwrap();
+        assert!(!append_row(tmp.path(), "a.jsonl", &row));
+        let text = std::fs::read_to_string(tmp.path().join("failopen.jsonl")).unwrap();
+        assert_eq!(text.lines().count(), 1);
     }
 
     /// #425: a new ledger is owner-only, whatever the umask.
