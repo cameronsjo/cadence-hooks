@@ -14,10 +14,11 @@
 //!
 //! **Allowlist shape.** Only label-carrying inputs of an applying command are
 //! read: `--label`/`-l`/`--add-label` on `gh issue|pr create|edit`, and
-//! `labels…` fields (or a body the guard cannot read) on a `gh api` write to
-//! an issue or PR endpoint. Removals, reads, `gh label create`, and label
-//! names appearing in titles or bodies pass. A label value the shell computes
-//! (`$x`, backticks) cannot be read and blocks.
+//! `labels…` fields (or an `--input` file) on a `gh api` write to an issue or PR
+//! endpoint. Removals, reads, `gh label create`, and label names appearing in
+//! titles or bodies pass. Only a literal label blocks: a value the shell
+//! computes (`$x`, backticks) or a body the guard cannot read passes
+//! (cameronsjo/cadence-hooks#1638).
 
 use cadence_hooks_core::shell::{
     command_segments, command_word, executable_tokens, gh_command_path, skip_transparent_prefixes,
@@ -63,41 +64,27 @@ const VALUE_LONGS: &[&str] = &[
     "remove-reviewer",
 ];
 
-/// Why a segment was refused.
-#[derive(Debug, PartialEq, Eq)]
-struct Finding {
-    /// What the command applies, for the message.
-    what: String,
-    /// True when the label could not be read (shell-computed or unreadable body).
-    unreadable: bool,
-}
-
-/// Whether a word carries any shell expansion (`$…` or a backtick): its value
-/// is not readable from the command text, so ambiguity keeps blocking.
-fn computed(word: &str) -> bool {
-    word.contains(['$', '`'])
-}
-
-/// Whether one comma-separated label value applies a critical grade.
-fn label_value_finding(value: &str) -> Option<Finding> {
-    if computed(value) {
-        return Some(Finding {
-            what: format!("a shell-computed label value `{value}`"),
-            unreadable: true,
-        });
-    }
-    let hit = value
-        .split(',')
-        .map(|p| p.trim().to_ascii_lowercase())
-        .find(|p| CRITICAL_LABELS.contains(&p.as_str()))?;
-    Some(Finding {
-        what: format!("`{hit}`"),
-        unreadable: false,
+/// The critical grade a comma-separated label value names literally, if any.
+fn critical_label(value: &str) -> Option<&'static str> {
+    value.split(',').find_map(|part| {
+        CRITICAL_LABELS
+            .iter()
+            .find(|label| part.trim().eq_ignore_ascii_case(label))
+            .copied()
     })
 }
 
+/// The critical grade a request body or `labels` field names, if any.
+fn critical_label_in(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    CRITICAL_LABELS
+        .iter()
+        .find(|label| lower.contains(*label))
+        .copied()
+}
+
 /// Label values of a `gh issue|pr create|edit` argv.
-fn issue_pr_finding(argv: &[String]) -> Option<Finding> {
+fn issue_pr_finding(argv: &[String]) -> Option<&'static str> {
     let mut i = 1;
     while i < argv.len() {
         let raw = argv[i].as_str();
@@ -143,8 +130,8 @@ fn issue_pr_finding(argv: &[String]) -> Option<Finding> {
                 }
             }
         }
-        if let Some(f) = value.as_deref().and_then(label_value_finding) {
-            return Some(f);
+        if let Some(label) = value.as_deref().and_then(critical_label) {
+            return Some(label);
         }
         i += 1;
     }
@@ -163,16 +150,17 @@ fn endpoint_can_apply_labels(endpoint: &str) -> bool {
     matches!(&segs[pos + 1..], [] | [_] | [_, "labels"])
 }
 
-/// A `-f`/`-F` field value, read from a file for the `@path` form.
-fn field_text(value: &str) -> Result<String, ()> {
+/// A `-f`/`-F` field value, read from a file for the `@path` form; `None` when
+/// that file cannot be read.
+fn field_text(value: &str) -> Option<String> {
     match value.strip_prefix('@') {
-        Some(path) => std::fs::read_to_string(path).map_err(|_| ()),
-        None => Ok(value.to_string()),
+        Some(path) => std::fs::read_to_string(path).ok(),
+        None => Some(value.to_string()),
     }
 }
 
 /// Labels applied by a `gh api` argv (`argv[0]` is `gh`).
-fn api_finding(argv: &[String]) -> Option<Finding> {
+fn api_finding(argv: &[String]) -> Option<&'static str> {
     let mut endpoint: Option<&str> = None;
     let mut explicit_get = false;
     let mut input: Option<String> = None;
@@ -244,61 +232,16 @@ fn api_finding(argv: &[String]) -> Option<Finding> {
         if key != "labels" && !key.starts_with("labels[") {
             continue;
         }
-        match field_text(value) {
-            Ok(text) => {
-                let lower = text.to_ascii_lowercase();
-                if computed(&text) {
-                    return Some(Finding {
-                        what: format!("a shell-computed `{key}` value"),
-                        unreadable: true,
-                    });
-                }
-                if let Some(hit) = CRITICAL_LABELS.iter().find(|l| lower.contains(*l)) {
-                    return Some(Finding {
-                        what: format!("`{hit}`"),
-                        unreadable: false,
-                    });
-                }
-            }
-            Err(()) => {
-                return Some(Finding {
-                    what: format!("an unreadable `{key}` file"),
-                    unreadable: true,
-                });
-            }
+        if let Some(label) = field_text(value).as_deref().and_then(critical_label_in) {
+            return Some(label);
         }
     }
-    if let Some(path) = input
-        && endpoint.is_some_and(endpoint_can_apply_labels)
-    {
-        let text = if path == "-" {
-            None
-        } else {
-            std::fs::read_to_string(&path).ok()
-        };
-        return match text {
-            Some(t) => {
-                let lower = t.to_ascii_lowercase();
-                CRITICAL_LABELS
-                    .iter()
-                    .find(|l| lower.contains(*l))
-                    .map(|hit| Finding {
-                        what: format!("`{hit}`"),
-                        unreadable: false,
-                    })
-            }
-            None => Some(Finding {
-                what: "a request body the guard cannot read (`--input`)".to_string(),
-                unreadable: true,
-            }),
-        };
-    }
-    None
+    let path = input.filter(|_| endpoint.is_some_and(endpoint_can_apply_labels))?;
+    critical_label_in(&std::fs::read_to_string(path).ok()?)
 }
 
-/// The finding in one segment, or `None` for anything that is not a critical
-/// grade being applied.
-fn segment_finding(segment: &str) -> Option<Finding> {
+/// The critical grade one segment applies, or `None` for anything else.
+fn segment_finding(segment: &str) -> Option<&'static str> {
     let tokens = executable_tokens(segment);
     let rest = skip_transparent_prefixes(&tokens);
     let head = rest.first()?;
@@ -314,7 +257,7 @@ fn segment_finding(segment: &str) -> Option<Finding> {
 }
 
 /// Judge a command; `ruling` is whether the operator's env switch is set.
-fn judge(command: &str, ruling: bool) -> Option<Finding> {
+fn judge(command: &str, ruling: bool) -> Option<&'static str> {
     if ruling {
         return None;
     }
@@ -340,7 +283,7 @@ impl Check for GuardCriticalGrade {
             return CheckResult::allow();
         }
         let ruling = std::env::var(RULING_ENV).is_ok_and(|v| v == "1");
-        let Some(finding) = judge(command, ruling) else {
+        let Some(label) = judge(command, ruling) else {
             // The ruling let a Critical grade through: record it (#223).
             if ruling && judge(command, false).is_some() {
                 return CheckResult::allow_bypassed(BypassProvenance::env_switch(RULING_ENV));
@@ -350,21 +293,14 @@ impl Check for GuardCriticalGrade {
         let fix =
             "file at `impact:high` / `likelihood:high` and ask the operator to apply Critical"
                 .to_string();
-        let why = if finding.unreadable {
-            "The guard cannot tell whether it is a Critical grade, so it treats it as one; \
-             name the label literally."
-        } else {
-            "Critical grades are human-only."
-        };
         CheckResult::block_structured(
             format!(
-                "🚫 critical-grade: this command applies {}\n   \
-                 {why} A human must apply `impact:critical` and `likelihood:critical` \
+                "🚫 critical-grade: this command applies `{label}`\n   \
+                 Critical grades are human-only. A human must apply `impact:critical` and `likelihood:critical` \
                  (the-estate `wiki/doctrine/issue-labels.md`, \"The Critical gate\").\n   \
                  Fix: {fix}.\n   \
                  An inline `{RULING_ENV}=1` prefix does not count: the ruling is the operator's \
-                 own environment.",
-                finding.what
+                 own environment."
             ),
             BlockMetadata {
                 rule_id: "critical-grade-human-only".to_string(),
@@ -412,7 +348,6 @@ mod tests {
             "true && gh issue edit 12 --add-label impact:critical",
             "bash -c 'gh issue edit 12 --add-label impact:critical'",
             "gh issue edit 12 --add-label \"$(echo impact:critical)\"",
-            "gh issue edit 12 --add-label \"impact:crit$X\"",
             "gh api repos/o/r/issues/12/labels -f 'labels[]=likelihood:critical'",
             "gh api repos/o/r/issues/12/labels -f labels[]=impact:critical -f labels[]=x",
             "gh api repos/o/r/issues/12/labels --field 'labels[]=impact:critical'",
@@ -420,8 +355,8 @@ mod tests {
             "gh api repos/o/r/issues/12 -X PATCH -f 'labels[]=impact:critical'",
             "gh api repos/o/r/issues -f title=x -f 'labels[]=impact:critical'",
             "gh api repos/o/r/issues/12/labels -f labels='[\"Impact:Critical\"]'",
-            "gh api repos/o/r/issues/12/labels --input -",
-            "gh api repos/o/r/issues/12/labels --input /nonexistent/body.json",
+            // A literal label beside one the guard cannot read.
+            "gh issue edit 12 --add-label \"$X,impact:critical\"",
             "CADENCE_ALLOW_CRITICAL_GRADE=1 gh issue edit 12 --add-label impact:critical",
             "export CADENCE_ALLOW_CRITICAL_GRADE=1 && gh issue edit 12 --add-label impact:critical",
         ] {
@@ -454,6 +389,14 @@ mod tests {
             "echo gh issue edit 12 --add-label impact:critical",
             "git commit -m 'gh issue edit --add-label impact:critical'",
             "grep -r impact:critical .",
+            // A label the text does not show (cameronsjo/cadence-hooks#1638).
+            "gh issue edit 12 --add-label \"$L\"",
+            "gh issue create -t x -l $(cat label.txt)",
+            "gh issue edit 12 --add-label \"impact:crit$X\"",
+            "gh api repos/o/r/issues/12/labels --input -",
+            "gh api repos/o/r/issues/12/labels --input /nonexistent/body.json",
+            "gh api repos/o/r/issues/12/labels -f \"labels[]=$L\"",
+            "gh api repos/o/r/issues/12/labels -F labels=@/nonexistent/labels.json",
             // A flag's value is not a flag, even when it starts with `-` (#1919).
             "gh pr create --title Tidy --body \"- Only lint \\`src/\\` now\"",
             "gh pr create --title x --body '- fix link to $HOME docs'",

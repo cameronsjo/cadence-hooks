@@ -58,7 +58,7 @@
 //! [`alternatives_stanza_present`], [`checkbox_present`], and the shared
 //! [`visible_lines`] filter for fences, quotes, comments and frontmatter). Two gates consume it: the
 //! persist-time format-gate sentence in [`crate::persist_plan`] (after
-//! approval) and the call-time `session lint-plan-shape` block in
+//! approval) and the call-time `session lint-plan-shape` nudge in
 //! [`crate::plan_guards`] (at `PreToolUse:ExitPlanMode`). They share one
 //! detector because two scanners drifted once already (the cadence-hooks#675
 //! polish) — a plan judged template-shaped at call time must be judged the

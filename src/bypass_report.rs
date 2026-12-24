@@ -1051,6 +1051,10 @@ mod tests {
             "redact-external-content",
             "redact-secret-output",
             "enforcement-status",
+            // A nudge since #1638, so a payload it cannot read must not block.
+            // It stays protected: whether CADENCE_DISABLE may turn it off was
+            // not part of that ruling.
+            "guard-dotfiles",
         ];
 
         // The two records above are claims about the source lists, so assert

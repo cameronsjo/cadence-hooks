@@ -50,11 +50,15 @@ fn isolated_cadence_hooks(metrics_dir: &std::path::Path) -> Command {
 }
 
 /// Spawn one hook subcommand with a payload on stdin, in a throwaway metrics
-/// dir, and return `(exit code, stderr)`.
+/// dir, and return `(exit code, stdout, stderr)`.
 ///
 /// `env` is applied on top; `CADENCE_NO_FEEDBACK_FOOTER` is always set so
 /// assertions read the guard's own text rather than the feedback footer.
-fn run_hook(args: &[&str], env: &[(&str, &str)], payload: &str) -> (Option<i32>, String) {
+fn run_hook_output(
+    args: &[&str],
+    env: &[(&str, &str)],
+    payload: &str,
+) -> (Option<i32>, String, String) {
     use std::io::Write;
     let metrics = tempfile::tempdir().expect("temp metrics dir");
     let markers = tempfile::tempdir().expect("temp marker dir");
@@ -81,8 +85,15 @@ fn run_hook(args: &[&str], env: &[(&str, &str)], payload: &str) -> (Option<i32>,
         .expect("run hook");
     (
         output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
     )
+}
+
+/// [`run_hook_output`] without the stdout, for a hook that blocks.
+fn run_hook(args: &[&str], env: &[(&str, &str)], payload: &str) -> (Option<i32>, String) {
+    let (code, _, stderr) = run_hook_output(args, env, payload);
+    (code, stderr)
 }
 
 /// `prevent-secret-writes` genuinely adapts to patches: a secret introduced by
@@ -139,7 +150,7 @@ fn adapter_wrapped_benign_patch_reaches_security_critical_guard() {
 }
 
 /// `guard-dotfiles` sees a patch target: an `apply_patch` writing a managed
-/// dotfile blocks, because normalization hands the guard a `file_path` it can
+/// dotfile nudges, because normalization hands the guard a `file_path` it can
 /// judge.
 ///
 /// Unix-only, and deliberately so rather than for convenience. `judge_dotfile`
@@ -164,17 +175,18 @@ fn patch_target_reaches_guard_dotfiles() {
         "tool_input": patch,
     })
     .to_string();
-    let (code, stderr) = run_hook(
+    let (code, stdout, stderr) = run_hook_output(
         &["guardrails", "guard-dotfiles"],
         &[("CADENCE_GUARD_DOTFILES", "1")],
         &payload,
     );
-    assert_eq!(code, Some(2), "a patched dotfile must block: {stderr}");
+    assert_eq!(code, Some(0), "a patched dotfile must not block: {stderr}");
+    assert!(stdout.contains("dot_zshrc"), "it must nudge: {stdout}");
 
     // Control: with the guard's opt-in unset, the same patch passes — so the
-    // block above is guard-dotfiles deciding, not the patch route erroring.
-    let (code, _) = run_hook(&["guardrails", "guard-dotfiles"], &[], &payload);
-    assert_eq!(code, Some(0));
+    // nudge above is guard-dotfiles deciding, not the patch route erroring.
+    let (code, stdout, _) = run_hook_output(&["guardrails", "guard-dotfiles"], &[], &payload);
+    assert_eq!((code, stdout.trim()), (Some(0), ""));
 }
 
 /// A Codex local function call traverses the common PreToolUse path and reaches

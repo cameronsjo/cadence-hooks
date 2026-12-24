@@ -1,7 +1,7 @@
 # issue-guards Specification
 
 ## Purpose
-Issue guards are the Bash hooks that police how issues are graded, closed, routed and written: `cadence-hooks guardrails guard-critical-grade`, `cadence-hooks cadence guard-held-close` and `cadence-hooks guardrails warn-issue-tracker`. Two block; one only nudges.
+Issue guards are the Bash hooks that police how issues are graded, closed, routed and written: `cadence-hooks guardrails guard-critical-grade`, `cadence-hooks cadence guard-held-close` and `cadence-hooks guardrails warn-issue-tracker`. One blocks; two only nudge.
 
 ## Requirements
 
@@ -32,11 +32,15 @@ Issue guards are the Bash hooks that police how issues are graded, closed, route
 - **THEN** the hook allows
 
 ### Requirement: Unreadable label value
-`guard-critical-grade` SHALL treat a label value the shell computes (`$X`, `$(...)`, backticks) or a `gh api` label body it cannot read (`--input -`, a missing `--input` file) on an applying command as a possible Critical grade and block, with a reason saying the guard cannot tell and asking for the label to be named literally.
+`guard-critical-grade` SHALL block only on a label it reads literally. A label value the shell computes (`$X`, `$(...)`, backticks) or a `gh api` label body it cannot read (`--input -`, a missing file) MUST be allowed. A literal Critical label beside a computed one MUST still block.
 
 #### Scenario: Computed label
 - **WHEN** the command is `gh issue edit 12 --add-label "impact:crit$X"`
-- **THEN** the hook exits 2 and the reason says to name the label literally
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Literal label beside a computed one
+- **WHEN** the command is `gh issue edit 12 --add-label "$X,impact:critical"`
+- **THEN** the hook exits 2
 
 ### Requirement: The operator's ruling
 `guard-critical-grade` SHALL allow a Critical grade when `CADENCE_ALLOW_CRITICAL_GRADE=1` is set in the hook process environment, and SHALL record that allow as a bypass. The ruling MUST be read from the process environment only: an inline `CADENCE_ALLOW_CRITICAL_GRADE=1 gh ...` prefix or an `export` earlier in the same command MUST still block, and the block reason SHALL say so.
@@ -49,12 +53,12 @@ Issue guards are the Bash hooks that police how issues are graded, closed, route
 - **WHEN** `CADENCE_ALLOW_CRITICAL_GRADE=1` is in the hook's environment and the command applies `impact:critical`
 - **THEN** the hook exits 0 and the allow is recorded as a bypass
 
-### Requirement: HELD issues stay open
-`guard-held-close` (PreToolUse, Bash) SHALL block (exit 2, `is on the HELD ledger and must not be closed`) a `gh issue close` when an issue it could name is on the HELD ledger, and the reason MUST say to remove the entry first if the hold has ended. The ledger is whitespace-separated `owner/repo#N` entries from `CADENCE_DRAIN_HELD` when non-empty, else the `--ledger <path>` file (`#` lines are comments). No ledger, or no valid entry, SHALL allow every close.
+### Requirement: Closing a HELD issue nudges
+`guard-held-close` (PreToolUse, Bash) SHALL nudge, never block, on a `gh issue close` when an issue it could name is on the HELD ledger, naming the issue and the `gh issue reopen` that undoes the close. The ledger is whitespace-separated `owner/repo#N` entries from `CADENCE_DRAIN_HELD` when non-empty, else the `--ledger <path>` file (`#` lines are comments). No ledger, or no valid entry, SHALL be silent.
 
 #### Scenario: Held issue closed by repo flag
 - **WHEN** the ledger holds `cameronsjo/cadence-ecosystem#354` and the command is `gh issue close 354 -R cameronsjo/cadence-ecosystem`
-- **THEN** the hook exits 2 naming `cameronsjo/cadence-ecosystem#354`
+- **THEN** the hook exits 0 with a nudge naming `cameronsjo/cadence-ecosystem#354` and `gh issue reopen 354 -R cameronsjo/cadence-ecosystem`
 
 #### Scenario: Ordinary close
 - **WHEN** the ledger holds `cameronsjo/cadence#107` and the command is `gh issue close 108 -R cameronsjo/cadence`
@@ -62,18 +66,18 @@ Issue guards are the Bash hooks that police how issues are graded, closed, route
 
 #### Scenario: No ledger
 - **WHEN** `CADENCE_DRAIN_HELD` is unset and no `--ledger` file is configured or readable
-- **THEN** every `gh issue close` is allowed
+- **THEN** every `gh issue close` is allowed silently
 
-### Requirement: HELD matching errs toward blocking
-`guard-held-close` SHALL treat every issue-shaped operand (`N`, `#N`, an issue URL) as a candidate, flag values included. A number SHALL match against each `-R`/`--repo`/`GH_REPO=` value, else every remote of the checkout the close runs in, and against every ledger entry when no repository can be read. A non-literal selector (`$n`) SHALL search the whole command for a held number. The same number in an unheld repository SHALL be allowed. Closes across more than 16 directories SHALL block.
+### Requirement: HELD matching errs toward nudging
+`guard-held-close` SHALL treat every issue-shaped operand (`N`, `#N`, an issue URL) as a candidate, flag values included. A number SHALL match against each `-R`/`--repo`/`GH_REPO=` value, else every remote of the checkout the close runs in, and against every ledger entry when no repository can be read. A non-literal selector (`$n`) SHALL search the whole command for a held number. The same number in an unheld repository SHALL be allowed. Closes across over 16 directories SHALL nudge.
 
 #### Scenario: Loop over a held number
 - **WHEN** the ledger holds `cameronsjo/cadence#107`, the checkout's remote is `cameronsjo/cadence`, and the command is `for n in 12 107; do gh issue close "$n"; done`
-- **THEN** the hook exits 2
+- **THEN** the hook exits 0 with a nudge naming `cameronsjo/cadence#107`
 
 #### Scenario: Flag value that is a held number
 - **WHEN** the ledger holds `cameronsjo/cadence#107`, the checkout's remote is `cameronsjo/cadence`, and the command is `gh issue close 12 --comment 107`
-- **THEN** the hook exits 2
+- **THEN** the hook exits 0 with a nudge naming `cameronsjo/cadence#107`
 
 #### Scenario: Same number elsewhere
 - **WHEN** the ledger holds `cameronsjo/cadence#107` and the command is `gh issue close 107 -R cameronsjo/forgectl`
@@ -121,18 +125,3 @@ None of the issue guards SHALL be protected: each MUST honour `CADENCE_DISABLE` 
 #### Scenario: Disabled held guard
 - **WHEN** `CADENCE_DISABLE=guard-held-close` and a held issue is closed
 - **THEN** the hook exits 0
-
-### Requirement: Confirmed HELD close
-`guard-held-close`'s HELD-ledger block SHALL be in the confirm tier, keyed by the set of held entries the close would hit beside the whole command, normalized for spaces and tabs. A retry of the same command SHALL pair with the blocked attempt; other held entries, an earlier `export GH_REPO=…`, or any other difference MUST NOT. An identity set by an earlier, separate command is not part of the key. Closes across more than 16 directories MUST stay a plain block.
-
-#### Scenario: Retry closes the same held issue
-- **WHEN** the ledger holds `cameronsjo/cadence-ecosystem#354`, `gh issue close 354 -R cameronsjo/cadence-ecosystem` blocks in session S1, and S1 runs the same command again
-- **THEN** the retry is allowed with a `confirmed` bypass row
-
-#### Scenario: Another held issue
-- **WHEN** a close of `cameronsjo/cadence-ecosystem#354` blocks and the next attempt closes held `cameronsjo/cadence#107`
-- **THEN** the second attempt blocks
-
-#### Scenario: An earlier export moves the close
-- **WHEN** `gh issue close 354 -R cameronsjo/cadence-ecosystem` blocks and the next attempt is `export GH_REPO=cameronsjo/free; gh issue close 354 -R cameronsjo/cadence-ecosystem`
-- **THEN** the second attempt blocks with the `Are you sure?` line

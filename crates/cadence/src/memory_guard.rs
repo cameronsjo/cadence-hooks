@@ -9,7 +9,8 @@ const MEMORY_HARD_LIMIT: usize = 200;
 const MEMORY_SOFT_LIMIT: usize = 180;
 const TOPIC_SOFT_LIMIT: usize = 300;
 
-/// Blocks writes that push MEMORY.md past 200 lines, warns as it approaches the limit.
+/// Nudges when a write leaves MEMORY.md past 200 lines or close to it. It never
+/// blocks: a long index can be trimmed later (cameronsjo/cadence-hooks#1638).
 pub struct MemoryGuard;
 
 impl MemoryGuard {
@@ -107,8 +108,8 @@ impl Check for MemoryGuard {
 
         if Self::is_memory_md(&path) {
             if line_count > MEMORY_HARD_LIMIT {
-                // Block only growth: an edit that leaves an over-limit file
-                // no longer than it stands is the remedy, not the problem (#1922).
+                // An edit that leaves an over-limit file no longer than it stands
+                // is the remedy, not the problem, so it gets its own wording (#1922).
                 // Read the literal target, the file effective_content() edited.
                 let current = input
                     .literal_file_path()
@@ -125,8 +126,8 @@ impl Check for MemoryGuard {
                          {change} {current}. Keep moving details to topic files."
                     ));
                 }
-                return CheckResult::block(format!(
-                    "🚫 MEMORY.md is {line_count} lines (limit: {MEMORY_HARD_LIMIT}).\n\
+                return CheckResult::nudge(format!(
+                    "⚠️  MEMORY.md is {line_count} lines (limit: {MEMORY_HARD_LIMIT}).\n\
                      Move details to topic files in the same directory.\n\
                      Keep MEMORY.md as a concise index under {MEMORY_HARD_LIMIT} lines."
                 ));
@@ -195,10 +196,10 @@ mod tests {
     }
 
     #[test]
-    fn memory_md_over_hard_limit_blocks() {
+    fn memory_md_over_hard_limit_nudges() {
         let input = make_input("/home/user/.claude/projects/foo/memory/MEMORY.md", 250);
         let result = MemoryGuard.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -231,10 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn memory_md_at_201_blocked() {
+    fn memory_md_at_201_nudges() {
         let input = make_input("/home/user/.claude/projects/foo/memory/MEMORY.md", 201);
         let result = MemoryGuard.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -404,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_pushing_near_limit_file_over_hard_limit_blocks() {
+    fn edit_pushing_near_limit_file_over_hard_limit_nudges() {
         // 195-line MEMORY.md + an Edit appending 30 lines = 225 → Block.
         // Old code measured the 30-line fragment → Allow (the bypass).
         let (_dir, path) = on_disk_memory(195);
@@ -421,7 +422,7 @@ mod tests {
         };
         assert_eq!(
             MemoryGuard.run(&input).outcome,
-            cadence_hooks_core::Outcome::Block
+            cadence_hooks_core::Outcome::Nudge
         );
     }
 
@@ -445,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_edit_pushing_file_over_hard_limit_blocks() {
+    fn multi_edit_pushing_file_over_hard_limit_nudges() {
         // content() is None for MultiEdit → old code measured the PRE-edit file
         // (195 → Allow). effective_content() simulates edits[] → Block.
         let (_dir, path) = on_disk_memory(195);
@@ -465,7 +466,7 @@ mod tests {
         };
         assert_eq!(
             MemoryGuard.run(&input).outcome,
-            cadence_hooks_core::Outcome::Block
+            cadence_hooks_core::Outcome::Nudge
         );
     }
 
@@ -488,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_shrinking_over_limit_memory_md_is_not_blocked() {
+    fn edit_shrinking_over_limit_memory_md_is_not_nudges() {
         let (_dir, path) = on_disk_memory(250);
         let result = MemoryGuard.run(&edit_removing(&path, 10, 10));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
@@ -538,12 +539,12 @@ mod tests {
         );
         assert_eq!(
             MemoryGuard.run(&make_input(&path, 260)).outcome,
-            cadence_hooks_core::Outcome::Block
+            cadence_hooks_core::Outcome::Nudge
         );
     }
 
     #[test]
-    fn edit_growing_over_limit_memory_md_still_blocks() {
+    fn edit_growing_over_limit_memory_md_still_nudges() {
         let (_dir, path) = on_disk_memory(250);
         let input = HookInput {
             tool_name: Some("Edit".into()),
@@ -557,7 +558,7 @@ mod tests {
         };
         assert_eq!(
             MemoryGuard.run(&input).outcome,
-            cadence_hooks_core::Outcome::Block
+            cadence_hooks_core::Outcome::Nudge
         );
     }
 
