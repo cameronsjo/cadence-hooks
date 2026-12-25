@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.149.0] - 2026-12-25
+
+### Added
+
+- **`warn-term-source-write` nudges on a shell write to the redaction term source.** A command that writes, moves or deletes `~/.config/cadence/redaction.toml` gets a reminder that the operator makes that edit. It never blocks, and it does nothing until the cadence plugin wires it (#1778).
+
+### Changed
+
+- **Five small guards nudge instead of blocking.** `guard-dotfiles`, `guard-held-close`, `memory-guard`, `lint-plan-shape` and `validate-frontmatter` now say what is wrong and let the call go ahead. This loosens them: a held issue can be closed, and a plan with no settled `Panel:` line is shown (#1638).
+- **`guard-critical-grade` blocks only a label it can read.** `--add-label impact:critical` still blocks; `--add-label "$L"` and a request body the guard cannot read are now allowed (#1638).
+- **`trash-guard` blocks only a deletion it read exactly.** `npm test && rm -rf /tmp/out`, `rm -rf /tmp/build-*`, `find /tmp/x -delete` and scripts that delete a temp dir no longer block when run from inside the vault. This loosens the guard: `rm -rf "$DIR"`, `ls | xargs rm`, `for f in *.md; do rm "$f"; done` and `ln -s <vault> /tmp/l; rm -rf /tmp/l/` are now allowed, and can delete notes unseen. A literal vault path, a relative glob (`rm *.md`) and `find . -delete` still block (#1638).
+
+### Fixed
+
+- **A review with open findings no longer reads as reviewed.** `warn-unreviewed-ready-flip` now counts only `cadence-review` markers your own account posted, and warns while any reviewer's critical or important findings are open, even if another reviewer's is clean. `guard-gh-merge` now blocks on open important findings as well as critical ones; repeating the command still passes once.
+- **A dot no longer hides a multi-word term.** With `acme widget` in `redaction.toml`, `redact-external-content` and `redact-scan` now also match `acme.widget`, as in a hostname or package name. A sentence break (`Acme. Widget`) still does not match. `AcmeWidget` does not either; to catch it, list `acmewidget` as its own term. To excuse a dotted name, add a `pattern` allow for it. (#1774)
+- **The maintainer script that derives the rea tools `redact-external-content` exempts from its identity check reads rea's evaluated tool effects.** It used to pattern-match rea's TypeScript, which could print too long a list without an error and could not read rea's current source at all. The shipped list is unchanged (#1626).
+- **`prevent-secret-writes` allows a first `cp .env.example .env`.** A plain copy from a safe template to a `.env` or `.env.<name>` that does not exist yet goes through. Overwriting an existing file, and values typed into a command, still block (#1761).
+- **`prevent-secret-push` warns when it cannot read a diff header.** It used to block the push. It now scans the content under that header, and a secret found there still blocks (#1761).
+- **`guard-sops-decrypt` no longer blocks a large brace range that has nothing to do with sops.** `./x.sh {1..5000}` and `touch {a..z}{a..z}{0..9}.sh` blocked with a message about decrypted secrets. A range past about 4,096 words now blocks only when the command text contains `sops`.
+
+### Security
+
+- **`prevent-secret-writes` and `redact-external-content` read MultiEdit and NotebookEdit.** `prevent-secret-writes` allowed every call to either tool, and `redact-external-content` could not read a notebook cell. Both now judge them like an Edit. They run on these tools once the plugin's matcher names them (#1796).
+
 ## [0.148.0] - 2026-12-24
 
 ### Added
