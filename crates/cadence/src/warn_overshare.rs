@@ -234,19 +234,27 @@ const TEXTLESS_MERGE_OPTIONS: &[&str] = &["-R", "--repo", "--match-head-commit"]
 ///
 /// An allowlist: a flag not named above (`--body`, `--body-file`, `--subject`,
 /// their short forms, or one gh adds later) or a variable anywhere but the PR
-/// selector, where it could hold such a flag, is `false`, which reminds.
+/// selector, where it could hold such a flag, is `false`, which reminds. A
+/// redirect and its target go to the shell, not to gh, so neither counts.
 fn merges_with_no_new_text(segment: &str) -> bool {
-    use cadence_hooks_core::shell::{gh_pr_segments, gh_pr_subcommand};
-
-    let calls = gh_pr_segments(segment);
-    let mut merges = calls
-        .iter()
-        .filter(|tokens| gh_pr_subcommand(tokens) == Some("merge"));
-    let (Some(tokens), None) = (merges.next(), merges.next()) else {
-        return false;
+    use cadence_hooks_core::shell::{
+        command_word, executable_tokens_without_redirects, gh_pr_segments, gh_pr_subcommand,
     };
-    let mut words = tokens.iter().skip_while(|word| *word != "gh").skip(1);
-    // `pr`, `merge` and the PR selector are the first three plain words.
+
+    if !gh_pr_segments(segment)
+        .iter()
+        .any(|tokens| gh_pr_subcommand(tokens) == Some("merge"))
+    {
+        return false;
+    }
+    let tokens = executable_tokens_without_redirects(segment);
+    let mut words = tokens
+        .iter()
+        .skip_while(|word| command_word(word).as_ref() != "gh")
+        .skip(1);
+    // `pr`, `merge` and the PR selector are the first three plain words. The
+    // first two are checked: the merge found above may sit in a substitution,
+    // inside the text another `gh` command posts.
     let mut plain_words = 0;
     while let Some(word) = words.next() {
         if TEXTLESS_MERGE_OPTIONS.contains(&word.as_str()) {
@@ -263,12 +271,18 @@ fn merges_with_no_new_text(segment: &str) -> bool {
             }
         } else {
             plain_words += 1;
-            if plain_words > 3 && word.contains(['$', '`']) {
+            let expected = match plain_words {
+                1 => word == "pr",
+                2 => word == "merge",
+                3 => true,
+                _ => !word.contains(['$', '`']),
+            };
+            if !expected {
                 return false;
             }
         }
     }
-    true
+    plain_words >= 2
 }
 
 /// A Bash command reminds when any of four arms holds (cadence-hooks#1636):
@@ -529,6 +543,22 @@ mod tests {
     }
 
     #[test]
+    fn a_body_file_a_merge_may_rewrite_reminds() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        std::fs::write(a.path().join("body.md"), "one").unwrap();
+        with_marker_dir(markers.path(), || {
+            let post = "gh pr comment 5 -R own/a --body-file body.md";
+            assert_eq!(in_session("s", &a, post), Outcome::Nudge);
+            let fetched = format!("git fetch origin && {post}");
+            assert_eq!(in_session("s", &a, &fetched), Outcome::Allow);
+            for merge in ["git merge topic", "git -C . merge topic"] {
+                let command = format!("{merge} && {post}");
+                assert_eq!(in_session("s", &a, &command), Outcome::Nudge, "{command}");
+            }
+        });
+    }
+
+    #[test]
     fn a_nudge_the_dedupe_gate_swallows_is_not_recorded() {
         use cadence_hooks_core::markers::{claim_tool_event_nudge, marker_dir};
         let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
@@ -626,6 +656,9 @@ mod tests {
             "for n in 1 2; do gh pr merge \"$n\" --squash; done",
             "gh pr merge 5 --match-head-commit \"$(gh pr view 5 --json headRefOid -q .headRefOid)\"",
             "GH_TOKEN=x gh pr merge 5 --squash",
+            "gh pr merge 5 --squash > \"$LOG\" 2>&1",
+            "gh pr merge 5 --squash >\"$LOG\"",
+            "gh pr merge > \"$LOG\" \"$PR\" --squash",
         ] {
             assert_eq!(
                 run(&make_bash(command)).outcome,
@@ -651,6 +684,12 @@ mod tests {
             // A flag this reader does not know, or a variable that may hold one.
             "gh pr merge 5 --new-flag",
             "gh pr merge 5 --squash $EXTRA",
+            // A redirect hides neither.
+            "gh pr merge 5 > \"$LOG\" --body x",
+            "gh pr merge 5 --squash > \"$LOG\" $EXTRA",
+            "gh pr merge 5 '>' --body x",
+            // The merge is inside the text another command posts.
+            "gh pr comment 5 --body \"$(gh pr merge 6 --squash)\"",
             // The rest of the command still sends text.
             "gh pr merge 5 --squash && gh pr comment 5 --body done",
             "gh pr merge 5 --squash && git push origin main",

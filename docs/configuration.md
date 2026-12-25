@@ -198,8 +198,9 @@ The control is Claude Code's folder-trust prompt: trusting a repository lets it 
 - `CADENCE_ALLOW_MAIN` is the only switch an entry can name. Every other switch always reports.
 - The home folder comes from the account database, so a repo's settings cannot move the file with `HOME`. No variable replaces it.
 - A file that is a symlink, over 64 KiB, owned by another user, writable by group or others, or malformed on any line acknowledges nothing. On Windows the owner and mode cannot be checked, so the file has no effect there.
+- Only the file itself is checked. Its parent folders are not: a symlinked `~/.config` or `~/.config/cadence` is followed.
 
-`cadence-hooks doctor` lists the entries, says why a file was refused, and flags an entry whose folder is gone, resolves elsewhere or no longer sets the switch.
+`cadence-hooks doctor` lists the entries, says why a file was refused, and flags an entry whose folder is gone or resolves elsewhere. It also flags an entry whose folder's own settings do not set the switch; your user settings or shell may still set it, so check those before you remove the line.
 
 ### What a disable request resolves to
 

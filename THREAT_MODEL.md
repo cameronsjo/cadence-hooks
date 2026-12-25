@@ -126,8 +126,9 @@ Each line names where the control is enforced.
    database (`paths::account_home`) and the folder from the hook payload, so a
    repository's settings can neither supply the file nor match another entry. A symlink,
    a file another user owns or can write to, and a file with any malformed line suppress
-   nothing. The agent runs as the operator, so it can edit the file; `doctor` lists
-   every entry.
+   nothing. Only the file itself is checked: its parent folders are not, so a symlinked
+   `~/.config` or `~/.config/cadence` is followed. The agent runs as the operator, so it
+   can edit the file; `doctor` lists every entry.
 8. **Folder trust.** A trusted project's `.claude/settings.json` `env` block reaches the
    hook's environment, so it can set every `CADENCE_*` variable. The binary cannot tell a
    project value from a user value. Claude Code's folder-trust prompt is the control

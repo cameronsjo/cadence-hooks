@@ -4769,7 +4769,7 @@ fn guardrails_identity_finding(settings_path: &Path, process_owners_set: bool) -
 
 /// What the operator's acknowledged-switches file does (cadence-hooks#2053): one
 /// status line per folder it acknowledges, and a warning for a file that is
-/// refused whole or an entry that no longer has a use.
+/// refused whole or an entry that is, or may be, no longer needed.
 fn acknowledged_switch_report(file: &Path) -> (Vec<String>, Vec<Finding>) {
     use cadence_hooks_core::acknowledged_switches::{ACKNOWLEDGEABLE_SWITCH, read_folders};
 
@@ -4810,38 +4810,52 @@ fn acknowledged_switch_report(file: &Path) -> (Vec<String>, Vec<Finding>) {
     let findings = folders
         .iter()
         .filter_map(|folder| {
-            let reason = stale_acknowledgement(folder)?;
+            let (diagnosis, remediation) = acknowledgement_doubt(folder)?;
             Some(warning(
                 folder.display().to_string(),
-                format!("stale `{ACKNOWLEDGEABLE_SWITCH}` acknowledgement: {reason}"),
-                "remove or correct that line",
+                diagnosis,
+                remediation,
             ))
         })
         .collect();
     (lines, findings)
 }
 
-/// Why an acknowledged folder no longer needs its entry, or `None` when its own
-/// settings still set the switch.
-fn stale_acknowledgement(folder: &Path) -> Option<String> {
+/// What is wrong, or may be, with an acknowledged folder's entry, and what to do
+/// about it. `None` when the folder's own settings set the switch.
+fn acknowledgement_doubt(folder: &Path) -> Option<(String, &'static str)> {
     use cadence_hooks_core::acknowledged_switches::ACKNOWLEDGEABLE_SWITCH;
 
+    let stale = |reason: String| {
+        Some((
+            format!("stale `{ACKNOWLEDGEABLE_SWITCH}` acknowledgement: {reason}"),
+            "remove or correct that line",
+        ))
+    };
     let Ok(real) = folder.canonicalize() else {
-        return Some("the folder cannot be found".to_string());
+        return stale("the folder cannot be found".to_string());
     };
     if real != folder {
-        return Some(format!(
+        return stale(format!(
             "the path resolves to `{}`, so the entry never matches",
             real.display()
         ));
     }
     if !real.is_dir() {
-        return Some("the path is not a folder".to_string());
+        return stale("the path is not a folder".to_string());
     }
     // Any non-empty value arms the session-start line, `false` included.
     cadence_hooks_core::config::repo_env_flag(folder, ACKNOWLEDGEABLE_SWITCH)
         .is_none_or(|value| value.is_empty())
-        .then(|| "the folder's `.claude` settings no longer set it".to_string())
+        .then(|| {
+            (
+                format!(
+                    "`{ACKNOWLEDGEABLE_SWITCH}` is acknowledged but not set by this folder's \
+                     settings; user settings or the shell can still set it"
+                ),
+                "remove that line only if nothing else sets the switch",
+            )
+        })
 }
 
 /// Build advisory findings for the 7-day telemetry health snapshot
@@ -10661,13 +10675,17 @@ mod tests {
             .collect();
         assert_eq!(flagged.len(), 3, "{flagged:?}");
         for ((snippet, diagnosis), (path, reason)) in flagged.iter().zip([
-            (&unset, "no longer set it"),
+            (&unset, "not set by this folder's settings"),
             (&link, "never matches"),
             (&gone, "cannot be found"),
         ]) {
             assert_eq!(*snippet, path.to_string_lossy());
             assert!(diagnosis.contains(reason), "{diagnosis}");
         }
+        // User settings or the shell can still set it, so nothing here says
+        // the entry is stale or that it must go.
+        assert!(!findings[0].diagnosis.contains("stale"));
+        assert!(findings[0].remediation.contains("only if"));
 
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
         let (lines, findings) = acknowledged_switch_report(&file);

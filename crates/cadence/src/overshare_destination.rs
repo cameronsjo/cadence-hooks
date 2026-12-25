@@ -324,13 +324,30 @@ fn keeps_destination(segment: &LocatedSegment) -> bool {
 }
 
 /// Can nothing in this earlier segment write a file? Only a `cd`, a settled git
-/// command or a `gh` command, with no redirect.
+/// command or a `gh` command, with no redirect. `git merge` keeps a push's
+/// destination but rewrites the files in the checkout, so it is refused here.
 fn leaves_files_alone(segment: &LocatedSegment) -> bool {
     let argv = executable_tokens(&segment.raw);
     let known = argv
         .first()
         .is_some_and(|program| matches!(program.as_str(), "cd" | "git" | "gh"));
-    known && !segment.raw.contains(['>', '`', '|']) && keeps_destination(segment)
+    known
+        && !segment.raw.contains(['>', '`', '|'])
+        && keeps_destination(segment)
+        && !command_segments(&segment.raw)
+            .iter()
+            .any(|text| merges(text))
+}
+
+/// Is this one command a `git merge`?
+fn merges(text: &str) -> bool {
+    let argv = executable_tokens(text);
+    argv.split_first().is_some_and(|(program, rest)| {
+        command_word(program).as_ref() == "git"
+            && skip_git_global_options(rest)
+                .first()
+                .is_some_and(|sub| sub == "merge")
+    })
 }
 
 /// Is every heredoc in the command the `"$(cat <<'EOF' …)"` that fills in a

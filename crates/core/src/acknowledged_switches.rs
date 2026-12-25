@@ -24,6 +24,10 @@
 //!   line acknowledges nothing at all. So does any file on a platform with no
 //!   unix owner and mode to check.
 //!
+//! These checks are on the file itself. Its parent folders are not checked: a
+//! symlinked `~/.config` or `~/.config/cadence` is followed, whoever owns it
+//! or can write to it.
+//!
 //! Every doubt leaves the switch reported. `doctor` prints the [`Refusal`].
 
 use crate::paths::{self, CappedReadError};
