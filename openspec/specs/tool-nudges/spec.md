@@ -50,12 +50,12 @@ Tool nudges are the advisory and narrow gating hooks around single tools and ses
 - **WHEN** the command is `chezmoi apply` and `chezmoi` is not on `PATH`
 - **THEN** the hook allows silently
 
-### Requirement: Opt-in block on direct dotfile edits
-`guard-dotfiles` SHALL do nothing unless `CADENCE_GUARD_DOTFILES` is exactly `1`. When enabled, it SHALL block an `Edit` or `Write` whose path is exactly `$HOME/` plus `.zshrc`, `.zprofile`, `.zshenv`, `.aliases`, `.functions`, `.gitconfig`, or `.tmux.conf`, naming the source file `~/.dotfiles/dot_<name>` and `chezmoi apply`. A longer name, an unexpanded `~/` path, and every other tool, Bash included, MUST be allowed.
+### Requirement: Opt-in nudge on direct dotfile edits
+`guard-dotfiles` SHALL do nothing unless `CADENCE_GUARD_DOTFILES` is exactly `1`. When enabled, it SHALL nudge, never block, on an `Edit` or `Write` whose path is exactly `$HOME/` plus `.zshrc`, `.zprofile`, `.zshenv`, `.aliases`, `.functions`, `.gitconfig`, or `.tmux.conf`, naming the source file `~/.dotfiles/dot_<name>` and `chezmoi apply`. A longer name, an unexpanded `~/` path, and every other tool, Bash included, MUST be allowed.
 
 #### Scenario: Enabled edit of a protected dotfile
 - **WHEN** `CADENCE_GUARD_DOTFILES=1` and an `Edit` targets `$HOME/.zshrc`
-- **THEN** the hook exits 2 and stderr contains `Direct edit to production dotfile blocked`, `~/.dotfiles/dot_zshrc`, and `chezmoi apply`
+- **THEN** the hook exits 0 with a nudge containing `direct edit to a production dotfile`, `~/.dotfiles/dot_zshrc`, and `chezmoi apply`
 
 #### Scenario: Ordinary file edit is allowed
 - **WHEN** `CADENCE_GUARD_DOTFILES=1` and an `Edit` targets `$HOME/project/foo.py`

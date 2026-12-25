@@ -1029,8 +1029,8 @@ mod tests {
         /// A workflow guard over recoverable state, with a legitimate reason
         /// to be switched off per session.
         const CRITICAL_BUT_UNPROTECTED: &[&str] = &["enforce-worktree"];
-        /// Protected from `CADENCE_DISABLE` but not security-critical. Three
-        /// entries, two reasons:
+        /// Protected from `CADENCE_DISABLE` but not security-critical. Each
+        /// entry says why:
         ///
         /// - `redact-external-content` carries a fail-closed identity tier
         ///   alongside advisory ones, so protection is broader than the
@@ -1047,10 +1047,14 @@ mod tests {
         ///   security-critical hook on an unparseable or unenumerable payload,
         ///   which would turn a SessionStart advisory into a blocker. The test
         ///   below pins that.
+        /// - `guard-dotfiles` only nudges since #1638, so a payload it cannot
+        ///   read must not block. It stays protected: whether CADENCE_DISABLE
+        ///   may turn it off was not part of that ruling.
         const PROTECTED_BUT_NOT_CRITICAL: &[&str] = &[
             "redact-external-content",
             "redact-secret-output",
             "enforcement-status",
+            "guard-dotfiles",
         ];
 
         // The two records above are claims about the source lists, so assert
