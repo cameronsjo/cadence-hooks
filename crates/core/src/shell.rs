@@ -6297,6 +6297,44 @@ struct Group {
     /// with it.
     stack: DirStack,
     after_pipe: bool,
+    /// A backtick substitution the splitter cut at a separator inside it.
+    backtick: bool,
+}
+
+/// Where the shell was when a compound command opened, to go back to when the
+/// compound turns out to be a pipeline stage or backgrounded: it then ran in
+/// its own process (`ls | while read d; do cd "$d"; done`).
+struct CompoundStart {
+    saved: Vec<std::rc::Rc<str>>,
+    stack: DirStack,
+    after_pipe: bool,
+}
+
+/// Keep `starts` in step with `compounds` once a segment is peeled: note where
+/// the shell was for each compound it opened, and go back there for each one it
+/// closed that ran in its own process.
+fn follow_compounds(
+    starts: &mut Vec<CompoundStart>,
+    compounds: &[Compound],
+    dirs: &mut DirSet,
+    previous_op: Option<&str>,
+    op: Option<&str>,
+) {
+    while starts.len() > compounds.len() {
+        if let Some(start) = starts.pop()
+            && (start.after_pipe || matches!(op, Some("|" | "&")))
+        {
+            let saved = start.saved.iter().map(|dir| dir.to_string()).collect();
+            dirs.restore(saved, start.stack);
+        }
+    }
+    while starts.len() < compounds.len() {
+        starts.push(CompoundStart {
+            saved: dirs.snapshot().to_vec(),
+            stack: dirs.stack.clone(),
+            after_pipe: previous_op == Some("|"),
+        });
+    }
 }
 
 /// The `pushd` stack, as the directory sets the shell was in before each
@@ -7097,6 +7135,9 @@ impl DirWalk {
     ) {
         let mut groups: Vec<Group> = Vec::new();
         let mut compounds: Vec<Compound> = Vec::new();
+        let mut compound_starts: Vec<CompoundStart> = Vec::new();
+        // Where in `groups` the last cut backtick substitution was opened.
+        let mut backtick_at = usize::MAX;
         let mut defining: Option<Definition> = None;
         let mut previous_op: Option<&str> = None;
         for (raw, op) in segments {
@@ -7122,6 +7163,7 @@ impl DirWalk {
             {
                 if opens_case {
                     compounds.push(Compound::Case);
+                    follow_compounds(&mut compound_starts, &compounds, dirs, previous_op, None);
                 }
                 // `x|y) cd /u` is cut at the `|`, which here separates
                 // pattern alternatives, not pipeline stages: the branch
@@ -7131,6 +7173,7 @@ impl DirWalk {
                 continue;
             }
             let peeled = peel_segment(raw, &mut compounds);
+            follow_compounds(&mut compound_starts, &compounds, dirs, previous_op, op);
             for _ in 0..peeled.brace_closes {
                 if let Some(group) = groups.pop() {
                     let forked =
@@ -7146,6 +7189,7 @@ impl DirWalk {
                     saved: dirs.dirs.clone(),
                     stack: dirs.stack.clone(),
                     after_pipe: previous_op == Some("|"),
+                    backtick: false,
                 });
             }
             let command = peeled.command.unwrap_or("");
@@ -7156,7 +7200,10 @@ impl DirWalk {
                 // or subshell closers.
                 dirs.add_unresolvable();
             }
-            let own_process = matches!(op, Some("|" | "&")) || previous_op == Some("|");
+            let in_backtick = groups.get(backtick_at).is_some_and(|group| group.backtick);
+            let own_process = matches!(op, Some("|" | "&"))
+                || previous_op == Some("|")
+                || starts_in_substitution(command, &shape, in_backtick);
             let here = DirContext {
                 conditional: context.conditional || !compounds.is_empty(),
                 looped: context.looped || compounds.contains(&Compound::Loop),
@@ -7202,15 +7249,39 @@ impl DirWalk {
                     }
                 }
             }
+            let mut opens_backtick = None;
+            if let Some(backtick) = shape.open_backtick {
+                if !in_backtick {
+                    opens_backtick = Some(backtick.inner);
+                } else if groups.get(backtick_at).is_some_and(|group| group.backtick) {
+                    // The backtick that closes a cut `` `…` ``, and any group
+                    // opened inside it with it.
+                    let mut closed = groups.drain(backtick_at..);
+                    if let Some(group) = closed.next() {
+                        dirs.restore(group.saved, group.stack);
+                    }
+                }
+            }
             // `echo $(true; cd /u)` is cut at the `;`: the `cd` runs in the
-            // substitution's subshell, which the `)` after it closes.
-            for _ in 0..shape.inner_open {
-                groups.push(Group {
-                    subshell: true,
-                    saved: dirs.dirs.clone(),
-                    stack: dirs.stack.clone(),
-                    after_pipe: false,
-                });
+            // substitution's subshell, which the `)` after it closes. A cut
+            // backtick substitution is one too, opened between those parens.
+            for inner in 0..=shape.inner_open {
+                let backtick = opens_backtick == Some(inner);
+                if backtick {
+                    backtick_at = groups.len();
+                }
+                let parens = usize::from(inner < shape.inner_open);
+                for subshell in std::iter::repeat_n(false, usize::from(backtick))
+                    .chain(std::iter::repeat_n(true, parens))
+                {
+                    groups.push(Group {
+                        subshell,
+                        saved: dirs.dirs.clone(),
+                        stack: dirs.stack.clone(),
+                        after_pipe: false,
+                        backtick: !subshell,
+                    });
+                }
             }
             previous_op = op;
         }
@@ -7782,7 +7853,10 @@ fn group_depth_change(raw: &str) -> isize {
 /// - a `( … )` subshell's `cd` ends with the subshell;
 /// - a `{ …; }` group shares its parent's directory, unless the group is a
 ///   pipeline stage or backgrounded, when it runs in its own process;
-/// - a `cd` in a pipeline stage or a backgrounded segment moves nothing.
+/// - a `cd` in a `$(…)`, `<(…)` or backtick substitution ends with it, also
+///   where the splitter cut the substitution at a separator inside it;
+/// - a `cd` in a pipeline stage or a backgrounded segment moves nothing, nor
+///   does one in a compound that is one (`ls | while …; do cd x; done`).
 ///   The `&` of a redirection (`cd a 2>&1 && …`) is not a background `&`
 ///   ([`split_segments_with_ops_joining_redirects`]);
 /// - a command with a span bash and zsh read apart has two readings
@@ -7901,6 +7975,39 @@ struct SegmentShape {
     /// into the segment, outermost first. Recorded only by
     /// [`segment_shape_reading`] with tails on; empty otherwise.
     inner_tails: Vec<usize>,
+    /// Byte offset of the outermost of those opens.
+    first_open: Option<usize>,
+    /// The last of an odd number of backticks: it opens or closes a
+    /// substitution the splitter cut.
+    open_backtick: Option<OpenBacktick>,
+}
+
+/// An unpaired backtick in a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenBacktick {
+    /// Its byte offset into the segment.
+    at: usize,
+    /// How many inner `(` were open where it stands.
+    inner: usize,
+}
+
+/// Does `command` begin inside a substitution it leaves open, as
+/// `D=$(cd "$(dirname "$0")"` does (cut from ` && pwd)`)? Nothing but
+/// assignments stands in front of the opener, so every command in the segment
+/// runs in the substitution's own shell. `cd /u >(cat` does not: its `cd` is
+/// in front. Where the substitution is the command word, what it prints may
+/// name a `cd` (`$(true; echo cd) /u`), so it counts only when it starts with
+/// one of its own (`$(cd x && pwd)/run.sh`), which prints a path.
+fn starts_in_substitution(command: &str, shape: &SegmentShape, in_backtick: bool) -> bool {
+    let backtick = shape.open_backtick.filter(|_| !in_backtick).map(|b| b.at);
+    let Some(at) = shape.first_open.into_iter().chain(backtick).min() else {
+        return false;
+    };
+    let front = tokenize(&command[..at]);
+    let changes_directory = command[at + 1..].trim_start().starts_with("cd ");
+    front.iter().enumerate().all(|(index, word)| {
+        is_assignment_word(word) || index + 1 == front.len() && word == "$" && changes_directory
+    }) && (!front.is_empty() || changes_directory)
 }
 
 /// Read [`SegmentShape`] from a segment. Quoted text (`'…'`, `"…"`,
@@ -7952,7 +8059,19 @@ fn segment_shape_reading(segment: &str, with_tails: bool) -> SegmentShape {
             '\'' if previous == Some('$') => skip_quoted(&mut chars, '\'', true),
             '\'' => skip_quoted(&mut chars, '\'', false),
             '"' => skip_quoted(&mut chars, '"', true),
+            '`' => {
+                shape.open_backtick = match shape.open_backtick {
+                    Some(_) => None,
+                    None => Some(OpenBacktick {
+                        at: base + at,
+                        inner,
+                    }),
+                };
+            }
             '(' => {
+                if inner == 0 {
+                    shape.first_open = Some(base + at);
+                }
                 inner += 1;
                 if let Some(tails) = tails.as_mut() {
                     tails.push(base + at + 1);
@@ -7960,6 +8079,9 @@ fn segment_shape_reading(segment: &str, with_tails: bool) -> SegmentShape {
             }
             ')' if inner > 0 => {
                 inner -= 1;
+                if inner == 0 {
+                    shape.first_open = None;
+                }
                 if let Some(tails) = tails.as_mut() {
                     tails.pop();
                 }
@@ -25292,6 +25414,14 @@ mod tests {
             ("cd /u & gh pr create", "/cwd"),
             // A `cd` in quoted text is not one.
             ("echo \"; cd /u\"; gh pr create", "/cwd"),
+            // A substitution's `cd` ends with it, wherever it is cut.
+            ("d=$(cd /u && pwd); gh pr create", "/cwd"),
+            ("d=$(true; cd /u; pwd); gh pr create", "/cwd"),
+            ("d=`true; cd /u; pwd`; gh pr create", "/cwd"),
+            ("d=`true; (cd /u; pwd)`; gh pr create", "/cwd"),
+            ("d=`true; echo $(cd /u; pwd)`; cd /v; gh pr create", "/v"),
+            // One in front of a substitution cut open still moves the shell.
+            ("cd /u >(cat; true); gh pr create", "/u"),
             // Relative targets accumulate.
             ("cd a\ncd b\ngh pr create", "/cwd/a/b"),
         ] {
@@ -25406,6 +25536,42 @@ mod tests {
             (
                 "cd; gh pr create",
                 &[crate::paths::user_home_lossy_or_default().leak() as &str],
+            ),
+            // A substitution, a pipeline stage or a background job is a shell
+            // of its own, whatever the `cd` in it names.
+            (
+                "D=$(cd \"$(dirname \"$0\")\" && pwd); gh pr create",
+                &["/cwd"],
+            ),
+            (
+                "D=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; gh pr create",
+                &["/cwd"],
+            ),
+            (
+                "A=1 D=$(cd \"$(dirname \"$0\")\"; pwd)/x\ngh pr create",
+                &["/cwd"],
+            ),
+            (
+                "D=`cd \"$(dirname \"$0\")\" && pwd`; gh pr create",
+                &["/cwd"],
+            ),
+            ("D=`cd \"$X\" && pwd`; gh pr create", &["/cwd"]),
+            (
+                "$(cd \"$(dirname \"$0\")\" && pwd)/x; gh pr create",
+                &["/cwd"],
+            ),
+            ("(cd \"$D\" && ls); gh pr create", &["/cwd"]),
+            ("cd \"$D\" | cat; gh pr create", &["/cwd"]),
+            (
+                "ls | while read d; do cd \"$d\"; done; gh pr create",
+                &["/cwd"],
+            ),
+            ("for d in a; do cd /u; done | cat; gh pr create", &["/cwd"]),
+            ("if x; then cd /u; fi & gh pr create", &["/cwd"]),
+            // The same loop outside a pipeline runs in this shell.
+            (
+                "ls | cat; for d in a; do cd /u; done; gh pr create",
+                &["/cwd", "/u"],
             ),
             // bash moves, zsh does not; `'\cd'` does not, `\cd` does.
             ("command cd /u; gh pr create", &["/cwd", "/u"]),
@@ -25612,6 +25778,8 @@ mod tests {
             paren_closes,
             inner_open: 0,
             inner_tails: Vec::new(),
+            first_open: None,
+            open_backtick: None,
         };
         for (segment, want) in [
             ("gh pr create", shape(&[], 0, 0)),
@@ -25641,9 +25809,20 @@ mod tests {
                 "echo $(true",
                 SegmentShape {
                     inner_open: 1,
+                    first_open: Some(6),
                     ..shape(&[], 0, 0)
                 },
             ),
+            (
+                "a=$(b `c",
+                SegmentShape {
+                    inner_open: 1,
+                    first_open: Some(3),
+                    open_backtick: Some(OpenBacktick { at: 6, inner: 1 }),
+                    ..shape(&[], 0, 0)
+                },
+            ),
+            ("echo `pwd`", shape(&[], 0, 0)),
         ] {
             assert_eq!(segment_shape(segment), want, "{segment}");
         }
@@ -26177,6 +26356,9 @@ mod tests {
         let branches = "if x; then cd /a; else cd b; fi; gh pr create; ".repeat(5_000);
         let loops = "while x; do cd a; done; gh pr create; ".repeat(6_000);
         let cases = "case x in x) cd /u;; y) cd v;; esac; gh pr create; ".repeat(5_000);
+        let piped_loops = "ls | while x; do cd a; done; gh pr create; ".repeat(6_000);
+        let nested_compounds = "if a; then cd b; ".repeat(12_000);
+        let backticks = "d=`cd a; b`; gh pr create; ".repeat(8_000);
         let deep_eval = "eval \"eval 'eval cd /u'\"; ".repeat(8_000);
         let variables = (0..14_000)
             .map(|i| format!("v{i}=gh; $v{i} x; "))
@@ -26198,6 +26380,9 @@ mod tests {
             branches,
             loops,
             cases,
+            piped_loops,
+            nested_compounds,
+            backticks,
             deep_eval,
             variables,
             same_variable,
