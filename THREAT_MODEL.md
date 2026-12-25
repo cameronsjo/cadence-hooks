@@ -120,6 +120,14 @@ Each line names where the control is enforced.
    `ARMED_SWITCHES` includes `CADENCE_DISABLE`, so any non-empty `CADENCE_DISABLE` is
    named at session start, protected names or not; its value is shown only when it is a
    plain list of hook names (`safe_disable_value`), else it reads "value withheld".
+   One name can be left out: `CADENCE_ALLOW_MAIN`, when
+   `~/.config/cadence/acknowledged-switches` lists the session's exact folder
+   (`crates/core/src/acknowledged_switches.rs`). The home comes from the account
+   database (`paths::account_home`) and the folder from the hook payload, so a
+   repository's settings can neither supply the file nor match another entry. A symlink,
+   a file another user owns or can write to, and a file with any malformed line suppress
+   nothing. The agent runs as the operator, so it can edit the file; `doctor` lists
+   every entry.
 8. **Folder trust.** A trusted project's `.claude/settings.json` `env` block reaches the
    hook's environment, so it can set every `CADENCE_*` variable. The binary cannot tell a
    project value from a user value. Claude Code's folder-trust prompt is the control

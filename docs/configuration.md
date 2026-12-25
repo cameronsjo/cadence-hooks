@@ -185,6 +185,22 @@ A trusted repository's `.claude/settings.json` `env` block reaches every hook pr
 
 The control is Claude Code's folder-trust prompt: trusting a repository lets it turn these guards off. `enforcement-status` reports `CADENCE_BYPASS=1` and a refused `CADENCE_DISABLE` at session start so those two are visible, but it is not a defence against a hostile trusted repository. Decided 2026-09-28 (cameronsjo/cadence-hooks#1031, closed not planned).
 
+### Acknowledging `CADENCE_ALLOW_MAIN`
+
+`enforcement-status` also names every armed allow-switch at session start. In a repo that sets `CADENCE_ALLOW_MAIN` on purpose, list the folder in `~/.config/cadence/acknowledged-switches` to leave that one name out:
+
+```text
+# blank lines and # comments are ignored
+/Users/me/Projects/notes CADENCE_ALLOW_MAIN
+```
+
+- The path must be the session's own folder, absolute and with symlinks resolved. A nested folder or a linked worktree is not covered.
+- `CADENCE_ALLOW_MAIN` is the only switch an entry can name. Every other switch always reports.
+- The home folder comes from the account database, so a repo's settings cannot move the file with `HOME`. No variable replaces it.
+- A file that is a symlink, over 64 KiB, owned by another user, writable by group or others, or malformed on any line acknowledges nothing. On Windows the owner and mode cannot be checked, so the file has no effect there.
+
+`cadence-hooks doctor` lists the entries, says why a file was refused, and flags an entry whose folder is gone, resolves elsewhere or no longer sets the switch.
+
 ### What a disable request resolves to
 
 A name in `CADENCE_DISABLE` is not automatically honoured. Every name resolves to exactly one of three verdicts, and `cadence-hooks list`, `cadence-hooks doctor` and `cadence-hooks configure --list` all report the same partition — honoured, refused, and names matching no hook. The wording differs slightly by surface, but `configure --list` describes the **live session** too, not only what is written in the settings file: it reads both `CADENCE_DISABLE` sources — the settings file it writes and the environment it does not — plus `CADENCE_BYPASS`, and attributes each entry to the source(s) that named it (`via settings.json`, `via environment`, or `via settings.json and environment`), since only one of those two is something a reader can fix by editing a file (cameronsjo/cadence-hooks#929).

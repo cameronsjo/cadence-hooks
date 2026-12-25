@@ -250,7 +250,7 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 - **THEN** the file is unchanged and the exit status is 0
 
 ### Requirement: Overshare audit triggers
-`cadence warn-overshare` SHALL nudge, never block, with a `Pre-ship audit:` message asking the model to check outgoing content for personal context (health, relationships, non-technical biography), on a Bash command carrying `git push` or a posting segment as defined for `redact-external-content` (a `git commit`, and a `gh api` write that posts no prose field, excepted), and on a Write, Edit or MultiEdit to a path containing `/docs/field-reports/`. Reads, views and listings MUST be allowed.
+`cadence warn-overshare` SHALL nudge, never block, with a `Pre-ship audit:` message to check outgoing content for personal context (health, relationships, non-technical biography). It fires on a Bash command with `git push` or a posting segment as `redact-external-content` defines it (not `git commit`, a `gh api` write with no prose field, or `gh pr merge` with no new text), and on a Write, Edit or MultiEdit to a `/docs/field-reports/` path. Reads, views and listings MUST be allowed.
 
 #### Scenario: Commit with a push nudges
 - **WHEN** a Bash call runs `git commit -m 'x' && git push`, which carries a push as well as the commit
@@ -279,6 +279,18 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 #### Scenario: Post to another repo after a reminder
 - **WHEN** a Bash call has run `git push origin feat` and printed the reminder, and later in the same session a call runs `gh pr comment 5 -R someone/other-repo --body hi` or `git -C ../elsewhere push origin main`
 - **THEN** that call exits 0 with a nudge containing `overshare`
+
+#### Scenario: Merge with no new text
+- **WHEN** a Bash call runs `gh pr merge 5 --squash --delete-branch` or `gh pr merge 5 -R o/r --match-head-commit <sha>`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Merge that carries text
+- **WHEN** a `gh pr merge` has `--body`, `--body-file`, `--subject` or a short form of one, a flag the hook does not know, or a variable after the PR selector
+- **THEN** the hook exits 0 with a nudge containing `overshare`
+
+#### Scenario: Merge beside a push or a post
+- **WHEN** a Bash call runs `gh pr merge 5 --squash && gh pr comment 5 --body done`
+- **THEN** the hook exits 0 with a nudge containing `overshare`
 
 ### Requirement: Overshare audit escapes
 `warn-overshare` SHALL allow a write whose path starts with a non-empty `OBSIDIAN_VAULT`. With `CADENCE_SKIP_OVERSHARE_AUDIT=1` exactly, it SHALL allow every call and record a bypass row only for a call that would have nudged; any other value MUST NOT silence it. It MAY also be silenced through the `nudges` map of `.claude/cadence.json`.
@@ -604,3 +616,14 @@ On PreToolUse for Bash, `warn-term-source-write` SHALL nudge (exit 0) when a red
 #### Scenario: A term the cell already holds
 - **WHEN** a NotebookEdit replaces a cell that holds an identity term once with source that holds it once
 - **THEN** the hook exits 0
+
+### Requirement: Overshare git commands before a push
+`warn-overshare` SHALL still read a push's destination exactly when the git commands before it in the same command are only `add`, `commit`, `diff`, `fetch`, `log`, `ls-remote`, `merge`, `merge-base`, `push`, `rev-list`, `rev-parse`, `show` or `status`. Any other git command there MUST make the destination unreadable, so the push reminds.
+
+#### Scenario: Merge from main, then push
+- **WHEN** a push has nudged in a repository, and the session runs `git fetch origin && git merge origin/main && git push` there
+- **THEN** that call exits 0 with no output
+
+#### Scenario: Remote changed, then push
+- **WHEN** a push has nudged in a repository, and the session runs `git remote set-url origin <url> && git push` there
+- **THEN** that call exits 0 with a nudge

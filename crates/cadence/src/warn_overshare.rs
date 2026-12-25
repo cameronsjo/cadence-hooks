@@ -12,6 +12,10 @@
 //! what keeps a push in any shape (a quoted remote command, a runner, a
 //! heredoc) from going silent.
 //!
+//! A `gh pr merge` with no `--body`, `--body-file` or `--subject` does not
+//! fire either (cadence-hooks#2053): it sends no text that was not already
+//! reminded about when the PR was written.
+//!
 //! Reminds once per session per destination: a repository for a push (or a
 //! commit that spells `push`), a thread for a `gh pr|issue` write to a URL or
 //! to a number with `-R`. A write there reminds again when its arguments
@@ -206,20 +210,79 @@ fn is_commit_that_spells_push(command: &str, segments: &[String]) -> bool {
         && segments.iter().any(|seg| {
             crate::redact_external_content::is_external_post(seg)
                 && !crate::redact_external_content::api_posts_no_prose(seg)
+                && !merges_with_no_new_text(seg)
         })
+}
+
+/// `gh pr merge` flags that take no value and send no text.
+const TEXTLESS_MERGE_SWITCHES: &[&str] = &[
+    "--admin",
+    "--auto",
+    "--delete-branch",
+    "--disable-auto",
+    "--merge",
+    "--rebase",
+    "--squash",
+];
+
+/// `gh pr merge` flags whose value is not text for the PR.
+const TEXTLESS_MERGE_OPTIONS: &[&str] = &["-R", "--repo", "--match-head-commit"];
+
+/// Is this segment a `gh pr merge` that sends no new text? The merge commit
+/// then takes the PR's title and body, which had their own reminder when they
+/// were written.
+///
+/// An allowlist: a flag not named above (`--body`, `--body-file`, `--subject`,
+/// their short forms, or one gh adds later) or a variable anywhere but the PR
+/// selector, where it could hold such a flag, is `false`, which reminds.
+fn merges_with_no_new_text(segment: &str) -> bool {
+    use cadence_hooks_core::shell::{gh_pr_segments, gh_pr_subcommand};
+
+    let calls = gh_pr_segments(segment);
+    let mut merges = calls
+        .iter()
+        .filter(|tokens| gh_pr_subcommand(tokens) == Some("merge"));
+    let (Some(tokens), None) = (merges.next(), merges.next()) else {
+        return false;
+    };
+    let mut words = tokens.iter().skip_while(|word| *word != "gh").skip(1);
+    // `pr`, `merge` and the PR selector are the first three plain words.
+    let mut plain_words = 0;
+    while let Some(word) = words.next() {
+        if TEXTLESS_MERGE_OPTIONS.contains(&word.as_str()) {
+            words.next();
+        } else if let Some(shorts) = word.strip_prefix('-') {
+            let known = TEXTLESS_MERGE_SWITCHES.contains(&word.as_str())
+                || (!shorts.is_empty() && shorts.chars().all(|c| "dmrs".contains(c)))
+                || word.starts_with("-R")
+                || word
+                    .split_once('=')
+                    .is_some_and(|(flag, _)| TEXTLESS_MERGE_OPTIONS.contains(&flag));
+            if !known {
+                return false;
+            }
+        } else {
+            plain_words += 1;
+            if plain_words > 3 && word.contains(['$', '`']) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// A Bash command reminds when any of four arms holds (cadence-hooks#1636):
 /// (1) a segment is a `gh`/`tea` post, the redact engine's posting gate minus
-/// `git commit` ([`is_external_post_beyond_commit`]), as before
+/// `git commit` ([`is_external_post_beyond_commit`]) and minus a `gh pr merge`
+/// with no new text ([`merges_with_no_new_text`]), as before
 /// (cadence-hooks#385: one gate, two consumers, so a new posting verb there is
 /// covered here); (2) the parsed push reader sees a push
 /// ([`carries_parsed_git_push`]); (3) the two words `git push` stand side by
 /// side ([`carries_git_push_word_pair`]); (4) a commit whose command text
 /// contains the substring `push` ([`is_commit_that_spells_push`]).
 ///
-/// The guarantee: every command that reminds on `main` and is silent here is a
-/// commit, as `main` read it, whose text never contains the substring `push`. A
+/// The guarantee: every command that #1636 made silent is a
+/// commit, as `main` read it then, whose text never contains the substring `push`. A
 /// commit alone leaves the machine only when pushed, so it no longer reminds; a
 /// push that carries the substring still does, in any shape. That raw-text
 /// boundary applies only to the commit arm: a push the parsed arm reads (such
@@ -252,6 +315,7 @@ fn bash_overshare_rule(command: &str) -> Option<&'static str> {
     } else if segments.iter().any(|seg| {
         crate::redact_external_content::is_external_post_beyond_commit(seg)
             && !crate::redact_external_content::api_posts_no_prose(seg)
+            && !merges_with_no_new_text(seg)
     }) {
         Some("post")
     } else if is_commit_that_spells_push(command, &segments) {
@@ -545,6 +609,80 @@ mod tests {
                 assert_eq!(in_session("s", &a, first), Outcome::Nudge, "{first}");
                 assert_eq!(in_session("s", &a, first), Outcome::Allow, "{first}");
                 assert_eq!(in_session("s", &a, second), Outcome::Nudge, "{second}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_merge_with_no_new_text_is_silent() {
+        for command in [
+            "gh pr merge 5",
+            "gh pr merge 5 --squash --delete-branch",
+            "gh pr merge 5 -sd",
+            "gh pr merge 5 -R own/a --merge --admin --match-head-commit abc123",
+            "gh pr merge 5 --repo=own/push-tool --auto",
+            "gh -R own/a pr merge 5 -r",
+            "gh pr merge https://github.com/own/a/pull/5 --squash 2>&1 | tail -3",
+            "for n in 1 2; do gh pr merge \"$n\" --squash; done",
+            "gh pr merge 5 --match-head-commit \"$(gh pr view 5 --json headRefOid -q .headRefOid)\"",
+            "GH_TOKEN=x gh pr merge 5 --squash",
+        ] {
+            assert_eq!(
+                run(&make_bash(command)).outcome,
+                Outcome::Allow,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_merge_that_carries_or_may_carry_text_reminds() {
+        for command in [
+            "gh pr merge 5 --body x",
+            "gh pr merge 5 --body=x",
+            "gh pr merge 5 -b x",
+            "gh pr merge 5 -bx",
+            "gh pr merge 5 -sb x",
+            "gh pr merge 5 --body-file b.md",
+            "gh pr merge 5 -F b.md",
+            "gh pr merge 5 --subject s",
+            "gh pr merge 5 --subject=s",
+            "gh pr merge 5 -st s",
+            // A flag this reader does not know, or a variable that may hold one.
+            "gh pr merge 5 --new-flag",
+            "gh pr merge 5 --squash $EXTRA",
+            // The rest of the command still sends text.
+            "gh pr merge 5 --squash && gh pr comment 5 --body done",
+            "gh pr merge 5 --squash && git push origin main",
+            "gh pr merge 5 --squash; gh pr merge 6 --body x",
+            "gh pr create --title t --body b",
+            "gh pr edit 5 --body-file b.md",
+        ] {
+            assert_eq!(
+                run(&make_bash(command)).outcome,
+                Outcome::Nudge,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_git_query_or_merge_before_the_push_keeps_the_destination() {
+        let (markers, a) = (tempfile::tempdir().unwrap(), repo("a"));
+        with_marker_dir(markers.path(), || {
+            assert_eq!(in_session("s", &a, "git push"), Outcome::Nudge);
+            for before in [
+                "git merge-base --is-ancestor origin/main HEAD",
+                "git rev-list --count origin/main..HEAD",
+                "git ls-remote origin",
+                "git fetch origin && git merge origin/main",
+            ] {
+                let command = format!("{before} && git push");
+                assert_eq!(in_session("s", &a, &command), Outcome::Allow, "{command}");
+            }
+            for before in ["git remote set-url origin x", "git checkout other"] {
+                let command = format!("{before} && git push");
+                assert_eq!(in_session("s", &a, &command), Outcome::Nudge, "{command}");
             }
         });
     }

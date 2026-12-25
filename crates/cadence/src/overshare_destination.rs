@@ -25,16 +25,21 @@ const MAX_SEGMENTS: usize = 32;
 /// `gh pr|issue` verbs that write to a thread that already has a number.
 const THREAD_VERBS: &[&str] = &["comment", "edit", "review", "reopen", "merge"];
 
-/// git subcommands that leave the branch, its tracking and the remotes alone,
-/// so what the hook resolves before the command runs still holds when the
-/// later push runs.
+/// git subcommands that leave the checked-out branch, its tracking and the
+/// remotes alone, so what the hook resolves before the command runs still holds
+/// when the later push runs. `merge` adds commits to the branch, as `commit`
+/// does.
 const SETTLED_GIT_SUBCOMMANDS: &[&str] = &[
     "add",
     "commit",
     "diff",
     "fetch",
     "log",
+    "ls-remote",
+    "merge",
+    "merge-base",
     "push",
+    "rev-list",
     "rev-parse",
     "show",
     "status",
