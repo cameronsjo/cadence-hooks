@@ -119,9 +119,17 @@ and the main thread are reminded separately. A reminder that dispatch's fan-out
 dedupe swallows (the same payload within 30 seconds) is not recorded, so the
 next call reminds.
 
+Git commands before a push in the same command keep its destination readable when
+they are only `add`, `commit`, `diff`, `fetch`, `log`, `ls-remote`, `merge`,
+`merge-base`, `push`, `rev-list`, `rev-parse`, `show` or `status`; any other
+(`checkout`, `remote`, `config`) makes the push remind.
+
 A command fires `warn-overshare` when any of four things holds:
 
-1. It is a `gh` or `tea` post, as above.
+1. It is a `gh` or `tea` post, as above. A `gh pr merge` with no `--body`,
+   `--body-file` or `--subject` is not one: the PR's text was checked when it was
+   written. A flag the hook does not know, or a variable after the PR selector,
+   still fires.
 2. The parsed push reader sees a push: a `git` command whose subcommand is
    `push`, past git's global options (so standalone pushes such as
    `git -C dir push`, `git -c k=v push`, and `git --no-pager push` remind on
@@ -181,7 +189,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-hc-send` | PreToolUse (Bash) | Nudge on herdr's `hc send`, which presses Enter after it pastes: every time on an empty text (it runs whatever is at the prompt) or a slash command (it arrives as chat), and once a session on any other text. Names `hc read` and `hc keys` | run |
 | `guard-sops-decrypt` | PreToolUse (Bash) | Block a `sops` decrypt whose plaintext is not consumed by an allowed tool (key-name lister, `curl --config -`); `sops edit`/`set`/`-e` are untouched. A script file the command runs that plainly prints a decrypt gets a nudge naming the script and line, never a block (this nudge waits on a filter change in the plugin: until then the hook starts only when the typed command contains `sops`, so a plain `bash probe.sh` gets none). Escape: `CADENCE_ALLOW_SOPS_DECRYPT=1` | run |
 | `guard-runbook-scrub` | PreToolUse (Write, Edit) | When `CADENCE_RUNBOOKS_DIR` is set, block a Write/Edit/MultiEdit (or MCP write) into that directory unless the resulting document's SHA-256 matches a marker from `cadence record-scrub`. Paths are resolved through symlinks and `..`, case-insensitively. An Edit whose result cannot be simulated literally blocks, and so does any write into the scrub-marker directory. Bash is not judged: what a command writes is not knowable before it runs (cameronsjo/cadence-hooks#1442). Inert when the variable is unset. Escape: `CADENCE_ALLOW_UNSCRUBBED_RUNBOOK=1` | run |
-| `warn-gh-merge-preflight` | PreToolUse (Bash) | Pre-flight checklist before `gh pr merge` (isDraft, worktree, mergedAt verification) | run |
+| `warn-gh-merge-preflight` | PreToolUse (Bash) | Pre-flight checklist before `gh pr merge` (isDraft, worktree, mergedAt verification), once per session per agent; every time when the session's state cannot be read or written | run |
 | `guard-gh-merge` | PreToolUse (Bash) | Block `gh pr merge`, or `gh api -X PUT repos/<owner>/<repo>/pulls/<N>/merge`, on facts forgectl's last snapshot read: checks not green at the head, no cadence-review marker at the head, one with `crit` > 0 or an open important finding, CITL, or a `--match-head-commit` (the REST call's `sha` field) the head does not start with. Confirm tier; allows what it cannot read (no forgectl, a snapshot older than 10 minutes, `--auto`, a bare `gh pr merge` naming no PR, a `--repo` or PR URL naming another repository, or a `gh api` merge whose repo or number is not literal) | run |
 | `watch-created-pr` | PostToolUse (Bash) | After `gh pr create`, run `forgectl events watch --session <id>` on the new github.com PR, so c3 hands the session its events once the watch succeeds; a missing forgectl or a failed watch is silent and registers nothing (unwired until the plugin entry lands) | run |
 | `warn-unreviewed-ready-flip` | PreToolUse (Bash) | Warn on `gh pr ready`/`gh pr merge` when the PR head has no reviewed signal (non-author human APPROVED, or your own clean `cadence-review` marker from a `pr-reviewer` or `security-reviewer` seat with no reviewer's findings still open), or a reviewer's latest decisive review is still `CHANGES_REQUESTED` (the warning names the dismissal command for the operator) | run |
@@ -194,7 +202,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-agent-dispatch` | PreToolUse (Agent, Task) | Advisory only. Warn on a non-fork dispatch with no `model`, a `model` on a fork dispatch (ignored by the platform), a brief that asks the subagent to execute commands without naming a scrubbed/isolated HOME, and a non-fork fire-and-collect brief (`review`/`audit`/`scan`/`research`/`verify`/`find`) that names no absolute `.md`/`.json`/`.txt` report path or `Report:` line (adding a teammate note when `name` is set under agent teams). Never echoes the prompt | run |
 | `warn-subagent-worktree` | PreToolUse (Agent, Task) | Warn when dispatching a subagent from main while a sibling worktree exists | self-disable |
 | `warn-worktree-location` | PreToolUse (Bash) | Advisory only. Warn when `git worktree add` targets a path outside `<primary>/.claude/worktrees/` (primary = parent of the git common dir; target read from the payload `cwd` and `-C` only, canonicalized). Also warns when the target would nest inside an existing worktree in the home. Silent on an add after a `cd`, a `$VAR`, `~`, unknown option, bare repo, or no repo, and when the owning repo sets `CADENCE_ALLOW_WORKTREE_ELSEWHERE` truthy in `.claude/settings.json` or `settings.local.json` env (read by this check only) | run |
-| `enforcement-status` | SessionStart | Report when `CADENCE_BYPASS=1` or `CADENCE_DISABLE` names a protected guard | run |
+| `enforcement-status` | SessionStart | Report when `CADENCE_BYPASS=1` or `CADENCE_DISABLE` names a protected guard, and name every armed allow-switch. `CADENCE_ALLOW_MAIN` is left out in a folder the operator [acknowledged](configuration.md#acknowledging-cadence_allow_main) | run |
 | `guard-read-model` | PreToolUse (Read, Grep, read-shaped `mcp__*` tools) | Block a read when the resolved session model is denied by policy (opt-in via `CADENCE_READ_MODEL_GUARD_MODELS`) | run |
 
 `guard-browser-device` is a deliberate block (not a nudge): a nudge is exit 0,
