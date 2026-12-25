@@ -1118,7 +1118,7 @@ fn scan_text(text: &str) -> Option<String> {
 
 /// The path git printed in a `diff --git a/P b/P` header (no-renames, forced
 /// `a/`/`b/` prefixes, so both sides are the same path). `None` when it cannot
-/// be read — the caller blocks.
+/// be read: the caller warns, and still scans the content under it.
 fn header_path(rest: &str) -> Option<String> {
     if let Some(quoted) = rest.strip_prefix('"') {
         let mut end = None;
@@ -1201,10 +1201,12 @@ fn combined_path(rest: &str) -> String {
     }
 }
 
+/// The path shown for a finding in a file whose diff header could not be read.
+const UNREAD_HEADER_PATH: &str = "(unreadable diff header)";
+
 #[derive(Default)]
 struct FileState {
     path: Option<String>,
-    unreadable: bool,
     deleted: bool,
     added: String,
 }
@@ -1213,7 +1215,10 @@ struct FileState {
 /// `exempt_repo` skips the content scan (names are still judged). A path the
 /// commit's own tree lists in `exceptions` skips only the name check, and only
 /// while the content scan runs; the full SHA of every commit that held a
-/// secret-named hit goes to `named`.
+/// secret-named hit goes to `named`. Returns the short sha of the first commit
+/// holding a `diff --git` header [`header_path`] could not read: that file's
+/// name went unjudged, which warns, while its content is scanned like any
+/// other (cameronsjo/cadence-hooks#1761).
 fn scan_patch(
     output: &str,
     exempt_repo: bool,
@@ -1222,7 +1227,8 @@ fn scan_patch(
     hits: &mut Vec<Hit>,
     named: &mut Vec<String>,
     spared: &mut bool,
-) {
+) -> Option<String> {
+    let mut unread_header: Option<String> = None;
     let mut sha = String::new();
     let mut full = String::new();
     let mut file = FileState::default();
@@ -1242,17 +1248,6 @@ fn scan_patch(
         // Only blocking hits count: a capped push always has blocks to show,
         // so an ask can never stand in for a block the cap dropped.
         let capped = hits.iter().filter(|h| !is_ask(h)).count() > MAX_HITS;
-        if f.unreadable {
-            if capped {
-                return;
-            }
-            hits.push(Hit {
-                sha: sha.to_string(),
-                path: "(unreadable diff header)".into(),
-                what: "could not read the path, so it could not be scanned".into(),
-            });
-            return;
-        }
         let Some(path) = f.path else { return };
         if f.deleted {
             return;
@@ -1321,7 +1316,12 @@ fn scan_patch(
             in_hunk = false;
             match header_path(rest) {
                 Some(p) => file.path = Some(p),
-                None => file.unreadable = true,
+                None => {
+                    unread_header.get_or_insert_with(|| sha.clone());
+                    // Names nothing on the deny set, so only the content is
+                    // judged.
+                    file.path = Some(UNREAD_HEADER_PATH.into());
+                }
             }
         } else if let Some(rest) = line
             .strip_prefix("diff --cc ")
@@ -1351,6 +1351,7 @@ fn scan_patch(
         }
     }
     flush(&sha, &full, &mut file, hits, named, spared);
+    unread_header
 }
 
 /// The directory paths are joined to for the exemption: the work tree's top,
@@ -1383,12 +1384,14 @@ fn repository_root(work_dir: &str) -> Result<String, Stop> {
     }
 }
 
+/// The outbound patches' findings, and the warning for a file whose diff
+/// header could not be read, if there was one.
 fn scan_commits(
     work_dir: &str,
     range: &Range,
     exempt: Exempt,
     spared: &mut bool,
-) -> Result<Vec<Hit>, Stop> {
+) -> Result<(Vec<Hit>, Option<Stop>), Stop> {
     let toplevel = repository_root(work_dir)?;
     let limit = MAX_COMMITS.to_string();
     let mut args: Vec<&str> = vec![
@@ -1424,7 +1427,9 @@ fn scan_commits(
             // path inside it: a `cadence-hooks/` directory in any other
             // repository is scanned like the rest.
             let exempt_repo = exempt(&toplevel);
-            scan_patch(
+            // The second pass reads the same headers, so the first one's
+            // answer stands for both.
+            let unread_header = scan_patch(
                 &text,
                 exempt_repo,
                 &Exceptions::new(),
@@ -1452,7 +1457,13 @@ fn scan_commits(
                     );
                 }
             }
-            Ok(hits)
+            let unscanned = unread_header.map(|sha| {
+                Stop::Refused(format!(
+                    "a `diff --git` header in commit {sha} could not be read, so that file's \
+                     name was not checked"
+                ))
+            });
+            Ok((hits, unscanned))
         }
         Git::Capped => Err(Stop::Refused(format!(
             "the outbound patches are too large to scan (over {} MiB)",
@@ -1854,8 +1865,15 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> (Vec<Stop>, bool) {
             ));
             continue;
         }
-        let Err(stop) = judge_invocation(&inv, &hints, writer.as_deref(), exempt, &mut spared)
-        else {
+        let mut beside = None;
+        let Err(stop) = judge_invocation(
+            &inv,
+            &hints,
+            writer.as_deref(),
+            exempt,
+            &mut spared,
+            &mut beside,
+        ) else {
             continue;
         };
         stops.push(match stop {
@@ -1871,6 +1889,7 @@ fn judge(command: &str, cwd: &str, exempt: Exempt) -> (Vec<Stop>, bool) {
             }
             stop => stop,
         });
+        stops.extend(beside);
     }
     (stops, spared)
 }
@@ -2089,13 +2108,15 @@ fn explain_unresolved_range(
 }
 
 /// [`judge`] for one push that is neither a dry run nor unresolved.
-/// `writer` is [`ref_writer_before_push`] of the whole command.
+/// `writer` is [`ref_writer_before_push`] of the whole command. `beside` gets
+/// the reason part of the push was not scanned when it also has findings.
 fn judge_invocation(
     inv: &PushInvocation,
     hints: &CommandHints,
     writer: Option<&str>,
     exempt: Exempt,
     spared: &mut bool,
+    beside: &mut Option<Stop>,
 ) -> Result<(), Stop> {
     let Some(mut range) = range_of(inv, hints)? else {
         return Ok(());
@@ -2171,10 +2192,15 @@ fn judge_invocation(
         }
     };
     if !shas.is_empty() {
-        keep(
-            scan_commits(&inv.work_dir, &range, exempt, spared),
-            &mut hits,
-        );
+        match scan_commits(&inv.work_dir, &range, exempt, spared) {
+            Ok((found, unread)) => {
+                keep(Ok(found), &mut hits);
+                if let Some(stop) = unread {
+                    keep(Err(stop), &mut hits);
+                }
+            }
+            Err(stop) => keep(Err(stop), &mut hits),
+        }
         if hits.len() <= MAX_HITS {
             keep(scan_messages(&inv.work_dir, &shas), &mut hits);
         }
@@ -2183,6 +2209,7 @@ fn judge_invocation(
         keep(scan_refs_and_tags(&inv.work_dir, &range), &mut hits);
     }
     if !hits.is_empty() {
+        *beside = unscanned;
         return Err(Stop::Found(hits));
     }
     if let Some(stop) = unscanned {
@@ -2242,8 +2269,9 @@ fn render_found(hits: &[Hit]) -> String {
 }
 
 /// The question for a push whose only findings are listed environment-named
-/// files: the operator confirms each holds no secret.
-fn render_ask(hits: &[Hit]) -> String {
+/// files: the operator confirms each holds no secret. `unscanned` is the part
+/// of the push that could not be read, so the question names it too.
+fn render_ask(hits: &[Hit], unscanned: Option<&Stop>) -> String {
     let mut out = format!(
         "prevent-secret-push: this push carries a secret-named file that `{EXCEPTIONS_FILE}` \
          lists as holding no secret, and the entry is new to every remote or the name is only \
@@ -2262,6 +2290,9 @@ fn render_ask(hits: &[Hit]) -> String {
          only an environment (`production.env`); a name that says what the file holds \
          (`deploy-pins.env`) stops that question.",
     );
+    if let Some(Stop::Refused(why) | Stop::Advised { why, .. }) = unscanned {
+        out.push_str(&format!("\nPart of this push was also not checked: {why}."));
+    }
     out
 }
 
@@ -2344,7 +2375,7 @@ impl PreventSecretPushGuard {
             return CheckResult::allow_bypassed(BypassProvenance::env_switch(ESCAPE_ENV));
         }
         if hits.is_empty() {
-            return CheckResult::ask(render_ask(&asks));
+            return CheckResult::ask(render_ask(&asks, unscanned.as_ref()));
         }
         CheckResult::block(render_found(&hits))
     }
@@ -3788,6 +3819,44 @@ mod tests {
         ] {
             assert_eq!(header_path(rest).as_deref(), want, "{rest}");
         }
+    }
+
+    fn scan_one(patch: &str) -> (Option<String>, Vec<Hit>) {
+        let mut hits = Vec::new();
+        let unread = scan_patch(
+            patch,
+            false,
+            &Exceptions::new(),
+            &std::collections::HashSet::new(),
+            &mut hits,
+            &mut Vec::new(),
+            &mut false,
+        );
+        (unread, hits)
+    }
+
+    #[test]
+    fn an_unreadable_diff_header_is_reported_and_its_content_scanned() {
+        // cameronsjo/cadence-hooks#1761: the header is no finding, but a token
+        // under it still is.
+        let patch = |body: &str| {
+            format!(
+                "\u{1}0123456789abcdef\ndiff --git nonsense\n--- /dev/null\n+++ b/x\n\
+                 @@ -0,0 +1 @@\n+{body}\n"
+            )
+        };
+        let (unread, hits) = scan_one(&patch("plain"));
+        assert_eq!(unread.as_deref(), Some("01234567"));
+        assert!(hits.is_empty());
+        let (unread, hits) = scan_one(&patch(&aws_key()));
+        assert!(unread.is_some());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, UNREAD_HEADER_PATH);
+        // Files after it are still judged by name.
+        let next = "diff --git a/.env b/.env\n@@ -0,0 +1 @@\n+A=b\n";
+        let (_, hits) = scan_one(&format!("{}{next}", patch("plain")));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, ".env");
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub(crate) fn is_dotenv_shaped_at(component: &str, position: Filename) -> bool {
 /// purpose is to be committed and read — so the stem is checked against the
 /// same list, both as a bare word (`example.env`) and as a suffix of a longer
 /// stem (`app.example.env`).
-fn is_dotenv_template(component: &str) -> bool {
+pub(crate) fn is_dotenv_template(component: &str) -> bool {
     // The `.env.<word>` position: `.env.example`, `.env.test`.
     if SAFE_SUFFIXES.iter().any(|s| component.ends_with(s)) {
         return true;
