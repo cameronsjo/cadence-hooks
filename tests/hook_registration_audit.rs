@@ -316,18 +316,6 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails warn-post-provenance",
         "cameronsjo/cadence-hooks#1966: cadence-guardrails wiring PR",
     ),
-    (
-        "guardrails guard-oauth-token",
-        "2026-12-22 rules audit: cadence-guardrails wiring PR",
-    ),
-    (
-        "guardrails warn-plugin-cache-delete",
-        "2026-12-22 rules audit: cadence-guardrails wiring PR",
-    ),
-    (
-        "guardrails warn-hc-send",
-        "2026-12-22 rules audit: cadence-guardrails wiring PR",
-    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
@@ -493,6 +481,9 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
 const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
     "cadence redact-external-content",
     "cadence warn-overshare",
+    // Wired as three single-rule `if:` entries: a filter can miss a variable set
+    // in front of the command, so the program names have their own.
+    "guardrails guard-oauth-token",
     "guardrails guard-op-vault-scan",
     "guardrails verify-pr-autoclose",
     "guardrails warn-branch-base",
