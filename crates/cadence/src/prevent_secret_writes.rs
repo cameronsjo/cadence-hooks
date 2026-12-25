@@ -6,15 +6,21 @@
 //! `rm`/`shred`/`unlink`) (#76, #816), behind any command runner core peels.
 //! Safe templates (.env.example, .env.test) are always allowed, and so is a
 //! plain `cp` of one onto a `.env` file that does not exist yet
-//! ([`fresh_template_copies`], cadence-hooks#1761).
+//! ([`fresh_template_copies`], cadence-hooks#1761). The Write and Edit tools may
+//! also change a `<stem>.env` the published `.cadence/secret-name-exceptions`
+//! lists (#1905).
 
 use crate::forgectl_hint::{HintKind, with_forgectl_hint};
-use crate::prevent_secret_leaks::{argv_program_opens, unquoted_substitution_bodies};
+use crate::prevent_secret_leaks::{
+    argv_program_opens, raw_file_path, unquoted_substitution_bodies,
+};
+use crate::secret_name_exceptions::{EXCEPTIONS_FILE, listed_for_edit, listing_hint};
 use crate::secret_patterns::{
     Filename, ProgramOpen, curl_write_targets, envrc_carveout_allows, is_ambiguous, is_blocked,
     is_dangerous_secret_token_at, is_dotenv_template, is_safe_template, is_secret_scan_exempt,
     scan_secret_values, unresolved_parameter_cause, wget_write_targets,
 };
+use cadence_hooks_core::paths::read_untrusted_config;
 use cadence_hooks_core::shell::{
     carries_substitution, command_segments, command_word, executable_tokens,
     git_rm_exemption_is_trusted, git_rm_is_dry_run, git_rm_keeps_the_tree, is_plain_command,
@@ -23,8 +29,10 @@ use cadence_hooks_core::shell::{
     unescape_word,
 };
 use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
+use regex::Regex;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
@@ -620,6 +628,128 @@ fn find_writes(args: &[String]) -> bool {
     })
 }
 
+/// The file a Write or Edit call names, when the repository's published
+/// exceptions list names it too (#1905).
+///
+/// Only these two tools, by their own names, and only by absolute path, as
+/// they send it. Then the guard reads the exact new text. An MCP file tool can
+/// carry its text in fields the guard does not know, or write to another
+/// repository, and a shell command often does not show the text at all
+/// (`sops -d s.yaml | tee x.env`), so those keep blocking.
+fn listed_edit_target(input: &HookInput) -> Option<PathBuf> {
+    let file = Path::new(raw_file_path(input)?);
+    (matches!(input.tool_name(), Some("Write" | "Edit"))
+        && file.is_absolute()
+        && listed_for_edit(file))
+    .then(|| file.to_path_buf())
+}
+
+/// Does this Write or Edit of a listed file add no secret?
+fn adds_only_plain_lines(input: &HookInput, file: &Path) -> bool {
+    let (Some(document), Some(fragments)) = (input.effective_content(), input.edit_fragments())
+    else {
+        return false;
+    };
+    // The lines of the whole resulting document, so an edit of a value alone
+    // still shows the setting's name.
+    let added = new_lines(&document, file);
+    // An edit that brings new text and changes no line did not match the file
+    // as it is now, so its result is unknown.
+    let unmatched = added.is_empty()
+        && fragments
+            .iter()
+            .any(|(text, _)| !new_lines(text, file).is_empty());
+    !unmatched && !adds_a_secret(&added)
+}
+
+/// Would this text, added to a listed file, put a secret in it? True for a
+/// live credential value, a login inside a URL, and a setting or variable
+/// named like a secret (`DB_PASSWORD=`, `$API_KEY`). A listed file is meant to
+/// hold public values, and the push scan knows only token shapes, so a
+/// password would go out with the next push.
+fn adds_a_secret(text: &str) -> bool {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(\$\{?)?([A-Za-z_][A-Za-z0-9_]*)(\s*=)?").unwrap());
+    static URL_LOGIN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"://[^/\s@]+@(sha\d+:)?").unwrap());
+    scan_secret_values(text).is_some()
+        // `docker://alpine@sha256:…` is an image digest.
+        || URL_LOGIN.captures_iter(text).any(|c| c.get(1).is_none())
+        || NAME.captures_iter(text).any(|c| {
+            // A lone word (`token`) is prose unless it is set or expanded.
+            (c.get(1).is_some() || c.get(3).is_some() || c[2].contains('_'))
+                && is_secret_setting(&c[2])
+        })
+}
+
+/// Is this setting named for a secret? Whole words count, not parts of them:
+/// `CERT_MANAGER` and `AUTHENTIK_PORT` are pins, and so is any name that ends
+/// in a version or digest word (`KEY_VERSION`, `TOKEN_SHA256`).
+fn is_secret_setting(name: &str) -> bool {
+    const SECRET: &[&str] = &[
+        "auth",
+        "pw",
+        "pwd",
+        "pat",
+        "cred",
+        "creds",
+        "salt",
+        "cookie",
+        "webhook",
+        "dsn",
+        "jwt",
+        "passcode",
+        "passphrase",
+        "keys",
+        "tokens",
+        "passwords",
+        "credentials",
+    ];
+    // Often joined to the end of another word (`PGPASSWORD`, `accessKey`).
+    const SECRET_ENDINGS: &[&str] = &[
+        "key",
+        "pass",
+        "password",
+        "passwd",
+        "pwd",
+        "pw",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+    ];
+    const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey"];
+    // As the last word only: `IMAGE_PULL_SECRET` is a secret.
+    const PIN_ENDINGS: &[&str] = &[
+        "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
+        "rev", "image", "chart", "repo",
+    ];
+    let name = name.to_lowercase();
+    !name
+        .rsplit('_')
+        .next()
+        .is_some_and(|w| PIN_ENDINGS.contains(&w))
+        && name
+            .split('_')
+            .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
+            .any(|w| {
+                !NOT_SECRET.contains(&w)
+                    && (SECRET.contains(&w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+            })
+}
+
+/// The lines of `added` that `file` does not hold yet. A Write repeats the
+/// whole file and an Edit its context, and those lines add nothing.
+fn new_lines(added: &str, file: &Path) -> String {
+    let current = read_untrusted_config(file).unwrap_or_default();
+    let held: std::collections::HashSet<&str> = current.lines().collect();
+    added
+        .lines()
+        .filter(|line| !held.contains(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Check if a bash command targets .env files destructively.
 ///
 /// The boolean face of [`matched_secret_write_target`], kept for the test
@@ -1066,11 +1196,23 @@ impl Check for SecretWritesGuard {
                     if envrc_carveout_allows(filename, input.effective_content().as_deref()) {
                         return CheckResult::allow();
                     }
+                    let hint = match listed_edit_target(input) {
+                        Some(file) if adds_only_plain_lines(input, &file) => {
+                            return CheckResult::allow();
+                        }
+                        Some(_) => format!(
+                            "\nThis file is in `{EXCEPTIONS_FILE}`, but the change adds a line \
+                             that looks like a secret, or its result could not be read. A listed \
+                             file holds only public values."
+                        ),
+                        None => listing_hint(filename),
+                    };
 
                     let blocked = with_forgectl_hint(
                         format!(
                             "🚫 BLOCKED: '{filename}' is a protected file (secrets/credentials). \
-                             Modify manually outside Claude Code."
+                             Modify manually outside Claude Code.{}",
+                            hint
                         ),
                         HintKind::Write,
                         Some(&path),
@@ -1131,6 +1273,9 @@ impl Check for SecretWritesGuard {
                             "\nNote: a pure-loader .envrc (dotenv, source_env, use …, layout …, watch_file lines only) can be written with the Write tool instead.",
                         );
                     }
+                    // The hint is fixed text: the target only decides whether
+                    // it shows.
+                    message.push_str(&listing_hint(target.rsplit('/').next().unwrap_or(&target)));
                     let blocked =
                         with_forgectl_hint(message, HintKind::Write, None, &target, self.detect);
                     return CheckResult::block(format!(
@@ -1381,6 +1526,176 @@ mod tests {
             ),
         ] {
             assert_eq!(replace_cell(&old, &new), want, "{why}");
+        }
+    }
+
+    mod listed_pins {
+        use super::*;
+        use crate::secret_name_exceptions::EXCEPTIONS_FILE;
+        use crate::secret_name_exceptions::fixtures::{PINS, PINS_BODY, fixture, write};
+        use cadence_hooks_core::Outcome;
+        use cadence_hooks_core::test_builders::{make_bash_with_cwd, make_edit, make_write};
+
+        fn outcome(input: &HookInput) -> Outcome {
+            SecretWritesGuard { detect: || false }.run(input).outcome
+        }
+
+        #[test]
+        fn a_listed_pins_file_can_be_edited_again_and_again() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let abs = fx.work.join(PINS).to_string_lossy().replace('\\', "/");
+            for (old, new) in [("1.0.0", "1.1.0"), ("1.1.0", "1.2.0")] {
+                assert_eq!(outcome(&make_edit(&abs, old, new)), Outcome::Allow);
+                assert_eq!(outcome(&make_write(&abs, "A=2\n")), Outcome::Allow);
+                // Next round the file no longer matches its pushed copy.
+                write(&fx.work, &[(PINS, &format!("CHART_VERSION={new}\n"))]);
+            }
+        }
+
+        #[test]
+        fn a_shell_write_to_a_listed_file_still_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let cwd = fx.work.to_str().unwrap();
+            for cmd in [
+                format!("sed -i 's/1.0.0/1.1.0/' {PINS}"),
+                format!("echo A=2 > {PINS}"),
+                format!("sops -d s.yaml | tee {PINS}"),
+                format!("cp .env {PINS}"),
+                format!("rm {PINS}"),
+                "find . -name pins.env -delete".to_string(),
+            ] {
+                let result =
+                    SecretWritesGuard { detect: || false }.run(&make_bash_with_cwd(&cmd, cwd));
+                assert_eq!(result.outcome, Outcome::Block, "{cmd}");
+                assert!(result.message.unwrap().contains("Edit tool"), "{cmd}");
+            }
+        }
+
+        #[test]
+        fn other_files_still_block() {
+            let listed = format!("{PINS}\n.env\nproduction.env\ndeploy/new.env\n");
+            let fx = fixture(&[
+                (PINS, PINS_BODY),
+                (".env", "A=1\n"),
+                ("production.env", "A=1\n"),
+                ("other.env", "A=1\n"),
+                (EXCEPTIONS_FILE, &listed),
+            ]);
+            for name in [".env", "production.env", "other.env", "deploy/new.env"] {
+                let path = fx.work.join(name);
+                let path = path.to_str().unwrap();
+                assert_eq!(
+                    outcome(&make_edit(path, "A=1", "A=2")),
+                    Outcome::Block,
+                    "{name}"
+                );
+                assert_eq!(
+                    outcome(&make_write(path, "A=2\n")),
+                    Outcome::Block,
+                    "{name}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_mcp_file_tool_on_a_listed_file_still_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            // Its text sits in a field the guard does not read.
+            let payload = serde_json::json!({
+                "tool_name": "mcp__filesystem__edit_file",
+                "tool_input": {
+                    "path": path,
+                    "edits": [{ "oldText": "1.0.0", "newText": "API_KEY=hunter2" }],
+                },
+            });
+            let input = HookInput::from_json(&payload.to_string()).unwrap();
+            assert_eq!(outcome(&input), Outcome::Block);
+        }
+
+        #[test]
+        fn a_secret_added_to_a_listed_file_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            let path = path.to_str().unwrap();
+            write(&fx.work, &[(PINS, "DB_PASSWORD=changeme\nA=1\n")]);
+            for (old, new) in [
+                ("A=1", "A=1\nAPI_KEY=hunter2"),
+                ("A=1", "DB=postgres://u:pw@db/x"),
+                (
+                    "A=1",
+                    concat!("GH=gh", "p_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5"),
+                ),
+                // Only the value is in the edit.
+                ("changeme", "hunter2"),
+                // The file does not hold the old text yet.
+                ("A=9", "API_KEY=hunter2"),
+            ] {
+                assert_eq!(outcome(&make_edit(path, old, new)), Outcome::Block, "{new}");
+            }
+            let result =
+                SecretWritesGuard { detect: || false }.run(&make_edit(path, "A=1", "API_KEY=x"));
+            assert!(result.message.unwrap().contains("looks like a secret"));
+            // A value alone, by a multi-line edit that misses the file's CRLF.
+            write(&fx.work, &[(PINS, "DB_PASSWORD=changeme\r\nA=1\r\n")]);
+            let edit = make_edit(path, "changeme\nA=1", "hunter2\nA=1");
+            assert_eq!(outcome(&edit), Outcome::Block);
+            write(&fx.work, &[(PINS, "DB_PASSWORD=changeme\nA=1\n")]);
+            // A line the file already holds is not added.
+            let whole = make_write(path, "DB_PASSWORD=changeme\nA=2\n");
+            assert_eq!(outcome(&whole), Outcome::Allow);
+        }
+
+        #[test]
+        fn pins_are_not_secret_settings() {
+            for pin in [
+                "KEYCLOAK_VERSION=1",
+                "KEYCLOAK_SHA256_AMD64=1",
+                "KEYCLOAK=1",
+                "CERT_MANAGER=1",
+                "OAUTH2_PROXY=1",
+                "AUTHENTIK_PORT=1",
+                "TOKENIZERS=1",
+                "COMPASS=1",
+                "VALKEY=1",
+                "EXTERNAL_SECRETS=1",
+                "IMG=docker://alpine:3@sha256:abc",
+                "# bump the token",
+            ] {
+                assert!(!adds_a_secret(pin), "{pin}");
+            }
+            for secret in [
+                "PGPASSWORD",
+                "DBPWD",
+                "DBPASS",
+                "accessKey",
+                "API_KEY1",
+                "PASSWORD2",
+                "AUTH_TOKEN",
+                "JWT",
+                "HELM_REPO_PASSWORD",
+                "IMAGE_PULL_SECRET",
+                "GH_PAT",
+            ] {
+                assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
+            }
+        }
+
+        #[test]
+        fn an_unpublished_entry_blocks_and_the_message_names_the_list() {
+            let fx = fixture(&[(PINS, PINS_BODY)]);
+            write(&fx.work, &[(EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            let guard = SecretWritesGuard { detect: || false };
+            let edit = guard.run(&make_edit(path.to_str().unwrap(), "A=1", "A=2"));
+            let bash = guard.run(&make_bash_with_cwd(
+                &format!("echo A=2 > {PINS}"),
+                fx.work.to_str().unwrap(),
+            ));
+            for r in [edit, bash] {
+                assert_eq!(r.outcome, Outcome::Block);
+                assert!(r.message.unwrap_or_default().contains(EXCEPTIONS_FILE));
+            }
         }
     }
 

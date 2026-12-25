@@ -8,6 +8,8 @@
 //! spares nothing: the push that publishes it asks the operator first
 //! (cameronsjo/cadence-hooks#1905). It also allows a read only while the file
 //! matches its published blob, so the read shows nothing not already public.
+//! `prevent-secret-writes` reads the same entry ([`listed_for_edit`]) without
+//! that match: a version bump is a local edit.
 
 use crate::secret_patterns::{
     BLOCKED_FILENAMES, BLOCKED_PATH_FRAGMENTS, Filename, is_env_family_secret_at,
@@ -154,8 +156,10 @@ pub(crate) fn listing_hint(name: &str) -> String {
     if listable(&name, &name) && !bare_env_stem(&name) {
         format!(
             "\nIf this file holds only public values (versions, digests), add its \
-             repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. A listed file can \
-             be read while it matches the pushed copy; after a local edit, push it first."
+             repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. An existing \
+             listed file can be changed with the Edit tool (not a shell command) when the change \
+             adds no secret, and read while it matches the pushed copy: after a local edit, push \
+             it first."
         )
     } else {
         String::new()
@@ -265,6 +269,13 @@ fn default_branch_commit(root: &str) -> Option<String> {
 /// never matches its decrypted copy.
 pub(crate) fn published_listing(path: &Path) -> bool {
     published_entry(path).is_some_and(|listed| matches_published_blob(&listed))
+}
+
+/// May `path` be edited because the repository lists it as a reviewed
+/// non-secret file ([`published_entry`])? The file must exist. Its content is
+/// not compared, or a second edit would block until the first was pushed.
+pub(crate) fn listed_for_edit(path: &Path) -> bool {
+    published_entry(path).is_some()
 }
 
 /// Does the file on disk hold its published blob, line endings aside?
