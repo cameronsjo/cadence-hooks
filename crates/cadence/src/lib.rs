@@ -48,6 +48,8 @@ pub mod warn_changelog_entry;
 pub mod warn_docs_update;
 /// Nudge to audit about-to-ship content for personal-context overshare.
 pub mod warn_overshare;
+/// Nudge when a shell command writes or deletes the redaction term source.
+pub mod warn_term_source_write;
 
 // Tests that write real marker files (#302) sandbox them through
 // `cadence_hooks_core::test_builders::with_marker_dir` — the ONE helper, over
