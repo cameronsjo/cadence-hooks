@@ -196,7 +196,7 @@ pub mod guard_browser_device;
 pub mod guard_container_rm;
 /// Block applying the human-only `impact:critical` / `likelihood:critical` labels.
 pub mod guard_critical_grade;
-/// Block direct edits to production dotfiles; redirect to chezmoi source.
+/// Nudge on direct edits to production dotfiles; redirect to chezmoi source.
 pub mod guard_dotfiles;
 /// Block `tea`/`glab` write operations targeting repos you don't own.
 pub mod guard_forge_write;

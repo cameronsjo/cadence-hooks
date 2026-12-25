@@ -295,7 +295,7 @@ enum CadenceCommands {
     PreventSecretWrites,
     /// Block a git push that would publish a secret (pre-push scan)
     PreventSecretPush,
-    /// Enforce MEMORY.md line limits
+    /// Nudge on MEMORY.md line limits
     MemoryGuard,
     /// Block dangerous git operations
     GitSafety,
@@ -307,7 +307,7 @@ enum CadenceCommands {
     WarnOvershare,
     /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR
     NudgePolishBeforePr,
-    /// Block `gh issue close` against the HELD-issue ledger
+    /// Nudge on `gh issue close` against the HELD-issue ledger
     GuardHeldClose {
         /// Ledger file: whitespace-separated `owner/repo#N` entries
         /// (`CADENCE_DRAIN_HELD` overrides it when set)
@@ -455,7 +455,7 @@ enum GuardrailsCommands {
     WarnShellGateTraps,
     /// Warn about untracked files during git commit operations
     WarnUntracked,
-    /// Block direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
+    /// Nudge on direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
     GuardDotfiles,
     /// SessionStart report of CADENCE_BYPASS=1 or a CADENCE_DISABLE naming a protected guard
     EnforcementStatus,
@@ -663,7 +663,7 @@ enum SessionCommands {
     NudgePlanTick,
     /// Warn on gh pr ready/merge while the branch's plan is unreconciled (PreToolUse:Bash)
     WarnPlanReadyFlip,
-    /// Block ExitPlanMode on a plan with no settled Panel: line; nudge on other missing stanzas (PreToolUse:ExitPlanMode)
+    /// Nudge on ExitPlanMode when the plan has no settled Panel: line or lacks other stanzas (PreToolUse:ExitPlanMode)
     LintPlanShape,
     /// Mark a long idle gap ("6 hours later…") on the next prompt; opt-in via CADENCE_AFK_GAP=1 (UserPromptSubmit)
     NudgeAfkGap,

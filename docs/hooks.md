@@ -84,13 +84,13 @@ Rules for wiring:
 | `prevent-secret-leaks` | PreToolUse (Read, Grep, Bash) | Block reading the dotenv family (`.env`, `.env.*`, minus templates; `<name>.env` too wherever the token is known to be a path, except one in a temp folder outside any repo that holds only plain settings), credentials, private keys (exempt: a **bare** `forgectl env keys\|set\|get\|check` naming its `--file` target — not a path-qualified or wrapped spelling, not another operand, not a redirection whose target is itself a secret file) | run |
 | `prevent-secret-writes` | PreToolUse (Write, Edit, MultiEdit, NotebookEdit, Bash) | Block writing/deleting the dotenv family (`.env`, `.env.*`, minus templates; `<name>.env` too wherever the token is known to be a path) and credential files (MultiEdit and NotebookEdit wait on the plugin matcher). Exempt: a plain `cp` from a safe template to a `.env` or `.env.<name>` that does not exist yet (`cp .env.example .env`) | run |
 | `prevent-secret-push` | PreToolUse (Bash) | Block a `git push` that would publish a secret: a commit adding a secret-named file or a credential token, a raw commit or annotated-tag object carrying one, or a pushed ref name carrying one (scans `git log -p` over the range not reachable from any remote-tracking ref, with replace refs off). A push it cannot fully read goes ahead with a warning naming why, never a block (cameronsjo/cadence-hooks#1373): an unresolvable, over-cap or timed-out range, a non-commit source or tag, a submodule push in a repository with submodules, `git send-pack`/`git http-push`, a remote helper (`git remote-<transport>`), a dashed `git-push` or `exec -a git…`, an unreadable `diff --git` header (its content is still scanned), a 40/64-hex source a ref is also named like, or a commit `encoding` other than UTF-8/US-ASCII/ISO-8859-*. Config aliases are not followed. Trusts as published: a commit on ANY remote (a private upstream's history pushed to a public fork), a remote-tracking ref written by an earlier command, and `pushurl`/`pushInsteadOf` redirects. Over-blocks: `--tags`, `--mirror` and `--follow-tags` re-read tags the remote may already have. Git LFS content is not scanned (pointer only). A push nested in another git command's exec string is read: one in `git rebase -x` or `bisect run` is scanned, and one in `submodule foreach` or a `filter-branch` filter warns. Content in a repository whose top-level path has a `cadence-hooks` component is exempt, whole-repo. Escape for a found secret: `CADENCE_ALLOW_SECRET_PUSH=1` | run |
-| `memory-guard` | PreToolUse (Write, Edit) | Enforce MEMORY.md line limits | run |
+| `memory-guard` | PreToolUse (Write, Edit) | Nudge when a write leaves MEMORY.md at 180 lines or more (limit 200), or a topic file over 300 | run |
 | `git-safety` | PreToolUse (Bash) | Block force-push to main, reset --hard, etc. | run |
 | `warn-docs-update` | PreToolUse (Bash) | Nudge to review docs when creating a PR (`gh pr create`) | run |
 | `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes. A repo that tracks a root `changes/README.md` keeps entries as files: a file the branch adds under `changes/` (under `changes/<plugin>/` for a plugin in a monorepo) counts, and the nudge names that folder | run |
 | `warn-overshare` | PreToolUse (Bash, Write, Edit) | Nudge to audit about-to-ship content for personal-context overshare | run |
 | `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/polish` (cadence-forge:polish) before `gh pr create` | run |
-| `guard-held-close` | PreToolUse (Bash) | Block `gh issue close` when a candidate target is on the HELD ledger (`--ledger <file>` of `owner/repo#N` entries; `CADENCE_DRAIN_HELD` overrides). Errs toward blocking: every issue-shaped operand counts, an unreadable repo matches the number anywhere on the ledger. Confirm tier: the same command again in the same session passes once ([confirm tier](configuration.md#confirming-a-blocked-action-the-confirm-tier)) | run |
+| `guard-held-close` | PreToolUse (Bash) | Nudge on `gh issue close` when a candidate target is on the HELD ledger (`--ledger <file>` of `owner/repo#N` entries; `CADENCE_DRAIN_HELD` overrides). Errs toward nudging: every issue-shaped operand counts, an unreadable repo matches the number anywhere on the ledger. The nudge names the `gh issue reopen` that undoes the close | run |
 | `redact-external-content` | PreToolUse (Write, Edit, MultiEdit, NotebookEdit, every `mcp__*` tool, Bash) | Nudge when an external post mentions internal harness vocabulary; block a work-identifiable term in a post, an authored file, or any string of an MCP call (a note in a temp or local config folder outside any repo warns instead), and a credential token in a post or any MCP call. Named local tools (`c3`, `easel`, `herdr-bridge` `panes`/`read`, the `qmd` notes search, `rea` tools that neither launch a process, reach the network, nor write files) skip the identity tier only; no path exempts an MCP call. MultiEdit and NotebookEdit wait on the plugin matcher | run |
 | `warn-term-source-write` | PreToolUse (Bash) | Nudge when a command writes, moves or deletes the redaction term source (`~/.config/cadence/redaction.toml`) with a redirect, `tee`, `cp`, `mv`, `rm` or `sed -i`, by its exact path: absolute, `~/`, `$HOME/` or `${HOME}/`. Asks for the operator to make the edit. Never blocks; a path reached by `cd`, a glob, a directory or a variable the command does not set passes (unwired until the plugin entry lands) | run |
 | `redact-secret-output` | PostToolUse (Bash) | Mask secret values in Bash output via `updatedToolOutput`: credential tokens, private keys, URL passwords, and values whose name is secret-shaped (env, YAML, JSON, k8s/ECS name/value, flags, headers, tables, `.netrc`), scanned once with CSI codes stripped and once with every ANSI escape (CSI, OSC, charset-select, 2-byte) stripped, each pass also with JSON/C backslash escapes and `%0A`/`%0D`/`%09` decoded. Emits nothing when nothing was masked; `CADENCE_ALLOW_SECRET_OUTPUT` passes output through | run |
@@ -160,7 +160,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `guard-push-remote` | PreToolUse (Bash) | Nudge when a `git push` goes to a repo you don't own; never blocks, and stays silent when it cannot read the remote exactly | run |
 | `guard-gh-write` | PreToolUse (Bash) | Block gh write operations to non-owned repos | run |
 | `guard-forge-write` | PreToolUse (Bash) | Block `tea`/`glab` write operations to non-owned repos (unwired until the plugin entry lands) | run |
-| `guard-critical-grade` | PreToolUse (Bash) | Block applying `impact:critical` / `likelihood:critical` without a human ruling (unwired until the plugin entry lands) | run |
+| `guard-critical-grade` | PreToolUse (Bash) | Block applying a literal `impact:critical` / `likelihood:critical` label without a human ruling; a label the shell computes or a body it cannot read is allowed (unwired until the plugin entry lands) | run |
 | `guard-gh-dangerous` | PreToolUse (Bash) | Block irreversible gh operations (repo delete) | run |
 | `guard-git-init` | PostToolUse (Bash) | Nudge to scaffold and confirm license after `git init` or `gh repo create` | run |
 | `warn-main-branch` | PreToolUse (Write, Edit) | Warn when editing on main/master branch | run |
@@ -169,7 +169,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-cron-datetime` | PreToolUse (CronCreate) | Inject current datetime before scheduling cron jobs | run |
 | `warn-shell-gate-traps` | PreToolUse (Bash) | Nudge on Bash shell traps that mask failing gates or fail under zsh/macOS | run |
 | `warn-untracked` | PreToolUse (Bash) | Warn about untracked files during git commit | run |
-| `guard-dotfiles` | PreToolUse (Edit, Write) | Block direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
+| `guard-dotfiles` | PreToolUse (Edit, Write) | Nudge on direct edits to production dotfiles (opt-in via `CADENCE_GUARD_DOTFILES=1`) | run |
 | `warn-pr-issue-link` | PreToolUse (Bash) | Nudge when `gh pr create` has no closing issue keyword (`Closes #N`) in the body | run |
 | `warn-issue-tracker` | PreToolUse (Bash) | Nudge when `gh issue create` targets an owned repo that is not a known ecosystem tracker | run |
 | `verify-pr-autoclose` | PostToolUse (Bash) | Verify issue auto-close refs after PR create (the merge flow moved to `verify-pr-autoclose-wait`) | run |
@@ -208,7 +208,7 @@ advises.
 
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
-| `validate-frontmatter` | PreToolUse (Write, Edit) | Validate SKILL.md, command, living-plan, and plugin-agent frontmatter | run |
+| `validate-frontmatter` | PreToolUse (Write, Edit) | Nudge on invalid SKILL.md, command, living-plan, and plugin-agent frontmatter | run |
 | `security-patterns` | PostToolUse (Write, Edit) | Scan for security anti-patterns | run |
 | `warn-recommended-option` | PreToolUse (`AskUserQuestion`) | Nudge to label a recommended option "(Recommended)" | run |
 | `warn-empty-answers` | PostToolUse (`AskUserQuestion`) | Nudge to re-ask when `AskUserQuestion` returns empty auto-approve answers | run |
@@ -401,13 +401,12 @@ frontmatter `approved_session_id`, then by `branch:`.
 |------|-------|--------------|--------|
 | `nudge-plan-tick` | PostToolUse (Bash, `git commit`) | Nudge once per session when a successful commit left the branch's in-flight plan untouched | run |
 | `warn-plan-ready-flip` | PreToolUse (Bash, `gh pr ready`/`merge`) | Warn when the branch's plan still reads `status: in-flight` or carries unticked boxes at the PR-ready flip; quiet when the flip names another repo (`-R`, `GH_REPO=`, a PR URL) or another branch | run |
-| `lint-plan-shape` | PreToolUse (ExitPlanMode) | Block when the plan's first `Panel:` line is missing, pending, trivial, or an unfilled template line; any stated outcome settles (`Panel: <seats> ran — …`, `Panel: none — <reason>`, `Panel: skipped — <reason>`, bold or not). The block names only the fix; the allow nudges name other missing template stanzas and carry the presentation reminders (subagents stopped, operator asked to see the plan) | run |
+| `lint-plan-shape` | PreToolUse (ExitPlanMode) | Nudge when the plan's first `Panel:` line is missing, pending, trivial, or an unfilled template line; any stated outcome settles (`Panel: <seats> ran — …`, `Panel: none — <reason>`, `Panel: skipped — <reason>`, bold or not). The nudge leads with the fix, names other missing template stanzas, and carries the presentation reminders (subagents stopped, operator asked to see the plan) | run |
 | `plan-driver` | PreModelSwitch (`source` `command`/`picker`, attended TUI) | Ask the operator to confirm a `/model` switch whose target family differs from the in-flight plan's `## Orchestrator` → `Driver:`; silent unless the hook env shows `CLAUDE_CODE_ENTRYPOINT=cli` and `CLAUDE_CODE_SESSION_ATTENDED=1` with no `CLAUDE_CODE_REMOTE` (with no human attached — SDK, `claude -p`, stream-json — an `ask` refuses the switch outright), on disagreeing or driverless plans, and on an unrecognized model | run |
 
-`nudge-plan-tick` and `warn-plan-ready-flip` only ever warn; `plan-driver` only ever
-asks, and only where a human can answer. `lint-plan-shape` is the
-one plan guard that blocks, and only on a `Panel:` line that states no outcome; subagent-originated calls
-(`agent_id` present) and every internal failure allow (ADR-0001).
+`nudge-plan-tick`, `warn-plan-ready-flip` and `lint-plan-shape` only ever nudge; `plan-driver` only ever
+asks, and only where a human can answer. `lint-plan-shape` is silent on subagent-originated calls
+(`agent_id` present) and on every internal failure (ADR-0001).
 
 ### CLI actions (not hooks)
 

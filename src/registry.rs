@@ -164,7 +164,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "memory-guard",
-        description: "Enforce MEMORY.md line limits",
+        description: "Nudge on MEMORY.md line limits",
         namespace: "cadence",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only nudge; harmless when the local memory dir is absent.
@@ -255,7 +255,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "guard-held-close",
-        description: "Block `gh issue close` when the target is on the HELD-issue ledger (`--ledger` file, or `CADENCE_DRAIN_HELD`)",
+        description: "Nudge on `gh issue close` when the target is on the HELD-issue ledger (`--ledger` file, or `CADENCE_DRAIN_HELD`)",
         namespace: "cadence",
         events: &[HookEvent::PreToolUse],
         // Remote: security guard; the cloud VM still needs it.
@@ -310,7 +310,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "guard-critical-grade",
-        description: "Block applying impact:critical / likelihood:critical labels without a human ruling",
+        description: "Block applying a literal impact:critical / likelihood:critical label without a human ruling",
         namespace: "guardrails",
         events: &[HookEvent::PreToolUse],
         // Remote: a label-write guard like guard-gh-write; cloud sessions carry
@@ -401,7 +401,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "guard-dotfiles",
-        description: "Block direct edits to production dotfiles (opt-in)",
+        description: "Nudge on direct edits to production dotfiles (opt-in)",
         namespace: "guardrails",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only guard.
@@ -880,7 +880,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "lint-plan-shape",
-        description: "Block ExitPlanMode when the plan's first Panel: line states no outcome (missing, pending, trivial, or an unfilled template line); the block names only the fix (`Panel: <seats> ran — …` or `Panel: none — <reason>`); nudge when other template stanzas are missing; both allow outcomes carry the presentation reminders (subagents stopped, operator asked to see the plan); subagent calls and unreadable plans allow (PreToolUse:ExitPlanMode)",
+        description: "Nudge on ExitPlanMode when the plan's first Panel: line states no outcome (missing, pending, trivial, or an unfilled template line; the fix is `Panel: <seats> ran — …` or `Panel: none — <reason>`) or other template stanzas are missing; every nudge carries the presentation reminders (subagents stopped, operator asked to see the plan); subagent calls and unreadable plans allow (PreToolUse:ExitPlanMode)",
         namespace: "session",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only against the repo (#1197).
@@ -977,7 +977,6 @@ pub(crate) const SECURITY_CRITICAL_HOOKS: &[&str] = &[
     "guard-sops-decrypt",
     "guard-runbook-scrub",
     "guard-browser-device",
-    "guard-dotfiles",
     "enforce-worktree",
     "guard-read-model",
     "trash-guard",
@@ -1155,7 +1154,7 @@ pub fn sample_for(namespace: &str, subcommand: &str) -> Option<&'static str> {
         // the generic PreToolUse sample carries neither, so `try` would fail
         // open before ever judging a plan. The sample is the harness's own
         // Context/Changes/Verification shape — the artifact the gate exists to
-        // stop — so `try session lint-plan-shape` demonstrates the block.
+        // catch — so `try session lint-plan-shape` demonstrates the nudge.
         ("session", "lint-plan-shape") => Some(
             r##"{"session_id":"test","tool_name":"ExitPlanMode","cwd":"/tmp","permission_mode":"plan","tool_input":{"plan":"# Try Sample\n\n## Context\n\nprose\n\n## Changes\n\n1. do a thing\n","planFilePath":"/nonexistent/plans/try.md"}}"##,
         ),

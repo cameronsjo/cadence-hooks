@@ -62,11 +62,11 @@ Write-time content checks that judge the text a Write, Edit or MultiEdit puts on
 - **THEN** the hook exits 0 with a `Terminology nudge`
 
 ### Requirement: Auto-memory line limits
-`cadence memory-guard` SHALL judge only files under `<config dir>/projects/<slug>/memory/` (honoring `CLAUDE_CONFIG_DIR`) or a `.claude/projects/<slug>/memory/` tree, `..` resolved, counting lines of the resulting document. A `MEMORY.md` grown past 200 lines MUST block with `MEMORY.md is <n> lines (limit: 200)`; 180 to 200 lines MUST nudge; any other memory file over 300 lines MUST nudge. A `memory/` not directly under a slug MUST be allowed, and so must a call with nothing readable.
+`cadence memory-guard` SHALL judge only files under `<config dir>/projects/<slug>/memory/` (honoring `CLAUDE_CONFIG_DIR`) or a `.claude/projects/<slug>/memory/` tree, `..` resolved, counting lines of the resulting document. A `MEMORY.md` of 180 lines or more and any other memory file over 300 lines MUST nudge, never block. A `memory/` not directly under a slug MUST be allowed, and so must a call with nothing readable.
 
 #### Scenario: Edit pushes MEMORY.md past the limit
 - **WHEN** an Edit to `~/.claude/projects/foo/memory/MEMORY.md` would leave 250 lines
-- **THEN** the hook exits 2 and stderr reads `MEMORY.md is 250 lines (limit: 200)`
+- **THEN** the hook exits 0 with a nudge reading `MEMORY.md is 250 lines (limit: 200)`
 
 #### Scenario: Exactly 200 lines
 - **WHEN** a Write leaves `MEMORY.md` at 200 lines
@@ -89,36 +89,36 @@ Write-time content checks that judge the text a Write, Edit or MultiEdit puts on
 
 #### Scenario: Project command without frontmatter
 - **WHEN** a Write to `/repo/.claude/commands/ship.md` has no `---` frontmatter
-- **THEN** the hook exits 2 with `Frontmatter validation failed: file missing YAML frontmatter`
+- **THEN** the hook exits 0 with a nudge reading `Frontmatter validation failed: file missing YAML frontmatter`
 
 ### Requirement: Skill and command frontmatter rules
-For skills and commands the hook SHALL block with `Frontmatter validation failed:` on a top-level key outside the allowed set, a boolean field other than `true` or `false`, or `effort` or `shell` outside their values. A skill MUST have `name` and `description`, and `name` MUST be bare kebab-case with no `plugin:` prefix and equal its directory. A command MUST NOT declare `name`. These checks judge the whole resulting document.
+For skills and commands the hook SHALL nudge, never block, with `Frontmatter validation failed:` on a top-level key outside the allowed set, a boolean field other than `true` or `false`, or `effort` or `shell` outside their values. A skill MUST have `name` and `description`, and `name` MUST be bare kebab-case with no `plugin:` prefix and equal its directory. A command MUST NOT declare `name`. These checks judge the whole resulting document.
 
 #### Scenario: Prefixed skill name
 - **WHEN** a Write to `/repo/.claude/skills/attune/SKILL.md` declares `name: cadence:attune`
-- **THEN** the hook exits 2 naming the bare-directory rule
+- **THEN** the hook exits 0 with a nudge naming the bare-directory rule
 
 #### Scenario: Name differs from directory
 - **WHEN** a Write to `/repo/.claude/skills/attune/SKILL.md` declares `name: tune`
-- **THEN** the hook exits 2 with `name 'tune' must match directory 'attune'`
+- **THEN** the hook exits 0 with a nudge reading `name 'tune' must match directory 'attune'`
 
 ### Requirement: Skill description and force-load rules
-A skill `description` SHALL be one YAML line of at most 1024 characters, and an `@skills/` reference in a skill or command body outside code SHALL block, each only when the edit introduces it. A skill description with no trigger clause (`Use when`, `Use after`, `Use before`), in it or in `when_to_use`, MUST nudge rather than block, and only when the file on disk did not already lack one.
+A skill `description` SHALL be one YAML line of at most 1024 characters, and an `@skills/` reference in a skill or command body outside code SHALL nudge as a validation failure, each only when the edit introduces it. A skill description with no trigger clause (`Use when`, `Use after`, `Use before`), in it or in `when_to_use`, MUST draw its own nudge, only when the file on disk did not already lack one.
 
 #### Scenario: Block scalar description
 - **WHEN** a new skill's `description:` is a `>-` block scalar
-- **THEN** the hook exits 2 naming the single-line rule
+- **THEN** the hook exits 0 with a nudge naming the single-line rule
 
 #### Scenario: Missing trigger clause
 - **WHEN** a new skill's description says what it does but not when to use it
 - **THEN** the hook exits 0 with a nudge asking for a trigger clause
 
 ### Requirement: Living-plan and agent frontmatter
-For a plan file the hook SHALL block with `Living-plan frontmatter validation failed:` when the edit introduces a `provenance:` frontmatter key, a second frontmatter block, or a fenced `provenance:` block above the first heading; a problem already on disk MUST NOT block. For a plugin agent it SHALL nudge, never block, on `hooks`, `mcpServers` or `permissionMode`. For any agent whose description names teammate use it SHALL nudge on `skills` or `mcpServers`.
+For a plan file the hook SHALL nudge, never block, with `Living-plan frontmatter validation failed:` when the edit introduces a `provenance:` frontmatter key, a second frontmatter block, or a fenced `provenance:` block above the first heading; a problem already on disk MUST be silent. For a plugin agent it SHALL nudge, never block, on `hooks`, `mcpServers` or `permissionMode`. For any agent whose description names teammate use it SHALL nudge on `skills` or `mcpServers`.
 
 #### Scenario: Plan gains a provenance key
 - **WHEN** a Write to `/repo/docs/plans/2026-10-01-x.md` adds a `provenance:` key the file on disk did not have
-- **THEN** the hook exits 2
+- **THEN** the hook exits 0 with a nudge reading `Living-plan frontmatter validation failed:`
 
 #### Scenario: Plugin agent sets hooks
 - **WHEN** a Write to `<plugin>/agents/reviewer.md` declares `hooks:` and the plugin root has `.claude-plugin/`
@@ -148,11 +148,11 @@ After a Write or Edit, `rules security-patterns` SHALL scan the resulting docume
 - **THEN** the hook exits 0 with no output
 
 #### Scenario: Blocking check is not suppressible
-- **WHEN** the map names `memory-guard` and an Edit pushes `MEMORY.md` past its line limit
+- **WHEN** the map names `guard-critical-grade` and a command applies `impact:critical`
 - **THEN** the hook still exits 2
 
 ### Requirement: An over-limit MEMORY.md can shrink or move
-`cadence memory-guard` SHALL block an over-limit `MEMORY.md` result only when it is longer than the current file. A result no longer than the current file MUST nudge instead. A call with no new text to measure (an MCP move, rename or delete) MUST be allowed.
+When an over-limit `MEMORY.md` result is no longer than the current file, the `cadence memory-guard` nudge SHALL say what it came down from. A call with no new text to measure (an MCP move, rename or delete) MUST be allowed.
 
 #### Scenario: Edit shrinks an over-limit MEMORY.md
 - **WHEN** `MEMORY.md` is 250 lines and an Edit removes 10 of them

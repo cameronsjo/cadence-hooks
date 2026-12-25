@@ -12,7 +12,7 @@
 //!
 //! | payload | verdict |
 //! |---|---|
-//! | top-level, harness-template plan (no `Panel:` line) | exit 2, stderr carries the fix alone: first-line rule + both canonical shapes |
+//! | top-level, harness-template plan (no `Panel:` line) | exit 0, a nudge that leads with the fix: first-line rule + both canonical shapes |
 //! | top-level, template-shaped plan | exit 0, reminders-only nudge (subagents stopped, operator asked) |
 //! | top-level, template-shaped plan minus its `## Loop` section | exit 0, nudge naming that section and no other |
 //! | top-level, template-shaped plan minus its `## Concessions` section | exit 0, nudge naming `## Workarounds` and no other |
@@ -91,52 +91,46 @@ fn assert_silent_allow(out: &Output, case: &str) {
 }
 
 #[test]
-fn harness_template_plan_is_blocked_naming_stanzas_and_escape() {
+fn harness_template_plan_nudges_with_the_fix_first() {
     let out = run_fixture("epm-harness-template.json");
     assert_eq!(
         out.status.code(),
-        Some(2),
-        "harness-template plan must block"
+        Some(0),
+        "harness-template plan must not block"
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let nudge = additional_context(&String::from_utf8_lossy(&out.stdout));
+    assert!(nudge.contains("no settled Panel: line"), "nudge: {nudge}");
     assert!(
-        stderr.contains("no settled Panel: line"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("the first Panel: line is the one judged; replace it, don't add another"),
-        "the first-line rule, so the fix doesn't loop: {stderr}"
+        nudge.contains("the first Panel: line is the one judged; replace it, don't add another"),
+        "the first-line rule, so the fix doesn't loop: {nudge}"
     );
     assert!(
-        stderr.contains("Panel: <seats> ran — N findings, M folded in, K declined"),
-        "ran shape: {stderr}"
+        nudge.contains("Panel: <seats> ran — N findings, M folded in, K declined"),
+        "ran shape: {nudge}"
     );
     assert!(
-        stderr.contains("Panel: none — <reason>"),
-        "escape template: {stderr}"
+        nudge.contains("Panel: none — <reason>"),
+        "escape template: {nudge}"
     );
-    // The fix alone (cameronsjo/cadence-hooks#1675): the advisory list and
-    // both reminders ride the re-call's allow nudge, not the block.
-    for gone in [
+    for kept in [
         "an Alternatives-declined stanza",
         "checkbox tasks",
-        "shift-tab",
         SUBAGENTS_REMINDER,
         OPERATOR_ASK_REMINDER,
     ] {
-        assert!(!stderr.contains(gone), "the block drops {gone:?}: {stderr}");
+        assert!(nudge.contains(kept), "the nudge names {kept:?}: {nudge}");
     }
     // The message renders as one clean paragraph — a hand-wrapped literal that
     // leaked its indentation once shipped green past the substring asserts.
-    assert!(!stderr.contains("  "), "no double spaces: {stderr}");
+    assert!(!nudge.contains("  "), "no double spaces: {nudge}");
     // Static names only — never matched plan text (cadence-hooks#715).
     assert!(
-        !stderr.contains("widget"),
-        "plan text must never be echoed: {stderr}"
+        !nudge.contains("widget"),
+        "plan text must never be echoed: {nudge}"
     );
     assert!(
-        !stderr.contains("## Context"),
-        "plan text must never be echoed: {stderr}"
+        !nudge.contains("## Context"),
+        "plan text must never be echoed: {nudge}"
     );
 }
 
@@ -287,14 +281,11 @@ fn plan_file_path_inside_the_plan_store_is_read_and_judged() {
     let out = run_with_stdin(cmd, &payload);
     assert_eq!(
         out.status.code(),
-        Some(2),
-        "plan-store harness plan must block"
+        Some(0),
+        "plan-store harness plan must not block"
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("no settled Panel: line"),
-        "stderr: {stderr}"
-    );
+    let nudge = additional_context(&String::from_utf8_lossy(&out.stdout));
+    assert!(nudge.contains("no settled Panel: line"), "nudge: {nudge}");
 }
 
 #[test]

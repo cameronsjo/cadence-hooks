@@ -9,7 +9,7 @@ pub mod credential_scan;
 mod forgectl_hint;
 /// Block dangerous git operations (force-push main, reset --hard, etc.).
 pub mod git_safety;
-/// Block `gh issue close` against the HELD-issue ledger.
+/// Nudge on `gh issue close` against the HELD-issue ledger.
 pub mod guard_held_close;
 /// Ask before a command prints a bare, unnamed secret value (PreToolUse).
 pub mod guard_secret_dump;
