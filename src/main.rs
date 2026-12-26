@@ -100,6 +100,7 @@ mod doctor;
 mod group;
 mod hook_latency;
 mod migrate;
+mod orphan_sizes;
 mod registry;
 mod sigpipe;
 mod try_hook;

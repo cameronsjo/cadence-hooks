@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::orphan_sizes::{Measured, OrphanSizes};
 use crate::registry;
 use cadence_hooks_core::capability::on_path;
 use cadence_hooks_core::display::shell_single_quote;
@@ -3091,10 +3092,12 @@ fn platform_drift_status_lines(
 /// consumer in this file goes through — and passes that SAME value to both
 /// [`find_baseline_in`] (the actual search) and [`platform_drift_status_lines`]
 /// (the message), so the two can never independently drift (cadence#667).
-fn print_platform_drift_status() {
+///
+/// `cc_version` is the `claude --version` that `run` started at the top.
+fn print_platform_drift_status(cc_version: std::thread::JoinHandle<Option<String>>) {
     let cache_root = plugins_cache_dir();
     let baseline_path = cache_root.as_deref().and_then(find_baseline_in);
-    let cc_version = installed_claude_code_version();
+    let cc_version = cc_version.join().unwrap_or_default();
     for line in platform_drift_status_lines(
         baseline_path.as_deref(),
         cc_version.as_deref(),
@@ -3138,39 +3141,61 @@ fn print_sweep_summary(dir: &Path, window: Duration, now: SystemTime) {
 /// planted symlink masquerading as an orphaned cache dir) gets `0`, not a
 /// recursive sum of whatever the link actually points at. The walk is also
 /// best-effort: an unreadable subdirectory just contributes 0 rather than
-/// failing the whole count.
+/// failing the whole count. [`measure_dir`] also says whether that happened.
 fn dir_size_bytes(dir: &Path) -> u64 {
+    measure_dir(dir).bytes
+}
+
+/// [`dir_size_bytes`], plus whether every read succeeded.
+fn measure_dir(dir: &Path) -> Measured {
     // `is_dir()`/`read_dir` follow symlinks; `symlink_metadata` does not, so
     // this catches a symlinked `dir` argument before ever following it.
     if std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return 0;
+        return Measured {
+            bytes: 0,
+            complete: true,
+        };
     }
 
     let mut total = 0u64;
+    let mut complete = true;
     let mut stack = vec![dir.to_path_buf()];
 
     while let Some(current) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
+            complete = false;
             continue;
         };
-        for entry in entries.flatten() {
-            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(true);
-            if is_symlink {
+        for entry in entries {
+            // The type comes with the dir listing. `Path::is_dir` would be one
+            // more `stat` for every file.
+            let Some((entry, file_type)) = entry.ok().and_then(|e| {
+                let file_type = e.file_type().ok()?;
+                Some((e, file_type))
+            }) else {
+                complete = false;
+                continue;
+            };
+            if file_type.is_symlink() {
                 continue;
             }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+            if file_type.is_dir() {
+                stack.push(entry.path());
             } else if let Ok(meta) = entry.metadata() {
                 total += meta.len();
+            } else {
+                complete = false;
             }
         }
     }
 
-    total
+    Measured {
+        bytes: total,
+        complete,
+    }
 }
 
 /// True when `path` resolves under `root` — delegates to
@@ -3293,6 +3318,7 @@ fn orphan_findings(
     quiet: bool,
     cache_root: &Path,
     marketplaces: &MarketplaceIndex,
+    sizes: &mut OrphanSizes,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     // `installed_plugins.json` repeats one install dir across scopes, so the
@@ -3339,8 +3365,8 @@ fn orphan_findings(
     }
 
     let orphans = orphan_dirs(pinned, cache_root);
-    let mut orphans_by_parent: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
-        std::collections::HashMap::new();
+    let mut orphans_by_parent: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for dir in orphans {
         if let Some(parent) = dir.parent() {
             orphans_by_parent
@@ -3362,7 +3388,10 @@ fn orphan_findings(
         };
 
         let orphan_count = dirs.len();
-        let orphan_bytes: u64 = dirs.iter().map(|d| dir_size_bytes(d)).sum();
+        let orphan_bytes: u64 = dirs.iter().fold(0, |total, d| {
+            // Remembered sizes come from a file, so they can be any number.
+            total.saturating_add(sizes.size_of(d, measure_dir))
+        });
         let mib = orphan_bytes as f64 / (1024.0 * 1024.0);
         findings.push(Finding {
             severity: Severity::Warning,
@@ -5282,6 +5311,10 @@ pub fn run(
     // fails if a region calls a function that can build a `Blocker::Yes` or
     // `Blocker::YesUpgrade`, or if `!quiet` gates anything outside one.
     // quiet-skip-begin: staleness is advisory
+    // `claude --version` takes about half a second, so it runs beside the checks
+    // below and is collected where the versions are printed.
+    let cc_version = (root_override.is_none() && !quiet && !json)
+        .then(|| std::thread::spawn(installed_claude_code_version));
     if root_override.is_none()
         && !quiet
         && let Some(finding) = telemetry_finding(
@@ -5440,7 +5473,9 @@ pub fn run(
             timings.mark("identity-and-permissions");
             if !json {
                 print_sweep_summary(&metrics_dir, window, now);
-                print_platform_drift_status();
+                if let Some(cc_version) = cc_version {
+                    print_platform_drift_status(cc_version);
+                }
                 timings.mark("sweep-and-platform-drift");
             }
         }
@@ -5454,6 +5489,12 @@ pub fn run(
         && let Some(plugins) = plugins_dir()
     {
         if let Some(pinned) = manifest_install_paths(&plugins.join("installed_plugins.json")) {
+            // `--quiet` returns before it needs a size, so it does not load any.
+            let mut sizes = if quiet {
+                OrphanSizes::default()
+            } else {
+                OrphanSizes::load(&cadence_hooks_metrics::warn_stale::metrics_dir())
+            };
             findings.extend(orphan_findings(
                 &pinned,
                 quiet,
@@ -5461,7 +5502,9 @@ pub fn run(
                 &marketplaces.take().unwrap_or_else(|| {
                     MarketplaceIndex::load(&plugins.join("known_marketplaces.json"))
                 }),
+                &mut sizes,
             ));
+            sizes.save();
         }
         timings.mark("orphans");
 
@@ -8047,6 +8090,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn measure_dir_says_when_a_subdir_could_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "12345").unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(measure_dir(tmp.path()).complete);
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, and then there is nothing to test.
+        let unreadable = fs::read_dir(&sub).is_err();
+        let measured = measure_dir(tmp.path());
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(measured.bytes, 5);
+        assert_eq!(measured.complete, !unreadable);
+    }
+
+    #[test]
     fn dir_size_bytes_missing_dir_is_zero() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("does-not-exist");
@@ -8089,6 +8151,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         let orphan_finding = findings
             .iter()
@@ -8124,6 +8187,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         let orphan_finding = findings
             .iter()
@@ -8155,6 +8219,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].diagnosis.contains("missing or empty"));
@@ -8175,6 +8240,7 @@ mod tests {
                 false,
                 tmp.path(),
                 &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+                &mut OrphanSizes::default(),
             )
             .is_empty()
         );
@@ -8201,6 +8267,7 @@ mod tests {
             true,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert_eq!(
             findings.len(),
@@ -8238,6 +8305,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
 
         assert!(
@@ -8271,6 +8339,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         let orphan_findings: Vec<_> = findings
             .iter()
@@ -8636,6 +8705,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert!(
             findings.is_empty(),
@@ -8661,6 +8731,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].diagnosis.contains("missing or empty"));
