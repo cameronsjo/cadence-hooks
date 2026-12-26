@@ -41,13 +41,35 @@ jobs:
         run: bash scripts/check-changelog-sections.sh HEAD^1
 
   check:
-    name: Check (${{ matrix.os }})
+    # Split across machines so the slowest leg ends in minutes, not in 36
+    # (Windows spent 15 minutes on the tests and 23 on the timing budgets, one
+    # after the other). Every test still runs in both profiles on both systems:
+    #   - crates are split with `-p X` in one part and `--exclude X` in another,
+    #     so a new crate lands in the `--exclude` part by itself;
+    #   - the largest crate (cadence) is split by test name: one part runs the
+    #     names in CADENCE_SPLIT, the other skips the same names.
+    # Linux is faster and has fewer parts, to leave hosted machines for others.
+    name: Check (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      CADENCE_SPLIT: prevent_ redact_
     strategy:
       # Surface a Windows-only portability regression even when Linux is green.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - { os: ubuntu-latest, part: lint and tests, profile: debug, lint: true, control: true, saves: true, packages: --workspace --exclude cadence-hooks-cadence }
+          - { os: ubuntu-latest, part: cadence tests, profile: debug, packages: -p cadence-hooks-cadence }
+          - { os: ubuntu-latest, part: timing, profile: release, saves: true, packages: --workspace --exclude cadence-hooks-cadence }
+          - { os: ubuntu-latest, part: cadence timing, profile: release, packages: -p cadence-hooks-cadence }
+          - { os: windows-latest, part: lint, profile: debug, lint: true, packages: '' }
+          - { os: windows-latest, part: tests, profile: debug, control: true, saves: true, packages: --workspace --exclude cadence-hooks-cadence }
+          - { os: windows-latest, part: cadence tests 1, profile: debug, names: only, packages: -p cadence-hooks-cadence }
+          - { os: windows-latest, part: cadence tests 2, profile: debug, names: skip, packages: -p cadence-hooks-cadence }
+          - { os: windows-latest, part: timing, profile: release, saves: true, packages: --workspace --exclude cadence-hooks-cadence --exclude cadence-hooks }
+          - { os: windows-latest, part: cadence timing, profile: release, packages: -p cadence-hooks-cadence }
+          - { os: windows-latest, part: command-line timing, profile: release, packages: -p cadence-hooks }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -55,12 +77,20 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      # One cache per profile, saved by the part that builds the most
+      # dependencies, and only from main: a PR's copy is readable by that PR
+      # alone and pushes out the ones every branch reads.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: check-${{ matrix.profile }}
+          save-if: ${{ matrix.saves == true }}
 
       - name: Check formatting
+        if: matrix.lint
         run: cargo fmt --all -- --check
 
       - name: Run clippy
+        if: matrix.lint
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # --no-fail-fast: cargo otherwise stops after the first test binary that
@@ -70,28 +100,52 @@ jobs:
       # cadence-hooks-core's 718 tests never executed — CI reported the 5 as if
       # it were the whole picture.
       - name: Run tests
-        run: cargo test --workspace --no-fail-fast
+        if: ${{ !cancelled() && matrix.profile == 'debug' && matrix.packages != '' }}
+        shell: bash
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          NAMES: ${{ matrix.names }}
+        run: |
+          names=()
+          case "$NAMES" in
+            only) read -ra names <<<"$CADENCE_SPLIT" ;;
+            skip) for n in $CADENCE_SPLIT; do names+=(--skip "$n"); done ;;
+          esac
+          # PACKAGES is a list of cargo flags from the matrix above.
+          # shellcheck disable=SC2086
+          cargo test $PACKAGES --no-fail-fast -- "${names[@]}"
 
       # Wall-clock flood budgets are opt-in: run the shipped profile with
       # one test thread so debug overhead and parallel tests do not decide them.
+      # Each part has a machine to itself, so the split does not add load.
       - name: Run release timing budgets
+        if: ${{ !cancelled() && matrix.profile == 'release' }}
+        shell: bash
         env:
           CADENCE_TIMING_TESTS: '1'
-        run: cargo test --release --workspace --no-fail-fast -- --test-threads=1
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo test --release $PACKAGES --no-fail-fast -- --test-threads=1
 
       # The runner starts with no ledgers, so any row in the default metrics
       # dir now came from a test that logged without a scratch
       # CADENCE_METRICS_DIR (#1586). On a workstation those rows pollute the
       # operator's live ledgers.
       - name: Tests leave the default metrics dir empty
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.packages != '' }}
         shell: bash
         run: |
           bash scripts/test-check-metrics-isolation.sh
           bash scripts/check-metrics-isolation.sh
-          # Positive control: a row the binary writes to its own default dir
-          # must fail the check, or the check is not looking where the binary
-          # writes (Git Bash's HOME vs the binary's USERPROFILE on Windows).
+
+      # Positive control, once per system: a row the binary writes to its own
+      # default dir must fail the check, or the check is not looking where the
+      # binary writes (Git Bash's HOME vs the binary's USERPROFILE on Windows).
+      - name: The metrics dir check sees a real row
+        if: ${{ !cancelled() && matrix.control }}
+        shell: bash
+        run: |
           printf '%s' '{"hook_event_name":"SubagentStart","session_id":"ci-control","agent_id":"a1","agent_type":"Explore"}' \
             | env -u CADENCE_METRICS_DIR cargo run -q --bin cadence-hooks -- metrics log-subagent
           if bash scripts/check-metrics-isolation.sh; then
