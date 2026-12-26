@@ -37,6 +37,12 @@ use std::sync::LazyLock;
 static VAR_EXPANSION_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)").expect("var pattern compiles"));
 
+/// A redirection that throws stdout away: `>/dev/null` or `1> /dev/null`, not
+/// `2>/dev/null`.
+static STDOUT_DISCARDED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^0-9>]|\s1)>>?\s*/dev/null").expect("discard pattern compiles")
+});
+
 /// Wrapper words that run their argument as the command without reading
 /// anything themselves — `command cat .envrc` is a `cat` (#469). Used by
 /// [`resolve_command`], which feeds the `.envrc` carve-out's inert-verb test
@@ -591,7 +597,8 @@ fn command_reads_process_environ(command: &str) -> bool {
 
 /// Does any segment of `lower` execute an environment **dump**?
 ///
-/// `printenv`, `export -p`, and `declare -x` are dumps outright. `env` is the
+/// `printenv`, `export -p`, and a `set`, `export`, `declare` or `typeset` that
+/// names nothing ([`listing_dumps_variables`]) are dumps outright. `env` is the
 /// one whose verdict depends on its operands: bare `env` prints the
 /// environment, but `env … <command>` *execs* that command and prints nothing.
 /// The old check fired on a segment-leading `env` regardless, so
@@ -852,8 +859,11 @@ fn tokens_dump_env<'a>(mut tokens: &'a [&'a str]) -> bool {
     loop {
         match tokens.first().copied() {
             Some("printenv") => return true,
-            Some("export") => return tokens.get(1) == Some(&"-p"),
-            Some("declare") => return tokens.get(1) == Some(&"-x"),
+            Some("set") => return tokens.len() == 1,
+            Some("export") => {
+                return tokens.get(1) == Some(&"-p") || listing_dumps_variables(&tokens[1..]);
+            }
+            Some("declare" | "typeset") => return listing_dumps_variables(&tokens[1..]),
             Some("env") => match peel_env_options(&tokens[1..]) {
                 // Nothing but options and assignments left: `env`, `env -i`,
                 // `env -u FOO` all print the environment.
@@ -864,6 +874,17 @@ fn tokens_dump_env<'a>(mut tokens: &'a [&'a str]) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Do these arguments of `declare`, `typeset` or `export` list every variable
+/// with its value: no name given, and either no option or one of `-p` and `-x`?
+/// `-f` and `-F` list functions, and any other option alone (`-a`, `-i`)
+/// narrows the list to variables that rarely hold a secret.
+fn listing_dumps_variables(args: &[&str]) -> bool {
+    let options = |letter| args.iter().any(|a| a.contains(letter));
+    args.iter().all(|a| a.starts_with('-'))
+        && !options('f')
+        && (args.is_empty() || options('p') || options('x'))
 }
 
 /// Skip `env`'s own options and `VAR=value` assignments, returning the tokens
@@ -1678,7 +1699,7 @@ fn command_may_replace_envrc(command: &str) -> bool {
     })
 }
 
-/// Does an `echo`/`printf` segment expand a secret-shaped variable?
+/// Does an `echo`/`printf`/`print` segment expand a secret-shaped variable?
 ///
 /// Segment-scoped on purpose: the keyword must live in a variable EXPANDED by
 /// an `echo`/`printf` in the SAME segment, not anywhere in the whole command.
@@ -1695,7 +1716,8 @@ fn echo_or_printf_leaks_secret_var(lower: &str) -> bool {
     for segment in split_segments(lower) {
         let segment = segment.trim_start_matches(['(', '{', ' ', '\t']);
         match segment.split_whitespace().next() {
-            Some("echo") | Some("printf") => {}
+            // `print` is zsh's `echo`.
+            Some("echo" | "printf" | "print") => {}
             _ => continue,
         }
         if VAR_EXPANSION_PATTERN
@@ -1707,6 +1729,40 @@ fn echo_or_printf_leaks_secret_var(lower: &str) -> bool {
         }
     }
     false
+}
+
+/// Does a segment print a secret-shaped variable by NAME: `declare -p NAME`,
+/// `typeset -p NAME`, or macOS's `launchctl getenv NAME`?
+///
+/// `declare -p NAME >/dev/null` (or `&>/dev/null`) is how a script asks whether
+/// a variable is set, so output sent there is not a print.
+fn named_print_leaks_secret_var(lower: &str) -> bool {
+    let segments = split_segments_with_ops(lower);
+    segments.iter().enumerate().any(|(i, (segment, op))| {
+        let words = command_words(segment);
+        let view: Vec<&str> = words.iter().map(String::as_str).collect();
+        let names = match view.as_slice() {
+            ["declare" | "typeset", args @ ..] => {
+                let has = |c| args.iter().any(|a| a.starts_with('-') && a.contains(c));
+                if !has('p') || has('f') {
+                    return false;
+                }
+                args
+            }
+            ["launchctl", "getenv", args @ ..] => args,
+            _ => return false,
+        };
+        // The splitter cuts `cmd &>/dev/null` at the `&`.
+        let discarded = STDOUT_DISCARDED.is_match(segment)
+            || *op == Some("&")
+                && segments.get(i + 1).is_some_and(|(next, _)| {
+                    next.trim_start().starts_with('>') && next.contains("/dev/null")
+                });
+        !discarded
+            && names
+                .iter()
+                .any(|n| !n.starts_with('-') && is_secret_shaped_var_name(n))
+    })
 }
 
 /// Shell interpreters that read a script from stdin or `-c`.
@@ -3503,7 +3559,7 @@ fn bash_leaks_secrets(
     // segment and to a variable it actually EXPANDS (#332, #333, #334, #321).
     // A lowercase var (`echo $database_password`) still nudges — the whole
     // command is lowercased before matching (#85).
-    if echo_or_printf_leaks_secret_var(&lower) {
+    if echo_or_printf_leaks_secret_var(&lower) || named_print_leaks_secret_var(&lower) {
         return Some(CheckResult::nudge(
             "⚠️  Command may print a secret environment variable. \
              Run programs that use env vars directly instead.",
@@ -4889,6 +4945,65 @@ mod tests {
     fn bash_declare_x_warned() {
         let result = SecretLeaksGuard::default().run(&make_bash_input("declare -x"));
         assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
+    }
+
+    #[test]
+    fn every_form_that_prints_a_variable_nudges() {
+        for cmd in [
+            "declare -p API_TOKEN",
+            "declare -xp API_TOKEN",
+            "declare -p -x API_TOKEN",
+            "declare -p PATH API_TOKEN",
+            "typeset -p API_TOKEN",
+            "declare -p API_TOKEN 2>/dev/null",
+            "declare -p API_TOKEN; >/dev/null echo done",
+            "declare -p API_TOKEN 2>&1 | head -1",
+            "cd /x && declare -p API_TOKEN",
+            "print -r -- $API_TOKEN",
+            "launchctl getenv API_TOKEN",
+            "declare",
+            "declare -p",
+            "declare -xp",
+            "typeset",
+            "typeset -x",
+            "export",
+            "set",
+            "set | grep -i token",
+        ] {
+            let result = SecretLeaksGuard::default().run(&make_bash_input(cmd));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn declaring_or_testing_a_variable_stays_silent() {
+        for cmd in [
+            "declare -p PATH",
+            "declare -p API_TOKEN >/dev/null 2>&1",
+            "declare -p API_TOKEN > /dev/null",
+            "declare -p API_TOKEN 1>/dev/null",
+            "declare -p API_TOKEN &>/dev/null && echo set",
+            "declare -x API_TOKEN=abc",
+            "declare -x API_TOKEN",
+            "declare -A tokens",
+            "declare -a",
+            "declare -f print_token",
+            "declare -F",
+            "typeset -i n=1",
+            "export API_TOKEN",
+            "export \\\n  API_TOKEN=abc",
+            "export $(grep -v '^#' settings.txt | xargs)",
+            "launchctl getenv PATH",
+            "launchctl setenv API_TOKEN x",
+            "set -euo pipefail",
+            "set -- a b",
+            "set +x",
+            "git commit -F - <<'EOF'\nset\nexport\ndeclare -p API_TOKEN\nEOF",
+            "git config set user.name x",
+        ] {
+            let result = SecretLeaksGuard::default().run(&make_bash_input(cmd));
+            assert_eq!(result.outcome, cadence_hooks_core::Outcome::Allow, "{cmd}");
+        }
     }
 
     #[test]
@@ -7688,7 +7803,6 @@ mod tests {
                 r"set -euo pipefail; git commit -m 'mention .env'",
                 r"set -o pipefail; git commit -m 'mention .env'",
                 r"set +o xtrace; git commit -m 'mention .env'",
-                r"set; git commit -m 'mention .env'",
                 r"set -; git commit -m 'mention .env'",
                 r"bash -c -- 'echo hi'; git commit -m 'mention .env'",
                 r"bash -c -e 'echo hi'; git commit -m 'mention .env'",
@@ -7817,6 +7931,11 @@ mod tests {
             &["watch -dn 1 cat .env", "watch -xdn 1 cat .env"],
             cadence_hooks_core::Outcome::Allow,
             "a watch command that starts at `-d`'s next word",
+        );
+        assert_bash(
+            &["set; git commit -m 'mention .env'"],
+            cadence_hooks_core::Outcome::Nudge,
+            "a bare `set` lists every variable; the secret name is still not a read",
         );
     }
 
