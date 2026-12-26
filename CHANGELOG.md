@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.150.0] - 2026-12-26
+
+### Changed
+
+- **Three repeated messages are quieter.** The `gh pr merge` checklist shows once per session per agent, `warn-overshare` skips a merge that carries no new text and recognises a push after `git merge` or a read-only git query, and `~/.config/cadence/acknowledged-switches` can acknowledge `CADENCE_ALLOW_MAIN` for one exact folder; `doctor` lists those entries (#2053).
+
 ## [0.149.0] - 2026-12-25
 
 ### Added
