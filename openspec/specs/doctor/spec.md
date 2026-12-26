@@ -56,6 +56,17 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **WHEN** the plugin's `enabledPlugins` value is `false`
 - **THEN** no unenabled finding is reported for it
 
+### Requirement: Remembered orphan sizes
+The orphan warning's size SHALL be an estimate that `doctor` may reuse from `<metrics_dir>/state/orphan-sizes.json` while the version directory's own mtime and its `.orphaned_at` marker are unchanged. A directory with no such marker MUST be measured every run, a missing or unreadable file MUST fall back to measuring, and `doctor` MUST NOT create a missing metrics directory for it. `doctor --prune` MUST NOT read it.
+
+#### Scenario: Second run with nothing changed
+- **WHEN** `doctor` runs twice and no orphaned version was added, changed or removed
+- **THEN** the second run reports the same sizes without reading inside those directories
+
+#### Scenario: Version orphaned again
+- **WHEN** a version directory's `.orphaned_at` marker is rewritten between two runs
+- **THEN** the second run measures that directory again
+
 ### Requirement: Telemetry and environment checks
 In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; zero-row core ledgers when siblings wrote; recent legacy metrics dir writes; 7-day telemetry health (the metrics spec's verdict, sole owner of `schema_drift` and unpriced models); other fail-open rows; slow hooks and `hookTime` p95 over budget; 64 MiB+ ledgers; overdue rotation; 500 MiB+ archives; cloud-synced paths; inert `Bash(...)` permission rows. It SHALL write at most one `health.jsonl` row per 24h.
 
