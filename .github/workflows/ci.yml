@@ -45,28 +45,22 @@ jobs:
     # (Windows spent 15 minutes on the tests and 23 on the timing budgets, one
     # after the other). Every test still runs in both profiles on both systems:
     #   - crates are split with `-p X` in one part and `--exclude X` in another,
-    #     so a new crate lands in the `--exclude` part by itself;
-    #   - the largest crate (cadence) is split by test name: one part runs the
-    #     names in CADENCE_SPLIT, the other skips the same names.
+    #     so a new crate lands in the `--exclude` part by itself.
     # Linux is faster and has fewer parts, to leave hosted machines for others.
     name: Check (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    env:
-      CADENCE_SPLIT: prevent_ redact_
     strategy:
       # Surface a Windows-only portability regression even when Linux is green.
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, part: lint and tests, profile: debug, lint: true, control: true, saves: true, packages: --workspace --exclude cadence-hooks-cadence }
-          - { os: ubuntu-latest, part: cadence tests, profile: debug, packages: -p cadence-hooks-cadence }
+          - { os: ubuntu-latest, part: lint and tests, profile: debug, lint: true, control: true, saves: true, packages: --workspace }
           - { os: ubuntu-latest, part: timing, profile: release, saves: true, packages: --workspace --exclude cadence-hooks-cadence }
           - { os: ubuntu-latest, part: cadence timing, profile: release, packages: -p cadence-hooks-cadence }
           - { os: windows-latest, part: lint, profile: debug, lint: true, packages: '' }
           - { os: windows-latest, part: tests, profile: debug, control: true, saves: true, packages: --workspace --exclude cadence-hooks-cadence }
-          - { os: windows-latest, part: cadence tests 1, profile: debug, names: only, packages: -p cadence-hooks-cadence }
-          - { os: windows-latest, part: cadence tests 2, profile: debug, names: skip, packages: -p cadence-hooks-cadence }
+          - { os: windows-latest, part: cadence tests, profile: debug, packages: -p cadence-hooks-cadence }
           - { os: windows-latest, part: timing, profile: release, saves: true, packages: --workspace --exclude cadence-hooks-cadence --exclude cadence-hooks }
           - { os: windows-latest, part: cadence timing, profile: release, packages: -p cadence-hooks-cadence }
           - { os: windows-latest, part: command-line timing, profile: release, packages: -p cadence-hooks }
@@ -83,7 +77,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: check-${{ matrix.profile }}
-          save-if: ${{ matrix.saves == true }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.saves == true }}
 
       - name: Check formatting
         if: matrix.lint
@@ -104,16 +98,10 @@ jobs:
         shell: bash
         env:
           PACKAGES: ${{ matrix.packages }}
-          NAMES: ${{ matrix.names }}
         run: |
-          names=()
-          case "$NAMES" in
-            only) read -ra names <<<"$CADENCE_SPLIT" ;;
-            skip) for n in $CADENCE_SPLIT; do names+=(--skip "$n"); done ;;
-          esac
           # PACKAGES is a list of cargo flags from the matrix above.
           # shellcheck disable=SC2086
-          cargo test $PACKAGES --no-fail-fast -- "${names[@]}"
+          cargo test $PACKAGES --no-fail-fast
 
       # Wall-clock flood budgets are opt-in: run the shipped profile with
       # one test thread so debug overhead and parallel tests do not decide them.

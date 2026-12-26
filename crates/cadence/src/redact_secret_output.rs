@@ -5811,16 +5811,38 @@ mod tests {
             format!("https://a{}", "/hooks".repeat(5 * MB / 6)),
             "hooks.zapier.com/hooks/catch/1/".repeat(5 * MB / 31),
         ]);
-        for input in inputs {
+        let check = |input: &String| {
             let started = std::time::Instant::now();
-            let _ = redact(&input);
+            let _ = redact(input);
             let took = started.elapsed();
             cadence_hooks_core::test_builders::assert_elapsed_under(
                 &format!("{} bytes took {took:?}", input.len()),
                 took,
                 bound,
             );
-        }
+        };
+        // A debug build needs seconds per input: one after another, they held up
+        // the Windows tests for almost 8 minutes, so there they run side by side.
+        // A release build, the one CI times, still gives each input the machine
+        // to itself.
+        let inputs: Vec<String> = inputs.collect();
+        let workers = if cfg!(debug_assertions) {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        } else {
+            1
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(input) =
+                        inputs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        check(input);
+                    }
+                });
+            }
+        });
     }
 
     /// #1783: non-CSI escapes (`ESC ( B`, OSC, 2-byte) and `%0A`/`%0D`/`%09`
