@@ -1703,6 +1703,64 @@ fn live_prune_dry(
     cmd
 }
 
+/// Set every remembered orphan size to `bytes`; returns how many there were.
+fn set_remembered_sizes(file: &std::path::Path, bytes: u64) -> usize {
+    let text = std::fs::read_to_string(file).expect("doctor saved the sizes");
+    let mut sizes: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let entries = sizes.as_object_mut().unwrap();
+    for entry in entries.values_mut() {
+        entry[1] = bytes.into();
+    }
+    let count = entries.len();
+    std::fs::write(file, sizes.to_string()).unwrap();
+    count
+}
+
+/// `doctor` saves the size of each orphaned version and reuses it, which is
+/// what keeps a run fast. `--prune` lists what it would delete, so it always
+/// measures. False sizes in the file show which of the two read it.
+#[test]
+fn doctor_reuses_saved_orphan_sizes_and_prune_does_not() {
+    let (home, config, metrics, ..) = live_prune_fixture();
+    let file = metrics.join("state/orphan-sizes.json");
+    let doctor = || {
+        let out = doctor_in_config_dir(home.path(), &config, &metrics)
+            .current_dir(home.path())
+            .output()
+            .expect("failed to execute");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let measured = doctor();
+    assert!(
+        measured.contains("2 orphaned version dir(s) (~0.0 MiB)"),
+        "{measured}"
+    );
+
+    assert_eq!(set_remembered_sizes(&file, 7 * 1024 * 1024), 2);
+    let reused = doctor();
+    assert!(
+        reused.contains("2 orphaned version dir(s) (~14.0 MiB)"),
+        "doctor measured again instead of using the saved sizes: {reused}"
+    );
+
+    let out = live_prune_dry(home.path(), &config, &metrics)
+        .output()
+        .expect("failed to execute");
+    let prune = String::from_utf8_lossy(&out.stdout);
+    assert!(prune.contains("three-days-sha"), "{prune}");
+    assert!(prune.contains("0.0 MiB"), "{prune}");
+    assert!(
+        !prune.contains("7.0 MiB") && !prune.contains("14.0 MiB"),
+        "--prune used the saved sizes: {prune}"
+    );
+
+    // Two sizes that do not fit in the total must not end the run.
+    set_remembered_sizes(&file, u64::MAX);
+    let huge = doctor();
+    assert!(huge.contains("2 orphaned version dir(s)"), "{huge}");
+}
+
 /// `--json` prints one JSON object on a configuration error too: a JSON
 /// consumer never gets an empty stdout (cameronsjo/cadence-hooks#1741).
 #[test]

@@ -23,6 +23,13 @@ const FILE_NAME: &str = "orphan-sizes.json";
 /// Dir path to (stamp, bytes).
 type Sizes = BTreeMap<String, (String, u64)>;
 
+/// One measurement of a dir.
+pub(crate) struct Measured {
+    pub(crate) bytes: u64,
+    /// False when something in the dir could not be read, so `bytes` is short.
+    pub(crate) complete: bool,
+}
+
 /// Sizes from the last run, and the ones this run used.
 #[derive(Default)]
 pub(crate) struct OrphanSizes {
@@ -51,15 +58,22 @@ impl OrphanSizes {
     }
 
     /// The remembered size of `dir`, or `measure(dir)` when there is none that
-    /// still applies.
-    pub(crate) fn size_of(&mut self, dir: &Path, measure: impl FnOnce(&Path) -> u64) -> u64 {
+    /// still applies. A measurement that missed something is used once and not
+    /// remembered, so the size corrects itself when the dir is readable again.
+    pub(crate) fn size_of(&mut self, dir: &Path, measure: impl FnOnce(&Path) -> Measured) -> u64 {
         // Stamped before measuring, so a change made meanwhile is seen next run.
         let (Some(stamp), Some(key)) = (stamp(dir), dir.to_str()) else {
-            return measure(dir);
+            return measure(dir).bytes;
         };
         let bytes = match self.known.get(key) {
             Some((known, bytes)) if *known == stamp => *bytes,
-            _ => measure(dir),
+            _ => {
+                let measured = measure(dir);
+                if !measured.complete {
+                    return measured.bytes;
+                }
+                measured.bytes
+            }
         };
         self.used.insert(key.to_string(), (stamp, bytes));
         bytes
@@ -113,7 +127,15 @@ mod tests {
         dir
     }
 
-    fn must_not_measure(_: &Path) -> u64 {
+    /// A measuring function that reads everything and finds `bytes`.
+    fn finds(bytes: u64) -> impl FnOnce(&Path) -> Measured {
+        move |_| Measured {
+            bytes,
+            complete: true,
+        }
+    }
+
+    fn must_not_measure(_: &Path) -> Measured {
         panic!("measured a dir whose size is remembered")
     }
 
@@ -122,7 +144,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = orphan(tmp.path());
         let mut first = OrphanSizes::load(tmp.path());
-        assert_eq!(first.size_of(&dir, |_| 42), 42);
+        assert_eq!(first.size_of(&dir, finds(42)), 42);
         first.save();
         let mut second = OrphanSizes::load(tmp.path());
         assert_eq!(second.size_of(&dir, must_not_measure), 42);
@@ -135,7 +157,7 @@ mod tests {
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         for changed in [".orphaned_at", "added"] {
             let mut sizes = OrphanSizes::load(tmp.path());
-            sizes.size_of(&dir, |_| 42);
+            sizes.size_of(&dir, finds(42));
             sizes.save();
             if changed == "added" {
                 // Remove and add, so the dir mtime moves on any clock step.
@@ -149,8 +171,22 @@ mod tests {
                 marker.set_modified(later).unwrap();
             }
             let mut sizes = OrphanSizes::load(tmp.path());
-            assert_eq!(sizes.size_of(&dir, |_| 7), 7, "{changed}");
+            assert_eq!(sizes.size_of(&dir, finds(7)), 7, "{changed}");
         }
+    }
+
+    #[test]
+    fn a_size_that_missed_something_is_not_remembered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = orphan(tmp.path());
+        let mut sizes = OrphanSizes::load(tmp.path());
+        let short = |_: &Path| Measured {
+            bytes: 3,
+            complete: false,
+        };
+        assert_eq!(sizes.size_of(&dir, short), 3);
+        sizes.save();
+        assert_eq!(OrphanSizes::load(tmp.path()).size_of(&dir, finds(6)), 6);
     }
 
     #[test]
@@ -159,10 +195,10 @@ mod tests {
         let dir = orphan(tmp.path());
         fs::remove_file(dir.join(".orphaned_at")).unwrap();
         let mut sizes = OrphanSizes::load(tmp.path());
-        sizes.size_of(&dir, |_| 42);
+        sizes.size_of(&dir, finds(42));
         sizes.save();
         assert!(!tmp.path().join("state").exists());
-        assert_eq!(OrphanSizes::load(tmp.path()).size_of(&dir, |_| 7), 7);
+        assert_eq!(OrphanSizes::load(tmp.path()).size_of(&dir, finds(7)), 7);
     }
 
     #[test]
@@ -170,7 +206,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = orphan(tmp.path());
         let mut sizes = OrphanSizes::load(tmp.path());
-        sizes.size_of(&dir, |_| 42);
+        sizes.size_of(&dir, finds(42));
         sizes.save();
         OrphanSizes::load(tmp.path()).save();
         assert!(OrphanSizes::load(tmp.path()).known.is_empty());
@@ -182,11 +218,11 @@ mod tests {
         let dir = orphan(tmp.path());
         fs::create_dir_all(tmp.path().join("state")).unwrap();
         fs::write(tmp.path().join("state").join(FILE_NAME), "{nope").unwrap();
-        assert_eq!(OrphanSizes::load(tmp.path()).size_of(&dir, |_| 7), 7);
+        assert_eq!(OrphanSizes::load(tmp.path()).size_of(&dir, finds(7)), 7);
 
         let missing = tmp.path().join("no-metrics");
         let mut sizes = OrphanSizes::load(&missing);
-        assert_eq!(sizes.size_of(&dir, |_| 7), 7);
+        assert_eq!(sizes.size_of(&dir, finds(7)), 7);
         sizes.save();
         assert!(!missing.exists());
     }

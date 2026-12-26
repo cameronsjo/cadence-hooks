@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
-use crate::orphan_sizes::OrphanSizes;
+use crate::orphan_sizes::{Measured, OrphanSizes};
 use crate::registry;
 use cadence_hooks_core::capability::on_path;
 use cadence_hooks_core::display::shell_single_quote;
@@ -3141,28 +3141,42 @@ fn print_sweep_summary(dir: &Path, window: Duration, now: SystemTime) {
 /// planted symlink masquerading as an orphaned cache dir) gets `0`, not a
 /// recursive sum of whatever the link actually points at. The walk is also
 /// best-effort: an unreadable subdirectory just contributes 0 rather than
-/// failing the whole count.
+/// failing the whole count. [`measure_dir`] also says whether that happened.
 fn dir_size_bytes(dir: &Path) -> u64 {
+    measure_dir(dir).bytes
+}
+
+/// [`dir_size_bytes`], plus whether every read succeeded.
+fn measure_dir(dir: &Path) -> Measured {
     // `is_dir()`/`read_dir` follow symlinks; `symlink_metadata` does not, so
     // this catches a symlinked `dir` argument before ever following it.
     if std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return 0;
+        return Measured {
+            bytes: 0,
+            complete: true,
+        };
     }
 
     let mut total = 0u64;
+    let mut complete = true;
     let mut stack = vec![dir.to_path_buf()];
 
     while let Some(current) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
+            complete = false;
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
             // The type comes with the dir listing. `Path::is_dir` would be one
             // more `stat` for every file.
-            let Ok(file_type) = entry.file_type() else {
+            let Some((entry, file_type)) = entry.ok().and_then(|e| {
+                let file_type = e.file_type().ok()?;
+                Some((e, file_type))
+            }) else {
+                complete = false;
                 continue;
             };
             if file_type.is_symlink() {
@@ -3172,11 +3186,16 @@ fn dir_size_bytes(dir: &Path) -> u64 {
                 stack.push(entry.path());
             } else if let Ok(meta) = entry.metadata() {
                 total += meta.len();
+            } else {
+                complete = false;
             }
         }
     }
 
-    total
+    Measured {
+        bytes: total,
+        complete,
+    }
 }
 
 /// True when `path` resolves under `root` — delegates to
@@ -3369,7 +3388,10 @@ fn orphan_findings(
         };
 
         let orphan_count = dirs.len();
-        let orphan_bytes: u64 = dirs.iter().map(|d| sizes.size_of(d, dir_size_bytes)).sum();
+        let orphan_bytes: u64 = dirs.iter().fold(0, |total, d| {
+            // Remembered sizes come from a file, so they can be any number.
+            total.saturating_add(sizes.size_of(d, measure_dir))
+        });
         let mib = orphan_bytes as f64 / (1024.0 * 1024.0);
         findings.push(Finding {
             severity: Severity::Warning,
@@ -8065,6 +8087,25 @@ mod tests {
         fs::write(sub.join("b.txt"), "1234567890").unwrap(); // 10 bytes
 
         assert_eq!(dir_size_bytes(tmp.path()), 15);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn measure_dir_says_when_a_subdir_could_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "12345").unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(measure_dir(tmp.path()).complete);
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, and then there is nothing to test.
+        let unreadable = fs::read_dir(&sub).is_err();
+        let measured = measure_dir(tmp.path());
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(measured.bytes, 5);
+        assert_eq!(measured.complete, !unreadable);
     }
 
     #[test]

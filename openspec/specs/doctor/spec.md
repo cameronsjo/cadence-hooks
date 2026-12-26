@@ -57,7 +57,7 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **THEN** no unenabled finding is reported for it
 
 ### Requirement: Remembered orphan sizes
-The orphan warning's size SHALL be an estimate that `doctor` may reuse from `<metrics_dir>/state/orphan-sizes.json` while the version directory's own mtime and its `.orphaned_at` marker are unchanged. A directory with no such marker MUST be measured every run, a missing or unreadable file MUST fall back to measuring, and `doctor` MUST NOT create a missing metrics directory for it. `doctor --prune` MUST NOT read it.
+The orphan warning's size SHALL be an estimate that `doctor` may reuse from `<metrics_dir>/state/orphan-sizes.json` while the version directory's own mtime and its `.orphaned_at` marker are unchanged. A directory with no such marker MUST be measured every run, a size measured while part of the directory could not be read MUST NOT be saved, a missing or unreadable file MUST fall back to measuring, and `doctor` MUST NOT create a missing metrics directory for it. `doctor --prune` MUST NOT read it.
 
 #### Scenario: Second run with nothing changed
 - **WHEN** `doctor` runs twice and no orphaned version was added, changed or removed
