@@ -734,8 +734,12 @@ fn is_secret_setting(name: &str) -> bool {
         "secrets_operator",
         "secrets_store",
         "public_key",
-        "cache_key",
+        "cache_key_prefix",
         "max_tokens",
+        // Split at an odd capital (`ValKey`).
+        "val_key",
+        "by_pass",
+        "com_pass",
     ];
     // As the last word only: `IMAGE_PULL_SECRET` is a secret.
     const PIN_ENDINGS: &[&str] = &[
@@ -751,11 +755,7 @@ fn is_secret_setting(name: &str) -> bool {
                 .iter()
                 .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
     };
-    // `webHook` is one word however it is spelled.
-    let words = CAPITAL
-        .replace_all(name, "${1}_$2")
-        .to_lowercase()
-        .replace("web_hook", "webhook");
+    let words = CAPITAL.replace_all(name, "${1}_$2").to_lowercase();
     if words
         .rsplit('_')
         .next()
@@ -766,7 +766,8 @@ fn is_secret_setting(name: &str) -> bool {
     NOT_SECRET_PHRASES
         .iter()
         .fold(format!("_{words}_"), |rest, phrase| {
-            rest.replace(&format!("_{phrase}_"), "_")
+            // A stand-in word, so the words around it do not join up.
+            rest.replace(&format!("_{phrase}_"), "_x_")
         })
         .split('_')
         .any(is_secret_word)
@@ -1706,7 +1707,9 @@ mod tests {
             // Several parts, sent as `Edit`; the second does not match.
             let mut parts = make_multi_edit(path, &[("A=old", "A=2"), ("C=1", "API_KEY=hunter2")]);
             parts.tool_name = Some("Edit".into());
-            assert_eq!(outcome(&parts), Outcome::Block);
+            let result = SecretWritesGuard { detect: || false }.run(&parts);
+            assert_eq!(result.outcome, Outcome::Block);
+            assert!(result.message.unwrap().contains("several parts"));
         }
 
         #[test]
@@ -1735,6 +1738,8 @@ mod tests {
                 "cacheKeyPrefix=1",
                 "MAX_TOKENS=1",
                 "MONKEYS=1",
+                "WEB_HOOK_PORT=1",
+                "ValKey_PORT=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
             ] {
@@ -1761,7 +1766,9 @@ mod tests {
                 "EXTERNAL_SECRETS_TOKEN",
                 "VAULT_SECRETS_OPERATOR_TOKEN",
                 "STORAGE_PRIMARY_KEY",
-                "slackWebHook",
+                "REDIS_CACHE_KEY",
+                "PUBLIC_EXTERNAL_SECRETS_KEY",
+                "ValKeyToken",
             ] {
                 assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
             }
