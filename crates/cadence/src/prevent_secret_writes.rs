@@ -645,15 +645,13 @@ fn listed_edit_target(input: &HookInput) -> Option<PathBuf> {
     .then(|| file.to_path_buf())
 }
 
-/// Does this Write or Edit of a listed file add no secret?
+/// Does this Write or Edit of a listed file add no secret? Asked only of a call
+/// [`changes_one_known_place`] accepts.
 fn adds_only_plain_lines(input: &HookInput, file: &Path) -> bool {
     let (Some(document), Some(fragments)) = (input.effective_content(), input.edit_fragments())
     else {
         return false;
     };
-    if !changes_one_known_place(input, file) {
-        return false;
-    }
     // The lines of the whole resulting document, so an edit of a value alone
     // still shows the setting's name.
     let added = new_lines(&document, file);
@@ -739,9 +737,10 @@ fn is_secret_setting(name: &str) -> bool {
     let is_secret_word = |word: &str| {
         let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
         let singular = word.strip_suffix('s').unwrap_or(word);
-        [word, singular]
-            .iter()
-            .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+        !NOT_SECRET.contains(&word)
+            && [word, singular]
+                .iter()
+                .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
     };
     let split = CAPITAL.replace_all(name, "${1}_$2").to_lowercase();
     if split
@@ -1233,6 +1232,11 @@ impl Check for SecretWritesGuard {
                         return CheckResult::allow();
                     }
                     let hint = match listed_edit_target(input) {
+                        Some(file) if !changes_one_known_place(input, &file) => format!(
+                            "\nThis file is in `{EXCEPTIONS_FILE}`, but the edit has several parts \
+                             or changes text that appears more than once. Send one edit of text \
+                             that appears once, or replace every copy."
+                        ),
                         Some(file) if adds_only_plain_lines(input, &file) => {
                             return CheckResult::allow();
                         }
@@ -1692,7 +1696,9 @@ mod tests {
             write(&fx.work, &[(PINS, "A=old\nDB_PASSWORD=old\n")]);
             // Antigravity can point this at the second `old`.
             let mut edit = make_edit(path, "old", "hunter2");
-            assert_eq!(outcome(&edit), Outcome::Block);
+            let result = SecretWritesGuard { detect: || false }.run(&edit);
+            assert_eq!(result.outcome, Outcome::Block);
+            assert!(result.message.unwrap().contains("appears once"));
             // Everywhere: the guard sees the password line change.
             edit.tool_input.as_mut().unwrap().replace_all = Some(true);
             assert_eq!(outcome(&edit), Outcome::Block);
@@ -1720,6 +1726,8 @@ mod tests {
                 "SEALED_SECRETS_PORT=1",
                 "clientSecretVersion=1",
                 "ACCESS_LOG=1",
+                "valkeyPort=1",
+                "compassUrl=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
             ] {
