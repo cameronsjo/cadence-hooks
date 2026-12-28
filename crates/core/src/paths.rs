@@ -501,7 +501,10 @@ pub fn read_capped_detailed(path: &Path, max_bytes: u64) -> Result<String, Cappe
 /// `fstat`, then read at most `max_bytes + 1`. Split out so the fstat check —
 /// the one that closes the stat/open race — is testable on its own, since the
 /// path-level `stat` answers first whenever no race occurs.
-fn read_opened_capped(file: std::fs::File, max_bytes: u64) -> Result<String, CappedReadError> {
+pub(crate) fn read_opened_capped(
+    file: std::fs::File,
+    max_bytes: u64,
+) -> Result<String, CappedReadError> {
     if !file
         .metadata()
         .map_err(|_| CappedReadError::Unreadable)?

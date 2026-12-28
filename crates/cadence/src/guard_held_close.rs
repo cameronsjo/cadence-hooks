@@ -1,26 +1,27 @@
-//! Block `gh issue close` when the target is on the HELD ledger
+//! Nudge on `gh issue close` when the target is on the HELD ledger
 //! (cameronsjo/cadence-hooks#612).
 //!
 //! `cadence:tend`'s `drain` move never closes a HELD issue — the relicense
 //! chain and its dependents — but that protection lived in prose and a
 //! report-side `[HELD]` tag, and nothing stopped a raw `gh issue close`. This
-//! guard makes it enforcement.
+//! guard says so at the call. It nudges and never blocks: reopening the issue
+//! undoes the close (cameronsjo/cadence-hooks#1638).
 //!
 //! **The ledger.** `owner/repo#N` tokens separated by whitespace — the format
 //! `backlog-report.sh` already uses. `CADENCE_DRAIN_HELD`, the script's own
 //! override, wins when set and non-empty (the script reads it with `:-`, so an
 //! empty value means "use the default" there too); otherwise the file named by
 //! `--ledger`, where a line starting with `#` is a comment. No ledger, or one
-//! with no valid entry, means nothing is held and every close is allowed.
+//! with no valid entry, means nothing is held and every close passes silently.
 //!
-//! **Matching errs toward blocking.** A close is blocked when any candidate
-//! issue it could name is on the ledger:
+//! **Matching errs toward nudging.** A close nudges when any candidate issue it
+//! could name is on the ledger:
 //!
 //! - Every operand that reads as an issue — `N`, `#N`, or an
 //!   `https://HOST/OWNER/REPO/issues/N` URL — is a candidate, not only the
 //!   one gh will treat as the selector. A flag value that happens to be a
-//!   held number (`--comment 354`) therefore blocks too; that over-block is
-//!   deliberate and costs a reworded command.
+//!   held number (`--comment 354`) therefore nudges too, so the message says
+//!   the command may close the issue, not that it does.
 //! - A number is matched against every repository the call could mean: each
 //!   `-R`/`--repo`/`GH_REPO=` value when the command names one, else every
 //!   remote of the checkout the command runs in (gh picks among them). When
@@ -28,7 +29,7 @@
 //!   `GH_HOST=` override — the number is matched against every ledger entry.
 //! - A selector that is not a literal (`$n`, a substitution) cannot be read,
 //!   so the whole command is searched for a held entry's number in the same
-//!   repositories: `for n in 12 354; do gh issue close "$n"; done` blocks.
+//!   repositories: `for n in 12 354; do gh issue close "$n"; done` nudges.
 //!
 //! Deliberately let through, each for a stated reason: a non-literal selector
 //! whose value never appears in the command text (read from a file or a
@@ -38,7 +39,7 @@
 //! that ends or removes an issue without `gh issue close` — `gh issue delete`,
 //! `gh issue transfer`, `gh api -X PATCH …/issues/N -f state=closed`, a
 //! GraphQL `closeIssue` mutation, and a merged PR's closing keyword. The
-//! guard's own failure to read the ledger allows (ADR-0001).
+//! guard's own failure to read the ledger is silent (ADR-0001).
 
 use cadence_hooks_core::shell::{
     GhIssueCall, command_segments, command_segments_with_dirs, gh_issue_calls, git_command,
@@ -264,19 +265,24 @@ pub fn held_targets(
     hits
 }
 
-/// The block message for the held entries a close would hit.
-fn block_message(hits: &BTreeSet<HeldIssue>) -> String {
+/// The nudge for the held entries a close would hit.
+fn held_message(hits: &BTreeSet<HeldIssue>) -> String {
     let listed = hits
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let reopen = hits
+        .iter()
+        .map(|h| format!("`gh issue reopen {} -R {}/{}`", h.number, h.owner, h.repo))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "guard-held-close: {listed} is on the HELD ledger and must not be closed. HELD \
+        "guard-held-close: this command may close {listed}, which is on the HELD ledger. HELD \
          issues (the relicense chain and its dependents) stay open until the operator \
-         releases them; `cadence:tend`'s drain treats them read-only. If the hold has \
-         genuinely ended, remove the entry from the ledger first (the file this hook is \
-         wired with, or `CADENCE_DRAIN_HELD`)."
+         releases them; `cadence:tend`'s drain treats them read-only. If it closed one, \
+         reopen it: {reopen}. If the hold has genuinely ended, remove the entry from the \
+         ledger (the file this hook is wired with, or `CADENCE_DRAIN_HELD`)."
     )
 }
 
@@ -341,7 +347,7 @@ fn close_repos(command: &str, cwd: &str) -> Option<Vec<Slug>> {
     Some(slugs)
 }
 
-/// Blocks `gh issue close` against the HELD ledger.
+/// Nudges on `gh issue close` against the HELD ledger.
 pub struct GuardHeldClose {
     /// The ledger file named by `--ledger`, if any.
     pub ledger_path: Option<String>,
@@ -388,10 +394,10 @@ impl GuardHeldClose {
             .unwrap_or_else(|| ".".to_string());
         let cwd = input.cwd.as_deref().unwrap_or(&cwd_fallback);
         let Some(cwd_repos) = close_repos(command, cwd) else {
-            return CheckResult::block(format!(
+            return CheckResult::nudge(format!(
                 "guard-held-close: the `gh issue close` calls in this command run in more \
                  than {MAX_CLOSE_DIRS} directories, too many to check against the HELD \
-                 ledger. Run the closes in fewer commands."
+                 ledger. Check that none of them is held."
             ));
         };
         let hits: BTreeSet<HeldIssue> = calls
@@ -401,37 +407,8 @@ impl GuardHeldClose {
         if hits.is_empty() {
             return CheckResult::allow();
         }
-        // Confirm tier (cameronsjo/cadence-hooks#1658): a closed issue can be
-        // reopened, so a deliberate second attempt passes once. The key is
-        // the held entries hit beside the whole command, whitespace-
-        // normalized: an earlier `export GH_REPO=…` in the same command moves
-        // a bare close to another repo without changing the entries the guard
-        // reads (cameronsjo/cadence-hooks#1659 round 2), so the entries alone
-        // would let a confirmation reach a close it never judged.
-        let action = confirm_action(&hits, command);
-        cadence_hooks_core::confirm::confirm_block(
-            input,
-            Check::name(self),
-            &action,
-            &block_message(&hits),
-            cadence_hooks_core::confirm::Retry::SameCommand,
-            None,
-        )
+        CheckResult::nudge(held_message(&hits))
     }
-}
-
-/// Build the confirm-tier action key for a held-close block. Shared by the
-/// guard and its expiry test so the test cannot drift from the production key
-/// (cameronsjo/cadence-hooks#1661).
-fn confirm_action(hits: &BTreeSet<HeldIssue>, command: &str) -> String {
-    format!(
-        "{}\u{1f}{}",
-        hits.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" "),
-        cadence_hooks_core::confirm::whole_command_action(command)
-    )
 }
 
 #[cfg(test)]
@@ -491,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_repo_close_of_a_held_issue_blocks() {
+    fn explicit_repo_close_of_a_held_issue_nudges() {
         assert_eq!(
             hits("gh issue close 354 -R cameronsjo/cadence-ecosystem", &[]),
             ["cameronsjo/cadence-ecosystem#354"]
@@ -577,7 +554,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flag_value_that_is_a_held_number_blocks() {
+    fn a_flag_value_that_is_a_held_number_nudges() {
         assert_eq!(
             hits(
                 "gh issue close 12 --comment 354 -R cameronsjo/cadence-ecosystem",
@@ -626,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn check_blocks_via_the_ledger_file_and_allows_without_one() {
+    fn check_nudges_via_the_ledger_file_and_allows_without_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("held.txt");
         std::fs::write(&path, LEDGER).unwrap();
@@ -638,12 +615,12 @@ mod tests {
             ledger_path: Some(path.to_string_lossy().into_owned()),
         };
         let result = guard.run_clean(&input);
-        assert_eq!(result.outcome, Outcome::Block);
+        assert_eq!(result.outcome, Outcome::Nudge);
+        let message = result.message.unwrap();
         assert!(
-            result
-                .message
-                .unwrap()
-                .contains("cameronsjo/cadence-ecosystem#354")
+            message.contains("may close cameronsjo/cadence-ecosystem#354")
+                && message.contains("gh issue reopen 354 -R cameronsjo/cadence-ecosystem"),
+            "{message}"
         );
         let no_ledger = GuardHeldClose { ledger_path: None };
         assert_eq!(no_ledger.run_clean(&input).outcome, Outcome::Allow);
@@ -651,154 +628,6 @@ mod tests {
             ledger_path: Some(dir.path().join("absent").to_string_lossy().into_owned()),
         };
         assert_eq!(missing.run_clean(&input).outcome, Outcome::Allow);
-    }
-
-    // --- confirm tier (cameronsjo/cadence-hooks#1658) ---
-
-    fn close_attempt(
-        command: &str,
-        session: Option<&str>,
-        agent: Option<&str>,
-        call: &str,
-    ) -> HookInput {
-        let mut input = cadence_hooks_core::test_builders::make_bash_with_cwd(command, "/");
-        input.session_id = session.map(String::from);
-        input.agent_id = agent.map(String::from);
-        input.tool_use_id = Some(call.into());
-        input
-    }
-
-    /// Runs `f` with a ledger-file guard and a private marker dir.
-    fn with_confirm_guard(f: impl FnOnce(&GuardHeldClose)) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("held.txt");
-        std::fs::write(&path, LEDGER).unwrap();
-        let guard = GuardHeldClose {
-            ledger_path: Some(path.to_string_lossy().into_owned()),
-        };
-        let markers = dir.path().join("markers");
-        std::fs::create_dir(&markers).unwrap();
-        cadence_hooks_core::test_builders::with_marker_dir(&markers, || f(&guard));
-    }
-
-    const HELD_CLOSE: &str = "gh issue close 354 -R cameronsjo/cadence-ecosystem";
-
-    #[test]
-    fn confirm_first_blocks_second_passes_once_third_blocks() {
-        with_confirm_guard(|guard| {
-            let first = guard.run_clean(&close_attempt(HELD_CLOSE, Some("s1"), None, "t1"));
-            assert_eq!(first.outcome, Outcome::Block);
-            let msg = first.message.unwrap();
-            assert!(msg.contains("is on the HELD ledger"), "{msg}");
-            assert!(
-                msg.contains("run the identical command again (extra spaces or tabs between words are ignored)"),
-                "{msg}"
-            );
-            // The identical command, spaced differently, is the same retry.
-            let retry = format!("  {}  ", HELD_CLOSE.replace(' ', "  "));
-            let second = guard.run_clean(&close_attempt(&retry, Some("s1"), None, "t2"));
-            assert_eq!(second.outcome, Outcome::Allow);
-            assert_eq!(
-                second.bypass.unwrap().kind,
-                cadence_hooks_core::BypassKind::Confirmed
-            );
-            let third = guard.run_clean(&close_attempt(HELD_CLOSE, Some("s1"), None, "t3"));
-            assert_eq!(third.outcome, Outcome::Block);
-        });
-    }
-
-    #[test]
-    fn confirm_does_not_reach_another_session_agent_or_issue() {
-        with_confirm_guard(|guard| {
-            assert_eq!(
-                guard
-                    .run_clean(&close_attempt(HELD_CLOSE, Some("s1"), None, "t1"))
-                    .outcome,
-                Outcome::Block
-            );
-            for (label, input) in [
-                (
-                    "another session",
-                    close_attempt(HELD_CLOSE, Some("s2"), None, "t2"),
-                ),
-                (
-                    "another agent",
-                    close_attempt(HELD_CLOSE, Some("s1"), Some("ag1"), "t3"),
-                ),
-                (
-                    "another held issue",
-                    close_attempt(
-                        "gh issue close 107 -R cameronsjo/cadence",
-                        Some("s1"),
-                        None,
-                        "t4",
-                    ),
-                ),
-                (
-                    // The guard reads the same held entry, but `gh` closes
-                    // in the exported repo: a different target.
-                    "an earlier export of GH_REPO",
-                    close_attempt(
-                        &format!("export GH_REPO=cameronsjo/free; {HELD_CLOSE}"),
-                        Some("s1"),
-                        None,
-                        "t5",
-                    ),
-                ),
-                (
-                    "the same issue with a comment added",
-                    close_attempt(
-                        &format!("{HELD_CLOSE} --comment 'operator released it'"),
-                        Some("s1"),
-                        None,
-                        "t6",
-                    ),
-                ),
-            ] {
-                // A re-armed block, not a block for some other reason.
-                let r = guard.run_clean(&input);
-                assert_eq!(
-                    r.outcome,
-                    Outcome::Block,
-                    "{label} must not inherit the pass"
-                );
-                let msg = r.message.unwrap_or_default();
-                assert!(msg.contains("Are you sure?"), "{label}: {msg}");
-            }
-        });
-    }
-
-    #[test]
-    fn confirm_needs_a_session_id_and_expires() {
-        with_confirm_guard(|guard| {
-            for call in ["t1", "t2"] {
-                let r = guard.run_clean(&close_attempt(HELD_CLOSE, None, None, call));
-                assert_eq!(r.outcome, Outcome::Block);
-                assert!(
-                    r.message
-                        .unwrap()
-                        .contains("A second attempt will be blocked too")
-                );
-            }
-            let input = close_attempt(HELD_CLOSE, Some("s1"), None, "t3");
-            assert_eq!(guard.run_clean(&input).outcome, Outcome::Block);
-            let hits: BTreeSet<_> = parse_ledger("cameronsjo/cadence-ecosystem#354")
-                .into_iter()
-                .collect();
-            let action = confirm_action(&hits, HELD_CLOSE);
-            assert!(cadence_hooks_core::confirm::backdate_for_tests(
-                &input,
-                "guard-held-close",
-                &action,
-                11 * 60
-            ));
-            assert_eq!(
-                guard
-                    .run_clean(&close_attempt(HELD_CLOSE, Some("s1"), None, "t4"))
-                    .outcome,
-                Outcome::Block
-            );
-        });
     }
 
     /// A hermetic checkout whose `origin` is `url`.
@@ -811,7 +640,7 @@ mod tests {
 
     /// A bare close is matched against the remotes of the whole-command
     /// directory AND of the directory its own segment runs in. Every row is
-    /// `(command, run from the held repo's checkout?, blocks?)`; `{H}` is the
+    /// `(command, run from the held repo's checkout?, nudges?)`; `{H}` is the
     /// checkout whose origin carries a held number, `{F}` one that does not.
     #[test]
     fn bare_close_is_judged_where_its_own_segment_runs() {
@@ -825,13 +654,13 @@ mod tests {
         let guard = GuardHeldClose {
             ledger_path: Some(ledger.to_string_lossy().into_owned()),
         };
-        for (command, in_held, blocks) in [
-            // Allowed on the base.
+        for (command, in_held, nudges) in [
+            // A `cd` on a later line, backgrounded or grouped.
             ("echo hi\ncd {H}\ngh issue close 354", false, true),
             ("true & cd {H}; gh issue close 354", false, true),
             ("{ cd {H}; }; gh issue close 354", false, true),
             ("(true; cd {F} ); gh issue close 354", true, true),
-            // Blocked on the base, and still.
+            // A plain `cd`, or none.
             ("cd {H} && gh issue close 354", false, true),
             ("gh issue close 354", true, true),
             // Controls.
@@ -853,8 +682,8 @@ mod tests {
             let input = cadence_hooks_core::test_builders::make_bash_with_cwd(&command, cwd);
             let result = guard.run_clean(&input);
             assert_eq!(
-                result.outcome == Outcome::Block,
-                blocks,
+                result.outcome == Outcome::Nudge,
+                nudges,
                 "{command} (from {cwd}): {:?}",
                 result.message
             );

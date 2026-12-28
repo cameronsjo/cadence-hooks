@@ -8,11 +8,11 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 
 ## Hooks
 
-87 hooks across 6 namespaces, each named for the plugin it serves:
+88 hooks across 6 namespaces, each named for the plugin it serves:
 
 | Namespace | Plugin | Hooks | Focus |
 |-----------|--------|-------|-------|
-| `cadence` | cadence | 15 | Terminology, secret guards, git safety, memory limits, docs nudges |
+| `cadence` | cadence | 16 | Terminology, secret guards, git safety, memory limits, docs nudges |
 | `guardrails` | git-guardrails | 39 | Push & gh-write allowlists, branch/PR/issue nudges, the forgectl-fed merge gate, dotfile & vault guards, container-removal confirm |
 | `rules` | cadence-rules | 4 | Frontmatter validation + a security anti-pattern scan |
 | `obsidian` | cadence-obsidian | 3 | Block `rm`, empty `Write`s, and non-`.claude/` git writes inside the Obsidian vault; SessionStart liveness check |

@@ -1,7 +1,9 @@
 //! Validate YAML frontmatter in skill and command markdown files.
 //!
 //! Checks that `SKILL.md` and command `.md` files have valid frontmatter
-//! with required fields, kebab-case names, and no unknown keys.
+//! with required fields, kebab-case names, and no unknown keys. A problem draws a
+//! nudge, never a block: bad frontmatter is fixed by the next edit
+//! (cameronsjo/cadence-hooks#1638).
 
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use regex::Regex;
@@ -60,9 +62,9 @@ const ENUM_FIELDS: &[(&str, &[&str])] = &[
 //
 // IF THE PLATFORM FLIPS BACK — de-duplication is requested upstream in
 // anthropics/claude-code#80631; watch that issue — the order matters:
-// relax this pattern and SHIP A RELEASE FIRST, then
+// relax this pattern and ship a release first, then
 // sweep the corpus with `cadence/scripts/skill-names.py --prefixed`. Tightened
-// as it stands, this check blocks every edit to a prefixed SKILL.md — including
+// as it stands, this check nudges on every edit to a prefixed SKILL.md — including
 // the sweep that would undo it. Restoring the old form means re-adding the
 // optional trailing group `(:[a-z0-9]+(-[a-z0-9]+)*)?` and the `rsplit_once`
 // suffix comparison in `run` below.
@@ -696,7 +698,7 @@ fn scan_tokens(text: &str, refs: &mut Vec<String>) {
 }
 
 /// `@skills/` references the resulting document has that the on-disk one did
-/// not. A file already carrying one stays editable; only an introduction blocks.
+/// not. A file already carrying one stays editable; only an introduction nudges.
 fn introduced_force_loads(path: &str, content: &str) -> Vec<String> {
     let now = force_load_refs(content);
     if now.is_empty() {
@@ -714,7 +716,8 @@ fn introduced_force_loads(path: &str, content: &str) -> Vec<String> {
         })
         .map(|r| {
             format!(
-                "'{r}' force-loads a skill and bypasses conditional activation — name the skill (`plugin:skill`) instead of an @skills/ path"
+                "'{}' force-loads a skill and bypasses conditional activation — name the skill (`plugin:skill`) instead of an @skills/ path",
+                shown(&r)
             )
         })
         .collect()
@@ -918,7 +921,7 @@ fn check_plan(path: &str, content: &str) -> CheckResult {
     if errors.is_empty() {
         CheckResult::allow()
     } else {
-        CheckResult::block(format!(
+        CheckResult::nudge(format!(
             "Living-plan frontmatter validation failed: {}",
             errors
                 .into_iter()
@@ -927,6 +930,11 @@ fn check_plan(path: &str, content: &str) -> CheckResult {
                 .join("; ")
         ))
     }
+}
+
+/// A key or value from the file, safe to put in a nudge the model reads.
+fn shown(text: &str) -> String {
+    cadence_hooks_core::display::sanitize_field(text, 100)
 }
 
 /// Validates YAML frontmatter in skill and command markdown files.
@@ -967,28 +975,29 @@ impl Check for ValidateSkillFrontmatter {
         }
 
         let Some(fields) = extract_frontmatter(&content) else {
-            return CheckResult::block("Frontmatter validation failed: file missing YAML frontmatter (must start with ---)".to_string());
+            return CheckResult::nudge("Frontmatter validation failed: file missing YAML frontmatter (must start with ---)".to_string());
         };
 
         let mut errors = Vec::new();
-        let mut nudge: Option<String> = None;
+        let mut trigger: Option<String> = None;
 
         // Check for unknown fields
         for (key, _) in &fields {
             if !VALID_FIELDS.contains(&key.as_str()) {
-                errors.push(format!("Unknown frontmatter field: '{key}'"));
+                errors.push(format!("Unknown frontmatter field: '{}'", shown(key)));
             }
         }
 
         // Boolean fields: exactly `true` or `false` — house strictness, one
         // rule for all three (the platform accepts yes/no/on/off/1/0). A
         // trailing inline comment is not part of the value; quoted values
-        // (`"true"`) stay blocked — unquoted is the house spelling.
+        // (`"true"`) stay invalid — unquoted is the house spelling.
         for (key, value) in &fields {
             let bare = strip_inline_comment(value);
             if BOOLEAN_FIELDS.contains(&key.as_str()) && bare != "true" && bare != "false" {
                 errors.push(format!(
-                    "'{key}' must be exactly 'true' or 'false' (got: '{bare}') — the platform accepts yes/no/on/off/1/0, cadence house style does not"
+                    "'{key}' must be exactly 'true' or 'false' (got: '{}') — the platform accepts yes/no/on/off/1/0, cadence house style does not",
+                    shown(bare)
                 ));
             }
         }
@@ -1000,7 +1009,8 @@ impl Check for ValidateSkillFrontmatter {
                 && !allowed.contains(&bare)
             {
                 errors.push(format!(
-                    "'{key}' must be one of {allowed:?} (got: '{bare}')"
+                    "'{key}' must be one of {allowed:?} (got: '{}')",
+                    shown(bare)
                 ));
             }
         }
@@ -1023,7 +1033,8 @@ impl Check for ValidateSkillFrontmatter {
                     // declared prefix doubles in the slash menu.
                     if !NAME_PATTERN.is_match(name_value) {
                         errors.push(format!(
-                            "name must be the bare skill directory — only lowercase letters, numbers, and hyphens, no 'plugin:' prefix (got: '{name_value}')"
+                            "name must be the bare skill directory — only lowercase letters, numbers, and hyphens, no 'plugin:' prefix (got: '{}')",
+                            shown(name_value)
                         ));
                     }
 
@@ -1034,7 +1045,9 @@ impl Check for ValidateSkillFrontmatter {
                         && name_value.as_str() != dir_name
                     {
                         errors.push(format!(
-                            "name '{name_value}' must match directory '{dir_name}'"
+                            "name '{}' must match directory '{}'",
+                            shown(name_value),
+                            shown(dir_name)
                         ));
                     }
                 }
@@ -1055,7 +1068,7 @@ impl Check for ValidateSkillFrontmatter {
                     .as_deref()
                     .and_then(|f| trigger_nudge(before.as_deref().unwrap_or(""), f));
                 if old_nudge.is_none() {
-                    nudge = trigger_nudge(&content, &fields).map(|(_, m, _)| m);
+                    trigger = trigger_nudge(&content, &fields).map(|(_, m, _)| m);
                 }
             }
             FileType::Command => {
@@ -1073,16 +1086,13 @@ impl Check for ValidateSkillFrontmatter {
         // and only a reference this edit introduces.
         errors.extend(introduced_force_loads(literal, &content));
 
-        if errors.is_empty() {
-            match nudge {
-                Some(message) => CheckResult::nudge(message),
-                None => CheckResult::allow(),
-            }
+        let failed = (!errors.is_empty())
+            .then(|| format!("Frontmatter validation failed: {}", errors.join("; ")));
+        let messages: Vec<String> = failed.into_iter().chain(trigger).collect();
+        if messages.is_empty() {
+            CheckResult::allow()
         } else {
-            CheckResult::block(format!(
-                "Frontmatter validation failed: {}",
-                errors.join("; ")
-            ))
+            CheckResult::nudge(messages.join("\n"))
         }
     }
 }
@@ -1597,31 +1607,31 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_missing_frontmatter_blocks() {
+    fn run_skill_missing_frontmatter_nudges() {
         let input = make_write_input("/repo/.claude/skills/my-skill/SKILL.md", "# No frontmatter");
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
-    fn run_skill_missing_name_blocks() {
+    fn run_skill_missing_name_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\ndescription: A test\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("Missing required 'name'"));
     }
 
     #[test]
-    fn run_skill_missing_description_blocks() {
+    fn run_skill_missing_description_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: my-skill\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -1631,29 +1641,29 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_invalid_name_format_blocks() {
+    fn run_skill_invalid_name_format_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: My-Skill\ndescription: Use when testing\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("lowercase"));
     }
 
     #[test]
-    fn run_skill_name_dir_mismatch_blocks() {
+    fn run_skill_name_dir_mismatch_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: other-name\ndescription: Use when testing\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("must match directory"));
     }
 
     #[test]
-    fn run_skill_namespaced_name_blocks_even_when_suffix_matches() {
+    fn run_skill_namespaced_name_nudges_even_when_suffix_matches() {
         // The plugin:directory form is rejected even though the post-colon
         // suffix equals the directory — this is the form 0.19.0 through
         // 0.63.0 accepted, and the one that renders `/cadence:cadence:my-skill`.
@@ -1662,20 +1672,48 @@ mod tests {
             "---\nname: cadence:my-skill\ndescription: Use when testing\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("bare skill directory"));
     }
 
     #[test]
-    fn run_skill_namespaced_name_suffix_mismatch_blocks() {
-        // Still blocks, now for two reasons rather than one: the colon fails
+    fn file_text_in_a_nudge_is_cleaned_and_cut() {
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use when testing\nbad\u{202e}key: x\n{}: y\n---\n",
+            "k".repeat(5000)
+        );
+        let message = ValidateSkillFrontmatter
+            .run(&make_write_input(SKILL_PATH, &content))
+            .message
+            .expect("an unknown key nudges");
+        assert!(message.contains("Unknown frontmatter field"), "{message}");
+        assert!(!message.contains('\u{202e}'), "{message}");
+        assert!(message.len() < 1000, "{} bytes", message.len());
+
+        // An `@skills/` reference in the body is quoted too.
+        let content = format!(
+            "---\nname: my-skill\ndescription: Use when testing\n---\n@skills/a\u{202e}\u{1b}b/{}\n",
+            "k".repeat(4000)
+        );
+        let message = ValidateSkillFrontmatter
+            .run(&make_write_input(SKILL_PATH, &content))
+            .message
+            .expect("an @skills/ reference nudges");
+        assert!(message.contains("force-loads a skill"), "{message}");
+        assert!(!message.contains(['\u{202e}', '\u{1b}']), "{message}");
+        assert!(message.len() < 1000, "{} bytes", message.len());
+    }
+
+    #[test]
+    fn run_skill_namespaced_name_suffix_mismatch_nudges() {
+        // Still a failure, now for two reasons rather than one: the colon fails
         // the format check AND `cadence:wrong` is not the directory `my-skill`.
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: cadence:wrong\ndescription: Use when testing\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("must match directory"));
     }
 
@@ -1701,13 +1739,13 @@ mod tests {
     }
 
     #[test]
-    fn run_command_with_name_field_blocks() {
+    fn run_command_with_name_field_nudges() {
         let input = make_write_input(
             "/repo/.claude/commands/my-cmd.md",
             "---\nname: my-cmd\ndescription: Use when testing\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("Remove 'name:'"));
     }
 
@@ -1722,13 +1760,13 @@ mod tests {
     }
 
     #[test]
-    fn run_unknown_field_blocks() {
+    fn run_unknown_field_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: my-skill\ndescription: Use when testing\nunknown-field: value\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -1816,7 +1854,7 @@ mod tests {
             "---\nunknown1: val\nunknown2: val\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("unknown1"));
         assert!(msg.contains("unknown2"));
@@ -1879,13 +1917,13 @@ mod tests {
     }
 
     #[test]
-    fn run_edit_corrupting_frontmatter_blocks() {
+    fn run_edit_corrupting_frontmatter_nudges() {
         // The false-negative direction: an Edit that breaks the frontmatter of
         // a valid file must still be caught.
         let (_dir, path) = on_disk_skill(VALID_SKILL);
         let input = make_edit(&path, "name: my-skill", "not a valid key line");
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("Missing required 'name'"));
     }
 
@@ -1971,7 +2009,7 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_background_yes_blocks() {
+    fn run_skill_background_yes_nudges() {
         // The platform loosened boolean parsing (yes/no/on/off/1/0) in
         // 2.1.218; cadence house style stays strict true/false.
         let input = make_write_input(
@@ -1979,7 +2017,7 @@ mod tests {
             "---\nname: my-skill\ndescription: Use when testing\ncontext: fork\nbackground: yes\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -1989,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_user_invocable_yes_blocks() {
+    fn run_skill_user_invocable_yes_nudges() {
         // One rule for all boolean fields — pre-existing booleans get the
         // same strictness as the new `background` field.
         let input = make_write_input(
@@ -1997,7 +2035,7 @@ mod tests {
             "---\nname: my-skill\ndescription: Use when testing\nuser-invocable: yes\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -2007,13 +2045,13 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_disable_model_invocation_numeric_blocks() {
+    fn run_skill_disable_model_invocation_numeric_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: my-skill\ndescription: Use when testing\ndisable-model-invocation: 1\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -2045,7 +2083,7 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_quoted_boolean_blocks() {
+    fn run_skill_quoted_boolean_nudges() {
         // Deliberate: `"true"` is a string spelling, not the house boolean.
         // Unquoted true/false is the one greppable form.
         let input = make_write_input(
@@ -2053,7 +2091,7 @@ mod tests {
             "---\nname: my-skill\ndescription: Use when testing\ncontext: fork\nbackground: \"true\"\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -2153,13 +2191,13 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_with_invalid_effort_blocks() {
+    fn run_skill_with_invalid_effort_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: my-skill\ndescription: Use when testing\neffort: extreme\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("'effort' must be one of"));
     }
 
@@ -2180,13 +2218,13 @@ mod tests {
     }
 
     #[test]
-    fn run_skill_with_invalid_shell_blocks() {
+    fn run_skill_with_invalid_shell_nudges() {
         let input = make_write_input(
             "/repo/.claude/skills/my-skill/SKILL.md",
             "---\nname: my-skill\ndescription: Use when testing\nshell: zsh\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(result.message.unwrap().contains("'shell' must be one of"));
     }
 
@@ -2199,7 +2237,7 @@ mod tests {
             "---\nname: my-skill\ndescription: Use when testing\neffort: high\ntotally-made-up: value\n---\n# Content",
         );
         let result = ValidateSkillFrontmatter.run(&input);
-        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(
             result
                 .message
@@ -2219,25 +2257,25 @@ mod tests {
     }
 
     #[test]
-    fn description_block_scalar_blocks() {
+    fn description_block_scalar_nudges() {
         for indicator in [">-", "|", ">", "|-"] {
             let (o, m) = skill_verdict(&format!(
                 "description: {indicator}\n  Use when testing things"
             ));
-            assert_eq!(o, cadence_hooks_core::Outcome::Block, "{indicator}");
+            assert_eq!(o, cadence_hooks_core::Outcome::Nudge, "{indicator}");
             assert!(m.contains("single YAML line"), "{m}");
         }
     }
 
     #[test]
-    fn description_continuation_line_blocks() {
+    fn description_continuation_line_nudges() {
         let (o, m) = skill_verdict("description: Use when testing\n  and more text");
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
         assert!(m.contains("single YAML line"), "{m}");
     }
 
     #[test]
-    fn description_over_spec_cap_blocks_and_at_cap_passes() {
+    fn description_over_spec_cap_nudges_and_at_cap_passes() {
         let at_cap = format!(
             "Use when testing {}",
             "x".repeat(DESCRIPTION_MAX_CHARS - 17)
@@ -2246,12 +2284,12 @@ mod tests {
         let (o, _) = skill_verdict(&format!("description: {at_cap}"));
         assert_eq!(o, cadence_hooks_core::Outcome::Allow);
         let (o, m) = skill_verdict(&format!("description: {at_cap}y"));
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
         assert!(m.contains("spec cap"), "{m}");
     }
 
     #[test]
-    fn description_without_trigger_clause_nudges_not_blocks() {
+    fn description_without_trigger_clause_nudges() {
         let (o, m) = skill_verdict("description: Liveness-gated reclaim of cruft");
         assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
         assert!(m.contains("no trigger clause"), "{m}");
@@ -2306,13 +2344,13 @@ mod tests {
     }
 
     #[test]
-    fn already_violating_skill_stays_editable_but_new_violation_blocks() {
+    fn already_violating_skill_stays_editable_but_new_violation_nudges() {
         let old = "---\nname: my-skill\ndescription: >-\n  Use when testing\n---\nBody line.\n";
         let (_dir, path) = on_disk_skill(old);
         let ok =
             ValidateSkillFrontmatter.run(&make_edit(&path, "Body line.", "Body line, edited."));
         assert_eq!(ok.outcome, cadence_hooks_core::Outcome::Allow);
-        // Introducing a DIFFERENT violation (length) on top still blocks.
+        // Introducing a DIFFERENT violation (length) on top still nudges.
         let long = "x".repeat(DESCRIPTION_MAX_CHARS + 1);
         let (_dir2, path2) = on_disk_skill(VALID_SKILL);
         let bad = ValidateSkillFrontmatter.run(&make_edit(
@@ -2320,7 +2358,7 @@ mod tests {
             "description: Use when testing",
             &format!("description: Use when {long}"),
         ));
-        assert_eq!(bad.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(bad.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -2364,10 +2402,10 @@ mod tests {
     // ---- #614: @skills/ force-load ----
 
     #[test]
-    fn force_load_reference_in_prose_blocks() {
+    fn force_load_reference_in_prose_nudges() {
         let content = "---\nname: my-skill\ndescription: Use when testing\n---\nSee @skills/other/SKILL.md for more.\n";
         let r = ValidateSkillFrontmatter.run(&make_write_input(SKILL_PATH, content));
-        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
         assert!(r.message.unwrap().contains("@skills/other/SKILL.md"));
     }
 
@@ -2386,14 +2424,14 @@ mod tests {
     }
 
     #[test]
-    fn force_load_already_on_disk_stays_editable_but_a_new_one_blocks() {
+    fn force_load_already_on_disk_stays_editable_but_a_new_one_nudges() {
         let old =
             "---\nname: my-skill\ndescription: Use when testing\n---\nSee @skills/a/SKILL.md\n";
         let (_dir, path) = on_disk_skill(old);
         let ok = ValidateSkillFrontmatter.run(&make_edit(&path, "See", "Look at"));
         assert_eq!(ok.outcome, cadence_hooks_core::Outcome::Allow);
         let bad = ValidateSkillFrontmatter.run(&make_edit(&path, "See", "@skills/b/SKILL.md and"));
-        assert_eq!(bad.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(bad.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     // ---- #615: plugin agents ----
@@ -2534,7 +2572,7 @@ mod tests {
     }
 
     #[test]
-    fn project_agent_classifies_and_never_blocks_on_missing_frontmatter() {
+    fn project_agent_classifies_and_never_nudges_on_missing_frontmatter() {
         let (_q, project_path) = project_agent();
         assert_eq!(classify_path(&project_path), FileType::ProjectAgent);
         let r = ValidateSkillFrontmatter.run(&make_write_input(&project_path, "no frontmatter"));
@@ -2562,17 +2600,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_nested_provenance_in_frontmatter_blocks() {
+    fn plan_nested_provenance_in_frontmatter_nudges() {
         let bad = "---\nstatus: planned\nprovenance:\n  date: 2026-09-29\n---\n# Plan\n";
         let (o, m) = plan_verdict(bad);
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
         assert!(m.contains("provenance"), "{m}");
     }
 
     #[test]
-    fn plan_fenced_provenance_above_first_heading_blocks_but_body_docs_pass() {
+    fn plan_fenced_provenance_above_first_heading_nudges_but_body_docs_pass() {
         let bad = "---\nstatus: planned\n---\n\n```yaml\nprovenance:\n  date: x\n```\n\n# Plan\n";
-        assert_eq!(plan_verdict(bad).0, cadence_hooks_core::Outcome::Block);
+        assert_eq!(plan_verdict(bad).0, cadence_hooks_core::Outcome::Nudge);
         // Below the first heading a plan may document the rule.
         let doc = "---\nstatus: planned\n---\n# Plan\n\n```yaml\nprovenance:\n  date: x\n```\n";
         assert_eq!(plan_verdict(doc).0, cadence_hooks_core::Outcome::Allow);
@@ -2581,7 +2619,7 @@ mod tests {
     }
 
     #[test]
-    fn already_violating_plan_stays_editable_but_new_violation_blocks() {
+    fn already_violating_plan_stays_editable_but_new_violation_nudges() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("docs/plans")).unwrap();
         let path = as_hook_path(&dir.path().join("docs/plans/2026-09-29-x.md"));
@@ -2590,13 +2628,13 @@ mod tests {
         assert_eq!(classify_path(&path), FileType::Plan);
         let tick = ValidateSkillFrontmatter.run(&make_edit(&path, "- [ ] task", "- [x] task"));
         assert_eq!(tick.outcome, cadence_hooks_core::Outcome::Allow);
-        // Adding a different violation to the same file still blocks.
+        // Adding a different violation to the same file still nudges.
         let bad = ValidateSkillFrontmatter.run(&make_edit(
             &path,
             "status: planned",
             "status: planned\nprovenance:\n  date: x",
         ));
-        assert_eq!(bad.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(bad.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -2660,9 +2698,9 @@ mod tests {
         // (path, verdict on re-saving the legacy content)
         let cases = [
             (&regular, cadence_hooks_core::Outcome::Allow),
-            (&fifo, cadence_hooks_core::Outcome::Block),
-            (&link, cadence_hooks_core::Outcome::Block),
-            (&big, cadence_hooks_core::Outcome::Block),
+            (&fifo, cadence_hooks_core::Outcome::Nudge),
+            (&link, cadence_hooks_core::Outcome::Nudge),
+            (&big, cadence_hooks_core::Outcome::Nudge),
         ];
         for (path, want) in cases {
             let r = check_plan(&path.to_string_lossy(), legacy);
@@ -2676,9 +2714,9 @@ mod tests {
     }
 
     #[test]
-    fn plan_second_frontmatter_block_blocks() {
+    fn plan_second_frontmatter_block_nudges() {
         let bad = "---\nstatus: planned\n---\n---\ndate: x\n---\n# Plan\n";
-        assert_eq!(plan_verdict(bad).0, cadence_hooks_core::Outcome::Block);
+        assert_eq!(plan_verdict(bad).0, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -2772,7 +2810,7 @@ mod tests {
         assert_eq!(shrink.outcome, cadence_hooks_core::Outcome::Allow);
         let grow =
             ValidateSkillFrontmatter.run(&make_edit(&path, &long(cap + 76), &long(cap + 5000)));
-        assert_eq!(grow.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(grow.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -2820,7 +2858,7 @@ mod tests {
     #[test]
     fn n5_blank_line_before_continuation_still_counts_as_multiline() {
         let (o, m) = skill_verdict("description: Use when x\n\n  continued");
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
         assert!(m.contains("single YAML line"), "{m}");
     }
 
@@ -2843,15 +2881,15 @@ mod tests {
         let ok = "---\nstatus: planned\n---\n---\n\n# Plan\n\nprose\n---\n";
         assert_eq!(plan_verdict(ok).0, cadence_hooks_core::Outcome::Allow);
         let bad = "---\nstatus: planned\n---\n---\ndate: x\n---\n# Plan\n";
-        assert_eq!(plan_verdict(bad).0, cadence_hooks_core::Outcome::Block);
+        assert_eq!(plan_verdict(bad).0, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
     fn n9_description_key_with_space_before_colon_is_recognised() {
         let (o, _) = skill_verdict("description : >-\n  Use when x");
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
         let (o, _) = skill_verdict("description : Use when x\n\n  more");
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
     }
 
     // ---- CommonMark parser replaces the hand-rolled scan ----
@@ -2903,10 +2941,10 @@ mod tests {
         assert_eq!(plan_verdict(a).0, cadence_hooks_core::Outcome::Allow);
         // Key first, blank lines later: still a block (N2).
         let b = "---\nstatus: p\n---\n---\ndate: x\n\nmore: y\n---\n# Plan\n";
-        assert_eq!(plan_verdict(b).0, cadence_hooks_core::Outcome::Block);
+        assert_eq!(plan_verdict(b).0, cadence_hooks_core::Outcome::Nudge);
         // Comment then key: a block (N2).
         let c = "---\nstatus: p\n---\n---\n# note\ndate: x\n---\n# Plan\n";
-        assert_eq!(plan_verdict(c).0, cadence_hooks_core::Outcome::Block);
+        assert_eq!(plan_verdict(c).0, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -2914,7 +2952,7 @@ mod tests {
         let (o, _) = skill_verdict("description: Use when x\n  # a comment");
         assert_eq!(o, cadence_hooks_core::Outcome::Allow);
         let (o, _) = skill_verdict("description: Use when x\n  # a comment\n  real continuation");
-        assert_eq!(o, cadence_hooks_core::Outcome::Block);
+        assert_eq!(o, cadence_hooks_core::Outcome::Nudge);
     }
 
     // ---- third delta review: parser locates code, raw text is scanned ----
@@ -2969,7 +3007,7 @@ mod tests {
     #[test]
     fn n3_heading_inside_a_blockquote_is_not_the_first_heading() {
         let doc = "---\nstatus: p\n---\n> # quoted\n\n```yaml\nprovenance:\n  d: 1\n```\n";
-        assert_eq!(plan_verdict(doc).0, cadence_hooks_core::Outcome::Block);
+        assert_eq!(plan_verdict(doc).0, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]
@@ -2993,10 +3031,10 @@ mod tests {
         }
         // Through the check itself, as skill and as command.
         let r = ValidateSkillFrontmatter.run(&make_write_input(SKILL_PATH, &cases[0]));
-        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
         let r = ValidateSkillFrontmatter
             .run(&make_write_input("/repo/.claude/commands/c.md", &cases[2]));
-        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Block);
+        assert_eq!(r.outcome, cadence_hooks_core::Outcome::Nudge);
     }
 
     #[test]

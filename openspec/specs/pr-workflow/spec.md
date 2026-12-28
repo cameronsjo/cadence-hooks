@@ -164,11 +164,23 @@ At the end of the wait, `verify-pr-autoclose-wait` SHALL check each ref again an
 - **THEN** `verify-pr-autoclose-wait` closes nothing and exits 0
 
 ### Requirement: Merge preflight checklist
-`warn-gh-merge-preflight` (PreToolUse, Bash) SHALL nudge on every `gh pr merge` with a three-point checklist: check `isDraft` and run `gh pr ready` first, delete a worktree-checked-out branch remotely with `git push origin --delete <branch>` instead of `--delete-branch`, and verify `gh pr view <n> --json mergedAt,mergeCommit` before retrying a failed merge. It SHALL make no `git` or `gh` call and SHALL be silent on every other command, including `git merge`.
+`warn-gh-merge-preflight` (PreToolUse, Bash) SHALL nudge on the first `gh pr merge` an agent runs in a session with a three-point checklist: check `isDraft` and run `gh pr ready` first, delete a worktree-checked-out branch remotely with `git push origin --delete <branch>` instead of `--delete-branch`, and verify `gh pr view <n> --json mergedAt,mergeCommit` before retrying a failed merge. It SHALL make no `git` or `gh` call and SHALL be silent on every other command, including `git merge`.
 
 #### Scenario: Any merge
-- **WHEN** the command is `gh pr merge 5 --squash --delete-branch`
+- **WHEN** the first `gh pr merge` of the session is `gh pr merge 5 --squash --delete-branch`
 - **THEN** the hook nudges with the `gh pr merge preflight` checklist
+
+#### Scenario: Later merge by the same agent
+- **WHEN** the checklist has shown and the same agent runs another `gh pr merge` in that session
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Another agent
+- **WHEN** a subagent has seen the checklist and the main thread of the same session runs its first `gh pr merge`
+- **THEN** the hook nudges with the checklist
+
+#### Scenario: Session state not readable
+- **WHEN** the payload has no session id, or the session's marker cannot be written or is not a regular file, and `gh pr merge 5` runs twice
+- **THEN** the hook nudges both times
 
 ### Requirement: Unreviewed ready flip
 `warn-unreviewed-ready-flip` (PreToolUse, Bash) SHALL nudge on `gh pr ready` or `gh pr merge` when the PR head has no reviewed signal: an APPROVED review on that head by a human other than the author, or a review whose first line, untrimmed, is `<!-- cadence-review: <reviewer> head=<40-hex SHA> crit=0 imp=0 -->` naming the current head. It SHALL also nudge when a reviewer's latest decisive review is CHANGES_REQUESTED, naming the dismissal command.

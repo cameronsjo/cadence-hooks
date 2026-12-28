@@ -9,8 +9,7 @@ tool calls of one session per binary, and holds two rules:
 - first attempt: base and head agree on every row (any move either way fails);
 - second attempt: the only move allowed is BLOCK on base to ALLOW on head, on
   a row the base also blocked first time, and only for the confirm-tier
-  guards (enforce-worktree, guard-op-vault-scan, guard-held-close,
-  guard-container-rm).
+  guards (enforce-worktree, guard-op-vault-scan, guard-container-rm).
 
 A guard in NEW_ON_HEAD that the base binary does not have (its subcommand is
 unrecognized there) is scored against an allow-everywhere baseline instead:
@@ -58,7 +57,6 @@ from pathlib import Path
 CONFIRM_HOOKS = {
     "enforce-worktree",
     "guard-op-vault-scan",
-    "guard-held-close",
     "guard-container-rm",
 }
 TESTDATA = Path(__file__).resolve().parent / "testdata"
@@ -68,7 +66,6 @@ COMMANDS = TESTDATA / "confirm-tier-commands.txt"
 # entry is silently unused — delete both the entry and
 # `scripts/testdata/container-rm-expected-blocks.txt` then (cameronsjo/cadence-hooks#1668).
 NEW_ON_HEAD = {"guard-container-rm": TESTDATA / "container-rm-expected-blocks.txt"}
-HELD_LEDGER = "cameronsjo/cadence-ecosystem#354 cameronsjo/cadence#107\n"
 ORIGIN = "https://github.com/cameronsjo/cadence-ecosystem.git"
 # Path components a guard treats specially: `.claude` exempts enforce-worktree,
 # `cadence-hooks` exempts the secret guards' content checks.
@@ -110,7 +107,7 @@ def check_root(root: Path) -> None:
         )
 
 
-def setup(root: Path) -> tuple[Path, Path, Path]:
+def setup(root: Path) -> tuple[Path, Path]:
     primary = root / "primary"
     primary.mkdir()
     git(primary, "init", "-q", "-b", "main")
@@ -120,11 +117,9 @@ def setup(root: Path) -> tuple[Path, Path, Path]:
     git(primary, "commit", "-q", "-m", "init")
     wt = root / "wt"
     git(primary, "worktree", "add", "-q", "-b", "feat", str(wt))
-    ledger = root / "held.txt"
-    ledger.write_text(HELD_LEDGER)
     for sub in ("home", "tmpdir"):
         (root / sub).mkdir()
-    return primary, wt, ledger
+    return primary, wt
 
 
 def commands(path: Path = COMMANDS) -> list[str]:
@@ -197,12 +192,11 @@ def hook_env(root: Path, name: str) -> dict[str, str]:
 
 
 def compare(base_bin: str, head_bin: str, root: Path) -> int:
-    primary, wt, ledger = setup(root)
+    primary, wt = setup(root)
     envs = {name: hook_env(root, name) for name in ("base", "head")}
     bash_hooks = [
         ("enforce-worktree", ["guardrails", "enforce-worktree"]),
         ("guard-op-vault-scan", ["guardrails", "guard-op-vault-scan"]),
-        ("guard-held-close", ["cadence", "guard-held-close", "--ledger", str(ledger)]),
         ("git-safety", ["cadence", "git-safety"]),
         ("prevent-secret-writes", ["cadence", "prevent-secret-writes"]),
         ("guard-container-rm", ["guardrails", "guard-container-rm"]),

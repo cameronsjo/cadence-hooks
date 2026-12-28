@@ -100,6 +100,7 @@ mod doctor;
 mod group;
 mod hook_latency;
 mod migrate;
+mod orphan_sizes;
 mod registry;
 mod sigpipe;
 mod try_hook;
@@ -295,7 +296,7 @@ enum CadenceCommands {
     PreventSecretWrites,
     /// Block a git push that would publish a secret (pre-push scan)
     PreventSecretPush,
-    /// Enforce MEMORY.md line limits
+    /// Nudge on MEMORY.md line limits
     MemoryGuard,
     /// Block dangerous git operations
     GitSafety,
@@ -307,7 +308,7 @@ enum CadenceCommands {
     WarnOvershare,
     /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR
     NudgePolishBeforePr,
-    /// Block `gh issue close` against the HELD-issue ledger
+    /// Nudge on `gh issue close` against the HELD-issue ledger
     GuardHeldClose {
         /// Ledger file: whitespace-separated `owner/repo#N` entries
         /// (`CADENCE_DRAIN_HELD` overrides it when set)
@@ -316,6 +317,8 @@ enum CadenceCommands {
     },
     /// Block a work-identifiable term or credential token in an external post; nudge on internal harness vocabulary
     RedactExternalContent,
+    /// Nudge when a shell command writes or deletes the redaction term source
+    WarnTermSourceWrite,
     /// Mask secret values in Bash output before they reach the transcript
     RedactSecretOutput,
     /// Block a command that prints a bare secret value; ask before one feeds a consumer
@@ -453,7 +456,7 @@ enum GuardrailsCommands {
     WarnShellGateTraps,
     /// Warn about untracked files during git commit operations
     WarnUntracked,
-    /// Block direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
+    /// Nudge on direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
     GuardDotfiles,
     /// SessionStart report of CADENCE_BYPASS=1 or a CADENCE_DISABLE naming a protected guard
     EnforcementStatus,
@@ -661,7 +664,7 @@ enum SessionCommands {
     NudgePlanTick,
     /// Warn on gh pr ready/merge while the branch's plan is unreconciled (PreToolUse:Bash)
     WarnPlanReadyFlip,
-    /// Block ExitPlanMode on a plan with no settled Panel: line; nudge on other missing stanzas (PreToolUse:ExitPlanMode)
+    /// Nudge on ExitPlanMode when the plan has no settled Panel: line or lacks other stanzas (PreToolUse:ExitPlanMode)
     LintPlanShape,
     /// Mark a long idle gap ("6 hours later…") on the next prompt; opt-in via CADENCE_AFK_GAP=1 (UserPromptSubmit)
     NudgeAfkGap,
@@ -743,6 +746,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "nudge-polish-before-pr" => CadenceCommands::NudgePolishBeforePr,
             "guard-held-close" => CadenceCommands::GuardHeldClose { ledger: None },
             "redact-external-content" => CadenceCommands::RedactExternalContent,
+            "warn-term-source-write" => CadenceCommands::WarnTermSourceWrite,
             "redact-secret-output" => CadenceCommands::RedactSecretOutput,
             "guard-secret-dump" => CadenceCommands::GuardSecretDump,
             "platform-drift" => CadenceCommands::PlatformDrift { baseline: None },
@@ -895,6 +899,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             CadenceCommands::NudgePolishBeforePr => "nudge-polish-before-pr",
             CadenceCommands::GuardHeldClose { .. } => "guard-held-close",
             CadenceCommands::RedactExternalContent => "redact-external-content",
+            CadenceCommands::WarnTermSourceWrite => "warn-term-source-write",
             CadenceCommands::RedactSecretOutput => "redact-secret-output",
             CadenceCommands::GuardSecretDump => "guard-secret-dump",
             CadenceCommands::PlatformDrift { .. } => "platform-drift",
@@ -1111,6 +1116,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             CadenceCommands::RedactExternalContent => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::redact_external_content::RedactExternalContent),
+                pre,
+            ),
+            CadenceCommands::WarnTermSourceWrite => CheckPlan::new(
+                Box::new(cadence_hooks_cadence::warn_term_source_write::WarnTermSourceWrite),
                 pre,
             ),
             CadenceCommands::RedactSecretOutput => CheckPlan::new(

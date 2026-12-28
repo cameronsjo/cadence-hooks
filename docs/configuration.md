@@ -139,7 +139,7 @@ kept unprefixed because it's a cross-tool convention.
 | `CADENCE_EXTRA_HOSTS` | `guard-gh-write`, `guard-push-remote` (a nudge) | Self-hosted forge hosts that bare entries (`cameron`) should match in addition to the default host. **Weakens a protected guard** (`guard-gh-write`; for `guard-push-remote` it only moves which pushes get a nudge) |
 | `CADENCE_ISSUE_TRACKERS` | `warn-issue-tracker` | Comma-separated set of known ecosystem trackers (`owner/repo`) — replaces the default set (`cameronsjo/cadence`, `cameronsjo/cadence-hooks`, `cameronsjo/forgectl`, `cameronsjo/cadence-ecosystem`, plus its pre-rename alias `cameronsjo/claude-configurations`); the nudge fires only when an owned target is none of them, scoped to owners that appear in this set |
 | `CADENCE_ISSUE_TRACKER` | `warn-issue-tracker` | Legacy singular override — sets a single known tracker (`owner/repo`), replacing the default set. Superseded by `CADENCE_ISSUE_TRACKERS`; still honored when the plural is unset. Also moves the owner-scope for the nudge |
-| `CADENCE_GUARD_DOTFILES` | `guard-dotfiles` | Set to `1` to block direct edits to production dotfiles (clean no-op otherwise) |
+| `CADENCE_GUARD_DOTFILES` | `guard-dotfiles` | Set to `1` to nudge on direct edits to production dotfiles (clean no-op otherwise) |
 | `CADENCE_ALLOW_MAIN` | `warn-main-branch`, `enforce-worktree` | Set truthy (`1`/`true`/`yes`) in a repo's `.claude/settings.json` `env` block to mark a repo where `main` is the working branch by design (dotfiles, vaults, scratchpads) — silences the main-branch warning and exempts the repo from worktree enforcement. `enforce-worktree` resolves this from process env OR the *target* repo's own tracked `.claude/settings.json`/`settings.local.json` (`settings.local` overriding `settings`) — so a cross-repo mutation into a by-design-main repo is exempt even when that repo isn't the session root. A process-env value is **session-wide**: set in the session root's settings, it exempts every repo the session edits, not just the declaring one (#1242) — declare it per repo for anything narrower (see [Snoozing enforce-worktree](#snoozing-enforce-worktree)) |
 | `CADENCE_NO_ENFORCE_WORKTREE` | `enforce-worktree` | Set truthy (`1`/`true`/`yes`) to disable the primary-checkout block everywhere — the kill switch for the proving period; prefer `CADENCE_ALLOW_MAIN` per repo |
 | `CADENCE_SKIP_OVERSHARE_AUDIT` | `warn-overshare` | Set to `1` to skip the audit in repos that legitimately hold personal context (settable from any settings `env` block, like every other switch here) |
@@ -184,6 +184,23 @@ kept unprefixed because it's a cross-tool convention.
 A trusted repository's `.claude/settings.json` `env` block reaches every hook process and can set any variable above. Some of those weaken a protected guard (marked **Weakens a protected guard**), and `CADENCE_BYPASS=1` switches every guard off. `CADENCE_HOOKS_BIN` or `PATH` can replace the binary itself, so no check inside it runs to report the change. A `CADENCE_HOOKS_BIN` that is not an absolute path to an executable makes the wrapper inert: every hook exits 0. `HOME`, `CLAUDE_CONFIG_DIR` and child-process variables such as `GIT_CONFIG_*`, `GIT_DIR`, `XDG_CONFIG_HOME` and `GH_CONFIG_DIR` also change what the guards see.
 
 The control is Claude Code's folder-trust prompt: trusting a repository lets it turn these guards off. `enforcement-status` reports `CADENCE_BYPASS=1` and a refused `CADENCE_DISABLE` at session start so those two are visible, but it is not a defence against a hostile trusted repository. Decided 2026-09-28 (cameronsjo/cadence-hooks#1031, closed not planned).
+
+### Acknowledging `CADENCE_ALLOW_MAIN`
+
+`enforcement-status` also names every armed allow-switch at session start. In a repo that sets `CADENCE_ALLOW_MAIN` on purpose, list the folder in `~/.config/cadence/acknowledged-switches` to leave that one name out:
+
+```text
+# blank lines and # comments are ignored
+/Users/me/Projects/notes CADENCE_ALLOW_MAIN
+```
+
+- The path must be the session's own folder, absolute and with symlinks resolved. A nested folder or a linked worktree is not covered.
+- `CADENCE_ALLOW_MAIN` is the only switch an entry can name. Every other switch always reports.
+- The home folder comes from the account database, so a repo's settings cannot move the file with `HOME`. No variable replaces it.
+- A file that is a symlink, over 64 KiB, owned by another user, writable by group or others, or malformed on any line acknowledges nothing. On Windows the owner and mode cannot be checked, so the file has no effect there.
+- Only the file itself is checked. Its parent folders are not: a symlinked `~/.config` or `~/.config/cadence` is followed.
+
+`cadence-hooks doctor` lists the entries, says why a file was refused, and flags an entry whose folder is gone or resolves elsewhere. It also flags an entry whose folder's own settings do not set the switch; your user settings or shell may still set it, so check those before you remove the line.
 
 ### What a disable request resolves to
 
@@ -351,12 +368,12 @@ A confirmed retry of a blocked edit or commit writes this same snooze for 30 min
 
 ## Confirming a blocked action (the confirm tier)
 
-Four guards ask "are you sure?" instead of stopping the session: `enforce-worktree` (its primary-checkout block), `guard-op-vault-scan`, `guard-held-close` (its HELD-ledger block), and `guard-container-rm` (a `docker rm` or `docker container rm`). The first attempt blocks with the guard's reason and a line beginning `Are you sure?`. If the action is what the operator asked for, the model runs the same action again: that second attempt passes, once, and writes a `used` row with `kind: "confirmed"` to the bypass log. Nothing to configure; it works from a phone, where a settings edit or a terminal command does not.
+Three guards ask "are you sure?" instead of stopping the session: `enforce-worktree` (its primary-checkout block), `guard-op-vault-scan`, and `guard-container-rm` (a `docker rm` or `docker container rm`). The first attempt blocks with the guard's reason and a line beginning `Are you sure?`. If the action is what the operator asked for, the model runs the same action again: that second attempt passes, once, and writes a `used` row with `kind: "confirmed"` to the bypass log. Nothing to configure; it works from a phone, where a settings edit or a terminal command does not.
 
 The pass counts only for:
 
 - the same session (`session_id`) and the same agent (`agent_id`; a subagent shares its parent's session id, so its pass stays its own);
-- the same action. For an `enforce-worktree` Edit or Write that is the judged repo plus the edited file. For an `enforce-worktree` Bash commit, `guard-op-vault-scan`, `guard-held-close` and `guard-container-rm` it is the whole command, every segment, with only runs of spaces and tabs collapsed (beside the judged repo for `enforce-worktree`): the retry must be the same command, and the block's `Are you sure?` line says so. Any other difference (another pipe or commit message, an earlier `export` or `cd`, a link made in the command, an `op signin`, another `--account`, `--session` or `--vault`, an exported `GH_REPO`, another `--context` or `DOCKER_HOST`) is a new first attempt, so no way of choosing the identity, the repo or the checkout has to be recognized;
+- the same action. For an `enforce-worktree` Edit or Write that is the judged repo plus the edited file. For an `enforce-worktree` Bash commit, `guard-op-vault-scan` and `guard-container-rm` it is the whole command, every segment, with only runs of spaces and tabs collapsed (beside the judged repo for `enforce-worktree`): the retry must be the same command, and the block's `Are you sure?` line says so. Any other difference (another pipe or commit message, an earlier `export` or `cd`, a link made in the command, an `op signin`, another `--account`, `--session` or `--vault`, an exported `GH_REPO`, another `--context` or `DOCKER_HOST`) is a new first attempt, so no way of choosing the identity, the repo or the checkout has to be recognized;
 - ten minutes from the blocked attempt.
 
 The hook sees one command at a time, so an identity set by an earlier, separate command in the session (an exported variable, a prior sign-in) is not part of the key. Neither is an identity carried by a token in the environment. No repository is part of the `guard-container-rm` key either: a container is not in a repository, so the same command from another directory pairs, as for `guard-op-vault-scan`. That guard reads command text only, so a removal inside a script file, a request to the Docker API over its socket, or a command sent to another host (`ssh host 'docker rm …'`, which it allows) is not seen.
@@ -420,6 +437,7 @@ Every metrics file lives under the metrics directory (`CADENCE_METRICS_DIR`, els
 | `rollups/denials-daily.jsonl` | Per-day `denials` counts by hook, repo and decision, one row per (day, hook, repo, decision, segment), written before the segment is archived. Each row also names the moved byte range (`movedSha256`, `movedLen`: the hash and length of the segment's first bytes it covers), so a retry or a second move of the same segment rolls up only the rows past that range. |
 | `state/rotate.lock`, `state/rotate-manifest.json` | The run lock, and the record of a move in flight; a leftover manifest is finished or rolled back by the next run. |
 | `state/rotate.last-success`, `state/rotate.day` | The UTC time of the last complete run (`doctor` warns past 3 days), and the date of the last SessionStart attempt. |
+| `state/orphan-sizes.json` | The sizes of old plugin versions, remembered by `doctor` so it does not add them up on every run. Safe to delete: the next `doctor` measures them again. |
 | `state/quarantine-<YYYY-MM-DD>.json` | Host, per-file row counts and source sha256 of a quarantine run. Written on every real run, even one that moved nothing; its presence lets `denials` segments be archived. |
 
 **Rows with a non-UUID session id go to a side file.** Every writer that records a `sessionId` checks it: a value that is present but not a UUID sends the row to `<ledger>.testrows.jsonl`, so a hand-run probe does not skew the counts taken from the live ledger. A row with a null or absent `sessionId` stays in the live ledger, and `failopen.jsonl` keeps every row. The side file rotates at the same cap and is archived after 180 days like any other ledger, under the name `<ledger>.testrows`. A harness whose real session ids are not UUIDs has its rows there too: read them with `metrics cat <ledger> --include-test-rows`. Such a session still finds its own earlier commits there. The counts in `doctor` and the bypass summary leave side-file rows out, so with such a harness `doctor` and `warn-stale` can report a stream as stopped. For `warn-stale`, a write to a side file still shows that hooks are running.

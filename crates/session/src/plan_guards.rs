@@ -27,18 +27,20 @@
 //! untrusted committed text — everything rendered into a nudge is either
 //! static or passes [`crate::identity::sanitize_field`].
 //!
-//! A third check, the one guard here that can block:
+//! A third check, also advisory:
 //!
 //! - **`lint-plan-shape` (PreToolUse:ExitPlanMode).** The call-side
 //!   plan-shape gate (the plan-shape-gate plan, 2026-08-23). A top-level
-//!   `ExitPlanMode` whose plan carries no settled `Panel:` line is blocked
-//!   before the operator ever sees it — the persist-time lint
+//!   `ExitPlanMode` whose plan carries no settled `Panel:` line draws a nudge
+//!   at the call that presents it. It does not block: a plan shown too early
+//!   costs a second look, not one of the harms a block is for
+//!   (cameronsjo/cadence-hooks#1638). The persist-time lint
 //!   (cadence-hooks#675) runs at PostToolUse, after approval, so it could not
 //!   catch a harness-template plan (Context/Changes/Verification, no panel,
 //!   no alternatives, no checkbox tasks) presented unasked. A line settles
 //!   when it states an outcome; only a missing, pending, trivial or
-//!   unfilled-template line blocks ([`plan_scan::panel_line_settled`],
-//!   cameronsjo/cadence-hooks#1675). The block is static text carrying only
+//!   unfilled-template line nudges ([`plan_scan::panel_line_settled`],
+//!   cameronsjo/cadence-hooks#1675). The nudge is static text that leads with
 //!   the fix: the first `Panel:` line is the one judged, and the two
 //!   canonical shapes (`Panel: <seats> ran — …`, `Panel: none — <reason>`).
 //!   A settled `Panel:` line with other stanzas missing draws one nudge
@@ -47,9 +49,9 @@
 //!   produces a pre-panel draft by design — and every internal failure (no
 //!   plan text obtainable, unreadable plan-store file) allows (ADR-0001).
 //!   The gate enforces the artifact's *shape*, not that attune ran or that
-//!   the operator asked; those stay prose-governed — but both allow
-//!   outcomes (a stanza nudge, and a reminders-only nudge on a
-//!   template-shaped plan) carry two static presentation-time reminders:
+//!   the operator asked; those stay prose-governed — but every
+//!   outcome for a top-level plan (a `Panel:` nudge, a stanza nudge, and a
+//!   reminders-only nudge on a template-shaped plan) carries two static presentation-time reminders:
 //!   subagents stopped, operator asked to see the plan (the
 //!   presentation-reminders plan, 2026-08-26; deliberately not
 //!   telemetry-driven).
@@ -104,8 +106,8 @@ impl Check for WarnPlanReadyFlip {
     }
 }
 
-/// Block `ExitPlanMode` on a plan with no settled `Panel:` line; nudge on
-/// other missing template stanzas (the one blocking plan guard).
+/// Nudge on `ExitPlanMode` when the plan has no settled `Panel:` line or lacks
+/// other template stanzas.
 pub struct LintPlanShape;
 
 impl Check for LintPlanShape {
@@ -115,16 +117,16 @@ impl Check for LintPlanShape {
 
     fn run(&self, input: &HookInput) -> CheckResult {
         // Same defense-in-depth as `persist-plan-approval`: this fires on
-        // every top-level ExitPlanMode, and a panic here must allow, never
-        // block (ADR-0001).
+        // every top-level ExitPlanMode, and a panic here must allow
+        // (ADR-0001).
         std::panic::catch_unwind(|| run_lint_plan_shape(input))
             .unwrap_or_else(|_| CheckResult::allow())
     }
 }
 
-/// The in-band escape the block names: one line the operator (or Claude, on
+/// The in-band escape the nudge names: one line the operator (or Claude, on
 /// the operator's say-so) adds to the plan to assert no panel ran. Static
-/// text — the block message never carries matched plan content
+/// text — the message never carries matched plan content
 /// (cameronsjo/cadence-hooks#715).
 const PANEL_ESCAPE_TEMPLATE: &str = "Panel: none — <reason>";
 
@@ -156,8 +158,8 @@ pub fn run_lint_plan_shape(input: &HookInput) -> CheckResult {
         // ADR-0001 allow, but not a silent one (cameronsjo/cadence-hooks#1256
         // M-3): a `planFilePath` that yields no plan — outside
         // `<config_dir>/plans` (a user-configured plans directory, another
-        // CLAUDE_CONFIG_DIR) or unreadable inside it — means the one blocking
-        // plan guard judged nothing. Record it in `failopen.jsonl`.
+        // CLAUDE_CONFIG_DIR) or unreadable inside it — means the gate
+        // judged nothing. Record it in `failopen.jsonl`.
         // No plan text and no `planFilePath` at all is the same miss
         // (#1277 gate-2 m-3).
         log_unjudged(
@@ -216,38 +218,33 @@ fn plan_text(input: &HookInput) -> Option<String> {
         .and_then(crate::persist_plan::read_plan_store_file)
 }
 
-/// The pure decision: block on an unsettled `Panel:` line with the fix alone
-/// (the first-line rule and the two canonical shapes); nudge on a settled
-/// line with other stanzas missing; nudge just the presentation reminders on
-/// a template-shaped plan. Both allow paths carry both reminders; the block
-/// carries neither, since the re-call's allow nudge does.
+/// The pure decision, always a nudge: an unsettled `Panel:` line leads with the
+/// fix (the first-line rule and the two canonical shapes); a settled line with
+/// other stanzas missing names them; a template-shaped plan carries just the
+/// presentation reminders. Every outcome carries both reminders.
 fn judge_plan_shape(plan: &str) -> CheckResult {
-    let missing = plan_scan::missing_stanzas(plan);
-    if missing.is_empty() {
-        return CheckResult::nudge(format!(
-            "plan-shape gate: {SUBAGENTS_REMINDER} {OPERATOR_ASK_REMINDER}"
-        ));
-    }
+    let mut missing = plan_scan::missing_stanzas(plan);
+    let mut parts = Vec::new();
     if missing.contains(&plan_scan::PANEL_STANZA) {
-        // Only the `Panel:` line blocks, and the block carries the fix alone:
-        // the other stanzas, the template pointer and both presentation
-        // reminders come back on the re-call's allow nudge, so repeating them
-        // here only lengthens the round trip (cameronsjo/cadence-hooks#1675).
-        // The other stanzas are never called mandatory (cadence-hooks#1019).
         // Naming the first-line rule keeps a fix from appending a second
-        // `Panel:` line under the unsettled one, which would block again.
-        return CheckResult::block(format!(
-            "plan-shape gate: no settled Panel: line (the first Panel: line is the one \
-             judged; replace it, don't add another). Then re-call ExitPlanMode. \
-             Panel ran: `{PANEL_RAN_TEMPLATE}`. No panel: `{PANEL_ESCAPE_TEMPLATE}`."
+        // `Panel:` line under the unsettled one, which would nudge again.
+        parts.push(format!(
+            "no settled Panel: line (the first Panel: line is the one judged; replace it, \
+             don't add another). Panel ran: `{PANEL_RAN_TEMPLATE}`. No panel: \
+             `{PANEL_ESCAPE_TEMPLATE}`."
+        ));
+        missing.retain(|stanza| *stanza != plan_scan::PANEL_STANZA);
+    }
+    if !missing.is_empty() {
+        // Never called mandatory (cadence-hooks#1019).
+        parts.push(format!(
+            "plan lacks {} — advisory, from {}.",
+            missing.join(", "),
+            plan_scan::TEMPLATE_POINTER
         ));
     }
-    CheckResult::nudge(format!(
-        "plan-shape gate: plan lacks {} — advisory, from {}. {SUBAGENTS_REMINDER} \
-         {OPERATOR_ASK_REMINDER}",
-        missing.join(", "),
-        plan_scan::TEMPLATE_POINTER
-    ))
+    parts.push(format!("{SUBAGENTS_REMINDER} {OPERATOR_ASK_REMINDER}"));
+    CheckResult::nudge(format!("plan-shape gate: {}", parts.join(" ")))
 }
 
 pub fn run_nudge_plan_tick(input: &HookInput) -> CheckResult {
@@ -854,48 +851,35 @@ mod tests {
 
     // --- judge_plan_shape message pins ---
 
-    /// The block text pinned whole: the fix alone (cameronsjo/cadence-hooks#1675).
-    const BLOCK_MESSAGE: &str = "plan-shape gate: no settled Panel: line (the first Panel: \
-        line is the one judged; replace it, don't add another). Then re-call ExitPlanMode. \
+    /// What an unsettled `Panel:` line opens the nudge with, pinned whole: the
+    /// fix first (cameronsjo/cadence-hooks#1675).
+    const PANEL_FIX: &str = "plan-shape gate: no settled Panel: line (the first Panel: \
+        line is the one judged; replace it, don't add another). \
         Panel ran: `Panel: <seats> ran — N findings, M folded in, K declined`. \
-        No panel: `Panel: none — <reason>`.";
+        No panel: `Panel: none — <reason>`. ";
 
     #[test]
-    fn plan_shape_block_message_is_the_fix_alone() {
+    fn an_unsettled_panel_line_nudges_with_the_fix_first() {
         let r = judge_plan_shape("# T\n\nprose only\n");
-        assert_eq!(r.outcome, Outcome::Block);
+        assert_eq!(r.outcome, Outcome::Nudge);
         let msg = r.message.unwrap();
-        assert_eq!(msg, BLOCK_MESSAGE);
-        // What moved off the block: it returns on the re-call's allow nudge.
-        for gone in [
-            SUBAGENTS_REMINDER,
-            OPERATOR_ASK_REMINDER,
-            "Also missing",
-            "shift-tab",
-            "honor",
-            "mandatory",
-            "a ## Loop section",
-        ] {
-            assert!(!msg.contains(gone), "the block drops {gone:?}: {msg}");
-        }
+        let rest = msg.strip_prefix(PANEL_FIX).expect("the fix leads");
+        assert!(rest.starts_with("plan lacks a"), "{rest}");
+        assert!(!rest.contains("Panel:"), "the line is named once: {rest}");
+        assert!(rest.contains("a ## Loop section") && rest.contains("— advisory, from "));
+        assert!(rest.contains(SUBAGENTS_REMINDER) && rest.contains(OPERATOR_ASK_REMINDER));
     }
 
     #[test]
-    fn plan_shape_block_is_the_same_whatever_else_is_missing() {
-        // Panel: alone missing, Panel: + Loop missing, Panel: + Workarounds
-        // missing: one static block, no stanza list riding along.
-        let strip =
-            |p: String| p.replace("Panel: r ran — 1 finding, 1 folded in, 0 declined\n\n", "");
-        for plan in [
-            strip(plan_scan::TEMPLATE_SHAPED_PLAN.to_string()),
-            strip(plan_scan::template_shaped_plan_without_loop()),
-            strip(plan_scan::template_shaped_plan_without_concessions()),
-            "# T\n\nPanel: pending — seats queued\n".to_string(),
-        ] {
-            let r = judge_plan_shape(&plan);
-            assert_eq!(r.outcome, Outcome::Block, "{plan:?}");
-            assert_eq!(r.message.as_deref(), Some(BLOCK_MESSAGE), "{plan:?}");
-        }
+    fn only_the_panel_line_missing_nudges_with_the_fix_and_the_reminders() {
+        let plan = plan_scan::TEMPLATE_SHAPED_PLAN
+            .replace("Panel: r ran — 1 finding, 1 folded in, 0 declined\n\n", "");
+        let r = judge_plan_shape(&plan);
+        assert_eq!(r.outcome, Outcome::Nudge);
+        assert_eq!(
+            r.message.unwrap(),
+            format!("{PANEL_FIX}{SUBAGENTS_REMINDER} {OPERATOR_ASK_REMINDER}")
+        );
     }
 
     #[test]
