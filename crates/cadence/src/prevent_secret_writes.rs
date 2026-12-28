@@ -631,8 +631,9 @@ fn find_writes(args: &[String]) -> bool {
 /// The file a Write or Edit call names, when the repository's published
 /// exceptions list names it too (#1905).
 ///
-/// Only these two tools, by their own names, and only by absolute path, as
-/// they send it. Then the guard reads the exact new text. An MCP file tool can
+/// Only calls that arrive as `Write` or `Edit` (Claude's own, and Antigravity's
+/// as its adapter maps them), and only by absolute path. Then the guard reads
+/// the exact new text. An MCP file tool can
 /// carry its text in fields the guard does not know, or write to another
 /// repository, and a shell command often does not show the text at all
 /// (`sops -d s.yaml | tee x.env`), so those keep blocking.
@@ -650,6 +651,9 @@ fn adds_only_plain_lines(input: &HookInput, file: &Path) -> bool {
     else {
         return false;
     };
+    if !changes_one_known_place(input, file) {
+        return false;
+    }
     // The lines of the whole resulting document, so an edit of a value alone
     // still shows the setting's name.
     let added = new_lines(&document, file);
@@ -660,6 +664,26 @@ fn adds_only_plain_lines(input: &HookInput, file: &Path) -> bool {
             .iter()
             .any(|(text, _)| !new_lines(text, file).is_empty());
     !unmatched && !adds_a_secret(&added)
+}
+
+/// Does this call change only text the guard can place in the file? Claude's
+/// own Edit replaces one text, found once or everywhere. The Antigravity
+/// adapter also sends its edits as `Edit`, and those can hold several parts, of
+/// which one may not match, or change a later copy of a repeated text, under
+/// another setting's name than the first copy the guard would judge.
+fn changes_one_known_place(input: &HookInput, file: &Path) -> bool {
+    let Some(call) = input.tool_input.as_ref() else {
+        return false;
+    };
+    let repeated = call.old_string.as_deref().is_some_and(|old| {
+        !old.is_empty()
+            && read_untrusted_config(file)
+                .unwrap_or_default()
+                .matches(old)
+                .nth(1)
+                .is_some()
+    });
+    call.edits.is_none() && (!repeated || call.replace_all == Some(true))
 }
 
 /// Would this text, added to a listed file, put a secret in it? True for a
@@ -682,30 +706,15 @@ fn adds_a_secret(text: &str) -> bool {
         })
 }
 
-/// Is this setting named for a secret? Whole words count, not parts of them:
+/// Is this setting named for a secret? Whole words count, singular or plural
+/// and split at `_` or a capital (`clientSecretValue`), not parts of them:
 /// `CERT_MANAGER` and `AUTHENTIK_PORT` are pins, and so is any name that ends
 /// in a version or digest word (`KEY_VERSION`, `TOKEN_SHA256`).
 fn is_secret_setting(name: &str) -> bool {
     const SECRET: &[&str] = &[
-        "auth",
-        "pw",
-        "pwd",
-        "pat",
-        "cred",
-        "creds",
-        "salt",
-        "cookie",
-        "webhook",
-        "dsn",
-        "jwt",
-        "passcode",
-        "passphrase",
-        "keys",
-        "tokens",
-        "passwords",
-        "credentials",
+        "auth", "pw", "pwd", "pat", "cred", "salt", "cookie", "webhook", "dsn", "jwt", "passcode",
     ];
-    // Often joined to the end of another word (`PGPASSWORD`, `accessKey`).
+    // Often joined to the end of another word (`PGPASSWORD`, `accesskey`).
     const SECRET_ENDINGS: &[&str] = &[
         "key",
         "pass",
@@ -719,23 +728,50 @@ fn is_secret_setting(name: &str) -> bool {
         "credential",
     ];
     const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey"];
+    // Software named for the secrets it manages, so its pin is no secret.
+    const PRODUCTS: &[&str] = &["external_secrets", "sealed_secrets"];
     // As the last word only: `IMAGE_PULL_SECRET` is a secret.
     const PIN_ENDINGS: &[&str] = &[
         "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
         "rev", "image", "chart", "repo",
     ];
-    let name = name.to_lowercase();
-    !name
+    static CAPITAL: LazyLock<Regex> = LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").unwrap());
+    let is_secret_word = |word: &str| {
+        let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        let singular = word.strip_suffix('s').unwrap_or(word);
+        [word, singular]
+            .iter()
+            .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+    };
+    let split = CAPITAL.replace_all(name, "${1}_$2").to_lowercase();
+    if split
         .rsplit('_')
         .next()
         .is_some_and(|w| PIN_ENDINGS.contains(&w))
-        && name
-            .split('_')
-            .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
-            .any(|w| {
-                !NOT_SECRET.contains(&w)
-                    && (SECRET.contains(&w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
-            })
+    {
+        return false;
+    }
+    let lower = name.to_lowercase();
+    let own_words = PRODUCTS
+        .iter()
+        .find_map(|product| {
+            let rest = lower.strip_prefix(product)?;
+            (rest.is_empty() || rest.starts_with('_')).then(|| &name[product.len()..])
+        })
+        .unwrap_or(name);
+    own_words
+        .split('_')
+        .filter(|chunk| {
+            let chunk = chunk.to_lowercase();
+            !NOT_SECRET.contains(&chunk.trim_end_matches(|c: char| c.is_ascii_digit()))
+        })
+        .any(|chunk| {
+            CAPITAL
+                .replace_all(chunk, "${1}_$2")
+                .to_lowercase()
+                .split('_')
+                .any(is_secret_word)
+        })
 }
 
 /// The lines of `added` that `file` does not hold yet. A Write repeats the
@@ -1534,7 +1570,9 @@ mod tests {
         use crate::secret_name_exceptions::EXCEPTIONS_FILE;
         use crate::secret_name_exceptions::fixtures::{PINS, PINS_BODY, fixture, write};
         use cadence_hooks_core::Outcome;
-        use cadence_hooks_core::test_builders::{make_bash_with_cwd, make_edit, make_write};
+        use cadence_hooks_core::test_builders::{
+            make_bash_with_cwd, make_edit, make_multi_edit, make_write,
+        };
 
         fn outcome(input: &HookInput) -> Outcome {
             SecretWritesGuard { detect: || false }.run(input).outcome
@@ -1647,6 +1685,26 @@ mod tests {
         }
 
         #[test]
+        fn an_edit_the_guard_cannot_place_blocks() {
+            let fx = fixture(&[(PINS, PINS_BODY), (EXCEPTIONS_FILE, &format!("{PINS}\n"))]);
+            let path = fx.work.join(PINS);
+            let path = path.to_str().unwrap();
+            write(&fx.work, &[(PINS, "A=old\nDB_PASSWORD=old\n")]);
+            // Antigravity can point this at the second `old`.
+            let mut edit = make_edit(path, "old", "hunter2");
+            assert_eq!(outcome(&edit), Outcome::Block);
+            // Everywhere: the guard sees the password line change.
+            edit.tool_input.as_mut().unwrap().replace_all = Some(true);
+            assert_eq!(outcome(&edit), Outcome::Block);
+            write(&fx.work, &[(PINS, "A=old\nB=old\n")]);
+            assert_eq!(outcome(&edit), Outcome::Allow);
+            // Several parts, sent as `Edit`; the second does not match.
+            let mut parts = make_multi_edit(path, &[("A=old", "A=2"), ("C=1", "API_KEY=hunter2")]);
+            parts.tool_name = Some("Edit".into());
+            assert_eq!(outcome(&parts), Outcome::Block);
+        }
+
+        #[test]
         fn pins_are_not_secret_settings() {
             for pin in [
                 "KEYCLOAK_VERSION=1",
@@ -1659,6 +1717,9 @@ mod tests {
                 "COMPASS=1",
                 "VALKEY=1",
                 "EXTERNAL_SECRETS=1",
+                "SEALED_SECRETS_PORT=1",
+                "clientSecretVersion=1",
+                "ACCESS_LOG=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
             ] {
@@ -1676,6 +1737,14 @@ mod tests {
                 "HELM_REPO_PASSWORD",
                 "IMAGE_PULL_SECRET",
                 "GH_PAT",
+                "CLIENT_SECRETS",
+                "APP_SECRETS",
+                "APIKEYS",
+                "AUTHTOKENS",
+                "DB_CREDS",
+                "clientSecretValue",
+                "EXTERNAL_SECRETS_TOKEN",
+                "MY_EXTERNAL_SECRETS",
             ] {
                 assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
             }

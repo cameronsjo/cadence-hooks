@@ -16,10 +16,14 @@
 - **THEN** the hook blocks, and the message names `.cadence/secret-name-exceptions`
 
 ### Requirement: A secret going into a listed file blocks
-A Write or Edit of a listed file MUST keep the block when a line it adds or changes holds a live credential value, a URL with a login in it, or a setting named like a secret. A name that ends in a version or digest word is a pin, not a secret.
+A Write or Edit of a listed file MUST keep the block when a line it adds or changes holds a live credential value, a URL with a login in it, or a setting named like a secret, singular or plural. A name that ends in a version or digest word is a pin, not a secret. An edit in several parts, or of a text the file repeats, MUST block too unless it replaces every copy.
 
 #### Scenario: Password added
 - **WHEN** the Edit tool adds `DB_PASSWORD=hunter2` to a listed file, or changes only the value of one already there
+- **THEN** the hook blocks
+
+#### Scenario: Plural or joined secret name
+- **WHEN** the Edit tool adds `CLIENT_SECRETS=hunter2` or `clientSecretValue=hunter2` to a listed file
 - **THEN** the hook blocks
 
 #### Scenario: Pin with a secret word in it
