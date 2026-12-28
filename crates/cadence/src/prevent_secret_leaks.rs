@@ -37,10 +37,10 @@ use std::sync::LazyLock;
 static VAR_EXPANSION_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)").expect("var pattern compiles"));
 
-/// A redirection that throws stdout away: `>/dev/null` or `1> /dev/null`, not
-/// `2>/dev/null`.
+/// A redirection that throws stdout away: `>/dev/null`, `1> /dev/null` or
+/// `>&/dev/null`, not `2>/dev/null`.
 static STDOUT_DISCARDED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^0-9>]|\s1)>>?\s*/dev/null").expect("discard pattern compiles")
+    Regex::new(r"(?:^|[^0-9>]|\s1)>[>&]?\s*/dev/null").expect("discard pattern compiles")
 });
 
 /// Wrapper words that run their argument as the command without reading
@@ -4982,6 +4982,7 @@ mod tests {
             "declare -p API_TOKEN >/dev/null 2>&1",
             "declare -p API_TOKEN > /dev/null",
             "declare -p API_TOKEN 1>/dev/null",
+            "declare -p API_TOKEN >&/dev/null",
             "declare -p API_TOKEN &>/dev/null && echo set",
             "declare -x API_TOKEN=abc",
             "declare -x API_TOKEN",
