@@ -158,8 +158,9 @@ pub(crate) fn listing_hint(name: &str) -> String {
             "\nIf this file holds only public values (versions, digests), add its \
              repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. An existing \
              listed file can be changed with the Edit tool (not a shell command) when the change \
-             adds no secret, and read while it matches the pushed copy: after a local edit, push \
-             it first. In a shell, read it by its absolute path in a command of its own."
+             adds no secret, and read while it matches the copy on the remote default branch: a \
+             local edit has to be merged there and fetched first. In a shell, read it by its \
+             absolute path in a command of its own."
         )
     } else {
         String::new()
