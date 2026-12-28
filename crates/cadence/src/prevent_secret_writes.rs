@@ -736,10 +736,6 @@ fn is_secret_setting(name: &str) -> bool {
         "public_key",
         "cache_key_prefix",
         "max_tokens",
-        // Split at an odd capital (`ValKey`).
-        "val_key",
-        "by_pass",
-        "com_pass",
     ];
     // As the last word only: `IMAGE_PULL_SECRET` is a secret.
     const PIN_ENDINGS: &[&str] = &[
@@ -755,7 +751,19 @@ fn is_secret_setting(name: &str) -> bool {
                 .iter()
                 .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
     };
-    let words = CAPITAL.replace_all(name, "${1}_$2").to_lowercase();
+    // `ValKey` is one word, while `COM_PASS` and `githubComPass` are not.
+    let words = name
+        .split('_')
+        .map(|chunk| {
+            let lower = chunk.to_lowercase();
+            if NOT_SECRET.contains(&lower.trim_end_matches(|c: char| c.is_ascii_digit())) {
+                lower
+            } else {
+                CAPITAL.replace_all(chunk, "${1}_$2").to_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("_");
     if words
         .rsplit('_')
         .next()
@@ -1739,7 +1747,7 @@ mod tests {
                 "MAX_TOKENS=1",
                 "MONKEYS=1",
                 "WEB_HOOK_PORT=1",
-                "ValKey_PORT=1",
+                "ValKey8_PORT=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
             ] {
@@ -1769,6 +1777,9 @@ mod tests {
                 "REDIS_CACHE_KEY",
                 "PUBLIC_EXTERNAL_SECRETS_KEY",
                 "ValKeyToken",
+                "EXAMPLE_COM_PASS",
+                "githubComPass",
+                "VAL_KEY",
             ] {
                 assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
             }

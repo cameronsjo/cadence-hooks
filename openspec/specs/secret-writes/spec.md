@@ -88,7 +88,7 @@ A Write or Edit to `.envrc` SHALL be allowed when the resulting document (for Ed
 - **THEN** the hook blocks, and the message names `.cadence/secret-name-exceptions`
 
 ### Requirement: A secret going into a listed file blocks
-A Write or Edit of a listed file MUST keep the block when a line it adds or changes holds a live credential value, a URL with a login in it, or a setting named like a secret, singular or plural. A name that ends in a version or digest word is a pin, not a secret, and so is the name of software that manages secrets, a public key or a token limit. An edit in several parts MUST block too, and so MUST an edit of a text the file repeats unless it replaces every copy.
+A Write or Edit of a listed file MUST keep the block when a line it adds or changes holds a live credential value, a URL with a login in it, or a setting named like a secret, singular or plural. A name that ends in a version or digest word is a pin, not a secret, and so is the name of software that manages secrets, `PUBLIC_KEY`, `CACHE_KEY_PREFIX` or `MAX_TOKENS`. An edit in several parts MUST block too, and so MUST an edit of a text the file repeats unless it replaces every copy.
 
 #### Scenario: Password added
 - **WHEN** the Edit tool adds `DB_PASSWORD=hunter2` to a listed file, or changes only the value of one already there
