@@ -12,11 +12,16 @@
 //! 3. **A failed `gh pr merge` may have merged anyway** — always verify with
 //!    `gh pr view <n> --json mergedAt,mergeCommit` before retrying or assuming
 //!    failure.
+//!
+//! The text never changes, so it shows once per session per agent
+//! (cadence-hooks#2053). A session whose state cannot be read or written gets
+//! it every time.
 
+use cadence_hooks_core::markers::{marker_dir_is_private, session_marker, write_marker};
 use cadence_hooks_core::shell::{gh_pr_subcommand, pr_flip_segments};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 
-/// Nudges a pre-flight checklist on `gh pr merge`.
+/// Nudges a pre-flight checklist on an agent's first `gh pr merge` of a session.
 pub struct WarnGhMergePreflight;
 
 /// Returns true if `command` contains a `gh pr merge` token sequence.
@@ -33,6 +38,30 @@ fn is_gh_pr_merge(command: &str) -> bool {
         .any(|tokens| gh_pr_subcommand(tokens) == Some("merge"))
 }
 
+/// The marker kind of one agent's checklist in one session.
+const REMINDED_MARKER_KIND: &str = "merge-preflight-reminded";
+
+/// Has this agent of this session seen the checklist? When not, that is
+/// recorded, since the caller is about to show it.
+///
+/// Every doubt is `false`, which reminds: no session id, a marker directory
+/// another user could plant files in, or a marker that cannot be read or
+/// written.
+fn already_reminded(input: &HookInput) -> bool {
+    if input.session_id().is_none_or(|id| id.trim().is_empty()) || !marker_dir_is_private() {
+        return false;
+    }
+    // A subagent's reminder reaches the subagent, not the main thread.
+    let marker = session_marker(input, REMINDED_MARKER_KIND, input.agent_id());
+    // A regular file only: anything else squatting the name is no record.
+    if std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+        return true;
+    }
+    // A failed write costs a repeated reminder, never a missed one.
+    let _ = write_marker(&marker, "");
+    false
+}
+
 impl Check for WarnGhMergePreflight {
     fn name(&self) -> &str {
         "warn-gh-merge-preflight"
@@ -43,7 +72,7 @@ impl Check for WarnGhMergePreflight {
             return CheckResult::allow();
         };
 
-        if !is_gh_pr_merge(command) {
+        if !is_gh_pr_merge(command) || already_reminded(input) {
             return CheckResult::allow();
         }
 
@@ -184,6 +213,65 @@ mod tests {
             msg.contains("worktree"),
             "nudge should mention the worktree/--delete-branch gotcha: {msg}"
         );
+    }
+
+    // --- once per session per agent ---
+
+    use cadence_hooks_core::test_builders::with_marker_dir;
+
+    fn in_session(sid: &str, agent: Option<&str>, command: &str) -> Outcome {
+        let mut input = make_bash(command);
+        input.session_id = Some(sid.into());
+        input.agent_id = agent.map(Into::into);
+        WarnGhMergePreflight.run(&input).outcome
+    }
+
+    #[test]
+    fn the_checklist_shows_once_per_session_per_agent() {
+        let markers = tempfile::tempdir().unwrap();
+        with_marker_dir(markers.path(), || {
+            // Another command never uses the reminder up.
+            assert_eq!(in_session("s", None, "gh pr view 5"), Outcome::Allow);
+            assert_eq!(in_session("s", None, "gh pr merge 5"), Outcome::Nudge);
+            assert_eq!(in_session("s", None, "gh pr merge 6 -s"), Outcome::Allow);
+            for agent in ["sub-1", "sub-2"] {
+                let at = || in_session("s", Some(agent), "gh pr merge 5");
+                assert_eq!(at(), Outcome::Nudge, "{agent}");
+                assert_eq!(at(), Outcome::Allow, "{agent}");
+            }
+            assert_eq!(in_session("s2", None, "gh pr merge 5"), Outcome::Nudge);
+        });
+    }
+
+    #[test]
+    fn unreadable_session_state_shows_the_checklist_every_time() {
+        let markers = tempfile::tempdir().unwrap();
+        // The marker base is a file, so no marker can be read or written.
+        let base = markers.path().join("not-a-dir");
+        std::fs::write(&base, "").unwrap();
+        with_marker_dir(&base, || {
+            for _ in 0..2 {
+                assert_eq!(in_session("s", None, "gh pr merge 5"), Outcome::Nudge);
+            }
+        });
+        with_marker_dir(markers.path(), || {
+            // No session id: nothing to key the record on.
+            for sid in ["", "  "] {
+                for _ in 0..2 {
+                    assert_eq!(in_session(sid, None, "gh pr merge 5"), Outcome::Nudge);
+                }
+            }
+            // A directory squats the marker's name: there, but no record.
+            assert_eq!(in_session("s", None, "gh pr merge 5"), Outcome::Nudge);
+            for entry in std::fs::read_dir(cadence_hooks_core::markers::marker_dir()).unwrap() {
+                let path = entry.unwrap().path();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            for _ in 0..2 {
+                assert_eq!(in_session("s", None, "gh pr merge 5"), Outcome::Nudge);
+            }
+        });
     }
 
     // --- edge cases ---

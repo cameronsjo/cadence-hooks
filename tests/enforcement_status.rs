@@ -117,6 +117,51 @@ fn a_disable_naming_only_retired_hooks_reports_no_enforcement_row() {
     assert_no_enforcement_row(&run(None, Some("retired-hook,retired-check")));
 }
 
+/// #2053: the acknowledgement file is found through the account database, so a
+/// repository that redirects `HOME` and the other folder variables at a list it
+/// ships still gets the warning.
+#[test]
+fn a_redirected_home_cannot_acknowledge_allow_main() {
+    let home = tempfile::tempdir().expect("temp home");
+    let root = home.path().canonicalize().expect("resolved home");
+    let config = root.join(".config/cadence");
+    std::fs::create_dir_all(&config).expect("config dir");
+    std::fs::write(
+        config.join("acknowledged-switches"),
+        format!("{} CADENCE_ALLOW_MAIN\n", root.display()),
+    )
+    .expect("list");
+    let payload = serde_json::json!({
+        "session_id": "enforcement-status-e2e",
+        "hook_event_name": "SessionStart",
+        "source": "startup",
+        "cwd": root,
+    })
+    .to_string();
+    let mut child = support::cadence_hooks()
+        .args(["guardrails", "enforcement-status"])
+        .env("CADENCE_METRICS_DIR", scratch_metrics_dir())
+        .env("CADENCE_ALLOW_MAIN", "true")
+        .env("HOME", &root)
+        .env("USERPROFILE", &root)
+        .env("XDG_CONFIG_HOME", root.join(".config"))
+        .env("CLAUDE_CONFIG_DIR", root.join(".claude"))
+        .env("CLAUDE_PROJECT_DIR", &root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to execute binary");
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(payload.as_bytes())
+        .expect("write payload");
+    let context = context_of(&child.wait_with_output().expect("binary exits"));
+    assert!(context.contains("CADENCE_ALLOW_MAIN"), "{context}");
+}
+
 /// #963: an unprotected disable is not a refusal, but it is an armed switch a
 /// repo may have set, so the armed-switch line names it with its value.
 #[test]

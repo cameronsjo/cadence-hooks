@@ -316,6 +316,10 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
         "guardrails warn-post-provenance",
         "cameronsjo/cadence-hooks#1966: cadence-guardrails wiring PR",
     ),
+    (
+        "cadence warn-term-source-write",
+        "cameronsjo/cadence-hooks#1778: cadence wiring PR",
+    ),
 ];
 
 /// Bash-matcher hooks that intentionally inspect every command (no `if` filter).
