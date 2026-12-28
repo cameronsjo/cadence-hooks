@@ -3531,7 +3531,7 @@ fn bash_leaks_secrets(
 /// `path`) — NOT [`HookInput::file_path`], whose normalization strips trailing
 /// whitespace, converts backslashes, and removes null bytes. The carve-out must
 /// classify the exact file the Read/Grep tool opens, not a normalized sibling.
-fn raw_file_path(input: &HookInput) -> Option<&str> {
+pub(crate) fn raw_file_path(input: &HookInput) -> Option<&str> {
     let ti = input.tool_input.as_ref()?;
     ti.file_path.as_deref().or(ti.path.as_deref())
 }

@@ -8,5 +8,5 @@
 
 ## 2. Docs
 
-- [x] 2.1 Stage the CHANGELOG.md bullet under [Unreleased]
+- [x] 2.1 Add the changelog entry file in `changes/`
 - [x] 2.2 Archive the change in this PR
