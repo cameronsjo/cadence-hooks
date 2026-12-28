@@ -725,9 +725,18 @@ fn is_secret_setting(name: &str) -> bool {
         "token",
         "credential",
     ];
-    const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey"];
-    // Software named for the secrets it manages, so its pin is no secret.
-    const PRODUCTS: &[&str] = &["external_secrets", "sealed_secrets"];
+    const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey", "monkey", "monkeys"];
+    // Whole phrases that name no secret: software named for the secrets it
+    // manages, and keys and tokens that are public or counted.
+    const NOT_SECRET_PHRASES: &[&str] = &[
+        "external_secrets",
+        "sealed_secrets",
+        "secrets_operator",
+        "secrets_store",
+        "public_key",
+        "cache_key",
+        "max_tokens",
+    ];
     // As the last word only: `IMAGE_PULL_SECRET` is a secret.
     const PIN_ENDINGS: &[&str] = &[
         "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
@@ -742,35 +751,25 @@ fn is_secret_setting(name: &str) -> bool {
                 .iter()
                 .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
     };
-    let split = CAPITAL.replace_all(name, "${1}_$2").to_lowercase();
-    if split
+    // `webHook` is one word however it is spelled.
+    let words = CAPITAL
+        .replace_all(name, "${1}_$2")
+        .to_lowercase()
+        .replace("web_hook", "webhook");
+    if words
         .rsplit('_')
         .next()
         .is_some_and(|w| PIN_ENDINGS.contains(&w))
     {
         return false;
     }
-    let lower = name.to_lowercase();
-    let own_words = PRODUCTS
+    NOT_SECRET_PHRASES
         .iter()
-        .find_map(|product| {
-            let rest = lower.strip_prefix(product)?;
-            (rest.is_empty() || rest.starts_with('_')).then(|| &name[product.len()..])
+        .fold(format!("_{words}_"), |rest, phrase| {
+            rest.replace(&format!("_{phrase}_"), "_")
         })
-        .unwrap_or(name);
-    own_words
         .split('_')
-        .filter(|chunk| {
-            let chunk = chunk.to_lowercase();
-            !NOT_SECRET.contains(&chunk.trim_end_matches(|c: char| c.is_ascii_digit()))
-        })
-        .any(|chunk| {
-            CAPITAL
-                .replace_all(chunk, "${1}_$2")
-                .to_lowercase()
-                .split('_')
-                .any(is_secret_word)
-        })
+        .any(is_secret_word)
 }
 
 /// The lines of `added` that `file` does not hold yet. A Write repeats the
@@ -1728,6 +1727,14 @@ mod tests {
                 "ACCESS_LOG=1",
                 "valkeyPort=1",
                 "compassUrl=1",
+                "externalSecretsPort=1",
+                "HELM_EXTERNAL_SECRETS=1",
+                "VAULT_SECRETS_OPERATOR=1",
+                "SECRETS_STORE_CSI_DRIVER=1",
+                "sshPublicKeyPath=1",
+                "cacheKeyPrefix=1",
+                "MAX_TOKENS=1",
+                "MONKEYS=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
             ] {
@@ -1752,7 +1759,9 @@ mod tests {
                 "DB_CREDS",
                 "clientSecretValue",
                 "EXTERNAL_SECRETS_TOKEN",
-                "MY_EXTERNAL_SECRETS",
+                "VAULT_SECRETS_OPERATOR_TOKEN",
+                "STORAGE_PRIMARY_KEY",
+                "slackWebHook",
             ] {
                 assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
             }
