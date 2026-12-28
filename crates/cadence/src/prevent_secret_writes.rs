@@ -1242,8 +1242,8 @@ impl Check for SecretWritesGuard {
                     let hint = match listed_edit_target(input) {
                         Some(file) if !changes_one_known_place(input, &file) => format!(
                             "\nThis file is in `{EXCEPTIONS_FILE}`, but the edit has several parts \
-                             or changes text that appears more than once. Send one edit of text \
-                             that appears once, or replace every copy."
+                             or changes text that appears more than once. Send each part as its \
+                             own edit, of text that appears once or with every copy replaced."
                         ),
                         Some(file) if adds_only_plain_lines(input, &file) => {
                             return CheckResult::allow();
