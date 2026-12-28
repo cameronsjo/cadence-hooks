@@ -159,7 +159,7 @@ pub(crate) fn listing_hint(name: &str) -> String {
              repo-relative path to `{EXCEPTIONS_FILE}` on the default branch. An existing \
              listed file can be changed with the Edit tool (not a shell command) when the change \
              adds no secret, and read while it matches the pushed copy: after a local edit, push \
-             it first."
+             it first. In a shell, read it by its absolute path in a command of its own."
         )
     } else {
         String::new()
@@ -200,6 +200,9 @@ struct Listed {
 ///   that repo-relative path. A working-tree or unpushed entry counts for
 ///   nothing, and an entry removed there stops counting even if an old branch
 ///   still has it.
+///
+/// Published means present on `origin`, wherever that is. In a clone of a local
+/// checkout, `origin` holds that checkout's commits, pushed or not.
 ///
 /// Any failure (no checkout, git unavailable) answers `None`, which keeps the
 /// block the name already earned.
