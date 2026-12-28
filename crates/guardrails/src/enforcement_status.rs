@@ -27,6 +27,11 @@
 //! | any allow-switch in [`ARMED_SWITCHES`] present | one line naming each armed switch |
 //! | anything else | nothing |
 //!
+//! One name can be left out of the armed-switch line: `CADENCE_ALLOW_MAIN`, when
+//! the operator's own file lists the session's exact folder
+//! ([`cadence_hooks_core::acknowledged_switches`], cameronsjo/cadence-hooks#2053).
+//! Every other switch always reports.
+//!
 //! The armed-switch line (cameronsjo/cadence-hooks#963, #960) is a nudge only
 //! and changes no behavior: `CADENCE_BYPASS` keeps its semantics. It exists so
 //! a value a repository set in `.claude/settings.json` is loud. Names come from
@@ -64,9 +69,11 @@
 //! [`PROTECTED_GUARDS`]: cadence_hooks_core::bypass::PROTECTED_GUARDS
 //! [`BYPASS_EXEMPT_HOOKS`]: cadence_hooks_core::bypass::BYPASS_EXEMPT_HOOKS
 
+use cadence_hooks_core::acknowledged_switches::{self, ACKNOWLEDGEABLE_SWITCH};
 use cadence_hooks_core::bypass::{self, BypassState, PROTECTED_GUARDS};
 use cadence_hooks_core::remote;
 use cadence_hooks_core::{Check, CheckResult, HookInput};
+use std::path::{Path, PathBuf};
 
 /// The registry name, shared with `bypass::BYPASS_EXEMPT_HOOKS` and
 /// `PROTECTED_GUARDS`.
@@ -83,7 +90,7 @@ pub const REPORT_PREFIX: &str = "[cadence-hooks enforcement-status]";
 pub const ARMED_SWITCHES: &[&str] = &[
     "CADENCE_ALLOW_SENSITIVE_TERMS",
     "CADENCE_ALLOW_SECRET_OUTPUT",
-    "CADENCE_ALLOW_MAIN",
+    ACKNOWLEDGEABLE_SWITCH,
     "CADENCE_NO_ENFORCE_WORKTREE",
     bypass::BYPASS_VAR,
     bypass::DISABLE_VAR,
@@ -112,13 +119,21 @@ fn safe_disable_value(value: &str) -> Option<String> {
 }
 
 /// One line naming every armed switch in `lookup`, or `None` when none is set.
+/// `allow_main_acknowledged` is asked only when [`ACKNOWLEDGEABLE_SWITCH`] is
+/// armed, and leaves out that one name.
 /// Pure over an env lookup so the table is testable without the process env.
 #[must_use]
-pub fn armed_switches_line(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub fn armed_switches_line(
+    lookup: impl Fn(&str) -> Option<String>,
+    allow_main_acknowledged: impl Fn() -> bool,
+) -> Option<String> {
     let armed: Vec<String> = ARMED_SWITCHES
         .iter()
         .filter_map(|name| {
             let value = lookup(name).filter(|v| !v.is_empty())?;
+            if *name == ACKNOWLEDGEABLE_SWITCH && allow_main_acknowledged() {
+                return None;
+            }
             if *name == bypass::DISABLE_VAR {
                 Some(match safe_disable_value(&value) {
                     Some(v) => format!("{name}={v}"),
@@ -170,14 +185,17 @@ pub fn remote_status_line(lookup: impl Fn(&str) -> Option<String>) -> Option<Str
 /// report, the armed-switch line and the cloud status line, newline-joined;
 /// `None` when all are silent.
 #[must_use]
-pub fn report_for_env(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub fn report_for_env(
+    lookup: impl Fn(&str) -> Option<String>,
+    allow_main_acknowledged: impl Fn() -> bool,
+) -> Option<String> {
     let base = report_from(
         lookup(bypass::BYPASS_VAR).as_deref(),
         lookup(bypass::DISABLE_VAR).as_deref(),
     );
     let lines: Vec<String> = [
         base,
-        armed_switches_line(&lookup),
+        armed_switches_line(&lookup, allow_main_acknowledged),
         remote_status_line(&lookup),
     ]
     .into_iter()
@@ -233,6 +251,21 @@ pub fn report_from(bypass_value: Option<&str>, disable_value: Option<&str>) -> O
     ))
 }
 
+/// The report for the session `input` describes. The folder comes from the
+/// payload alone, never `CLAUDE_PROJECT_DIR`; no folder means not acknowledged.
+fn report_for_session(
+    input: &HookInput,
+    lookup: impl Fn(&str) -> Option<String>,
+    acknowledgements: impl Fn() -> Option<PathBuf>,
+) -> Option<String> {
+    report_for_env(lookup, || {
+        let (Some(folder), Some(file)) = (input.cwd.as_deref(), acknowledgements()) else {
+            return false;
+        };
+        acknowledged_switches::acknowledges(&file, Path::new(folder))
+    })
+}
+
 /// Report at SessionStart when a switch has disarmed, or tried to disarm, the
 /// protected guards.
 pub struct EnforcementStatus;
@@ -246,7 +279,11 @@ impl Check for EnforcementStatus {
         // Read-side of bypass provenance (cadence-hooks#223): counts only, from
         // the local ledger, appended to whatever the environment report says.
         let lines: Vec<String> = [
-            report_for_env(|name| std::env::var(name).ok()),
+            report_for_session(
+                input,
+                |name| std::env::var(name).ok(),
+                acknowledged_switches::default_file,
+            ),
             cadence_hooks_metrics::bypass_summary_line(input.cwd.as_deref()),
         ]
         .into_iter()
@@ -331,7 +368,7 @@ mod tests {
             ("CADENCE_BYPASS", "1"),
         ];
         assert_eq!(remote_status_line(env(&pairs)), None);
-        let report = report_for_env(env(&pairs)).expect("the bypass still reports");
+        let report = report_for_env(env(&pairs), || false).expect("the bypass still reports");
         assert!(!report.contains("ARMED"), "{report}");
     }
 
@@ -341,7 +378,7 @@ mod tests {
             ("CLAUDE_CODE_REMOTE", "true"),
             ("CADENCE_DISABLE", "trash-guard"),
         ];
-        let report = report_for_env(env(&pairs)).expect("reports");
+        let report = report_for_env(env(&pairs), || false).expect("reports");
         assert!(report.contains("refused"), "{report}");
         assert!(
             report.ends_with("cadence-hooks: INERT (allowed owners not configured)"),
@@ -544,7 +581,7 @@ mod tests {
             // The lookup closure needs 'static pairs; leak the small test table.
             let pairs: &'static [(&'static str, &'static str)] =
                 Box::leak(env.to_vec().into_boxed_slice());
-            let line = armed_switches_line(env_of(pairs));
+            let line = armed_switches_line(env_of(pairs), || false);
             if present.is_empty() {
                 assert_eq!(line, None, "{env:?}");
                 continue;
@@ -562,16 +599,87 @@ mod tests {
 
     #[test]
     fn the_combined_report_keeps_the_bypass_row_and_adds_the_armed_line() {
-        let report = report_for_env(env_of(&[
-            ("CADENCE_BYPASS", "1"),
-            ("CADENCE_ALLOW_MAIN", "1"),
-        ]))
+        let report = report_for_env(
+            env_of(&[("CADENCE_BYPASS", "1"), ("CADENCE_ALLOW_MAIN", "1")]),
+            || false,
+        )
         .expect("reports");
         assert!(
             report.contains("every cadence-hooks guard is switched off"),
             "{report}"
         );
         assert!(report.contains("armed allow-switch"), "{report}");
-        assert_eq!(report_for_env(env_of(&[])), None);
+        assert_eq!(report_for_env(env_of(&[]), || false), None);
+    }
+
+    // --- acknowledged CADENCE_ALLOW_MAIN (cadence-hooks#2053) ---
+
+    #[test]
+    fn an_acknowledgement_hides_allow_main_and_no_other_switch() {
+        let only_main = [("CADENCE_ALLOW_MAIN", "true")];
+        assert_eq!(armed_switches_line(env(&only_main), || true), None);
+        for name in ARMED_SWITCHES {
+            if *name == ACKNOWLEDGEABLE_SWITCH {
+                continue;
+            }
+            for pairs in [
+                vec![(*name, "1")],
+                vec![(*name, "1"), ("CADENCE_ALLOW_MAIN", "true")],
+            ] {
+                let line = armed_switches_line(env(&pairs), || true).expect("still reports");
+                assert!(line.contains(name), "{line}");
+                assert!(!line.contains("CADENCE_ALLOW_MAIN"), "{line}");
+            }
+        }
+        let bypassed = [("CADENCE_BYPASS", "1"), ("CADENCE_ALLOW_MAIN", "true")];
+        let report = report_for_env(env(&bypassed), || true).expect("the bypass still reports");
+        assert!(
+            report.contains("every cadence-hooks guard is switched off"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn the_acknowledgement_is_not_looked_up_unless_allow_main_is_armed() {
+        for pairs in [vec![], vec![("CADENCE_BYPASS", "1")]] {
+            let _ = report_for_env(env(&pairs), || panic!("looked up for {pairs:?}"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_payload_folder_can_be_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (repo, other) = (root.join("repo"), root.join("other"));
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let list = root.join("list");
+        std::fs::write(&list, format!("{} CADENCE_ALLOW_MAIN\n", repo.display())).unwrap();
+
+        let report = |cwd: Option<&Path>, list: Option<&Path>| {
+            let input = HookInput {
+                cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            report_for_session(
+                &input,
+                env(&[
+                    ("CADENCE_ALLOW_MAIN", "true"),
+                    ("CLAUDE_PROJECT_DIR", &repo.to_string_lossy()),
+                ]),
+                || list.map(Path::to_path_buf),
+            )
+        };
+        assert_eq!(report(Some(&repo), Some(&list)), None);
+        for (cwd, list) in [
+            (Some(other.as_path()), Some(list.as_path())),
+            (None, Some(&list)),
+            (Some(&repo), None),
+            (Some(&repo), Some(&root.join("missing"))),
+        ] {
+            let text = report(cwd, list).expect("still reports");
+            assert!(text.contains("CADENCE_ALLOW_MAIN"), "{text}");
+        }
     }
 }

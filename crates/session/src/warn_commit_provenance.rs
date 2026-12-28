@@ -476,7 +476,15 @@ fn machine_field_for(host: &str, remote: bool) -> String {
     }
 }
 
-/// Render the nudge: an instruction line plus the trailer block, with each
+/// This session's provenance lines (`Session-Id:`, `Model:`, `Harness:`,
+/// `Machine:`), for a hook outside this crate that prints the same block in
+/// another format: `guardrails warn-post-provenance` puts them in a GitHub body
+/// (cameronsjo/cadence-hooks#1966).
+pub fn provenance_lines(input: &HookInput) -> Vec<String> {
+    provenance_lines_for(input, &gethostname::gethostname().to_string_lossy())
+}
+
+/// The producer lines, one per field, with each
 /// tuple field's line present only when resolvable — an unresolvable field
 /// is omitted, never rendered blank or guessed (the nudge's job is making
 /// compliance easy, not being complete).
@@ -489,7 +497,7 @@ fn machine_field_for(host: &str, remote: bool) -> String {
 /// `model`/`version` value, or an `AI_AGENT` env value, could otherwise
 /// smuggle newlines (serde decodes `\n` escapes to real control bytes) or
 /// oversized text into the nudge Claude reads as context.
-fn build_nudge(input: &HookInput, host: &str) -> String {
+fn provenance_lines_for(input: &HookInput, host: &str) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(session_id) = resolve_session_id(input) {
         lines.push(format!("Session-Id: {session_id}"));
@@ -510,7 +518,12 @@ fn build_nudge(input: &HookInput, host: &str) -> String {
         ));
     }
     lines.push(format!("Machine: {}", machine_field(host)));
+    lines
+}
 
+/// The nudge: an instruction line plus the computed trailer block.
+fn build_nudge(input: &HookInput, host: &str) -> String {
+    let lines = provenance_lines_for(input, host);
     format!(
         "This commit message doesn't carry a `{SESSION_ID_MARKER}` trailer. For traceable \
          provenance, consider appending this computed block to the commit message:\n\n{}",

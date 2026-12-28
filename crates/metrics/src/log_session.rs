@@ -18,7 +18,7 @@ use crate::transcript::{TranscriptScan, UsageScan};
 use cadence_hooks_core::transcript::{CappedLines, TRANSCRIPT_SCAN_MAX_BYTES, open_transcript};
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 
 /// Appends a per-session cost line to `sessions.jsonl` at `SessionEnd`. Holds
 /// the optional price table override path supplied via `--prices`.
@@ -49,6 +49,8 @@ impl Logger for LogSession {
         let state = common::state_dir();
         let counted = crate::session_commits::count(&state, session_id);
         let hook_time = crate::hook_time::rollup(&state, session_id);
+        // Before the clear, which removes the markers it reads.
+        crate::guard_outcome::settle_ended(&common::metrics_dir(), session_id);
         clear_session_state(&state, session_id);
         let Some(transcript_path) = input.transcript_path.as_deref() else {
             return;
@@ -111,9 +113,6 @@ impl Logger for LogSession {
         let ts = common::utc_timestamp();
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
         let commits =
             counted.unwrap_or_else(|| commits_in_ledger(&dir.join("commits.jsonl"), session_id));
 
@@ -158,26 +157,7 @@ impl Logger for LogSession {
         // the row then covers the first 512 MiB of whole lines.
         common::mark_partial(&mut record, partial);
 
-        let sessions_path = dir.join("sessions.jsonl");
-
-        if let Ok(mut file) = common::open_ledger(&sessions_path) {
-            // Build the whole line (record + newline) and hand it to one
-            // `write_all`, so a concurrent append from another session is
-            // unlikely to interleave. `record` is compact JSON, so this is one
-            // line with no embedded newlines.
-            //
-            // `write_all` is a LOOP, not one syscall: it retries until the
-            // buffer drains, and each retry is a separate append-offset write.
-            // A short write therefore still admits interleaving. That was
-            // effectively unreachable while every field was bounded; the
-            // `grading` key makes record size input-dependent for the first
-            // time (~110 bytes per idle gap, uncapped), so the guarantee is
-            // now "regular-file writes do not return short except on signal or
-            // a space limit" rather than anything this code enforces.
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "sessions.jsonl", &record);
     }
 }
 
@@ -236,7 +216,8 @@ fn scan_session_transcript(
 /// Remove the per-session markers other loggers leave under `state/`: the
 /// subagent Start times (`subagents/<session>/`), the once-per-session
 /// bypass claims (`bypass/<session>/`), and the commit counter
-/// (`commits/<session>/`, read before this runs). `session_id` has passed
+/// (`commits/<session>/`, read before this runs; its billed message ids and
+/// transcript offset stay for a resume). `session_id` has passed
 /// `is_safe_session_id`, so the join stays inside `state_dir`. Fail-open.
 // A session that never reaches SessionEnd (crash, kill) leaves its three
 // dirs behind; `metrics rotate` sweeps them once untouched for 7 days (#1590).
@@ -244,11 +225,19 @@ fn clear_session_state(state_dir: &std::path::Path, session_id: &str) {
     for kind in [
         "subagents",
         "bypass",
-        "commits",
         crate::hook_time::KIND,
         crate::block_verdict::KIND,
+        crate::guard_outcome::KIND,
     ] {
         let _ = std::fs::remove_dir_all(state_dir.join(kind).join(session_id));
+    }
+    crate::session_commits::end(state_dir, session_id);
+    // `metrics rotate` sweeps what `end` keeps, but does not run off Unix.
+    if cfg!(not(unix)) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
+        let _ = crate::rotate::sweep_session_state(state_dir, now);
     }
     prune_stale_hook_times(state_dir, std::time::SystemTime::now());
 }
@@ -285,7 +274,7 @@ const STALE_HOOK_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 
 /// fewer commits. One segment back is enough: a session never writes a cap's
 /// worth of commit rows (cameronsjo/cadence-hooks#1589 replaces this read).
 fn commits_in_ledger(commits_path: &std::path::Path, session_id: &str) -> u64 {
-    common::read_ledger_recent(commits_path)
+    crate::test_rows::read_recent_for(commits_path, session_id)
         .map(|contents| count_commits(&contents, session_id))
         .unwrap_or(0)
 }
@@ -470,12 +459,10 @@ mod tests {
     #[test]
     fn session_record_carries_code_mode() {
         let prices = Prices::embedded();
-        let mut subagent = sample_input();
-        subagent.parent_session_id = Some("parent".into());
         for (input, mode, want) in [
             (sample_input(), Some(true), json!(true)),
             (sample_input(), None, Value::Null),
-            (subagent, Some(false), json!(false)),
+            (sample_input(), Some(false), json!(false)),
         ] {
             let record = build_session_record(
                 "ts",
@@ -568,7 +555,6 @@ mod tests {
             reason: Some("prompt_input_exit".into()),
             duration_ms: Some(4567),
             agent_id: Some("a1".into()),
-            parent_session_id: Some("ps1".into()),
             ..Default::default()
         }
     }
@@ -824,8 +810,8 @@ mod tests {
 
     /// cameronsjo/cadence-hooks#1591: `SessionEnd` fires only for main sessions
     /// and its payload carries no timer, so these keys were null on every row.
-    /// `sample_input` sets `duration_ms`, `agent_id` and `parent_session_id`,
-    /// so a key that came back would carry a value and fail here.
+    /// `sample_input` sets `duration_ms` and `agent_id`, so either key that came
+    /// back would carry a value and fail here.
     #[test]
     fn session_record_omits_payload_fields_session_end_never_carries() {
         let record = build_session_record(

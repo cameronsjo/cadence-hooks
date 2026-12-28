@@ -1,11 +1,12 @@
 //! Where the body of a `gh` posting command comes from.
 //!
-//! Used by `warn-unreviewed-ready-flip`: the body
+//! Used by `warn-unreviewed-ready-flip` and `warn-post-provenance`: the body
 //! flag `gh` actually uses ([`last_body_flag`]), whether the body file is
 //! written earlier in the same command so the copy on disk is stale
-//! ([`body_written_earlier`]), and, for the one shape that can be read
-//! exactly, the text a same-command heredoc writes into it
-//! ([`same_command_heredoc_body`]). Every function here is pure: no file is
+//! ([`body_written_earlier`]), and, for the shapes that can be read exactly,
+//! the text a same-command heredoc writes into it
+//! ([`same_command_heredoc_body`]) or passes on standard input
+//! ([`stdin_heredoc_body`]). Every function here is pure: no file is
 //! opened.
 //!
 //! These lived in the retired `guard-body-budget` module until it was removed
@@ -14,7 +15,7 @@
 use cadence_hooks_core::gh_bodies::{glued_short_value, strip_flag_prefix};
 use cadence_hooks_core::shell::{
     command_segments, command_word, executable_tokens, heredoc_introducers, redirect_targets,
-    skip_transparent_prefixes, strip_group_wrappers, tokenize, unescape_word,
+    skip_transparent_prefixes, strip_group_wrappers, tokenize, tokenize_marked, unescape_word,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -211,10 +212,70 @@ pub(crate) fn same_command_heredoc_body(
         return None;
     }
 
-    // Find that heredoc's body: the one logical line with one introducer whose
-    // own segment is a cat-heredoc write of this exact path.
+    // That heredoc's body: the one logical line with one introducer whose own
+    // segment is a cat-heredoc write of this exact path.
+    let body = only_heredoc_on(command, |s| {
+        cat_heredoc_target(s.trim()).is_some_and(|t| exact_same_path(&t, path))
+    })?;
+    if body.expands && body.text.contains(['$', '`']) {
+        return None;
+    }
+    Some(body.text)
+}
+
+/// The text a heredoc on the posting `segment` itself gives it on standard
+/// input (`gh pr create --body-file - <<'EOF'`), when it can be read exactly:
+/// it is the segment's only input redirection and the only heredoc on its
+/// line, and its body cannot expand. Anything else answers `None`, such as a
+/// pipe, a `< file`, a heredoc on another descriptor or on another command,
+/// or the same segment written twice. Pure.
+pub(crate) fn stdin_heredoc_body(segment: &str, command: &str) -> Option<String> {
+    let intros = heredoc_introducers(segment);
+    let [intro] = intros.as_slice() else {
+        return None;
+    };
+    // `3<<EOF` feeds descriptor 3, and a `<` left over is a second input.
+    let (before, after) = (&segment[..intro.start], &segment[intro.end..]);
+    if before.ends_with(|c: char| c.is_ascii_digit() || c == '}')
+        || has_input_redirect(&format!("{before} {after}"))
+    {
+        return None;
+    }
+    let body = only_heredoc_on(command, |s| strip_group_wrappers(s) == segment)?;
+    // Inside `$( … )` bash also ends the body at `EOF)`, which this reading
+    // runs past.
+    let ends_early = body
+        .text
+        .lines()
+        .any(|line| line.starts_with(&body.word) && line.contains(')'));
+    if ends_early || (body.expands && body.text.contains(['$', '`', '\\'])) {
+        return None;
+    }
+    Some(body.text)
+}
+
+/// Whether `segment` may redirect its input: a `<` in any word that does not
+/// start with a quote. `--title='a<b'` counts too, which only costs a reading.
+fn has_input_redirect(segment: &str) -> bool {
+    tokenize_marked(segment)
+        .iter()
+        .any(|word| word.unquoted_prefix_len > 0 && word.text.contains('<'))
+}
+
+/// One heredoc's body, tabs removed for `<<-`.
+struct HeredocBody {
+    text: String,
+    word: String,
+    /// The delimiter was not quoted, so the shell expands the body.
+    expands: bool,
+}
+
+/// The heredoc on the one logical line that holds a segment `wanted` accepts.
+/// `None` when no line or more than one does, when that line has another
+/// heredoc, or when the terminator is missing.
+fn only_heredoc_on(command: &str, wanted: impl Fn(&str) -> bool) -> Option<HeredocBody> {
     let physical: Vec<&str> = command.split('\n').collect();
-    let mut found: Option<String> = None;
+    let mut found: Option<HeredocBody> = None;
     let mut i = 0;
     while i < physical.len() {
         let mut line = physical[i].to_string();
@@ -228,9 +289,7 @@ pub(crate) fn same_command_heredoc_body(
             continue;
         }
         let intros = heredoc_introducers(&line);
-        let writes_here = command_segments(&line)
-            .iter()
-            .any(|s| cat_heredoc_target(s.trim()).is_some_and(|t| exact_same_path(&t, path)));
+        let wanted_here = command_segments(&line).iter().any(|s| wanted(s));
         let mut bodies: Vec<(Vec<&str>, bool)> = Vec::new();
         for intro in &intros {
             let dash = line[intro.start..].starts_with("<<-");
@@ -252,20 +311,23 @@ pub(crate) fn same_command_heredoc_body(
             }
             bodies.push((body, terminated));
         }
-        if !writes_here {
+        if !wanted_here {
             continue;
         }
-        // A second heredoc writing the same file, or a line this reading
-        // cannot pin to one heredoc, is not measured.
+        // A second such line, or a line this reading cannot pin to one
+        // heredoc, is not read.
         if found.is_some() || intros.len() != 1 {
             return None;
         }
         let (body, terminated) = bodies.pop()?;
-        let text = body.join("\n");
-        if !terminated || (intros[0].expands && (text.contains('$') || text.contains('`'))) {
+        if !terminated {
             return None;
         }
-        found = Some(text);
+        found = Some(HeredocBody {
+            text: body.join("\n"),
+            word: intros[0].word.clone(),
+            expands: intros[0].expands,
+        });
     }
     found
 }
@@ -319,6 +381,70 @@ mod tests {
             ),
         ] {
             assert_eq!(last_body_flag(cmd), Some(want), "{cmd:?}");
+        }
+    }
+
+    /// [`stdin_heredoc_body`] of the first segment of `command` that runs gh.
+    fn stdin_body(command: &str) -> Option<String> {
+        let segments = command_segments(command);
+        let segment = segments
+            .iter()
+            .map(|s| strip_group_wrappers(s))
+            .find(|s| s.starts_with("gh "))
+            .unwrap_or_else(|| panic!("no gh segment: {command}"));
+        stdin_heredoc_body(segment, command)
+    }
+
+    #[test]
+    fn a_heredoc_on_the_posting_segment_is_its_stdin() {
+        for command in [
+            "gh pr create -F - <<'EOF'\none\n\ntwo\nEOF",
+            "gh pr create -F - <<EOF\none\n\ntwo\nEOF\n",
+            "gh pr create -F - <<-'EOF'\n\tone\n\n\ttwo\n\tEOF",
+            "gh pr create -F - <<'EOF' --title 'a <b> c'\none\n\ntwo\nEOF",
+            "gh pr create \\\n  --title t \\\n  -F - <<'EOF'\none\n\ntwo\nEOF",
+            "git push && gh pr create -F - <<'EOF' | tee log\none\n\ntwo\nEOF",
+            "gh pr create -F - 2>&1 <<'EOF'\none\n\ntwo\nEOF\necho done",
+            "url=$(gh pr create -F - <<'EOF'\none\n\ntwo\nEOF\n)",
+            "cat > x <<'EOF'\nother\nEOF\ngh pr create -F - <<'EOF'\none\n\ntwo\nEOF",
+        ] {
+            assert_eq!(
+                stdin_body(command).as_deref(),
+                Some("one\n\ntwo"),
+                "{command}"
+            );
+        }
+        // A quoted delimiter keeps `$` and backticks as text.
+        assert_eq!(
+            stdin_body("gh pr create -F - <<'EOF'\na `b` $c\\\nEOF").as_deref(),
+            Some("a `b` $c\\")
+        );
+    }
+
+    #[test]
+    fn stdin_that_cannot_be_read_exactly_is_none() {
+        for command in [
+            "gh pr create -F -",
+            "cat b.md | gh pr create -F -",
+            "cat <<'EOF' | gh pr create -F -\none\nEOF",
+            "gh pr create -F - < b.md",
+            "gh pr create -F - <<< one",
+            // The shell expands an unquoted body.
+            "gh pr create -F - <<EOF\n$BODY\nEOF",
+            "gh pr create -F - <<EOF\n`cat b.md`\nEOF",
+            "gh pr create -F - <<EOF\none\\\ntwo\nEOF",
+            // More than one input, or another descriptor.
+            "gh pr create -F - <<'EOF' < b.md\none\nEOF",
+            "gh pr create -F - < b.md <<'EOF'\none\nEOF",
+            "gh pr create -F - 3<<'EOF'\none\nEOF",
+            "gh pr create -F - <<'A' <<'B'\none\nA\ntwo\nB",
+            "cat <<'A' && gh pr create -F - <<'B'\none\nA\ntwo\nB",
+            // The same segment twice could be either body.
+            "gh pr create -F - <<'EOF'\none\nEOF\ngh pr create -F - <<'EOF'\ntwo\nEOF",
+            "gh pr create -F - <<'EOF'\none",
+            "url=$(gh pr create -F - <<'EOF'\none\nEOF)\ncat <<'EOF'\ntwo\nEOF",
+        ] {
+            assert_eq!(stdin_body(command), None, "{command}");
         }
     }
 

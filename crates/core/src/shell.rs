@@ -1057,7 +1057,8 @@ fn substitution_span_closes(open: char, rest: &mut impl Iterator<Item = char>) -
 /// a `$HOME` expansion, never cause one.
 ///
 /// **Over the bound, the word is left whole** — see [`brace_expansion_overflows`],
-/// which the security guards consult so that residual refuses instead of passing.
+/// which the security guards consult to refuse that residual beside a sign of what
+/// they guard.
 fn push_expanded_token(
     tokens: &mut Vec<MarkedToken>,
     text: String,
@@ -1183,8 +1184,8 @@ enum BraceExpansion {
     /// The words bash produces, in bash's order, empty words dropped.
     Expanded(Vec<String>),
     /// The word expands, but past [`MAX_BRACE_WORDS`], [`MAX_BRACE_GROUPS`] or
-    /// the call's [`BraceBudget`]. Not modelled; callers that decide safety
-    /// refuse.
+    /// the call's [`BraceBudget`]. Not modelled; see
+    /// [`brace_expansion_overflows`] for what callers do with it.
     Overflow,
 }
 
@@ -1601,9 +1602,9 @@ fn append_to_all(
 /// [`BraceBudget`])?
 ///
 /// Such a word reaches every walk as written, unexpanded — so the command it
-/// names is invisible. A guard that decides safety refuses on this rather than
-/// judging a command it cannot see (cadence-hooks#1096). No real command line
-/// comes near the bounds.
+/// names is invisible (cadence-hooks#1096). Ordinary commands do pass the bounds
+/// (`./x.sh {1..5000}`), so overflow alone is no reason to refuse: each caller
+/// also looks for a sign of what it guards, such as the tool's name.
 ///
 /// Heredoc bodies are data, not words, and are left out: a minified JSON
 /// document in `cat > x.json <<'EOF'` carries more groups than the cap and is
@@ -1687,6 +1688,55 @@ fn heredoc_bodies_where(command: &str, keep: impl Fn(&str) -> bool) -> Vec<Strin
         }
     }
     bodies
+}
+
+/// One heredoc of a command, with the text around its `<<WORD` operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeredocInContext {
+    /// The command line up to the operator.
+    pub before: String,
+    /// The rest of that command line, after the delimiter word.
+    pub after: String,
+    /// The body as written, without its terminator line.
+    pub body: String,
+}
+
+/// Every heredoc whose body [`strip_heredoc_bodies`] drops from `command`'s
+/// top level, in order: found by the same scan, so quoted text that looks like
+/// a heredoc is not one here either. An unterminated heredoc ends the list,
+/// because that function keeps its lines as code. A heredoc inside
+/// `"$( … )"` stays part of its segment and is not listed.
+pub fn heredocs_in_context(command: &str) -> Vec<HeredocInContext> {
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let text = |from: usize, to: usize| chars[from..to].iter().collect::<String>();
+    let mut lex = HeredocLex::default();
+    let mut found = Vec::new();
+    let mut pos = 0;
+    while pos < chars.len() {
+        let scan = scan_command_line(&chars, pos, &mut lex, true);
+        let mut next = (scan.end + 1).min(chars.len());
+        let count = scan.introducers.len();
+        for (n, intro) in scan.introducers.iter().enumerate() {
+            let mut heredoc = PendingHeredoc::from(&intro.delimiter);
+            heredoc.joins |= intro.in_backticks;
+            let Some(end) = heredoc_body_end(&chars, next, &heredoc, intro.in_subst)
+                .filter(|end| end.at_line_start || n + 1 == count)
+            else {
+                return found;
+            };
+            found.push(HeredocInContext {
+                before: text(pos, intro.start),
+                after: text(intro.delimiter.end.min(scan.end), scan.end),
+                body: text(next, end.body_end),
+            });
+            next = end.resume;
+        }
+        pos = next;
+    }
+    found
 }
 
 /// Decode the body of one `$'…'` run (the text between the quotes) onto
@@ -2531,6 +2581,26 @@ pub fn executable_tokens_marked(segment: &str) -> (Vec<String>, Vec<usize>) {
         None => vec![0; tokens.len()],
     };
     (tokens, unquoted_prefix_lens)
+}
+
+/// [`executable_tokens`] with redirections (`>log`, `2> log`, `</dev/null`) and
+/// their targets removed, so a reader of operands never takes one for an
+/// argument. A quoted `'>log'` is an ordinary word and stays.
+pub fn executable_tokens_without_redirects(segment: &str) -> Vec<String> {
+    let (tokens, unquoted) = executable_tokens_marked(segment);
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut words = tokens.into_iter().zip(unquoted);
+    while let Some((word, unquoted_len)) = words.next() {
+        match redirect_operator_span(&word) {
+            Some((len, bare)) if unquoted_len >= len => {
+                if bare {
+                    words.next();
+                }
+            }
+            _ => kept.push(word),
+        }
+    }
+    kept
 }
 
 /// A group opener (or an empty parameter list) standing as its own token, left
@@ -4033,6 +4103,23 @@ struct FlagGrammar {
     reads_head: bool,
 }
 
+impl FlagGrammar {
+    /// True when the shorthand `cluster` (no dash) cannot take the next token:
+    /// every letter is boolean, or a value letter has its value attached. An
+    /// unknown letter may take one, so it is not whole.
+    fn cluster_is_whole(&self, cluster: &str) -> bool {
+        for (idx, letter) in cluster.char_indices() {
+            if self.short_values.contains(letter) {
+                return idx + letter.len_utf8() < cluster.len();
+            }
+            if !self.short_bools.contains(letter) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 const CREATE_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "aBbFlmprTt",
     short_bools: "defhw",
@@ -4074,13 +4161,50 @@ const READY_FLAGS: FlagGrammar = FlagGrammar {
 
 /// `gh pr review`'s flags (gh 2.89.0 `--help`, and gh's trunk source). Not a
 /// ship anchor: only [`gh_repo_flags`] reads it, through [`repo_flag_grammar`],
-/// and it reads only the no-value halves (`short_bools`, `long_bools`). The
-/// value halves are listed so the table matches gh's; no code reads them.
+/// and it reads the no-value halves (`short_bools`, `long_bools`) and
+/// `short_values`, for a value attached to its letter. `long_values` is listed
+/// so the table matches gh's; no code reads it.
 const REVIEW_FLAGS: FlagGrammar = FlagGrammar {
     short_values: "bF",
     short_bools: "achr",
     long_values: &["body", "body-file"],
     long_bools: &["approve", "comment", "help", "request-changes"],
+    reads_head: false,
+};
+
+/// The flags of `gh pr revert`, `gh run cancel`, `gh run rerun` and `gh cache
+/// delete` (gh 2.89.0 `--help`), read as [`REVIEW_FLAGS`] is, to decide
+/// whether a `-R` after one of them is certain. `gh run delete` has no flags
+/// of its own.
+const REVERT_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "bFt",
+    short_bools: "dh",
+    long_values: &["body", "body-file", "title"],
+    long_bools: &["draft", "help"],
+    reads_head: false,
+};
+
+const RUN_CANCEL_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "",
+    short_bools: "h",
+    long_values: &[],
+    long_bools: &["force", "help"],
+    reads_head: false,
+};
+
+const RUN_RERUN_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "j",
+    short_bools: "dh",
+    long_values: &["job"],
+    long_bools: &["debug", "failed", "help"],
+    reads_head: false,
+};
+
+const CACHE_DELETE_FLAGS: FlagGrammar = FlagGrammar {
+    short_values: "r",
+    short_bools: "ah",
+    long_values: &["ref"],
+    long_bools: &["all", "help", "succeed-on-no-caches"],
     reads_head: false,
 };
 
@@ -4644,6 +4768,10 @@ fn repo_flag_grammar(argv: &[String]) -> Option<&'static FlagGrammar> {
     match gh_command_path(argv, 2).as_slice() {
         ["pr", "review"] => Some(&REVIEW_FLAGS),
         ["pr", "ready"] => Some(&READY_FLAGS),
+        ["pr", "revert"] => Some(&REVERT_FLAGS),
+        ["run", "cancel"] => Some(&RUN_CANCEL_FLAGS),
+        ["run", "rerun"] => Some(&RUN_RERUN_FLAGS),
+        ["cache", "delete"] => Some(&CACHE_DELETE_FLAGS),
         _ => None,
     }
 }
@@ -4712,9 +4840,8 @@ pub fn gh_repo_flags(argv: &[String]) -> GhRepoFlags {
                 out.unattributable = true;
             }
             // A cluster of the verb's boolean letters (`-a`, `-ac`) takes
-            // nothing.
-            !cluster.contains('=')
-                && !grammar.is_some_and(|g| cluster.chars().all(|c| g.short_bools.contains(c)))
+            // nothing, nor does one that carries its value (`-j7`).
+            !cluster.contains('=') && !grammar.is_some_and(|g| g.cluster_is_whole(cluster))
         } else {
             false
         };
@@ -4840,6 +4967,7 @@ const GH_SELECTOR_VERBS: &[(&str, &str, &[&str], &str)] = &[
     ("pr", "edit", GH_EDIT_VALUE_FLAGS, "tbFBm"),
     ("pr", "review", &["--body", "--body-file"], "bF"),
     ("pr", "ready", &[], ""),
+    ("pr", "revert", &["--body", "--body-file", "--title"], "bFt"),
     ("pr", "reopen", &["--comment"], "c"),
     ("pr", "lock", &["--reason"], "r"),
     ("pr", "unlock", &[], ""),
@@ -6169,6 +6297,44 @@ struct Group {
     /// with it.
     stack: DirStack,
     after_pipe: bool,
+    /// A backtick substitution the splitter cut at a separator inside it.
+    backtick: bool,
+}
+
+/// Where the shell was when a compound command opened, to go back to when the
+/// compound turns out to be a pipeline stage or backgrounded: it then ran in
+/// its own process (`ls | while read d; do cd "$d"; done`).
+struct CompoundStart {
+    saved: Vec<std::rc::Rc<str>>,
+    stack: DirStack,
+    after_pipe: bool,
+}
+
+/// Keep `starts` in step with `compounds` once a segment is peeled: note where
+/// the shell was for each compound it opened, and go back there for each one it
+/// closed that ran in its own process.
+fn follow_compounds(
+    starts: &mut Vec<CompoundStart>,
+    compounds: &[Compound],
+    dirs: &mut DirSet,
+    previous_op: Option<&str>,
+    op: Option<&str>,
+) {
+    while starts.len() > compounds.len() {
+        if let Some(start) = starts.pop()
+            && (start.after_pipe || matches!(op, Some("|" | "&")))
+        {
+            let saved = start.saved.iter().map(|dir| dir.to_string()).collect();
+            dirs.restore(saved, start.stack);
+        }
+    }
+    while starts.len() < compounds.len() {
+        starts.push(CompoundStart {
+            saved: dirs.snapshot().to_vec(),
+            stack: dirs.stack.clone(),
+            after_pipe: previous_op == Some("|"),
+        });
+    }
 }
 
 /// The `pushd` stack, as the directory sets the shell was in before each
@@ -6969,6 +7135,9 @@ impl DirWalk {
     ) {
         let mut groups: Vec<Group> = Vec::new();
         let mut compounds: Vec<Compound> = Vec::new();
+        let mut compound_starts: Vec<CompoundStart> = Vec::new();
+        // Where in `groups` the last cut backtick substitution was opened.
+        let mut backtick_at = usize::MAX;
         let mut defining: Option<Definition> = None;
         let mut previous_op: Option<&str> = None;
         for (raw, op) in segments {
@@ -6994,6 +7163,7 @@ impl DirWalk {
             {
                 if opens_case {
                     compounds.push(Compound::Case);
+                    follow_compounds(&mut compound_starts, &compounds, dirs, previous_op, None);
                 }
                 // `x|y) cd /u` is cut at the `|`, which here separates
                 // pattern alternatives, not pipeline stages: the branch
@@ -7003,6 +7173,7 @@ impl DirWalk {
                 continue;
             }
             let peeled = peel_segment(raw, &mut compounds);
+            follow_compounds(&mut compound_starts, &compounds, dirs, previous_op, op);
             for _ in 0..peeled.brace_closes {
                 if let Some(group) = groups.pop() {
                     let forked =
@@ -7018,6 +7189,7 @@ impl DirWalk {
                     saved: dirs.dirs.clone(),
                     stack: dirs.stack.clone(),
                     after_pipe: previous_op == Some("|"),
+                    backtick: false,
                 });
             }
             let command = peeled.command.unwrap_or("");
@@ -7028,7 +7200,10 @@ impl DirWalk {
                 // or subshell closers.
                 dirs.add_unresolvable();
             }
-            let own_process = matches!(op, Some("|" | "&")) || previous_op == Some("|");
+            let in_backtick = groups.get(backtick_at).is_some_and(|group| group.backtick);
+            let own_process = matches!(op, Some("|" | "&"))
+                || previous_op == Some("|")
+                || starts_in_substitution(command, &shape, in_backtick);
             let here = DirContext {
                 conditional: context.conditional || !compounds.is_empty(),
                 looped: context.looped || compounds.contains(&Compound::Loop),
@@ -7074,15 +7249,39 @@ impl DirWalk {
                     }
                 }
             }
+            let mut opens_backtick = None;
+            if let Some(backtick) = shape.open_backtick {
+                if !in_backtick {
+                    opens_backtick = Some(backtick.inner);
+                } else if groups.get(backtick_at).is_some_and(|group| group.backtick) {
+                    // The backtick that closes a cut `` `…` ``, and any group
+                    // opened inside it with it.
+                    let mut closed = groups.drain(backtick_at..);
+                    if let Some(group) = closed.next() {
+                        dirs.restore(group.saved, group.stack);
+                    }
+                }
+            }
             // `echo $(true; cd /u)` is cut at the `;`: the `cd` runs in the
-            // substitution's subshell, which the `)` after it closes.
-            for _ in 0..shape.inner_open {
-                groups.push(Group {
-                    subshell: true,
-                    saved: dirs.dirs.clone(),
-                    stack: dirs.stack.clone(),
-                    after_pipe: false,
-                });
+            // substitution's subshell, which the `)` after it closes. A cut
+            // backtick substitution is one too, opened between those parens.
+            for inner in 0..=shape.inner_open {
+                let backtick = opens_backtick == Some(inner);
+                if backtick {
+                    backtick_at = groups.len();
+                }
+                let parens = usize::from(inner < shape.inner_open);
+                for subshell in std::iter::repeat_n(false, usize::from(backtick))
+                    .chain(std::iter::repeat_n(true, parens))
+                {
+                    groups.push(Group {
+                        subshell,
+                        saved: dirs.dirs.clone(),
+                        stack: dirs.stack.clone(),
+                        after_pipe: false,
+                        backtick: !subshell,
+                    });
+                }
             }
             previous_op = op;
         }
@@ -7654,7 +7853,10 @@ fn group_depth_change(raw: &str) -> isize {
 /// - a `( … )` subshell's `cd` ends with the subshell;
 /// - a `{ …; }` group shares its parent's directory, unless the group is a
 ///   pipeline stage or backgrounded, when it runs in its own process;
-/// - a `cd` in a pipeline stage or a backgrounded segment moves nothing.
+/// - a `cd` in a `$(…)`, `<(…)` or backtick substitution ends with it, also
+///   where the splitter cut the substitution at a separator inside it;
+/// - a `cd` in a pipeline stage or a backgrounded segment moves nothing, nor
+///   does one in a compound that is one (`ls | while …; do cd x; done`).
 ///   The `&` of a redirection (`cd a 2>&1 && …`) is not a background `&`
 ///   ([`split_segments_with_ops_joining_redirects`]);
 /// - a command with a span bash and zsh read apart has two readings
@@ -7773,6 +7975,39 @@ struct SegmentShape {
     /// into the segment, outermost first. Recorded only by
     /// [`segment_shape_reading`] with tails on; empty otherwise.
     inner_tails: Vec<usize>,
+    /// Byte offset of the outermost of those opens.
+    first_open: Option<usize>,
+    /// The last of an odd number of backticks: it opens or closes a
+    /// substitution the splitter cut.
+    open_backtick: Option<OpenBacktick>,
+}
+
+/// An unpaired backtick in a segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenBacktick {
+    /// Its byte offset into the segment.
+    at: usize,
+    /// How many inner `(` were open where it stands.
+    inner: usize,
+}
+
+/// Does `command` begin inside a substitution it leaves open, as
+/// `D=$(cd "$(dirname "$0")"` does (cut from ` && pwd)`)? Nothing but
+/// assignments stands in front of the opener, so every command in the segment
+/// runs in the substitution's own shell. `cd /u >(cat` does not: its `cd` is
+/// in front. Where the substitution is the command word, what it prints may
+/// name a `cd` (`$(true; echo cd) /u`), so it counts only when it starts with
+/// one of its own (`$(cd x && pwd)/run.sh`), which prints a path.
+fn starts_in_substitution(command: &str, shape: &SegmentShape, in_backtick: bool) -> bool {
+    let backtick = shape.open_backtick.filter(|_| !in_backtick).map(|b| b.at);
+    let Some(at) = shape.first_open.into_iter().chain(backtick).min() else {
+        return false;
+    };
+    let front = tokenize(&command[..at]);
+    let changes_directory = command[at + 1..].trim_start().starts_with("cd ");
+    front.iter().enumerate().all(|(index, word)| {
+        is_assignment_word(word) || index + 1 == front.len() && word == "$" && changes_directory
+    }) && (!front.is_empty() || changes_directory)
 }
 
 /// Read [`SegmentShape`] from a segment. Quoted text (`'…'`, `"…"`,
@@ -7824,7 +8059,19 @@ fn segment_shape_reading(segment: &str, with_tails: bool) -> SegmentShape {
             '\'' if previous == Some('$') => skip_quoted(&mut chars, '\'', true),
             '\'' => skip_quoted(&mut chars, '\'', false),
             '"' => skip_quoted(&mut chars, '"', true),
+            '`' => {
+                shape.open_backtick = match shape.open_backtick {
+                    Some(_) => None,
+                    None => Some(OpenBacktick {
+                        at: base + at,
+                        inner,
+                    }),
+                };
+            }
             '(' => {
+                if inner == 0 {
+                    shape.first_open = Some(base + at);
+                }
                 inner += 1;
                 if let Some(tails) = tails.as_mut() {
                     tails.push(base + at + 1);
@@ -7832,6 +8079,9 @@ fn segment_shape_reading(segment: &str, with_tails: bool) -> SegmentShape {
             }
             ')' if inner > 0 => {
                 inner -= 1;
+                if inner == 0 {
+                    shape.first_open = None;
+                }
                 if let Some(tails) = tails.as_mut() {
                     tails.pop();
                 }
@@ -19465,6 +19715,22 @@ mod tests {
             // `gh pr review`'s booleans, long and short.
             ("gh pr review 1 --approve -R own/a", target("own/a")),
             ("gh pr review 1 -a -R own/a", target("own/a")),
+            ("gh pr revert 1 -d -R own/a", target("own/a")),
+            ("gh run cancel 1 --force -R own/a", target("own/a")),
+            ("gh run rerun 1 --failed -d -R own/a", target("own/a")),
+            ("gh cache delete -a -R own/a", target("own/a")),
+            // A value attached to its letter takes nothing more, and a value
+            // letter at the end of the cluster takes the next token.
+            ("gh run rerun -j7 -R own/a", target("own/a")),
+            ("gh run rerun 1 -dj7 -R own/a", target("own/a")),
+            (
+                "gh run rerun 1 -dj -Rown/a",
+                GhRepoFlag::TargetOrAbsent("own/a".to_string()),
+            ),
+            (
+                "gh cache delete --all --succeed-on-no-caches -R own/a",
+                target("own/a"),
+            ),
             ("gh pr review 1 --comment -R own/a", target("own/a")),
             ("gh pr review 1 -c -R own/a", target("own/a")),
             ("gh pr review 1 --request-changes -R own/a", target("own/a")),
@@ -21118,6 +21384,38 @@ mod tests {
         // An EVEN run of trailing backslashes is a literal backslash, not a
         // continuation — the parity rule `take_logical_line` applies.
         assert_eq!(logical_lines("a\\\\\nb"), vec!["a\\\\", "b"]);
+    }
+
+    #[test]
+    fn heredocs_in_context_pairs_each_body_with_its_command_line() {
+        let read = |command: &str| {
+            heredocs_in_context(command)
+                .into_iter()
+                .map(|h| (h.before, h.after, h.body))
+                .collect::<Vec<_>>()
+        };
+        let row = |b: &str, a: &str, t: &str| (b.to_string(), a.to_string(), t.to_string());
+        assert_eq!(
+            read("ls\ncat <<'A' && tee f <<-B | wc\none\n\ntwo\nA\n\tthree\n\tB\nls"),
+            vec![
+                row("cat ", " && tee f <<-B | wc", "one\n\ntwo\n"),
+                row("cat <<'A' && tee f ", " | wc", "\tthree\n"),
+            ]
+        );
+        assert_eq!(read("cat <<A\nA"), vec![row("cat ", "", "")]);
+        // A body that opens another heredoc is still data.
+        assert_eq!(read("cat <<A\nx <<B\nA"), vec![row("cat ", "", "x <<B\n")]);
+        for none in [
+            "ls",
+            "",
+            "cat <<<A\nA",
+            "echo \"cat <<A\nx\nA\n\"",
+            "git commit -m \"$(cat <<A\nx\nA\n)\"",
+            "cat <<A\nnever closed",
+            "ls # <<A\nx\nA",
+        ] {
+            assert_eq!(read(none), vec![], "{none}");
+        }
     }
 
     #[test]
@@ -25116,6 +25414,14 @@ mod tests {
             ("cd /u & gh pr create", "/cwd"),
             // A `cd` in quoted text is not one.
             ("echo \"; cd /u\"; gh pr create", "/cwd"),
+            // A substitution's `cd` ends with it, wherever it is cut.
+            ("d=$(cd /u && pwd); gh pr create", "/cwd"),
+            ("d=$(true; cd /u; pwd); gh pr create", "/cwd"),
+            ("d=`true; cd /u; pwd`; gh pr create", "/cwd"),
+            ("d=`true; (cd /u; pwd)`; gh pr create", "/cwd"),
+            ("d=`true; echo $(cd /u; pwd)`; cd /v; gh pr create", "/v"),
+            // One in front of a substitution cut open still moves the shell.
+            ("cd /u >(cat; true); gh pr create", "/u"),
             // Relative targets accumulate.
             ("cd a\ncd b\ngh pr create", "/cwd/a/b"),
         ] {
@@ -25230,6 +25536,42 @@ mod tests {
             (
                 "cd; gh pr create",
                 &[crate::paths::user_home_lossy_or_default().leak() as &str],
+            ),
+            // A substitution, a pipeline stage or a background job is a shell
+            // of its own, whatever the `cd` in it names.
+            (
+                "D=$(cd \"$(dirname \"$0\")\" && pwd); gh pr create",
+                &["/cwd"],
+            ),
+            (
+                "D=\"$(cd \"$(dirname \"$0\")\" && pwd)\"; gh pr create",
+                &["/cwd"],
+            ),
+            (
+                "A=1 D=$(cd \"$(dirname \"$0\")\"; pwd)/x\ngh pr create",
+                &["/cwd"],
+            ),
+            (
+                "D=`cd \"$(dirname \"$0\")\" && pwd`; gh pr create",
+                &["/cwd"],
+            ),
+            ("D=`cd \"$X\" && pwd`; gh pr create", &["/cwd"]),
+            (
+                "$(cd \"$(dirname \"$0\")\" && pwd)/x; gh pr create",
+                &["/cwd"],
+            ),
+            ("(cd \"$D\" && ls); gh pr create", &["/cwd"]),
+            ("cd \"$D\" | cat; gh pr create", &["/cwd"]),
+            (
+                "ls | while read d; do cd \"$d\"; done; gh pr create",
+                &["/cwd"],
+            ),
+            ("for d in a; do cd /u; done | cat; gh pr create", &["/cwd"]),
+            ("if x; then cd /u; fi & gh pr create", &["/cwd"]),
+            // The same loop outside a pipeline runs in this shell.
+            (
+                "ls | cat; for d in a; do cd /u; done; gh pr create",
+                &["/cwd", "/u"],
             ),
             // bash moves, zsh does not; `'\cd'` does not, `\cd` does.
             ("command cd /u; gh pr create", &["/cwd", "/u"]),
@@ -25436,6 +25778,8 @@ mod tests {
             paren_closes,
             inner_open: 0,
             inner_tails: Vec::new(),
+            first_open: None,
+            open_backtick: None,
         };
         for (segment, want) in [
             ("gh pr create", shape(&[], 0, 0)),
@@ -25465,9 +25809,20 @@ mod tests {
                 "echo $(true",
                 SegmentShape {
                     inner_open: 1,
+                    first_open: Some(6),
                     ..shape(&[], 0, 0)
                 },
             ),
+            (
+                "a=$(b `c",
+                SegmentShape {
+                    inner_open: 1,
+                    first_open: Some(3),
+                    open_backtick: Some(OpenBacktick { at: 6, inner: 1 }),
+                    ..shape(&[], 0, 0)
+                },
+            ),
+            ("echo `pwd`", shape(&[], 0, 0)),
         ] {
             assert_eq!(segment_shape(segment), want, "{segment}");
         }
@@ -26001,6 +26356,9 @@ mod tests {
         let branches = "if x; then cd /a; else cd b; fi; gh pr create; ".repeat(5_000);
         let loops = "while x; do cd a; done; gh pr create; ".repeat(6_000);
         let cases = "case x in x) cd /u;; y) cd v;; esac; gh pr create; ".repeat(5_000);
+        let piped_loops = "ls | while x; do cd a; done; gh pr create; ".repeat(6_000);
+        let nested_compounds = "if a; then cd b; ".repeat(12_000);
+        let backticks = "d=`cd a; b`; gh pr create; ".repeat(8_000);
         let deep_eval = "eval \"eval 'eval cd /u'\"; ".repeat(8_000);
         let variables = (0..14_000)
             .map(|i| format!("v{i}=gh; $v{i} x; "))
@@ -26022,6 +26380,9 @@ mod tests {
             branches,
             loops,
             cases,
+            piped_loops,
+            nested_compounds,
+            backticks,
             deep_eval,
             variables,
             same_variable,
@@ -27663,6 +28024,25 @@ mod tests {
         // cuts before `&>`.
         assert_eq!(split_segments_with_ops("a 2>&1").len(), 1);
         assert_eq!(split_segments_with_ops("a &>/dev/null").len(), 2);
+    }
+
+    #[test]
+    fn operands_are_read_without_redirections() {
+        for (cmd, want) in [
+            ("rm -rf /tmp/x 2> /tmp/log", "rm|-rf|/tmp/x"),
+            ("rm -rf /tmp/x 2>/tmp/log b", "rm|-rf|/tmp/x|b"),
+            ("rm >log 2>&1 a", "rm|a"),
+            ("rm &> 'a log' b", "rm|b"),
+            ("hc send t7 '>/dev/null'", "hc|send|t7|>/dev/null"),
+            ("hc send t7 '>' next", "hc|send|t7|>|next"),
+            ("hc send t7 '' >/dev/null", "hc|send|t7|"),
+        ] {
+            assert_eq!(
+                executable_tokens_without_redirects(cmd).join("|"),
+                want,
+                "{cmd}"
+            );
+        }
     }
 
     #[test]

@@ -531,6 +531,13 @@ fn subagents_dir(parent_transcript_path: &Path) -> Option<PathBuf> {
     )
 }
 
+/// Where the subagent `agent_id` of the session at `parent_transcript_path`
+/// writes its own transcript. The caller must have checked that `agent_id` is a
+/// plain name; the file may not exist.
+pub fn agent_transcript_path(parent_transcript_path: &Path, agent_id: &str) -> Option<PathBuf> {
+    Some(subagents_dir(parent_transcript_path)?.join(format!("agent-{agent_id}.jsonl")))
+}
+
 /// True when a path names a subagent transcript: a `.jsonl` file whose name
 /// starts with `agent-`. Excludes the `agent-*.meta.json` companion sidecars
 /// (extension `json`, not `jsonl`), which are not transcripts.

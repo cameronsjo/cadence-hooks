@@ -196,7 +196,7 @@ pub mod guard_browser_device;
 pub mod guard_container_rm;
 /// Block applying the human-only `impact:critical` / `likelihood:critical` labels.
 pub mod guard_critical_grade;
-/// Block direct edits to production dotfiles; redirect to chezmoi source.
+/// Nudge on direct edits to production dotfiles; redirect to chezmoi source.
 pub mod guard_dotfiles;
 /// Block `tea`/`glab` write operations targeting repos you don't own.
 pub mod guard_forge_write;
@@ -250,6 +250,8 @@ pub mod warn_issue_tracker;
 pub mod warn_main_branch;
 /// Nudge when `rm -r` deletes from the plugin cache that running sessions load hooks from.
 pub mod warn_plugin_cache_delete;
+/// Nudge when a PR or issue body carries its provenance block in the wrong format.
+pub mod warn_post_provenance;
 /// Remind on `gh pr create` when the PR body has no closing keyword linking to an issue.
 pub mod warn_pr_issue_link;
 /// Nudge on Bash shell traps that turn a failing gate green or fail under zsh/macOS.

@@ -3025,6 +3025,11 @@ const MAX_GIT_EXPORTS: usize = 8;
 /// Builtins whose operands are `NAME[=VALUE]` words.
 const DECLARING_WORDS: &[&str] = &["export", "declare", "typeset", "local", "readonly"];
 
+/// A variable that tells git which repository or tree to use.
+fn is_git_var(name: &str) -> bool {
+    matches!(name, "GIT_DIR" | "GIT_WORK_TREE")
+}
+
 /// Collect [`GitExports`] from `command` and its child scripts.
 fn git_exports(command: &str) -> GitExports {
     #[derive(Default)]
@@ -3034,9 +3039,6 @@ fn git_exports(command: &str) -> GitExports {
         named: HashSet<String>,
         allexport: bool,
         unreadable: Option<String>,
-    }
-    fn is_git_var(name: &str) -> bool {
-        matches!(name, "GIT_DIR" | "GIT_WORK_TREE")
     }
     fn walk(script: &str, depth: usize, seen: &mut Seen) {
         for (segment, marked) in union_segments(script) {
@@ -4038,7 +4040,9 @@ const HOME_SAFE_WORDS: &[&str] = &["cd", "git", "ls", "echo", "pwd", "true"];
 ///
 /// - every top-level segment (heredoc bodies aside) starts with a
 ///   [`HOME_SAFE_WORDS`] command word — so no assignment word, `export`,
-///   `read`, `eval`, `source`, wrapper shell, or function call;
+///   `read`, `eval`, `source`, wrapper shell, or function call — except that
+///   `GIT_DIR`, and `GIT_WORK_TREE` beside it, may be assigned or exported
+///   ([`segment_leaves_home_alone`]);
 /// - nothing outside quotes is a `(`, `)`, `{`, or `}` — no subshell,
 ///   function definition, brace expansion, or arithmetic command;
 /// - nowhere, quoted or not and heredoc bodies included, is there a `$(`, a
@@ -4075,7 +4079,36 @@ fn command_leaves_home_alone(command: &str) -> bool {
         .iter()
         .map(|(segment, _)| tokenize(segment))
         .filter(|tokens| !tokens.is_empty())
-        .all(|tokens| HOME_SAFE_WORDS.contains(&tokens[0].as_str()))
+        .all(|tokens| segment_leaves_home_alone(&tokens))
+}
+
+/// Is one segment, past any `GIT_DIR=`/`GIT_WORK_TREE=` words in front, a
+/// [`HOME_SAFE_WORDS`] command, or an `export` of those two variables alone?
+/// Neither spelling can write HOME (cameronsjo/cadence-hooks#1841). An
+/// `export` value holding a `$` outside `$HOME…` is refused: a shell that
+/// splits it could read a second operand out of it.
+///
+/// `GIT_WORK_TREE` counts only beside a `GIT_DIR=` in the same segment. Alone
+/// it leaves git finding the repository from the cwd, and a work tree the
+/// guard reads takes the cwd's place as the commit's target, so reading
+/// `$HOME` there would lose the block on a commit into the cwd's primary.
+fn segment_leaves_home_alone(tokens: &[String]) -> bool {
+    let sets_git_dir = tokens.iter().any(|word| word.starts_with("GIT_DIR="));
+    let assigns_git_var = |word: &String| {
+        word.starts_with("GIT_DIR=") || (sets_git_dir && word.starts_with("GIT_WORK_TREE="))
+    };
+    let start = tokens
+        .iter()
+        .position(|word| !assigns_git_var(word))
+        .unwrap_or(tokens.len());
+    match tokens[start..].split_first() {
+        None => true,
+        Some((word, operands)) if word == "export" => operands.iter().all(|operand| {
+            (operand == "GIT_DIR" || assigns_git_var(operand))
+                && !operand.replace("$HOME", "").contains('$')
+        }),
+        Some((word, _)) => HOME_SAFE_WORDS.contains(&word.as_str()),
+    }
 }
 
 /// Does `script` carry a `(`, `)`, `{`, or `}` outside quotes? An unterminated
@@ -8573,6 +8606,66 @@ mod tests {
         input.cwd = Some(wt.to_string_lossy().into_owned());
         let r = run_enforce(&input, &cfg(false, false));
         assert_eq!(r.outcome, Outcome::Block, "{cmd}");
+    }
+
+    /// A `$HOME` git variable names the same place as `--git-dir "$HOME/…"`
+    /// does, so it is read, not guessed (cameronsjo/cadence-hooks#1841).
+    #[cfg(unix)]
+    #[test]
+    fn git_variable_through_dollar_home_is_read_from_a_worktree() {
+        let scratch = scratch("home-git-dir");
+        let (primary, wt) = primary_and_worktree(&scratch);
+        let run = |cmd: &str| {
+            let mut input = make_bash(cmd);
+            input.cwd = Some(wt.to_string_lossy().into_owned());
+            run_enforce(&input, &cfg(false, false))
+        };
+        let braced = |path: &str| path.replacen("$HOME", "${HOME}", 1);
+        let p = via_dollar_home(&primary);
+        let w = via_dollar_home(&wt);
+        let cases = |tree: &str| {
+            [
+                format!("GIT_DIR={tree}/.git git commit -m x"),
+                format!(r#"GIT_DIR="{}/.git" git commit -m x"#, braced(tree)),
+                format!("GIT_DIR={tree}/.git GIT_WORK_TREE={tree} git commit -m x"),
+                format!("export GIT_DIR={tree}/.git; git commit -m x"),
+                format!(r#"export GIT_DIR="{tree}/.git" && git commit -m x"#),
+                format!("export GIT_DIR={tree}/.git GIT_WORK_TREE={tree}; git commit -m x"),
+                format!("GIT_DIR={tree}/.git; export GIT_DIR; git commit -m x"),
+            ]
+        };
+        for cmd in cases(&p) {
+            let r = run(&cmd);
+            assert_eq!(r.outcome, Outcome::Block, "{cmd}: {:?}", r.message);
+        }
+        // The same spellings into the worktree itself pass without a warning.
+        for cmd in cases(&w) {
+            let r = run(&cmd);
+            assert_eq!(r.outcome, Outcome::Allow, "{cmd}: {:?}", r.message);
+        }
+        // HOME may have moved by the time the value expands: still a guess.
+        for cmd in [
+            format!("HOME=/elsewhere; GIT_DIR={p}/.git git commit -m x"),
+            format!("export HOME=/elsewhere GIT_DIR={p}/.git; git commit -m x"),
+            format!("export HOME=/elsewhere; export GIT_DIR={p}/.git; git commit -m x"),
+            format!("GIT_DIR=x HOME=/elsewhere; GIT_DIR={p}/.git git commit -m x"),
+            format!("GIT_DIR=x read -r HOME < f; GIT_DIR={p}/.git git commit -m x"),
+            format!("bash -c 'GIT_DIR={p}/.git git commit -m x'"),
+        ] {
+            let r = run(&cmd);
+            assert_eq!(r.outcome, Outcome::Nudge, "{cmd}: {:?}", r.message);
+        }
+        // A work tree alone leaves git finding the repository from the cwd:
+        // from the primary the commit lands there, whatever tree it reads.
+        for cmd in [
+            format!("GIT_WORK_TREE={w} git commit -m x"),
+            format!("export GIT_WORK_TREE={w}; git commit -m x"),
+        ] {
+            let mut input = make_bash(&cmd);
+            input.cwd = Some(primary.to_string_lossy().into_owned());
+            let r = run_enforce(&input, &cfg(false, false));
+            assert_eq!(r.outcome, Outcome::Block, "{cmd}: {:?}", r.message);
+        }
     }
 
     #[cfg(unix)]

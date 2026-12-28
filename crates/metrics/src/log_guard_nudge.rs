@@ -15,7 +15,6 @@
 
 use crate::common;
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// Schema version stamped on every `guard_nudges.jsonl` row. A new stream.
 const GUARD_NUDGE_SCHEMA_VERSION: u32 = 1;
@@ -69,16 +68,7 @@ pub fn log_guard_nudge(
         &common::repo_basename(cwd),
     );
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(mut handle) = common::open_ledger(dir.join("guard_nudges.jsonl")) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = handle.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, "guard_nudges.jsonl", &record);
 }
 
 #[cfg(test)]
@@ -107,12 +97,19 @@ mod tests {
             ("lane_collision", "Edit"),
             ("lane_collision", "Bash"),
         ] {
-            let rec = build_guard_nudge_record("T", check, tool, Some("sess-1"), 2, "repo");
+            let rec = build_guard_nudge_record(
+                "T",
+                check,
+                tool,
+                Some("00000000-0000-4000-8000-000000000001"),
+                2,
+                "repo",
+            );
             assert_eq!(rec["schemaVersion"], 1, "{rec}");
             assert_eq!(rec["ts"], "T");
             assert_eq!(rec["check"], check);
             assert_eq!(rec["tool"], tool);
-            assert_eq!(rec["sessionId"], "sess-1");
+            assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
             assert_eq!(rec["peerCount"], 2);
             assert_eq!(rec["repo"], "repo");
         }
@@ -130,8 +127,20 @@ mod tests {
     fn log_guard_nudge_appends_one_row_per_fire() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_guard_nudge("branch_switch", "Bash", Some("s-1"), 1, None);
-            log_guard_nudge("lane_collision", "Write", Some("s-1"), 3, None);
+            log_guard_nudge(
+                "branch_switch",
+                "Bash",
+                Some("00000000-0000-4000-8000-000000000002"),
+                1,
+                None,
+            );
+            log_guard_nudge(
+                "lane_collision",
+                "Write",
+                Some("00000000-0000-4000-8000-000000000002"),
+                3,
+                None,
+            );
         });
         let text = std::fs::read_to_string(tmp.path().join("guard_nudges.jsonl")).unwrap();
         let rows: Vec<Value> = text
@@ -151,7 +160,13 @@ mod tests {
         let blocker = tmp.path().join("not-a-dir");
         std::fs::write(&blocker, "x").unwrap();
         with_metrics_dir(&blocker, || {
-            log_guard_nudge("blanket_add", "Bash", Some("s-1"), 1, None);
+            log_guard_nudge(
+                "blanket_add",
+                "Bash",
+                Some("00000000-0000-4000-8000-000000000002"),
+                1,
+                None,
+            );
         });
         assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "x");
     }

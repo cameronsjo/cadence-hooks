@@ -242,7 +242,89 @@ pub fn command_repo_dir(command: &str, cwd: &str) -> Option<String> {
     if !leading_cd_chain_is_unconditional(command) {
         return None;
     }
-    let resolution = resolve_effective_repo(Path::new(cwd), Path::new(&work), TargetKind::Dir);
+    repo_root_in_session_tree(cwd, &work)
+}
+
+/// [`command_repo_dir`] for the repo a `git commit` in `command` lands in,
+/// following `git -C <dir>` as well as a leading `cd`
+/// (cameronsjo/cadence-hooks#1767).
+///
+/// The same limit applies: a `-C` names a repo only when it is the session's
+/// own or nested inside its tree. The answer is `None` for any other target,
+/// for commits that name different `-C` directories, and for a commit that
+/// carries `--git-dir` or `--work-tree`. A `-C` holding a variable or a
+/// substitution is not expanded, so it names no directory and is `None` too.
+///
+/// Separate from [`command_repo_dir`] because guards read that one, and a
+/// `git -C` elsewhere in the command does not move the commands they judge.
+pub fn commit_repo_dir(command: &str, cwd: &str) -> Option<String> {
+    let mut commits = crate::shell::split_segments(command)
+        .into_iter()
+        .filter_map(|segment| git_commit_dirs(&segment));
+    // No commit read here (one inside `bash -c`, say) reads as no `-C`.
+    let dirs = commits.next().unwrap_or(Some(Vec::new()))?;
+    if commits.any(|other| other.as_ref() != Some(&dirs)) {
+        return None;
+    }
+    if dirs.is_empty() {
+        return command_repo_dir(command, cwd);
+    }
+    let mut work = crate::shell::parse_work_dir(command, cwd);
+    if work != cwd && !leading_cd_chain_is_unconditional(command) {
+        return None;
+    }
+    for dir in &dirs {
+        crate::shell::apply_cd_target(&mut work, dir);
+    }
+    repo_root_in_session_tree(cwd, &work)
+}
+
+/// True when `command` runs a `git commit` placed by `-C`, in any spelling
+/// [`commit_repo_dir`] reads: a quoted directory, other global options, a
+/// subshell.
+pub fn runs_git_dash_c_commit(command: &str) -> bool {
+    crate::shell::split_segments(command)
+        .iter()
+        .filter_map(|segment| git_commit_dirs(segment))
+        .any(|dirs| dirs.is_some_and(|dirs| !dirs.is_empty()))
+}
+
+/// The `-C` directories of the `git commit` that `segment` runs, in order:
+/// `None` when it runs no `git commit`, `Some(None)` when `--git-dir` or
+/// `--work-tree` places it somewhere `-C` does not say.
+fn git_commit_dirs(segment: &str) -> Option<Option<Vec<String>>> {
+    use crate::shell::{
+        command_word, executable_tokens, peel_command_runners, skip_git_global_options,
+        strip_compound_heads, strip_group_wrappers,
+    };
+    let tokens = executable_tokens(strip_group_wrappers(segment));
+    let (git, args) = peel_command_runners(strip_compound_heads(&tokens)).split_first()?;
+    let subcommand = skip_git_global_options(args);
+    if command_word(git) != "git" || subcommand.first().map(String::as_str) != Some("commit") {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    let mut globals = args[..args.len() - subcommand.len()].iter();
+    while let Some(option) = globals.next() {
+        match option.as_str() {
+            "-C" => dirs.extend(globals.next().cloned()),
+            "-c" => {
+                globals.next();
+            }
+            _ if option.starts_with("--git-dir") || option.starts_with("--work-tree") => {
+                return Some(None);
+            }
+            _ => {}
+        }
+    }
+    Some(Some(dirs))
+}
+
+/// The canonical root of the repo at `work`, only when it is the repo
+/// enclosing `cwd` or sits inside that repo's tree. See [`command_repo_dir`]
+/// for why nothing outside it may be named.
+fn repo_root_in_session_tree(cwd: &str, work: &str) -> Option<String> {
+    let resolution = resolve_effective_repo(Path::new(cwd), Path::new(work), TargetKind::Dir);
     let repo = resolution.resolved()?;
     let session_root = std::fs::canonicalize(&repo.cwd_state.as_ref()?.repo_root).ok()?;
     let target_root = std::fs::canonicalize(&repo.state.repo_root).ok()?;
@@ -796,6 +878,64 @@ mod tests {
         for (label, command, cwd, want) in cases {
             assert_eq!(command_repo_dir(&command, cwd), want, "{label}");
         }
+    }
+
+    #[test]
+    fn commit_repo_dir_follows_git_dash_c_inside_the_session_tree() {
+        let (s, meta, plugin) = meta_layout("commit-dir");
+        std::fs::create_dir_all(meta.join("plain-dir")).unwrap();
+        let foreign = s.path().join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        init_repo(&foreign);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign, meta.join("link-out")).unwrap();
+        let m = meta.to_str().unwrap();
+        let f = foreign.to_str().unwrap();
+        let p = canon(&plugin).to_string_lossy().into_owned();
+        let meta_root = canon(&meta).to_string_lossy().into_owned();
+        let nested = Some(p.as_str());
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut cases: Vec<(String, Option<&str>)> = vec![
+            ("git commit -m x".into(), Some(m)),
+            ("cd plugin && git commit -m x".into(), nested),
+            ("git -C plugin commit -m x".into(), nested),
+            ("git -C plugin/src commit -m x".into(), nested),
+            ("git -C 'plugin' commit -m x".into(), nested),
+            ("git -C plain-dir -C ../plugin commit".into(), nested),
+            ("git -c user.name=x -C plugin commit".into(), nested),
+            ("cd plain-dir && git -C ../plugin commit".into(), nested),
+            (
+                "git -C plugin add -A && git -C plugin commit".into(),
+                nested,
+            ),
+            ("(git -C plugin commit -m x)".into(), nested),
+            ("timeout 60 git -C plugin commit".into(), nested),
+            ("git -C plain-dir commit".into(), Some(&meta_root)),
+            // The `-C` belongs to another git command, or to commit's text.
+            ("git -C plugin status; git commit".into(), Some(m)),
+            ("git commit -C HEAD".into(), Some(m)),
+            // Outside the session's tree.
+            (format!("git -C {f} commit"), None),
+            ("git -C ../foreign commit".into(), None),
+            // Cannot say which repo.
+            ("git -C plugin commit; git commit".into(), None),
+            ("git -C plugin commit; git -C plain-dir commit".into(), None),
+            ("git -C \"$WT\" commit".into(), None),
+            ("git -C no-such-dir commit".into(), None),
+            ("cd plain-dir || exit; git -C ../plugin commit".into(), None),
+            ("git --git-dir=plugin/.git commit".into(), None),
+            ("git --work-tree plugin -C plugin commit".into(), None),
+        ];
+        #[cfg(unix)]
+        cases.push(("git -C link-out commit".into(), None));
+        for (command, want) in cases {
+            assert_eq!(commit_repo_dir(&command, m).as_deref(), want, "{command}");
+        }
+        assert_eq!(
+            commit_repo_dir(&format!("git -C {m} commit"), &p),
+            None,
+            "an enclosing repo is outside the session's tree"
+        );
     }
 
     #[test]

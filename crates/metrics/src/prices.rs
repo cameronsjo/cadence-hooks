@@ -391,6 +391,9 @@ mod tests {
             ("claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01),
             // Cache reads moved from 0.2 in the same refresh.
             ("claude-sonnet-5-5", 2.0, 10.0, 2.5, 4.0, 0.1),
+            // #1998: released after the last refresh.
+            ("claude-opus-5-6", 4.0, 20.0, 5.0, 8.0, 0.2),
+            ("claude-sonnet-5-6", 2.0, 10.0, 2.5, 4.0, 0.1),
         ];
         for (model, input, output, write_5m, write_1h, read) in cases {
             let p = prices

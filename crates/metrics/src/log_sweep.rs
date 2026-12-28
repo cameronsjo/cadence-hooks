@@ -14,7 +14,6 @@
 
 use crate::common;
 use serde_json::{Value, json};
-use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -86,16 +85,7 @@ pub fn log_registry_parse_skip(file: &str) {
 /// Append one JSON row to `<metrics_dir>/<file>`. Fail-open at every step.
 fn append_row(file: &str, record: &Value) {
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    if let Ok(mut handle) = common::open_ledger(dir.join(file)) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = handle.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, file, record);
 }
 
 /// Count `sweeps.jsonl` rows whose `ts` is within `window` of `now`. Pure —
@@ -143,10 +133,14 @@ mod tests {
 
     #[test]
     fn record_has_expected_fields_with_identity() {
-        let rec = build_sweep_record("heartbeat", Some("sess-1"), 1800);
+        let rec = build_sweep_record(
+            "heartbeat",
+            Some("00000000-0000-4000-8000-000000000001"),
+            1800,
+        );
         assert_eq!(rec["schemaVersion"], 2);
         assert_eq!(rec["trigger"], "heartbeat");
-        assert_eq!(rec["sessionId"], "sess-1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert!(rec.get("name").is_none(), "schema 2 drops name: {rec}");
         assert_eq!(rec["ageSecs"], 1800);
         assert!(rec["ts"].is_string());
@@ -191,12 +185,16 @@ mod tests {
     fn log_sweep_writes_one_line() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_sweep("heartbeat", Some("sess-1"), 1800);
+            log_sweep(
+                "heartbeat",
+                Some("00000000-0000-4000-8000-000000000001"),
+                1800,
+            );
         });
         let rows = read_lines(tmp.path());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["trigger"], "heartbeat");
-        assert_eq!(rows[0]["sessionId"], "sess-1");
+        assert_eq!(rows[0]["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(rows[0]["ageSecs"], 1800);
     }
 
@@ -294,7 +292,11 @@ mod tests {
     fn recent_sweep_count_counts_within_window() {
         let tmp = tempfile::tempdir().unwrap();
         with_metrics_dir(tmp.path(), || {
-            log_sweep("heartbeat", Some("sess-1"), 1800);
+            log_sweep(
+                "heartbeat",
+                Some("00000000-0000-4000-8000-000000000001"),
+                1800,
+            );
             log_sweep("start", None, 42);
         });
         let count = recent_sweep_count(

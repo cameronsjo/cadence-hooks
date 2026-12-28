@@ -224,14 +224,10 @@ pub fn emit_daily_snapshot(metrics_dir: &Path, snapshot: &HealthSnapshot, now_un
     }
     let state_dir = metrics_dir.join("state");
     let marker = state_dir.join(HEALTH_STATE_MARKER);
-    let Ok(mut line) = serde_json::to_string(snapshot) else {
+    let Ok(row) = serde_json::to_value(snapshot) else {
         return false;
     };
-    line.push('\n');
-    let Ok(mut file) = common::open_ledger(metrics_dir.join(HEALTH_LEDGER)) else {
-        return false;
-    };
-    if file.write_all(line.as_bytes()).is_err() {
+    if !common::append_row(metrics_dir, HEALTH_LEDGER, &row) {
         return false;
     }
     let _ = write_marker(&state_dir, &marker, now_unix);

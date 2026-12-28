@@ -24,7 +24,6 @@
 
 use crate::common;
 use serde_json::{Value, json};
-use std::io::Write;
 
 /// Default slow-hook threshold in milliseconds when
 /// `CADENCE_HOOK_TIMING_THRESHOLD_MS` is unset or unparseable.
@@ -57,19 +56,7 @@ pub fn log_timing(
     let record = build_timing_record(hook, namespace, event, elapsed_ms, session_id);
 
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("hooks.jsonl");
-
-    if let Ok(mut file) = common::open_ledger(&path) {
-        // One `write_all` of the record + newline, so a concurrent append from
-        // another session can't interleave a record with its trailing newline.
-        // `record` is compact JSON — one line, no embedded newlines.
-        let mut line = record.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, "hooks.jsonl", &record);
 }
 
 /// The slow-hook threshold in milliseconds. Reads
@@ -192,7 +179,7 @@ mod tests {
             Some("cadence"),
             "PreToolUse",
             1500,
-            Some("sess-1"),
+            Some("00000000-0000-4000-8000-000000000001"),
         );
         assert_eq!(rec["hook"], "terminology");
         assert_eq!(rec["plugin"], "cadence");
@@ -200,7 +187,7 @@ mod tests {
         // Numeric, not a string.
         assert_eq!(rec["elapsedMs"], 1500);
         assert!(rec["elapsedMs"].is_number());
-        assert_eq!(rec["sessionId"], "sess-1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert!(rec["ts"].is_string());
     }
 
@@ -263,7 +250,7 @@ mod tests {
                 Some("cadence"),
                 "PreToolUse",
                 1500,
-                Some("sess-1"),
+                Some("00000000-0000-4000-8000-000000000001"),
             );
         });
         let rows = read_lines(tmp.path());
@@ -282,7 +269,7 @@ mod tests {
                 Some("cadence"),
                 "PreToolUse",
                 500,
-                Some("sess-1"),
+                Some("00000000-0000-4000-8000-000000000001"),
             );
         });
         assert!(

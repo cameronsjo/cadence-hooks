@@ -308,23 +308,17 @@ const PENDING_WIRING_HOOKS: &[(&str, &str)] = &[
     ),
     // UserPromptSubmit wiring on the cadence plugin follows in a cadence PR.
     ("session nudge-desk-watch", "CAM-2555: cadence wiring PR"),
-    // Stop wiring on the cadence plugin follows in a cadence PR after release.
-    ("session stop-check", "cadence Stop wiring PR"),
     (
         "guardrails warn-shell-gate-traps",
         "cameronsjo/cadence-hooks#1567: cadence-guardrails wiring PR",
     ),
     (
-        "guardrails guard-oauth-token",
-        "2026-12-22 rules audit: cadence-guardrails wiring PR",
+        "guardrails warn-post-provenance",
+        "cameronsjo/cadence-hooks#1966: cadence-guardrails wiring PR",
     ),
     (
-        "guardrails warn-plugin-cache-delete",
-        "2026-12-22 rules audit: cadence-guardrails wiring PR",
-    ),
-    (
-        "guardrails warn-hc-send",
-        "2026-12-22 rules audit: cadence-guardrails wiring PR",
+        "cadence warn-term-source-write",
+        "cameronsjo/cadence-hooks#1778: cadence wiring PR",
     ),
 ];
 
@@ -465,6 +459,11 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
         "session nudge-afk-gap",
         "must ride the always-on cadence plugin; `session` is its clap namespace",
     ),
+    (
+        "cadence",
+        "session stop-check",
+        "must ride the always-on cadence plugin; `session` is its clap namespace",
+    ),
 ];
 
 /// Commands a plugin registers MORE THAN ONCE inside a single matcher block —
@@ -486,12 +485,18 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
 const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
     "cadence redact-external-content",
     "cadence warn-overshare",
+    // Wired as three single-rule `if:` entries: a filter can miss a variable set
+    // in front of the command, so the program names have their own.
+    "guardrails guard-oauth-token",
     "guardrails guard-op-vault-scan",
     "guardrails verify-pr-autoclose",
     "guardrails warn-branch-base",
     "guardrails warn-issue-tracker",
     // Wired as two single-rule `if:` entries (`Bash(glab *)`, `Bash(tea *)`).
     "guardrails guard-forge-write",
+    // Wired as two single-rule `if:` entries (`Bash(*gh pr merge*)`,
+    // `Bash(*gh api*/merge*)`).
+    "guardrails guard-gh-merge",
     "metrics log-polish-nudge",
     "session guard",
     // Wired as thirteen single-rule `if:` entries, one per secret-producing CLI

@@ -27,7 +27,7 @@ jobs:
   verify:
     name: Verify tagged commit
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 95
     permissions:
       contents: read # compare the tagged commit with main
       actions: read # read CI's workflow runs
@@ -40,9 +40,10 @@ jobs:
           # CI is identified by its workflow file, not by "any green check":
           # another app or workflow's success must not stand in for it.
           CI_WORKFLOW: ci.yml
-          # CI takes about 5 minutes; 45 leaves room for a queue.
+          # CI's Windows job alone can take 47 minutes; 90 leaves room for a
+          # queue. The job timeout above must stay longer than this wait.
           POLL_SECONDS: 30
-          POLL_LIMIT: 90
+          POLL_LIMIT: 180
         run: |
           set -euo pipefail
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::github.sha is not 40-hex"; exit 1; }

@@ -21,14 +21,14 @@
 //! its [`crate::log_subagent`] sibling, the record also carries a `repo` field
 //! (basename of the cwd) — a skill invocation is meaningful *per repo* (the
 //! co-fire matrix groups by project), whereas a subagent lifecycle event is
-//! already attributable via its `parentSessionId` chain.
+//! already attributable through its `sessionId`, which is the main session's
+//! id, and its `agentId`.
 
 use crate::common;
 use cadence_hooks_core::{Logger, MetricsInput};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
 
 /// Maximum character length of a single slash-command segment (`plugin` or
 /// `name`), keeping pathological inputs out of `skills.jsonl`.
@@ -128,19 +128,7 @@ impl Logger for LogSkill {
         };
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-
-        if let Ok(mut file) = common::open_ledger(dir.join("skills.jsonl")) {
-            // Build the whole line (record + newline) and write it in one
-            // write_all, matching log_subagent.rs — a single O_APPEND write is
-            // atomic, so concurrent appends can't interleave a record with its
-            // trailing newline (#94).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "skills.jsonl", &record);
     }
 }
 
@@ -229,7 +217,6 @@ fn build_skill_record(input: &MetricsInput, ts: &str, include_keys: bool) -> Val
         "argsHash": args_hash(args),
         "agentId": input.agent_id,
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
     });
 
     if include_keys && let Some(obj) = record.as_object_mut() {
@@ -259,7 +246,6 @@ fn build_slash_skill_record(
         "argsHash": args_hash(args),
         "agentId": input.agent_id,
         "agentType": input.agent_type,
-        "parentSessionId": input.parent_session_id,
     });
 
     if include_keys && let Some(obj) = record.as_object_mut() {
@@ -278,7 +264,7 @@ mod tests {
         MetricsInput {
             hook_event_name: Some("PostToolUse".into()),
             tool_name: Some("Skill".into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             agent_id: Some("a1".into()),
             agent_type: Some("Explore".into()),
             tool_input: Some(ToolInput {
@@ -299,7 +285,8 @@ mod tests {
     #[test]
     fn record_carries_skill_in_clear_and_hashed_args() {
         let record = build_skill_record(&skill_event(), "2026-07-07T00:00:00Z", false);
-        assert_eq!(record["schemaVersion"], common::SKILL_SCHEMA_VERSION);
+        assert_eq!(record["schemaVersion"], 2);
+        assert!(record.get("parentSessionId").is_none(), "always null");
         assert_eq!(record["event"], "skill");
         assert_eq!(record["skill"], "cadence:attune");
         assert_eq!(record["ts"], "2026-07-07T00:00:00Z");
@@ -424,7 +411,7 @@ mod tests {
         std::fs::create_dir_all(&repo_dir).unwrap();
         let payload = json!({
             "hook_event_name": "UserPromptSubmit",
-            "session_id": "s-slash",
+            "session_id": "00000000-0000-4000-8000-000000000002",
             "cwd": repo_dir.to_str().unwrap(),
             "prompt": "/cadence:capture secret idea text"
         })
@@ -432,10 +419,11 @@ mod tests {
         let input = MetricsInput::from_json(&payload).expect("parse UserPromptSubmit");
         let (skill, args) = parse_slash_skill(input.prompt.as_deref().unwrap()).unwrap();
         let record = build_slash_skill_record(&input, &skill, args, "2026-12-03T00:00:00Z", false);
-        assert_eq!(record["schemaVersion"], common::SKILL_SCHEMA_VERSION);
+        assert_eq!(record["schemaVersion"], 2);
+        assert!(record.get("parentSessionId").is_none(), "always null");
         assert_eq!(record["event"], "skill");
         assert_eq!(record["source"], "slash");
-        assert_eq!(record["sessionId"], "s-slash");
+        assert_eq!(record["sessionId"], "00000000-0000-4000-8000-000000000002");
         assert_eq!(record["repo"], "my-repo");
         assert_eq!(record["skill"], "cadence:capture");
         assert_eq!(record["ts"], "2026-12-03T00:00:00Z");
@@ -475,7 +463,7 @@ mod tests {
         }
 
         let ignored = MetricsInput::from_json(
-            r#"{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"/compact"}"#,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"00000000-0000-4000-8000-000000000001","prompt":"/compact"}"#,
         )
         .unwrap();
         LogSkill.run(&ignored);
@@ -486,7 +474,7 @@ mod tests {
 
         let slash_payload = json!({
             "hook_event_name": "UserPromptSubmit",
-            "session_id": "s1",
+            "session_id": "00000000-0000-4000-8000-000000000001",
             "cwd": repo_dir.to_str().unwrap(),
             "prompt": "/outro wrap up"
         })
@@ -501,7 +489,7 @@ mod tests {
         assert_eq!(row["event"], "skill");
         assert_eq!(row["source"], "slash");
         assert_eq!(row["skill"], "outro");
-        assert_eq!(row["sessionId"], "s1");
+        assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert_eq!(row["repo"], "app");
         assert!(row["argsHash"].is_string());
         assert!(!body.contains("wrap up"));

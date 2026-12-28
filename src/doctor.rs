@@ -18,10 +18,12 @@ use std::time::{Duration, SystemTime};
 
 use sha2::{Digest, Sha256};
 
+use crate::orphan_sizes::{Measured, OrphanSizes};
 use crate::registry;
 use cadence_hooks_core::capability::on_path;
 use cadence_hooks_core::display::shell_single_quote;
 use cadence_hooks_core::paths::cloud_sync_marker;
+use cadence_hooks_metrics::log_failopen::LEDGER_WRITE_FAILED_REASON;
 // The session crate's `registry` (peer-session liveness) — aliased because the
 // bare name is already taken by the binary's hook-catalog `registry` above.
 use cadence_hooks_session::identity as session_identity;
@@ -2475,7 +2477,7 @@ fn failopen_findings(
     failopen_findings_with_wiring(dir, window, now, current_version, None, false)
 }
 
-/// Fail-open telemetry as doctor `Finding`s — up to 5 (one per `reason`), or
+/// Fail-open telemetry as doctor `Finding`s — up to 6 (one per `reason`), or
 /// none when all counts are below their thresholds. `panic` and `parse` are
 /// reported on any/moderate occurrence (`panic` as a Note when no row is on the
 /// current version, see below); the #271 deadline pair is load-correlated
@@ -2527,7 +2529,12 @@ fn failopen_findings_with_wiring(
         window,
         now,
         current_version,
-        &["parse", "panic", "version_mismatch"],
+        &[
+            "parse",
+            "panic",
+            "version_mismatch",
+            LEDGER_WRITE_FAILED_REASON,
+        ],
         blockers_only.then_some("version_mismatch"),
     );
     let days = window.as_secs() / 86_400;
@@ -2746,10 +2753,63 @@ fn failopen_findings_with_wiring(
         });
     }
 
+    // Threshold 1: the writer keeps one row per ledger per day, so each row
+    // stands for a day on which that ledger lost rows (#1697).
+    if counts.ledger_write_failed >= 1 {
+        let last = recency
+            .get(LEDGER_WRITE_FAILED_REASON)
+            .map(|r| {
+                let error = r.last_error.as_deref().unwrap_or("no error recorded");
+                format!("; last: {} {error}", r.last_ts)
+            })
+            .unwrap_or_default();
+        findings.push(Finding {
+            severity: Severity::Warning,
+            blocker: Blocker::No,
+            plugin: "cadence-metrics".to_string(),
+            file: dir.to_path_buf(),
+            line: None,
+            snippet: format!("ledger_write_failed: {}", counts.ledger_write_failed),
+            diagnosis: format!(
+                "{} failed ledger write row(s) in the last {days} days (failopen.jsonl; one \
+                 row per ledger per UTC day{last}) — the metrics rows of those writes are lost",
+                counts.ledger_write_failed
+            ),
+            remediation: format!(
+                "list the ledgers with `{}`, then make each one a regular file you can write: \
+                 a ledger that is a symlink or a directory is never written",
+                failopen_inspect_cmd(dir, LEDGER_WRITE_FAILED_REASON)
+            ),
+        });
+    }
+
     // `schema_drift` has one owner: the telemetry health findings
     // ([`health_skew_findings`]), which count this binary's own rows (#1741).
 
     findings
+}
+
+/// A `Warning` when hooks cannot write ledgers under `dir` at all, the one
+/// failure they cannot record in `failopen.jsonl` themselves (#1697).
+fn metrics_write_findings(dir: &Path) -> Vec<Finding> {
+    let Some(why) = cadence_hooks_metrics::ledger_canary::write_blocker(dir) else {
+        return Vec::new();
+    };
+    vec![Finding {
+        severity: Severity::Warning,
+        blocker: Blocker::No,
+        plugin: "cadence-metrics".to_string(),
+        file: dir.to_path_buf(),
+        line: None,
+        snippet: "metrics cannot be written".to_string(),
+        diagnosis: format!(
+            "hooks cannot write metrics or record the failure, so rows are lost without a \
+             trace: {why}"
+        ),
+        remediation: "make that path writable for this user, or point CADENCE_METRICS_DIR at a \
+                      directory that is"
+            .to_string(),
+    }]
 }
 
 /// Ledger-health canary findings for `cadence-hooks doctor` (#1740):
@@ -3032,10 +3092,12 @@ fn platform_drift_status_lines(
 /// consumer in this file goes through — and passes that SAME value to both
 /// [`find_baseline_in`] (the actual search) and [`platform_drift_status_lines`]
 /// (the message), so the two can never independently drift (cadence#667).
-fn print_platform_drift_status() {
+///
+/// `cc_version` is the `claude --version` that `run` started at the top.
+fn print_platform_drift_status(cc_version: std::thread::JoinHandle<Option<String>>) {
     let cache_root = plugins_cache_dir();
     let baseline_path = cache_root.as_deref().and_then(find_baseline_in);
-    let cc_version = installed_claude_code_version();
+    let cc_version = cc_version.join().unwrap_or_default();
     for line in platform_drift_status_lines(
         baseline_path.as_deref(),
         cc_version.as_deref(),
@@ -3079,39 +3141,61 @@ fn print_sweep_summary(dir: &Path, window: Duration, now: SystemTime) {
 /// planted symlink masquerading as an orphaned cache dir) gets `0`, not a
 /// recursive sum of whatever the link actually points at. The walk is also
 /// best-effort: an unreadable subdirectory just contributes 0 rather than
-/// failing the whole count.
+/// failing the whole count. [`measure_dir`] also says whether that happened.
 fn dir_size_bytes(dir: &Path) -> u64 {
+    measure_dir(dir).bytes
+}
+
+/// [`dir_size_bytes`], plus whether every read succeeded.
+fn measure_dir(dir: &Path) -> Measured {
     // `is_dir()`/`read_dir` follow symlinks; `symlink_metadata` does not, so
     // this catches a symlinked `dir` argument before ever following it.
     if std::fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
-        return 0;
+        return Measured {
+            bytes: 0,
+            complete: true,
+        };
     }
 
     let mut total = 0u64;
+    let mut complete = true;
     let mut stack = vec![dir.to_path_buf()];
 
     while let Some(current) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&current) else {
+            complete = false;
             continue;
         };
-        for entry in entries.flatten() {
-            let is_symlink = entry.file_type().map(|t| t.is_symlink()).unwrap_or(true);
-            if is_symlink {
+        for entry in entries {
+            // The type comes with the dir listing. `Path::is_dir` would be one
+            // more `stat` for every file.
+            let Some((entry, file_type)) = entry.ok().and_then(|e| {
+                let file_type = e.file_type().ok()?;
+                Some((e, file_type))
+            }) else {
+                complete = false;
+                continue;
+            };
+            if file_type.is_symlink() {
                 continue;
             }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+            if file_type.is_dir() {
+                stack.push(entry.path());
             } else if let Ok(meta) = entry.metadata() {
                 total += meta.len();
+            } else {
+                complete = false;
             }
         }
     }
 
-    total
+    Measured {
+        bytes: total,
+        complete,
+    }
 }
 
 /// True when `path` resolves under `root` — delegates to
@@ -3234,6 +3318,7 @@ fn orphan_findings(
     quiet: bool,
     cache_root: &Path,
     marketplaces: &MarketplaceIndex,
+    sizes: &mut OrphanSizes,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     // `installed_plugins.json` repeats one install dir across scopes, so the
@@ -3280,8 +3365,8 @@ fn orphan_findings(
     }
 
     let orphans = orphan_dirs(pinned, cache_root);
-    let mut orphans_by_parent: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
-        std::collections::HashMap::new();
+    let mut orphans_by_parent: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
     for dir in orphans {
         if let Some(parent) = dir.parent() {
             orphans_by_parent
@@ -3303,7 +3388,10 @@ fn orphan_findings(
         };
 
         let orphan_count = dirs.len();
-        let orphan_bytes: u64 = dirs.iter().map(|d| dir_size_bytes(d)).sum();
+        let orphan_bytes: u64 = dirs.iter().fold(0, |total, d| {
+            // Remembered sizes come from a file, so they can be any number.
+            total.saturating_add(sizes.size_of(d, measure_dir))
+        });
         let mib = orphan_bytes as f64 / (1024.0 * 1024.0);
         findings.push(Finding {
             severity: Severity::Warning,
@@ -4708,6 +4796,97 @@ fn guardrails_identity_finding(settings_path: &Path, process_owners_set: bool) -
     })
 }
 
+/// What the operator's acknowledged-switches file does (cadence-hooks#2053): one
+/// status line per folder it acknowledges, and a warning for a file that is
+/// refused whole or an entry that is, or may be, no longer needed.
+fn acknowledged_switch_report(file: &Path) -> (Vec<String>, Vec<Finding>) {
+    use cadence_hooks_core::acknowledged_switches::{ACKNOWLEDGEABLE_SWITCH, read_folders};
+
+    let warning = |snippet: String, diagnosis: String, remediation: &str| Finding {
+        severity: Severity::Warning,
+        blocker: Blocker::No,
+        plugin: "cadence-guardrails".to_string(),
+        file: file.to_path_buf(),
+        line: None,
+        snippet,
+        diagnosis,
+        remediation: remediation.to_string(),
+    };
+    let folders = match read_folders(file) {
+        Ok(folders) => folders,
+        Err(refusal) => {
+            let finding = warning(
+                "acknowledged-switches".to_string(),
+                format!(
+                    "the file acknowledges nothing: {refusal}. The session-start line \
+                     still names `{ACKNOWLEDGEABLE_SWITCH}` everywhere"
+                ),
+                "make it a regular file that only you can write, with one \
+                 `<absolute path> CADENCE_ALLOW_MAIN` per line, or delete it",
+            );
+            return (Vec::new(), vec![finding]);
+        }
+    };
+    let lines = folders
+        .iter()
+        .map(|folder| {
+            format!(
+                "Acknowledged: {ACKNOWLEDGEABLE_SWITCH} in {}",
+                display_safe_path_flagged(folder)
+            )
+        })
+        .collect();
+    let findings = folders
+        .iter()
+        .filter_map(|folder| {
+            let (diagnosis, remediation) = acknowledgement_doubt(folder)?;
+            Some(warning(
+                folder.display().to_string(),
+                diagnosis,
+                remediation,
+            ))
+        })
+        .collect();
+    (lines, findings)
+}
+
+/// What is wrong, or may be, with an acknowledged folder's entry, and what to do
+/// about it. `None` when the folder's own settings set the switch.
+fn acknowledgement_doubt(folder: &Path) -> Option<(String, &'static str)> {
+    use cadence_hooks_core::acknowledged_switches::ACKNOWLEDGEABLE_SWITCH;
+
+    let stale = |reason: String| {
+        Some((
+            format!("stale `{ACKNOWLEDGEABLE_SWITCH}` acknowledgement: {reason}"),
+            "remove or correct that line",
+        ))
+    };
+    let Ok(real) = folder.canonicalize() else {
+        return stale("the folder cannot be found".to_string());
+    };
+    if real != folder {
+        return stale(format!(
+            "the path resolves to `{}`, so the entry never matches",
+            real.display()
+        ));
+    }
+    if !real.is_dir() {
+        return stale("the path is not a folder".to_string());
+    }
+    // Any non-empty value arms the session-start line, `false` included.
+    cadence_hooks_core::config::repo_env_flag(folder, ACKNOWLEDGEABLE_SWITCH)
+        .is_none_or(|value| value.is_empty())
+        .then(|| {
+            (
+                format!(
+                    "`{ACKNOWLEDGEABLE_SWITCH}` is acknowledged but not set by this folder's \
+                     settings; user settings or the shell can still set it"
+                ),
+                "remove that line only if nothing else sets the switch",
+            )
+        })
+}
+
 /// Build advisory findings for the 7-day telemetry health snapshot
 /// (cameronsjo/cadence-hooks#1741). `version_mismatch` is not here: the
 /// fail-open findings already report it with the wired/ad-hoc split
@@ -5132,6 +5311,10 @@ pub fn run(
     // fails if a region calls a function that can build a `Blocker::Yes` or
     // `Blocker::YesUpgrade`, or if `!quiet` gates anything outside one.
     // quiet-skip-begin: staleness is advisory
+    // `claude --version` takes about half a second, so it runs beside the checks
+    // below and is collected where the versions are printed.
+    let cc_version = (root_override.is_none() && !quiet && !json)
+        .then(|| std::thread::spawn(installed_claude_code_version));
     if root_override.is_none()
         && !quiet
         && let Some(finding) = telemetry_finding(
@@ -5196,6 +5379,7 @@ pub fn run(
                 .is_none()
                 .then(|| cadence_hooks_core::paths::claude_config_dir().join("metrics"))
                 .filter(|legacy| *legacy != metrics_dir);
+            findings.extend(metrics_write_findings(&metrics_dir));
             findings.extend(ledger_canary_findings(
                 &metrics_dir,
                 legacy_metrics_dir.as_deref(),
@@ -5270,6 +5454,15 @@ pub fn run(
             ) {
                 findings.push(finding);
             }
+            if let Some(file) = cadence_hooks_core::acknowledged_switches::default_file() {
+                let (lines, stale_or_refused) = acknowledged_switch_report(&file);
+                findings.extend(stale_or_refused);
+                if !json {
+                    for line in lines {
+                        cadence_hooks_core::outln!("{line}");
+                    }
+                }
+            }
             let cwd = std::env::current_dir().ok();
             for path in permission_settings_paths(
                 &cadence_hooks_core::paths::claude_config_dir(),
@@ -5280,7 +5473,9 @@ pub fn run(
             timings.mark("identity-and-permissions");
             if !json {
                 print_sweep_summary(&metrics_dir, window, now);
-                print_platform_drift_status();
+                if let Some(cc_version) = cc_version {
+                    print_platform_drift_status(cc_version);
+                }
                 timings.mark("sweep-and-platform-drift");
             }
         }
@@ -5294,6 +5489,12 @@ pub fn run(
         && let Some(plugins) = plugins_dir()
     {
         if let Some(pinned) = manifest_install_paths(&plugins.join("installed_plugins.json")) {
+            // `--quiet` returns before it needs a size, so it does not load any.
+            let mut sizes = if quiet {
+                OrphanSizes::default()
+            } else {
+                OrphanSizes::load(&cadence_hooks_metrics::warn_stale::metrics_dir())
+            };
             findings.extend(orphan_findings(
                 &pinned,
                 quiet,
@@ -5301,7 +5502,9 @@ pub fn run(
                 &marketplaces.take().unwrap_or_else(|| {
                     MarketplaceIndex::load(&plugins.join("known_marketplaces.json"))
                 }),
+                &mut sizes,
             ));
+            sizes.save();
         }
         timings.mark("orphans");
 
@@ -7162,6 +7365,37 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_ledger_row_is_a_warning_that_names_the_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("skills.jsonl")).unwrap();
+        assert!(!cadence_hooks_metrics::append_row(
+            tmp.path(),
+            "skills.jsonl",
+            &serde_json::json!({})
+        ));
+        let findings = failopen_findings(tmp.path(), WEEK, SystemTime::now(), "1.0.0");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].blocker, Blocker::No);
+        assert_eq!(findings[0].snippet, "ledger_write_failed: 1");
+        assert!(findings[0].diagnosis.contains("append to skills.jsonl:"));
+        assert!(findings[0].remediation.contains("ledger_write_failed"));
+    }
+
+    #[test]
+    fn a_metrics_path_that_cannot_be_written_is_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(metrics_write_findings(tmp.path()).is_empty());
+        let file = tmp.path().join("metrics");
+        std::fs::write(&file, "").unwrap();
+        let findings = metrics_write_findings(&file);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
+        assert_eq!(findings[0].blocker, Blocker::No);
+        assert!(findings[0].diagnosis.contains("is not a directory"));
+    }
+
+    #[test]
     fn failopen_findings_leave_schema_drift_to_health() {
         let tmp = tempfile::tempdir().unwrap();
         let ts = cadence_hooks_metrics::common::utc_timestamp();
@@ -7856,6 +8090,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn measure_dir_says_when_a_subdir_could_not_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), "12345").unwrap();
+        let sub = tmp.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(measure_dir(tmp.path()).complete);
+
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, and then there is nothing to test.
+        let unreadable = fs::read_dir(&sub).is_err();
+        let measured = measure_dir(tmp.path());
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(measured.bytes, 5);
+        assert_eq!(measured.complete, !unreadable);
+    }
+
+    #[test]
     fn dir_size_bytes_missing_dir_is_zero() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("does-not-exist");
@@ -7898,6 +8151,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         let orphan_finding = findings
             .iter()
@@ -7933,6 +8187,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         let orphan_finding = findings
             .iter()
@@ -7964,6 +8219,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].diagnosis.contains("missing or empty"));
@@ -7984,6 +8240,7 @@ mod tests {
                 false,
                 tmp.path(),
                 &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+                &mut OrphanSizes::default(),
             )
             .is_empty()
         );
@@ -8010,6 +8267,7 @@ mod tests {
             true,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert_eq!(
             findings.len(),
@@ -8047,6 +8305,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
 
         assert!(
@@ -8080,6 +8339,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         let orphan_findings: Vec<_> = findings
             .iter()
@@ -8445,6 +8705,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert!(
             findings.is_empty(),
@@ -8470,6 +8731,7 @@ mod tests {
             false,
             tmp.path(),
             &MarketplaceIndex::load(&tmp.path().join("known_marketplaces.json")),
+            &mut OrphanSizes::default(),
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].diagnosis.contains("missing or empty"));
@@ -10443,6 +10705,69 @@ mod tests {
         let path = dir.path().join("settings.json");
         fs::write(&path, body).unwrap();
         (dir, path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acknowledged_switches_are_listed_and_stale_or_refused_ones_flagged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = |name: &str, settings: &str| {
+            let folder = root.join(name);
+            std::fs::create_dir_all(folder.join(".claude")).unwrap();
+            std::fs::write(folder.join(".claude/settings.json"), settings).unwrap();
+            folder
+        };
+        let current = repo("current", r#"{"env":{"CADENCE_ALLOW_MAIN":"true"}}"#);
+        let unset = repo("unset", r#"{"env":{"CADENCE_ALLOW_MAIN":""}}"#);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&current, &link).unwrap();
+        let gone = root.join("gone");
+
+        let file = root.join("acknowledged-switches");
+        assert!(matches!(
+            acknowledged_switch_report(&file),
+            (lines, findings) if lines.is_empty() && findings.is_empty()
+        ));
+        let text: String = [&current, &unset, &link, &gone]
+            .iter()
+            .map(|p| format!("{} CADENCE_ALLOW_MAIN\n", p.display()))
+            .collect();
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (lines, findings) = acknowledged_switch_report(&file);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].contains(&*current.to_string_lossy()), "{lines:?}");
+        let flagged: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| (f.snippet.as_str(), f.diagnosis.as_str()))
+            .collect();
+        assert_eq!(flagged.len(), 3, "{flagged:?}");
+        for ((snippet, diagnosis), (path, reason)) in flagged.iter().zip([
+            (&unset, "not set by this folder's settings"),
+            (&link, "never matches"),
+            (&gone, "cannot be found"),
+        ]) {
+            assert_eq!(*snippet, path.to_string_lossy());
+            assert!(diagnosis.contains(reason), "{diagnosis}");
+        }
+        // User settings or the shell can still set it, so nothing here says
+        // the entry is stale or that it must go.
+        assert!(!findings[0].diagnosis.contains("stale"));
+        assert!(findings[0].remediation.contains("only if"));
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (lines, findings) = acknowledged_switch_report(&file);
+        assert!(lines.is_empty(), "{lines:?}");
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].diagnosis.contains("can write to it"),
+            "{}",
+            findings[0].diagnosis
+        );
+        assert!(matches!(findings[0].severity, Severity::Warning));
     }
 
     #[test]

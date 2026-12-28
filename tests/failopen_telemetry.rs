@@ -395,7 +395,7 @@ fn object_shaped_mismatch_writes_schema_drift_row() {
         assert_eq!(rows[0]["subcommand"], args[1]);
         assert_eq!(
             rows[0]["error"],
-            "tool_response: object did not match its typed shape"
+            "tool_response: value did not match its typed shape"
         );
         assert_eq!(rows[0]["toolName"], "Bash", "{args:?}");
         assert_eq!(rows[0]["field"], "stdout", "{args:?}");

@@ -118,7 +118,7 @@ Every registered hook SHALL declare a remote policy of `run`, `self-disable` or 
 - **THEN** it exits 0 with no output
 
 ### Requirement: Blanket bypass
-When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before reading stdin, print `all enforcement bypassed (CADENCE_BYPASS=1)` to stderr, and append a `global_bypass` row to `bypasses.jsonl`. Any other value MUST NOT bypass. The exemption MUST go by subcommand position, not by any argument: the CLI commands and the `guardrails enforcement-status` hook MUST still run.
+When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before reading stdin, print `all enforcement bypassed (CADENCE_BYPASS=1)` to stderr, and append a `global_bypass` row to `bypasses.jsonl`. Any other value MUST NOT bypass. The exemption MUST go by subcommand position, not by any argument: the CLI commands and the `guardrails enforcement-status` hook MUST still run, and so MUST the `antigravity` adapter, whose hooks each apply the bypass themselves.
 
 #### Scenario: Bypassed guard
 - **WHEN** `CADENCE_BYPASS=1` and `cadence git-safety` receives `git reset --hard`
@@ -129,8 +129,8 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 - **THEN** it blocks
 
 #### Scenario: Exempt commands
-- **WHEN** `CADENCE_BYPASS=1` and `list`, `manifest`, `configure`, `doctor`, `try`, `migrate-config`, `session declare|status|plans|timer` or `metrics grade|price|rotate|cat` runs
-- **THEN** it runs normally
+- **WHEN** `CADENCE_BYPASS=1` and `list`, `manifest`, `configure`, `doctor`, `try`, `migrate-config`, `session declare|status|plans|timer`, `metrics grade|price|rotate|cat` or `antigravity` runs
+- **THEN** it runs normally, though each hook `antigravity` runs is still bypassed
 
 #### Scenario: Argument that names a CLI command
 - **WHEN** `CADENCE_BYPASS=1` and `cadence-hooks metrics log-commit --prices try` runs
@@ -168,7 +168,7 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 
 #### Scenario: Armed allow-switches
 - **WHEN** any of `CADENCE_ALLOW_SENSITIVE_TERMS`, `CADENCE_ALLOW_SECRET_OUTPUT`, `CADENCE_ALLOW_MAIN`, `CADENCE_NO_ENFORCE_WORKTREE`, `CADENCE_BYPASS`, `CADENCE_DISABLE`, `CADENCE_MARKER_DIR` or `CADENCE_METRICS_DIR` is non-empty
-- **THEN** one line names each armed switch
+- **THEN** one line names each armed switch, except an acknowledged `CADENCE_ALLOW_MAIN`
 
 #### Scenario: Normal session
 - **WHEN** a session starts with no `CADENCE_*` switch set, outside a cloud session
@@ -189,8 +189,12 @@ In a cloud session `enforcement-status` SHALL add `cadence-hooks: ARMED v<versio
 Hooks SHALL append JSONL rows under the metrics directory (`CADENCE_METRICS_DIR` when non-empty, else `<config_dir>/cadence/metrics`, or an existing legacy `<config_dir>/metrics`). `denials.jsonl` gets a row per deny, ask or nudge; `bypasses.jsonl` a row when a switch or escape let an operation through (`CADENCE_ALLOW_MAIN` deduped as below); `failopen.jsonl` a row per fail-open; `hooks.jsonl` a row for a hook slower than `CADENCE_HOOK_TIMING_THRESHOLD_MS` (default 1000).
 
 #### Scenario: Denial row
-- **WHEN** `cadence git-safety` blocks `git reset --hard`
+- **WHEN** `cadence git-safety` blocks `git reset --hard` in a session whose id is a UUID
 - **THEN** `denials.jsonl` gains a row with `"hook":"git-safety"` and `"decision":"deny"`
+
+#### Scenario: Session id that is not a UUID
+- **WHEN** the same call carries `"session_id":"probe-1"`
+- **THEN** the row goes to `denials.testrows.jsonl` instead (`metrics` spec, "Test-row side file")
 
 #### Scenario: Nudge rows opted out
 - **WHEN** `CADENCE_LOG_NUDGES=0` is set and a hook nudges
@@ -202,7 +206,7 @@ Hooks SHALL append JSONL rows under the metrics directory (`CADENCE_METRICS_DIR`
 
 #### Scenario: Fail-open reasons
 - **WHEN** a hook fails open
-- **THEN** the `failopen.jsonl` row's `reason` is one of `parse`, `panic`, `version_mismatch`, `unreadable_input`, `schema_drift`, `deadline`, `deadline_block_suppressed`, `group_deadline`, `group_spawn` or `unjudged`
+- **THEN** the `failopen.jsonl` row's `reason` is one of `parse`, `panic`, `version_mismatch`, `unreadable_input`, `schema_drift`, `deadline`, `deadline_block_suppressed`, `group_deadline`, `group_spawn`, `unjudged` or `ledger_write_failed`
 
 ### Requirement: Ledgers stay private and harmless
 Ledger rows MUST name the hook, event, tool and repo, but MUST NOT contain command text, file paths or edited content. A failed ledger write MUST NOT change any verdict, message or exit code.
@@ -422,3 +426,63 @@ Every PreToolUse block (exit 2) SHALL say once in its stderr that this call did 
 #### Scenario: PostToolUse block
 - **WHEN** a hook blocks on PostToolUse
 - **THEN** stderr carries no line about other tool calls
+
+### Requirement: A logged tool's non-object input is drift
+A `Skill` or `AskUserQuestion` payload whose `tool_input` is a string, array, number or boolean SHALL write a `schema_drift` row whose `field` is `tool_input`, because a logger reads its row from that object. A non-object `tool_input` of any other tool MUST NOT write a `schema_drift` row.
+
+#### Scenario: Skill input is a string
+- **WHEN** a `Skill` payload's `tool_input` is a string and `metrics log-skill` runs
+- **THEN** the `skills.jsonl` row has a null `skill`, and `failopen.jsonl` gains a `schema_drift` row with `toolName` `Skill` that does not contain the string
+
+#### Scenario: Read input is a string
+- **WHEN** a `Read` payload's `tool_input` is a string
+- **THEN** no `schema_drift` row is written
+
+### Requirement: Denial rows name their rule
+Each `denials.jsonl` row SHALL have a `rule` field holding the name of the rule that produced its `decision`, or null when the hook names none. A name SHALL be short kebab-case, unique within its hook, and a fixed string in the source; it MUST NOT be built from the payload. `git-safety` and `warn-overshare` SHALL name a rule on every block and nudge.
+
+#### Scenario: Block by a named rule
+- **WHEN** `cadence git-safety` blocks `git push --force origin main` or `git push origin +main`
+- **THEN** the row has `"decision":"deny"` and `"rule":"force-push-protected"`
+
+#### Scenario: Several rules in one command
+- **WHEN** `cadence git-safety` judges `git rebase main && git reset --hard`
+- **THEN** the row has the block's rule, `reset-hard`
+
+#### Scenario: Several targets
+- **WHEN** one call has several targets and they get different decisions
+- **THEN** the row has the rule of the decision that won
+
+#### Scenario: Hook that names no rules
+- **WHEN** `cadence prevent-secret-leaks` blocks `cat .env`
+- **THEN** the row has `"rule":null`
+
+### Requirement: Acknowledged allow-main switch
+`enforcement-status` SHALL leave `CADENCE_ALLOW_MAIN` out of the armed-switch line when `.config/cadence/acknowledged-switches`, under the home the account database names, has the line `<absolute path> CADENCE_ALLOW_MAIN` and that path equals the payload's `cwd` after symlinks are resolved. Blank lines and `#` comments are ignored. No environment variable, `HOME` and `CLAUDE_PROJECT_DIR` included, SHALL move the file or name the folder. Every other switch MUST always be reported.
+
+#### Scenario: Acknowledged folder
+- **WHEN** the file lists `/p/notes` and a session starts in `/p/notes` with only `CADENCE_ALLOW_MAIN` set
+- **THEN** it exits 0 with no output
+
+#### Scenario: Any other folder
+- **WHEN** the file lists `/p/notes` and a session with `CADENCE_ALLOW_MAIN` set starts in another repository, in `/p/notes/sub`, in a linked worktree of `/p/notes`, or with no `cwd`
+- **THEN** the armed-switch line names `CADENCE_ALLOW_MAIN`
+
+#### Scenario: Another switch in the acknowledged folder
+- **WHEN** a session starts in `/p/notes` with `CADENCE_ALLOW_MAIN` and `CADENCE_BYPASS=1` set
+- **THEN** the bypass report and an armed-switch line naming `CADENCE_BYPASS` both show
+
+#### Scenario: Repository redirects the home
+- **WHEN** a repository's settings set `HOME` to a folder that holds its own `.config/cadence/acknowledged-switches`
+- **THEN** that file is not read, and the armed-switch line names `CADENCE_ALLOW_MAIN`
+
+### Requirement: Untrusted acknowledgement file
+An acknowledgement file SHALL acknowledge nothing when it is missing, a symlink, not a regular file, unreadable, over 64 KiB, not UTF-8, owned by another user, writable by group or others, or has any line that is not a comment, blank, or an absolute path with no `.`, `..` or trailing slash followed by `CADENCE_ALLOW_MAIN`. On a platform with no unix owner and mode it MUST acknowledge nothing.
+
+#### Scenario: Group-writable file
+- **WHEN** the file lists the session's folder and has mode `0660`
+- **THEN** the armed-switch line names `CADENCE_ALLOW_MAIN`
+
+#### Scenario: Entry for another switch
+- **WHEN** the file lists the session's folder correctly and has a second line `/p/notes CADENCE_BYPASS`
+- **THEN** the whole file is refused, and the armed-switch line names `CADENCE_ALLOW_MAIN`

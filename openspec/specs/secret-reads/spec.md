@@ -381,12 +381,23 @@ On PostToolUse for Bash, `redact-secret-output` SHALL replace, in place in stdou
 - **THEN** the hook leaves the output unchanged
 
 #### Scenario: Id-shaped webhook setting masks, as on main
-- **WHEN** a Bash command prints `webhook: v1alpha1` or `webhook: deploy2024` (a word with a letter-and-digit group of 8+ characters), or `webhook: enabled  # see charts/values.yaml` (a comment holding a `/` or an id-shaped word)
+- **WHEN** a Bash command prints `webhook: v1alpha1` or `webhook: deploy2024` (a word with a letter-and-digit group of 8+ characters), or `webhook: enabled  # see charts/values.yaml` (a comment holding a `/`, `=` or `:`, or an id-shaped word)
 - **THEN** the hook masks the value, as a strong name's value is masked
 
 #### Scenario: Webhook value that is not a lone setting
 - **WHEN** a Bash command prints `{"msg":"webhook: enabled, password: <value>"}`, `--set webhook=enabled,adminPassword=<value>`, `webhook: enabled;password: <value>`, `WEBHOOK=disabled # was https://example.com/h/<value>`, or a UUID `<value>`
 - **THEN** the hook masks from the webhook value to the end of the field, `<value>` included
+
+### Requirement: A webhook setting's comment names no secret
+`redact-secret-output` SHALL leave an unquoted plain webhook setting readable before a `#` comment only when the comment holds no `/`, `=` or `:`, no credential-shaped word and no strong secret name (`password`, `token`). A bare `pass` is an ordinary word there.
+
+#### Scenario: Webhook setting comment that names a secret
+- **WHEN** a Bash command prints `WEBHOOK=enabled # password <value>` or `webhook: enabled  # old secret, <value>`, where `<value>` is a short plain word
+- **THEN** the hook masks from the webhook value to the end of the line, `<value>` included
+
+#### Scenario: Webhook setting comment in ordinary words
+- **WHEN** a Bash command prints `WEBHOOK=enabled # see the runbook`, `WEBHOOK=enabled # webhook for deploys`, `webhook: enabled # all tests pass` or `WEBHOOK=enabled # ask the auth team`
+- **THEN** the hook leaves the output unchanged
 
 ### Requirement: Output masking covers XML-shaped secrets
 `redact-secret-output` SHALL mask the body (plain or CDATA) of an XML element whose tag, namespace prefix dropped, is a secret name. Beside a secret-named `key` or `name` attribute it SHALL mask the `value` attribute, else the element's body or its `<value>` or `<string>` child. After a `<name>` or `<key>` element holding a secret name it SHALL mask the next sibling `<value>` or `<string>`. Names SHALL use the shared secret-name classifier and values its quoted-value rule.
@@ -643,3 +654,49 @@ An absolute `<name>.env` that resolves into a system temp dir outside any repo S
 #### Scenario: The named file is opened
 - **WHEN** a Bash command runs `grep -l FOO .env | xargs cat` or `cat $(grep -l FOO .env)`
 - **THEN** the hook blocks
+
+### Requirement: Nudge on a sops decrypt inside a run script file
+When a Bash command runs a shell script by a literal path (`bash F`, `source F`, `./F`), its output stays on the transcript, and a plain top-level command in the script prints a decrypt (bare, or piped only to commands that print their input, such as `grep`), `guard-sops-decrypt` SHALL nudge, naming the script and line and not its text. A decrypt inside a script file MUST NOT block, and any less plain script or run MUST get no nudge.
+
+#### Scenario: Printing pipe inside a script
+- **WHEN** `probe.sh` holds `sops -d s.yaml | grep token` and a Bash command runs `bash probe.sh`
+- **THEN** the hook exits 0 with a nudge naming `probe.sh` and the line
+
+#### Scenario: The same pipe typed
+- **WHEN** a Bash command runs `sops -d s.yaml | grep token`, alone or beside `bash probe.sh`
+- **THEN** the hook exits 2
+
+#### Scenario: Script that stores the value or hands it on
+- **WHEN** the script holds `token=$(sops -d s.yaml)`, or pipes the decrypt to `kubectl apply -f -`, or redirects it to a file
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Decrypt that is nested or may not run
+- **WHEN** the decrypt sits in a function, group, substitution, loop or branch of the script, or after an unconditional `exit`, `return` or `exec`
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Script that is not judged
+- **WHEN** the script is on the repo's committed consumer list, is named by an earlier part of the command other than `chmod`, is over 64 KiB or is not readable shell, or `CADENCE_ALLOW_SOPS_DECRYPT` is set
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Script output kept off the transcript
+- **WHEN** a Bash command runs `T=$(./probe.sh)` or `./probe.sh > out`
+- **THEN** the hook allows without a nudge
+
+#### Scenario: Two scripts of one name
+- **WHEN** a Bash command runs `cd a && ./deploy.sh > log; cd ../b && ./deploy.sh` and only `a/deploy.sh` prints a decrypt
+- **THEN** the hook allows without a nudge
+
+### Requirement: Refuse an oversized brace expansion only beside sops
+A brace expansion past the tokenizer's limits (about 4,096 words or 64 brace groups in one word, or a total work budget for the whole command) is not expanded, so a decrypt it builds cannot be seen. `guard-sops-decrypt` SHALL block such a command when its text contains `sops` in any letter case, and MUST NOT block it for the expansion otherwise. A script the command runs is still read for the nudge.
+
+#### Scenario: Large range with no sops
+- **WHEN** a Bash command runs `./x.sh {1..5000}` or `touch {a..z}{a..z}{0..9}.sh`
+- **THEN** the hook allows
+
+#### Scenario: Large range beside sops
+- **WHEN** a Bash command runs `{sops,-d,s{1..5000}.yaml}` or `./x.sh {1..5000}; sops edit s.yaml`
+- **THEN** the hook exits 2 and names the brace expansion
+
+#### Scenario: Large range passed to a script that prints a decrypt
+- **WHEN** `probe.sh` holds `sops -d s.yaml | grep token` and a Bash command runs `bash probe.sh {1..5000}`
+- **THEN** the hook exits 0 with a nudge naming `probe.sh`

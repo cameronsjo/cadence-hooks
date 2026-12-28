@@ -3171,19 +3171,7 @@ fn strip_windows_drive(p: &str) -> Option<&str> {
 /// degrades to a no-op.
 fn append_plan_links_row(row: &Value) {
     let dir = cadence_hooks_metrics::metrics_dir();
-    if fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let path = dir.join("plan-links.jsonl");
-    if let Ok(mut file) = cadence_hooks_metrics::open_ledger(&path) {
-        // One `write_all` of the record + newline (POSIX O_APPEND makes this
-        // single small write atomic), so a concurrent append from another
-        // session can't interleave a record with its trailing newline — same
-        // assumption as the crate's other metrics writers (e.g. `log_failopen`).
-        let mut line = row.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    cadence_hooks_metrics::append_row(&dir, "plan-links.jsonl", row);
 }
 
 #[cfg(test)]

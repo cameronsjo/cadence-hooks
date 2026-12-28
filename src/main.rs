@@ -56,7 +56,12 @@ fn is_bypass_exempt(first: Option<&str>, second: Option<&str>) -> bool {
         (
             Some("list" | "manifest" | "configure" | "doctor" | "try" | "migrate-config"),
             _
-        ) | (Some("session"), Some("declare" | "status" | "plans" | "timer"))
+        )
+            // Not a hook but an adapter around one: each hook it runs is a
+            // child process that applies the bypass itself. Stopped here it
+            // would print nothing, which Antigravity can read as a denial.
+            | (Some("antigravity"), _)
+            | (Some("session"), Some("declare" | "status" | "plans" | "timer"))
             // `metrics grade` and `metrics price` are CLI actions, not hooks.
             // Bypassed they would exit 0 having printed nothing, and a caller
             // piping them to `jq` reads the absent output as "no cold
@@ -86,6 +91,7 @@ fn under_claude_code() -> bool {
         .unwrap_or(false)
 }
 
+mod antigravity;
 mod bypass_report;
 mod configure;
 mod configure_guardrails;
@@ -94,6 +100,7 @@ mod doctor;
 mod group;
 mod hook_latency;
 mod migrate;
+mod orphan_sizes;
 mod registry;
 mod sigpipe;
 mod try_hook;
@@ -177,6 +184,20 @@ enum Commands {
     /// (cadence/platform-drift=<baseline.json>).
     Group {
         /// Checks to run, in order, as <namespace>/<hook> (e.g. cadence/terminology)
+        #[arg(required = true, value_name = "NAMESPACE/HOOK")]
+        members: Vec<String>,
+    },
+
+    /// Run hooks for Google Antigravity, translating its hook payload and answer
+    ///
+    /// Reads Antigravity's hook JSON on stdin, runs the named hooks as Claude
+    /// Code would, and prints Antigravity's answer. Always exits 0.
+    Antigravity {
+        /// The event this entry is wired on. Needed for Antigravity releases
+        /// that do not send `hookEventName`
+        #[arg(long, value_enum, value_name = "EVENT")]
+        event: Option<antigravity::Event>,
+        /// Hooks to run, as <namespace>/<hook> (e.g. cadence/git-safety)
         #[arg(required = true, value_name = "NAMESPACE/HOOK")]
         members: Vec<String>,
     },
@@ -275,7 +296,7 @@ enum CadenceCommands {
     PreventSecretWrites,
     /// Block a git push that would publish a secret (pre-push scan)
     PreventSecretPush,
-    /// Enforce MEMORY.md line limits
+    /// Nudge on MEMORY.md line limits
     MemoryGuard,
     /// Block dangerous git operations
     GitSafety,
@@ -287,7 +308,7 @@ enum CadenceCommands {
     WarnOvershare,
     /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR
     NudgePolishBeforePr,
-    /// Block `gh issue close` against the HELD-issue ledger
+    /// Nudge on `gh issue close` against the HELD-issue ledger
     GuardHeldClose {
         /// Ledger file: whitespace-separated `owner/repo#N` entries
         /// (`CADENCE_DRAIN_HELD` overrides it when set)
@@ -296,6 +317,8 @@ enum CadenceCommands {
     },
     /// Block a work-identifiable term or credential token in an external post; nudge on internal harness vocabulary
     RedactExternalContent,
+    /// Nudge when a shell command writes or deletes the redaction term source
+    WarnTermSourceWrite,
     /// Mask secret values in Bash output before they reach the transcript
     RedactSecretOutput,
     /// Block a command that prints a bare secret value; ask before one feeds a consumer
@@ -433,7 +456,7 @@ enum GuardrailsCommands {
     WarnShellGateTraps,
     /// Warn about untracked files during git commit operations
     WarnUntracked,
-    /// Block direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
+    /// Nudge on direct edits to production dotfiles (opt-in via CADENCE_GUARD_DOTFILES=1)
     GuardDotfiles,
     /// SessionStart report of CADENCE_BYPASS=1 or a CADENCE_DISABLE naming a protected guard
     EnforcementStatus,
@@ -478,6 +501,8 @@ enum GuardrailsCommands {
     WarnEntryPosture,
     /// Warn on gh pr ready/merge when the PR body was never edited since the branch gained commits
     WarnStalePrBody,
+    /// Warn when a PR or issue body carries its provenance block in the wrong format
+    WarnPostProvenance,
     /// Block the first Claude-in-Chrome action per session until the device is confirmed
     GuardBrowserDevice,
     /// Re-inject the gh-write allowlist + `-R` rule before an untargeted gh write
@@ -608,7 +633,8 @@ enum MetricsCommands {
         /// Only rows whose `ts` is at or after this ISO 8601 UTC time (or YYYY-MM-DD).
         #[arg(long, value_name = "ISO8601")]
         since: Option<String>,
-        /// For `denials`: also print the quarantined test rows first.
+        /// Also print the ledger's test rows first: rows with a session id that
+        /// is not a UUID, and for `denials` the quarantined ones.
         #[arg(long)]
         include_test_rows: bool,
     },
@@ -638,7 +664,7 @@ enum SessionCommands {
     NudgePlanTick,
     /// Warn on gh pr ready/merge while the branch's plan is unreconciled (PreToolUse:Bash)
     WarnPlanReadyFlip,
-    /// Block ExitPlanMode on a plan with no settled Panel: line; nudge on other missing stanzas (PreToolUse:ExitPlanMode)
+    /// Nudge on ExitPlanMode when the plan has no settled Panel: line or lacks other stanzas (PreToolUse:ExitPlanMode)
     LintPlanShape,
     /// Mark a long idle gap ("6 hours later…") on the next prompt; opt-in via CADENCE_AFK_GAP=1 (UserPromptSubmit)
     NudgeAfkGap,
@@ -720,6 +746,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "nudge-polish-before-pr" => CadenceCommands::NudgePolishBeforePr,
             "guard-held-close" => CadenceCommands::GuardHeldClose { ledger: None },
             "redact-external-content" => CadenceCommands::RedactExternalContent,
+            "warn-term-source-write" => CadenceCommands::WarnTermSourceWrite,
             "redact-secret-output" => CadenceCommands::RedactSecretOutput,
             "guard-secret-dump" => CadenceCommands::GuardSecretDump,
             "platform-drift" => CadenceCommands::PlatformDrift { baseline: None },
@@ -761,6 +788,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
             "warn-worktree-location" => GuardrailsCommands::WarnWorktreeLocation,
             "warn-entry-posture" => GuardrailsCommands::WarnEntryPosture,
             "warn-stale-pr-body" => GuardrailsCommands::WarnStalePrBody,
+            "warn-post-provenance" => GuardrailsCommands::WarnPostProvenance,
             "guard-browser-device" => GuardrailsCommands::GuardBrowserDevice,
             "inject-gh-write-context" => GuardrailsCommands::InjectGhWriteContext,
             "enforce-worktree" => GuardrailsCommands::EnforceWorktree,
@@ -871,6 +899,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             CadenceCommands::NudgePolishBeforePr => "nudge-polish-before-pr",
             CadenceCommands::GuardHeldClose { .. } => "guard-held-close",
             CadenceCommands::RedactExternalContent => "redact-external-content",
+            CadenceCommands::WarnTermSourceWrite => "warn-term-source-write",
             CadenceCommands::RedactSecretOutput => "redact-secret-output",
             CadenceCommands::GuardSecretDump => "guard-secret-dump",
             CadenceCommands::PlatformDrift { .. } => "platform-drift",
@@ -917,6 +946,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             GuardrailsCommands::WarnWorktreeLocation => "warn-worktree-location",
             GuardrailsCommands::WarnEntryPosture => "warn-entry-posture",
             GuardrailsCommands::WarnStalePrBody => "warn-stale-pr-body",
+            GuardrailsCommands::WarnPostProvenance => "warn-post-provenance",
             GuardrailsCommands::GuardBrowserDevice => "guard-browser-device",
             GuardrailsCommands::InjectGhWriteContext => "inject-gh-write-context",
             GuardrailsCommands::EnforceWorktree => "enforce-worktree",
@@ -986,6 +1016,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         }),
         Commands::Try { .. }
         | Commands::Group { .. }
+        | Commands::Antigravity { .. }
         | Commands::List
         | Commands::Manifest { .. }
         | Commands::Configure { .. }
@@ -1085,6 +1116,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             CadenceCommands::RedactExternalContent => CheckPlan::new(
                 Box::new(cadence_hooks_cadence::redact_external_content::RedactExternalContent),
+                pre,
+            ),
+            CadenceCommands::WarnTermSourceWrite => CheckPlan::new(
+                Box::new(cadence_hooks_cadence::warn_term_source_write::WarnTermSourceWrite),
                 pre,
             ),
             CadenceCommands::RedactSecretOutput => CheckPlan::new(
@@ -1244,6 +1279,10 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
             ),
             GuardrailsCommands::WarnStalePrBody => CheckPlan::new(
                 Box::new(cadence_hooks_guardrails::warn_stale_pr_body::WarnStalePrBody),
+                pre,
+            ),
+            GuardrailsCommands::WarnPostProvenance => CheckPlan::new(
+                Box::new(cadence_hooks_guardrails::warn_post_provenance::WarnPostProvenance),
                 pre,
             ),
             GuardrailsCommands::GuardBrowserDevice => CheckPlan::new(
@@ -1787,6 +1826,21 @@ fn main() {
                 // be interpreted as "block" by the hook protocol, so every arm here
                 // fails open (exit 1) instead.
                 let installed = env!("CARGO_PKG_VERSION");
+                // The adapter must print an answer even here: Antigravity can
+                // read an empty stdout as a denial, whatever the exit code.
+                if argv_head_lossy().0.as_deref() == Some("antigravity")
+                    && !matches!(
+                        e.kind(),
+                        clap::error::ErrorKind::DisplayHelp
+                            | clap::error::ErrorKind::DisplayVersion
+                    )
+                {
+                    log_clap_failopen(installed, e.kind());
+                    antigravity::run_unparsed(format!(
+                        "cadence-hooks v{installed}: could not parse the arguments, so no hook \
+                         ran.\n\nUnderlying error: {e}"
+                    ));
+                }
                 match e.kind() {
                     // No subcommand provided — bare `cadence-hooks`, or a namespace
                     // with no hook (e.g. `cadence-hooks cadence`). This is NOT a
@@ -1972,6 +2026,7 @@ fn main() {
             ));
         }
         Commands::Group { members } => group::run(&members),
+        Commands::Antigravity { event, members } => antigravity::run(event, &members),
         Commands::List => {
             print_hook_list();
             process::exit(0);

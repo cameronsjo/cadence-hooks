@@ -23,7 +23,8 @@ use cadence_hooks_core::shell::{
 use cadence_hooks_core::shell::{
     UNRESOLVABLE_DIR, apply_cd_target, executable_tokens, executable_tokens_marked,
     is_assignment_word, redirect_operator_span, skip_env_assignment_operands, skip_runner_flags,
-    skip_transparent_prefixes, strip_compound_heads, unescape_word, wrapped_scripts,
+    skip_transparent_prefixes, strip_compound_heads, strip_group_wrappers, unescape_word,
+    wrapped_scripts,
 };
 use cadence_hooks_core::{BlockMetadata, Check, CheckResult, HookInput};
 use regex::Regex;
@@ -114,7 +115,7 @@ const REPO_TARGET_VERBS: &[&str] = &[
 /// for them names the argument, never `-R` (cameronsjo/cadence-hooks#1491).
 /// `rename` is left out because its argument is the new name and it does take
 /// `-R`. `fork` lands under the operator's account, and `clone` is a read.
-const REPO_ARGUMENT_VERBS: &[&str] = &["archive", "delete", "edit", "create"];
+const REPO_ARGUMENT_VERBS: &[&str] = &["archive", "unarchive", "delete", "edit", "create"];
 
 /// The write verbs among [`WRITE_ACTIONS`] and [`WRITE_ACTIONS_EXTRA`] whose
 /// unowned-target fix may keep the repo's name under an allowed owner
@@ -242,6 +243,11 @@ fn argv_names_write(segment: &str) -> bool {
 /// and `pkg/cmd/repo/autolink/{create,delete}`; `new` is `create`'s alias).
 /// Both groups take `-R` and read `GH_REPO`. The pair returned for them is
 /// `[repo, deploy-key]` or `[repo, autolink]`.
+///
+/// So are the Actions run and cache writes, `gh pr revert` and `gh repo
+/// unarchive` (cameronsjo/cadence-hooks#1527). `gh issue pin`, `gh pr
+/// update-branch` and `gh repo sync` are left out by the owner's decision
+/// there. `--help` runs none of these six.
 fn argv_write_path(argv: &[String]) -> Option<[&str; 2]> {
     let path = gh_command_path(argv, 3);
     let [group, verb, ..] = path[..] else {
@@ -249,9 +255,18 @@ fn argv_write_path(argv: &[String]) -> Option<[&str; 2]> {
     };
     if matches!(
         path[..],
-        ["repo", "deploy-key", "add" | "delete"]
-            | ["repo", "autolink", "create" | "new" | "delete"]
+        ["repo", "deploy-key", "add" | "delete"] | ["repo", "autolink", "create" | "delete"]
     ) {
+        return Some([group, verb]);
+    }
+    if matches!(
+        (group, verb),
+        ("run", "delete" | "cancel" | "rerun")
+            | ("cache", "delete")
+            | ("pr", "revert")
+            | ("repo", "unarchive")
+    ) && !argv.iter().any(|word| word == "--help" || word == "-h")
+    {
         return Some([group, verb]);
     }
     let canonical = format!("gh {group} {verb}");
@@ -617,13 +632,15 @@ enum RepoResolution {
     /// as [`RepoResolution::Resolved`] is; only the fix differs, since gh
     /// reads the URL before `-R` and adding one would not move the write.
     SelectorUrl { host: String, repo: String },
-    /// Fork detected: both origin and upstream remotes present, each with its
-    /// own host so ownership can be judged per-remote.
+    /// Fork detected: both origin and a remote gh prefers to it present, each
+    /// with its own host so ownership can be judged per-remote. The `upstream`
+    /// fields hold the remote `preferred` names.
     Fork {
         origin_host: String,
         origin: String,
         upstream_host: String,
         upstream: String,
+        preferred: PreferredRemote,
     },
     /// An organization a `gh api orgs/<org>/…` write names ([`api_orgs_target`]).
     /// Judged on the org as its owner; repo-scoped allowlist entries do not
@@ -634,6 +651,14 @@ enum RepoResolution {
     /// Resolution abandoned at the #271 subprocess deadline: the guard's own
     /// infrastructure failing, which degrades to a loud fail-open (ADR-0001).
     TimedOut,
+}
+
+/// The remote gh takes before `origin` when it cannot prompt: `upstream`, else
+/// one named `github` (cli/cli `context/remote.go`, `remoteNameSortScore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreferredRemote {
+    Upstream,
+    Github,
 }
 
 /// The flag grammar to apply while hunting for `--hostname` in one gh argv.
@@ -805,10 +830,13 @@ fn resolve_target_repo_on(
 ///   the checkout's, so its remotes are no target
 ///   (cameronsjo/cadence-hooks#1642). Every other case keeps them, as does a
 ///   write past its repository ([`writes_past_its_repo`]).
-/// - A placeholder filled from `GH_REPO` is judged on the host gh sends the
-///   write to: the endpoint URL's host, else the command's (`--hostname`,
-///   `GH_HOST`), never a host the `GH_REPO` value names. gh 2.104.0's
-///   `fillPlaceholders` (`pkg/cmd/api/api.go`) takes only its owner and name.
+/// - A `repos/` placeholder filled from `GH_REPO` is judged on the host gh
+///   sends the write to: the endpoint URL's host, else the command's
+///   (`--hostname`, `GH_HOST`), never a host the `GH_REPO` value names. gh
+///   2.104.0's `fillPlaceholders` (`pkg/cmd/api/api.go`) takes only its owner
+///   and name. An `orgs/` placeholder does not follow this yet: it is judged
+///   on the host the value names, else the command's, and an absolute
+///   endpoint URL's host is not read.
 /// - A placeholder owner keeps the endpoint's literal name: gh writes
 ///   `repos/{owner}/other/…` to `<base owner>/other`, the base being the
 ///   `GH_REPO` value or each checkout remote ([`fill_placeholder_owner`]), and
@@ -1080,6 +1108,20 @@ fn exact_shape(command: &str, segments: &[(String, Option<&'static str>)]) -> Op
         .then(|| ExactShape::ExportThenGh(value.to_string()))
 }
 
+/// The script of a command that is exactly `bash -c '<script>'` or
+/// `sh -c '<script>'`, when that script is [`ExactShape::ExportThenGh`]: the
+/// child runs it as if it were typed, so gh writes to the exported repository
+/// and not the checkout's.
+fn exporting_child_script(command: &str) -> Option<&str> {
+    let command = command.trim();
+    let script = ["bash -c '", "sh -c '"]
+        .iter()
+        .find_map(|shell| command.strip_prefix(shell))?
+        .strip_suffix('\'')?;
+    let shape = exact_shape(script, &split_segments_with_ops(script));
+    (!script.contains('\'') && matches!(shape, Some(ExactShape::ExportThenGh(_)))).then_some(script)
+}
+
 /// True when the command names `GH_HOST` only in an inline prefix on the gh
 /// invocation in `segment`, where the guard reads it as that write's host.
 /// An exported `GH_HOST` moves a bare `GH_REPO` to a host the guard does not
@@ -1282,8 +1324,8 @@ fn inline_gh_repo(command: &str) -> Option<String> {
 
 /// The `gh repo` verbs that read `GH_REPO`: the ones gh gives `-R`
 /// (`cmdutil.EnableRepoOverride` in gh 2.104.0's `pkg/cmd/repo/rename`,
-/// `deploy-key` and `autolink`). `create`, `edit`, `archive`, `delete` and
-/// `fork` take their repository from an argument or the checkout and never
+/// `deploy-key` and `autolink`). `create`, `edit`, `archive`, `unarchive`,
+/// `delete` and `fork` take their repository from an argument or the checkout and never
 /// read it.
 const REPO_VERBS_READING_GH_REPO: &[&str] = &["rename", "deploy-key", "autolink"];
 
@@ -1336,6 +1378,20 @@ fn resolve_unflagged_target(
 ) -> Option<RepoResolution> {
     // 2. gh repo <subcommand> <owner/repo> (positional arg)
     if let Some((subcommand, spec_host, first_arg)) = gh_repo_positional_target(command) {
+        // gh reads `unarchive`'s argument as it reads a `-R` value, URL forms
+        // included, and gives a bare name the logged-in user as its owner
+        // (`pkg/cmd/repo/unarchive`), so the checkout is never its target
+        // (cameronsjo/cadence-hooks#1527). A value gh would not split is
+        // unread, as for `-R`. The older verbs keep their stricter reading.
+        if subcommand == "unarchive" && (first_arg.contains(':') || !first_arg.contains('/')) {
+            return Some(match parse_gh_repo_value(&first_arg) {
+                Some(spec) => RepoResolution::Resolved {
+                    host: spec.host.unwrap_or_else(|| dh.to_string()),
+                    repo: format!("{}/{}", spec.owner, spec.name),
+                },
+                None => RepoResolution::Unresolvable,
+            });
+        }
         if first_arg.contains('/') {
             return Some(RepoResolution::Resolved {
                 // A `HOST/OWNER/REPO` positional names its own host, and it is
@@ -1388,11 +1444,13 @@ fn resolve_unflagged_target(
                         origin,
                         upstream_host,
                         upstream,
+                        preferred,
                     } => RepoResolution::Fork {
                         origin_host: named.clone().unwrap_or(origin_host),
                         origin: fill_placeholder_owner(&origin, name),
                         upstream_host: named.unwrap_or(upstream_host),
                         upstream: fill_placeholder_owner(&upstream, name),
+                        preferred,
                     },
                     resolution => resolution,
                 });
@@ -1455,6 +1513,7 @@ fn checkout_org_targets(work_dir: &str, named: Option<String>) -> Vec<RepoResolu
             origin,
             upstream_host,
             upstream,
+            ..
         } => [(origin_host, origin), (upstream_host, upstream)]
             .into_iter()
             .filter(|(_, repo)| !repo.is_empty())
@@ -1500,7 +1559,46 @@ fn resolve_from_git_remotes(work_dir: &str) -> RepoResolution {
             origin,
             upstream_host,
             upstream,
+            preferred: PreferredRemote::Upstream,
         };
+    }
+
+    // With no `upstream`, gh takes a remote named `github` before `origin`,
+    // unless `gh repo set-default` picked another repository.
+    let github_url = match git_command_detailed(work_dir, &["remote", "get-url", "github"]) {
+        GitQuery::Value(url) => Some(url),
+        GitQuery::Failed => None,
+        GitQuery::TimedOut => return RepoResolution::TimedOut,
+    };
+    if let Some((upstream_host, upstream)) = github_url.as_deref().and_then(host_and_repo_from_url)
+    {
+        let picks = ["config", "--get-regexp", r"^remote\..*\.gh-resolved$"];
+        let github_is_taken = match git_command_detailed(work_dir, &picks) {
+            GitQuery::Value(picked) => picked
+                .lines()
+                .any(|line| line == "remote.github.gh-resolved base"),
+            GitQuery::Failed => true,
+            GitQuery::TimedOut => return RepoResolution::TimedOut,
+        };
+        match &origin_url {
+            _ if !github_is_taken => {}
+            None => {
+                return RepoResolution::Resolved {
+                    host: upstream_host,
+                    repo: upstream,
+                };
+            }
+            Some(origin_url) => {
+                let (origin_host, origin) = host_and_repo_from_url(origin_url).unwrap_or_default();
+                return RepoResolution::Fork {
+                    origin_host,
+                    origin,
+                    upstream_host,
+                    upstream,
+                    preferred: PreferredRemote::Github,
+                };
+            }
+        }
     }
 
     if let Some(origin_url) = origin_url {
@@ -1709,8 +1807,41 @@ fn gh_command_tokens(segment: &str) -> Option<(Vec<String>, usize)> {
     gh_command_tokens_depth(segment, 0)
 }
 
+/// Words that may stand in front of a subshell: `do (gh …)`, `if (gh …)`,
+/// `! (gh …)`, `{ (gh …); }`.
+const BEFORE_SUBSHELL: &[&str] = &[
+    "do", "then", "else", "elif", "while", "until", "if", "!", "time", "{",
+];
+
+/// The redirects after a subshell's closing paren: `) 2>&1`, `) > log`.
+static REDIRECTS_AFTER_SUBSHELL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\)(?:\s*(?:\d*|&)(?:>>?|<)[&|]?\s*(?:"[^"]*"|'[^']*'|[^\s<>()'"&|;])+)+\s*$"#)
+        .expect("pattern should compile")
+});
+
+/// [`tokenize`], past a subshell's opening paren: `(gh pr create)` starts with
+/// the word `(gh` otherwise, which no `gh` test matches
+/// (cameronsjo/cadence-hooks#1642). The words in [`BEFORE_SUBSHELL`] are
+/// skipped to find the paren; a segment that opens no subshell is tokenized as
+/// written. Redirects on the subshell are dropped, or its closing paren would
+/// stay on gh's last word (`-R me/x)`).
+fn subshell_tokens(segment: &str) -> Vec<String> {
+    let mut rest = segment.trim_start();
+    while let Some((word, after)) = rest.split_once(char::is_whitespace)
+        && BEFORE_SUBSHELL.contains(&word)
+    {
+        rest = after.trim_start();
+    }
+    if rest.starts_with('(') {
+        let group = REDIRECTS_AFTER_SUBSHELL.replace(rest, ")");
+        tokenize(strip_group_wrappers(&group))
+    } else {
+        tokenize(segment)
+    }
+}
+
 fn gh_command_tokens_depth(segment: &str, depth: usize) -> Option<(Vec<String>, usize)> {
-    let tokens = tokenize(segment);
+    let tokens = subshell_tokens(segment);
     if let Some(start) = tokens.iter().position(|tok| token_is_gh(tok)) {
         return Some((tokens, start));
     }
@@ -2420,7 +2551,7 @@ fn segment_invokes_gh_depth(segment: &str, depth: usize) -> bool {
     {
         return false;
     }
-    let tokens = tokenize(segment);
+    let tokens = subshell_tokens(segment);
     if tokens_contain_gh(&tokens) {
         return true;
     }
@@ -2526,7 +2657,11 @@ fn repo_has_unexpanded_expansion(repo: &str) -> bool {
 /// the target with the host (`<host>/<owner>/<name>`, or `--hostname <host>`
 /// for `gh api`), provided the host is a plain host name within the display
 /// cut (cameronsjo/cadence-hooks#1565).
-fn fork_block_message(
+///
+/// `upstream` is the remote `preferred` names. A checkout with a `github`
+/// remote is not called a fork, and its remotes go by their own names.
+fn remotes_block_message(
+    preferred: PreferredRemote,
     origin: (&str, &str, bool),
     upstream: (&str, &str, bool),
     segment: &str,
@@ -2615,14 +2750,24 @@ fn fork_block_message(
             )
         }
     };
+    let (place, origin_row, upstream_row, origin_label, upstream_label) = match preferred {
+        PreferredRemote::Upstream => ("a fork", "Fork:    ", "Upstream:", "your fork", "upstream"),
+        PreferredRemote::Github => (
+            "a checkout with a `github` remote, which gh prefers to origin",
+            "origin:  ",
+            "github:  ",
+            "origin",
+            "github",
+        ),
+    };
     format!(
-        "🚫 git-guardrails: Write operation in a fork — specify target with -R\n   \
-         Fork:     {origin_host}/{origin_repo}\n   \
-         Upstream: {upstream_host}/{upstream_repo}\n\n   \
+        "🚫 git-guardrails: Write operation in {place} — specify target with -R\n   \
+         {origin_row} {origin_host}/{origin_repo}\n   \
+         {upstream_row} {upstream_host}/{upstream_repo}\n\n   \
          {}\n   \
          {}",
         line(
-            "your fork",
+            origin_label,
             &origin_host,
             &origin_repo,
             origin_owned,
@@ -2631,7 +2776,7 @@ fn fork_block_message(
             origin_host_plain,
         ),
         line(
-            "upstream",
+            upstream_label,
             &upstream_host,
             &upstream_repo,
             upstream_owned,
@@ -2639,6 +2784,25 @@ fn fork_block_message(
             upstream_needs_host,
             upstream_host_plain,
         ),
+    )
+}
+
+/// [`remotes_block_message`] for a fork, the shape most tests read.
+#[cfg(test)]
+fn fork_block_message(
+    origin: (&str, &str, bool),
+    upstream: (&str, &str, bool),
+    segment: &str,
+    keep_name: bool,
+    assumed_host: &str,
+) -> String {
+    remotes_block_message(
+        PreferredRemote::Upstream,
+        origin,
+        upstream,
+        segment,
+        keep_name,
+        assumed_host,
     )
 }
 
@@ -2805,6 +2969,7 @@ fn judge_resolution(
             origin,
             upstream_host,
             upstream,
+            preferred,
         } => {
             // A host holding a shell expansion is a value only the running
             // shell knows, so it is allowed, as in the `Resolved` arm.
@@ -2834,7 +2999,8 @@ fn judge_resolution(
                             extra_hosts,
                         )
                 };
-                Some(CheckResult::block(fork_block_message(
+                Some(CheckResult::block(remotes_block_message(
+                    preferred,
                     (&origin_host, &origin, owned(&origin_host, &origin)),
                     (&upstream_host, &upstream, owned(&upstream_host, &upstream)),
                     segment,
@@ -2979,6 +3145,7 @@ impl Check for GhWriteGuard {
         let Some(command) = input.command() else {
             return CheckResult::allow();
         };
+        let command = exporting_child_script(command).unwrap_or(command);
 
         // Pre-filter on a folded copy, then judge the ORIGINAL text below. A
         // lowercase-only `contains` here silently defeated the folded verb
@@ -3502,26 +3669,27 @@ fn judge_write_segments_depth(
             } else {
                 // A shell wrapper (`bash -c "cd ../other; gh …"`) whose own
                 // body changes directory via `cd` runs its inner `gh` writes
-                // in that target directory (cadence-hooks#1555). Judge the
-                // body with its own `cd` tracking whenever it moves off `dir`.
+                // in that target directory (cadence-hooks#1555), and one that
+                // exports `GH_REPO` hands it to them
+                // (cameronsjo/cadence-hooks#1642). Judge such a body as a
+                // command of its own. This too only adds a verdict.
                 for body in wrapped_scripts(&executable_tokens(&segment)) {
                     let inner =
                         command_segments_with_dirs_reading(&body, &dir, UnreadEval::StaysPut);
-                    if inner
-                        .iter()
-                        .any(|(_, inner_dir)| inner_dir.as_ref() != dir.as_ref())
-                        && let Some(block) = judge_write_segments_depth(
-                            &body,
-                            whole,
-                            inner,
-                            allowed_owners,
-                            allowed_repos,
-                            extra_hosts,
-                            judged,
-                            &exported,
-                            depth + 1,
-                        )
-                    {
+                    if inner.iter().any(|(inner_segment, inner_dir)| {
+                        inner_dir.as_ref() != dir.as_ref()
+                            || matches!(gh_repo_export(inner_segment), Some(Some(_)))
+                    }) && let Some(block) = judge_write_segments_depth(
+                        &body,
+                        whole,
+                        inner,
+                        allowed_owners,
+                        allowed_repos,
+                        extra_hosts,
+                        judged,
+                        &exported,
+                        depth + 1,
+                    ) {
                         return Some(block);
                     }
                 }
@@ -5564,6 +5732,402 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn deploy_key_and_autolink_writes_are_judged_behind_wrappers() {
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let cwd = owned.path().to_str().expect("utf-8 path");
+        with_env(&owners_env(), || {
+            for (command, want) in [
+                ("sudo gh repo deploy-key add key.pub -R evil/x", true),
+                ("bash -c 'gh repo deploy-key delete 1 -R evil/x'", true),
+                (
+                    "bash -c 'gh repo autolink create K https://u -R evil/x'",
+                    true,
+                ),
+                ("sudo gh repo autolink delete 1 -R evil/x", true),
+                ("sudo gh repo deploy-key add key.pub", false),
+                // cobra looks for no subcommand past `--`, so gh prints the
+                // group's help and writes nothing.
+                ("gh repo deploy-key -- add key.pub -R evil/x", false),
+                ("gh repo autolink -- delete 1 -R evil/x", false),
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+            }
+        });
+    }
+
+    #[test]
+    fn a_write_glued_to_a_subshell_paren_is_judged() {
+        // `(gh …)` runs gh as `( gh …)` does (cameronsjo/cadence-hooks#1642).
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let unowned = origin_checkout("https://github.com/evil/up.git");
+        with_env(&owners_env(), || {
+            for (command, dir, want) in [
+                ("(gh issue create -R evil/x --title t)", &owned, true),
+                ("(gh pr merge 5 -R evil/x)", &owned, true),
+                ("((gh pr merge 5 -R evil/x) )", &owned, true),
+                ("true && (gh pr merge 5 -R evil/x) && true", &owned, true),
+                ("(GH_REPO=evil/x gh pr merge 5)", &owned, true),
+                ("(gh api -X POST repos/evil/x/issues -f t=x)", &owned, true),
+                ("(gh repo deploy-key add k -R evil/x)", &owned, true),
+                ("(gh issue create --body $(cat f) -R evil/x)", &owned, true),
+                (
+                    "for i in 1 2; do (gh issue close $i -R evil/x); done",
+                    &owned,
+                    true,
+                ),
+                ("if (gh pr merge 5 -R evil/x); then ls; fi", &owned, true),
+                ("! (gh pr merge 5 -R evil/x)", &owned, true),
+                ("time (gh pr merge 5 -R evil/x)", &owned, true),
+                ("{ (gh pr merge 5 -R evil/x); }", &owned, true),
+                (
+                    "for i in 1 2; do (gh issue close $i -R cameronsjo/x); done",
+                    &unowned,
+                    false,
+                ),
+                ("(gh issue create --title t)", &unowned, true),
+                ("(gh issue create --title t)", &owned, false),
+                ("(gh pr merge 5 -R cameronsjo/x)", &unowned, false),
+                (
+                    "(gh issue create -R cameronsjo/x --body $(cat f))",
+                    &unowned,
+                    false,
+                ),
+                // A group around gh is no exact shape, so the checkout stays
+                // a target, as before.
+                ("(GH_REPO=cameronsjo/x gh pr merge 5)", &unowned, true),
+                ("(gh pr view 5 -R evil/x)", &owned, false),
+                ("echo '(gh pr merge 5 -R evil/x)'", &owned, false),
+                (
+                    "cat > n.md <<'EOF'\n(gh pr merge 5 -R evil/x)\nEOF",
+                    &owned,
+                    false,
+                ),
+                (
+                    "git commit -m \"$(cat <<'EOF'\nfix: x\n\n(gh pr merge 5 -R evil/x)\nEOF\n)\"",
+                    &owned,
+                    false,
+                ),
+                ("true # (gh pr merge 5 -R evil/x)", &owned, false),
+            ] {
+                let cwd = dir.path().to_str().expect("utf-8 path");
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+            }
+        });
+        // The closing paren is not part of an allowlisted repo's name.
+        let repo_only = [
+            ("CADENCE_ALLOWED_OWNERS", Some("zz")),
+            ("CADENCE_ALLOWED_REPOS", Some("cameronsjo/x")),
+        ];
+        with_env(&repo_only, || {
+            let cwd = unowned.path().to_str().expect("utf-8 path");
+            for redirects in ["", " 2>&1", " > log", " >>\"my log\" 2>&1", " &> log"] {
+                for (repo, want) in [("cameronsjo/x", false), ("evil/x", true)] {
+                    let command = format!("(gh pr merge 5 -R {repo}){redirects}");
+                    let result = GhWriteGuard.run(&input_with(&command, cwd));
+                    assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_child_shell_s_own_gh_repo_export_is_judged() {
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let unowned = origin_checkout("https://github.com/evil/up.git");
+        with_env(&owners_env(), || {
+            for (command, dir, want) in [
+                (
+                    "bash -c 'export GH_REPO=evil/x; gh issue comment 1 --body hi'",
+                    &owned,
+                    true,
+                ),
+                (
+                    "sudo sh -c 'export GH_REPO=evil/x && gh pr merge 5'",
+                    &owned,
+                    true,
+                ),
+                (
+                    "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'",
+                    &owned,
+                    false,
+                ),
+                (
+                    "bash -c 'export GH_REPO=evil/x; unset GH_REPO; gh pr merge 5'",
+                    &owned,
+                    false,
+                ),
+                (
+                    "bash -c 'export GH_REPO=evil/x; gh pr view 5'",
+                    &owned,
+                    false,
+                ),
+                (
+                    "bash -c 'export GH_REPO=evil/x; gh pr merge 5 -R cameronsjo/x'",
+                    &owned,
+                    false,
+                ),
+                // The child's export ends with it.
+                (
+                    "bash -c 'export GH_REPO=evil/x'; gh pr merge 5",
+                    &owned,
+                    false,
+                ),
+                // gh takes the exported repository, not the checkout's, where
+                // the child's script is the whole command.
+                (
+                    "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'",
+                    &unowned,
+                    false,
+                ),
+                // Any other shape keeps the checkout.
+                (
+                    "bash -c 'export GH_REPO=cameronsjo/x; ls; gh pr merge 5'",
+                    &unowned,
+                    true,
+                ),
+                (
+                    "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'; gh pr merge 6",
+                    &unowned,
+                    true,
+                ),
+            ] {
+                let cwd = dir.path().to_str().expect("utf-8 path");
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+            }
+        });
+    }
+
+    // `crate::repo_with_remotes` exists only on unix (`lib.rs`).
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_named_github_is_judged_where_gh_prefers_it() {
+        // gh ranks remotes upstream, github, origin, and takes the first when
+        // it cannot prompt (cli/cli `context/remote.go`, `context/context.go`).
+        const OWNED: &str = "https://github.com/cameronsjo/x.git";
+        const UNOWNED: &str = "https://github.com/evil/x.git";
+        let check = |remotes: &[(&str, &str)], resolved: Option<(&str, &str)>, want: bool| {
+            let repo = crate::repo_with_remotes(remotes);
+            if let Some((remote, value)) = resolved {
+                let key = format!("remote.{remote}.gh-resolved");
+                cadence_hooks_core::git_fixtures::git_in(repo.path(), &["config", &key, value]);
+            }
+            let cwd = repo.path().to_str().expect("utf-8 path");
+            with_env(&owners_env(), || {
+                for command in [
+                    "gh issue create --title t",
+                    "gh api -X POST repos/{owner}/{repo}/issues -f t=x",
+                ] {
+                    let result = GhWriteGuard.run(&input_with(command, cwd));
+                    assert_eq!(
+                        blocks(&result),
+                        want,
+                        "{remotes:?} {resolved:?} {command}: {}",
+                        msg(&result)
+                    );
+                }
+                for named in [
+                    "gh pr merge 5 -R cameronsjo/x",
+                    "bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'",
+                ] {
+                    let result = GhWriteGuard.run(&input_with(named, cwd));
+                    assert!(!blocks(&result), "{named}: {}", msg(&result));
+                }
+            });
+        };
+        check(&[("origin", OWNED), ("github", UNOWNED)], None, true);
+        check(&[("github", UNOWNED)], None, true);
+        check(&[("origin", OWNED), ("github", OWNED)], None, false);
+        check(&[("github", OWNED)], None, false);
+        // Unchanged: an unowned origin still blocks beside an owned one.
+        check(&[("origin", UNOWNED), ("github", OWNED)], None, true);
+        // `upstream` outranks `github`, so gh never takes the latter.
+        check(
+            &[("origin", OWNED), ("upstream", OWNED), ("github", UNOWNED)],
+            None,
+            false,
+        );
+        // `gh repo set-default` picked a repository: gh takes that one.
+        let both = [("origin", OWNED), ("github", UNOWNED)];
+        check(&both, Some(("origin", "base")), false);
+        check(&both, Some(("origin", "cameronsjo/x")), false);
+        check(&both, Some(("github", "cameronsjo/x")), false);
+        check(&both, Some(("github", "base")), true);
+        check(
+            &[("origin", OWNED), ("github", UNOWNED), ("mine", OWNED)],
+            Some(("mine", "base")),
+            false,
+        );
+
+        let repo = crate::repo_with_remotes(&[("origin", OWNED), ("github", UNOWNED)]);
+        with_env(&owners_env(), || {
+            let cwd = repo.path().to_str().expect("utf-8 path");
+            let result = GhWriteGuard.run(&input_with("gh issue create --title t", cwd));
+            let message = msg(&result);
+            assert!(message.contains("github:   github.com/evil/x"), "{message}");
+            assert!(
+                message.contains("Use -R cameronsjo/x to target origin"),
+                "{message}"
+            );
+            assert!(!message.contains("pstream"), "{message}");
+        });
+    }
+
+    #[test]
+    fn run_cache_revert_and_unarchive_writes_are_judged() {
+        // cameronsjo/cadence-hooks#1527: these verbs block on an unowned
+        // repo, on the same targets as every other write.
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let unowned = origin_checkout("https://github.com/evil/up.git");
+        with_env(&owners_env(), || {
+            let check = |command: &str, dir: &tempfile::TempDir, want: bool| {
+                let cwd = dir.path().to_str().expect("utf-8 path");
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert_eq!(blocks(&result), want, "{command}: {}", msg(&result));
+            };
+            for write in [
+                "run delete 5",
+                "run cancel 5",
+                "run cancel 5 --force",
+                "run rerun 5",
+                "run rerun 5 --failed",
+                "run rerun 5 -d",
+                "run rerun --job 7",
+                "run rerun -j7",
+                "cache delete --all",
+                "cache delete -a --succeed-on-no-caches",
+                "cache delete key --ref refs/heads/x",
+                "cache delete key -rrefs/heads/x",
+                "pr revert 5",
+                "pr revert 5 --title t --body b",
+                "pr revert 5 --draft",
+                "pr revert 5 -dtTitle",
+            ] {
+                check(&format!("gh {write} -R evil/x"), &owned, true);
+                check(&format!("gh -R evil/x {write}"), &owned, true);
+                check(&format!("GH_REPO=evil/x gh {write}"), &owned, true);
+                check(&format!("gh {write}"), &unowned, true);
+                // An owned target never blocks, wherever the command runs.
+                check(&format!("gh {write}"), &owned, false);
+                check(&format!("gh {write} -R cameronsjo/x"), &owned, false);
+                check(&format!("gh {write} -R cameronsjo/x"), &unowned, false);
+                check(&format!("GH_REPO=cameronsjo/x gh {write}"), &unowned, false);
+                // A target the guard cannot read is allowed (ADR-0046 rule 3).
+                check(&format!("gh {write} -R \"$REPO\""), &owned, false);
+            }
+            // `gh repo unarchive` names its repo by argument and has no `-R`.
+            for (command, dir, want) in [
+                ("gh repo unarchive evil/x --yes", &owned, true),
+                ("gh repo unarchive --yes evil/x", &owned, true),
+                ("gh repo unarchive -y", &unowned, true),
+                ("gh repo unarchive cameronsjo/x --yes", &unowned, false),
+                ("gh repo unarchive --yes", &owned, false),
+                // gh reads a URL here, and a bare name is the user's own repo.
+                (
+                    "gh repo unarchive https://github.com/cameronsjo/x --yes",
+                    &unowned,
+                    false,
+                ),
+                (
+                    "gh repo unarchive git@github.com:cameronsjo/x.git --yes",
+                    &unowned,
+                    false,
+                ),
+                ("gh repo unarchive x --yes", &unowned, false),
+                ("gh repo unarchive \"$r\" --yes", &unowned, false),
+                (
+                    "for r in cameronsjo/a; do gh repo unarchive $r -y; done",
+                    &unowned,
+                    false,
+                ),
+                ("gh repo unarchive --help", &unowned, false),
+                ("gh run rerun -h", &unowned, false),
+                ("gh run delete 5 --help -R cameronsjo/x", &unowned, false),
+                ("gh repo unarchive https://github.com/evil/x", &owned, true),
+                ("gh repo unarchive git@github.com:evil/x.git", &owned, true),
+                (
+                    "gh repo unarchive https://evil.example/cameronsjo/x",
+                    &owned,
+                    true,
+                ),
+                ("gh repo unarchive evil.example/cameronsjo/x", &owned, true),
+                // gh reads a PR URL before `-R` and the checkout.
+                (
+                    "gh pr revert https://github.com/evil/x/pull/1",
+                    &owned,
+                    true,
+                ),
+                (
+                    "gh pr revert https://github.com/cameronsjo/x/pull/1",
+                    &unowned,
+                    false,
+                ),
+                (
+                    "gh pr revert 5 --body https://github.com/evil/x/pull/1",
+                    &owned,
+                    false,
+                ),
+            ] {
+                check(command, dir, want);
+            }
+        });
+    }
+
+    #[test]
+    fn verbs_left_out_of_the_write_set_still_allow() {
+        // cameronsjo/cadence-hooks#1527 left these alone, and the words of a
+        // judged verb inside a quoted value are not a write.
+        let owned = origin_checkout("https://github.com/cameronsjo/tool.git");
+        let cwd = owned.path().to_str().expect("utf-8 path");
+        with_env(&owners_env(), || {
+            for command in [
+                "gh issue pin 5 -R evil/x",
+                "gh issue unpin 5 -R evil/x",
+                "gh pr update-branch 5 -R evil/x",
+                "gh repo sync evil/x",
+                "gh run list -R evil/x",
+                "gh run view 5 --log-failed -R evil/x",
+                "gh run watch 5 -R evil/x",
+                "gh run download 5 -R evil/x",
+                "gh cache list -R evil/x",
+                "gh issue list --search \"gh run cancel\" -R evil/x",
+            ] {
+                let result = GhWriteGuard.run(&input_with(command, cwd));
+                assert!(!blocks(&result), "{command}: {}", msg(&result));
+            }
+        });
+    }
+
+    #[test]
+    fn run_cache_revert_and_unarchive_fixes_name_a_usable_target() {
+        // `gh repo unarchive` rejects `-R`, so its fix names the argument. The
+        // rest change something that exists, so no fix keeps the repo's name,
+        // beside a create either (cameronsjo/cadence-hooks#1527).
+        for (command, fix) in [
+            (
+                "gh repo unarchive work-org/thing --yes",
+                "gh repo unarchive cameronsjo/<repo>",
+            ),
+            ("gh run delete 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            ("gh run cancel 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            ("gh run rerun 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            (
+                "gh cache delete k -R work-org/thing",
+                "-R cameronsjo/<repo>",
+            ),
+            ("gh pr revert 5 -R work-org/thing", "-R cameronsjo/<repo>"),
+            (
+                "gh issue create -R work-org/thing -t x -b y && gh run cancel 5",
+                "-R cameronsjo/<repo>",
+            ),
+        ] {
+            assert_eq!(unowned_fix(command, "/tmp"), fix, "{command}");
+        }
     }
 
     #[test]
@@ -11461,6 +12025,8 @@ mod tests {
             (format!("gh pr merge -m {URL_W}"), w()),
             (format!("gh pr review -c {URL_W}"), w()),
             (format!("gh pr lock {ISSUE_W}"), w()),
+            (format!("gh pr revert -d {URL_W}"), w()),
+            (format!("gh pr revert --title t {URL_W}"), w()),
             (format!("gh issue close {ISSUE_W}"), w()),
             (format!("gh issue edit 5 {ISSUE_W}"), w()),
             // A flag's value, a second argument, a read or another verb.
@@ -11470,6 +12036,8 @@ mod tests {
             (format!("gh pr comment --body {URL_W} 5"), vec![]),
             (format!("gh pr comment --attach {URL_W} 5"), vec![]),
             (format!("gh pr close -c {URL_W} 5"), vec![]),
+            (format!("gh pr revert -b {URL_W} 5"), vec![]),
+            (format!("gh pr revert -F {URL_W} 5"), vec![]),
             (format!("gh pr close 5 -c {URL_W}"), vec![]),
             (format!("gh pr merge 5 -t {URL_W}"), vec![]),
             (format!("gh pr merge 5 {URL_W}"), vec![]),

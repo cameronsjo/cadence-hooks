@@ -191,13 +191,22 @@ pub fn extract_body_reads(segment: &str, base_dir: &str) -> Vec<BodyRead> {
 /// special file (`/dev/zero`, a FIFO) or a multi-GB file could hang or OOM the
 /// hook — so this routes through the same bounded, regular-file-only reader.
 pub fn read_body_file(path: &str, base_dir: &str) -> Result<String, BodyFileError> {
-    let p = Path::new(path);
-    let full = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        Path::new(base_dir).join(p)
-    };
-    crate::paths::read_untrusted_config_detailed(&full)
+    // `join` keeps an absolute `path` as it is.
+    crate::paths::read_untrusted_config_detailed(&Path::new(base_dir).join(path))
+}
+
+/// The start of a body file [`read_body_file`] refused as
+/// [`BodyFileError::OverCap`], up to the same cap: a leak scanner judges what
+/// it can read of the file instead of none of it (cadence-hooks#1876). The
+/// word the cut may split is dropped, so half of it is never read as a whole
+/// one.
+pub fn read_body_file_head(path: &str, base_dir: &str) -> Option<String> {
+    let mut head = crate::paths::read_head(
+        &Path::new(base_dir).join(path),
+        crate::paths::MAX_UNTRUSTED_CONFIG_BYTES,
+    )?;
+    head.truncate(head.trim_end_matches(char::is_alphanumeric).len());
+    Some(head)
 }
 
 /// Every value of one flag in ONE segment's tokens, in argument order: the

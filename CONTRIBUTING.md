@@ -34,8 +34,8 @@ CADENCE_TIMING_TESTS=1 cargo test --release --workspace --no-fail-fast -- --test
 ```
 
 In PowerShell, set `$env:CADENCE_TIMING_TESTS = '1'` before running the same
-`cargo test` command. CI runs this release invocation on Linux and Windows. On
-Windows, budgets under one second are multiplied by 3 (`platform_limit` in
+`cargo test` command. CI runs these release tests on Linux and Windows, split by
+crate across machines (`.github/workflows/ci.yml`). On Windows, budgets under one second are multiplied by 3 (`platform_limit` in
 `crates/core/src/test_builders.rs`): three `windows-latest` samples overran the
 500 ms budgets by up to 1.42x (710 ms worst; cadence-hooks#1416). Budgets of a
 second or more guard against a hang or a hook deadline and stay as written. Use

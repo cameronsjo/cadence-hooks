@@ -35,6 +35,13 @@ Checks on text about to leave the machine in an external post: `cadence-hooks ca
 - **WHEN** `notes.md` holds an identity term and the command is `gh pr create --body 'run $(cat notes.md)'`
 - **THEN** the hook exits 0 and opens no file
 
+### Requirement: Body files over the read cap
+When a file a post reads, named by a body flag or read by the shell, is over 1 MiB, `redact-external-content` SHALL scan its first 1 MiB, when that is UTF-8, as posted text and, where the tier is armed, say on stderr that no more than that was checked. An over-long `--input` JSON SHALL be scanned as raw text. Size alone MUST NOT block.
+
+#### Scenario: Body file over the read cap
+- **WHEN** a 2 MiB `big.md` holds an identity term in its first 1 MiB and the command is `gh pr create --body-file big.md` or `cat big.md | gh pr create --body-file -`
+- **THEN** the hook exits 2; when the term sits only past the first 1 MiB it exits 0 and stderr says at most the first 1048576 bytes are covered
+
 ### Requirement: A file the command writes first
 A file the same command writes before posting it SHALL also be judged by the text feeding that writing segment. When every such writer's text is in view, every writer replaces the file, and a write surely runs before the post, the file's older content on disk MUST NOT be read; otherwise it SHALL be read as well. A write surely runs first only when it is joined to the post by `;`, `&&`, a newline or a pipe into the post, sits outside any compound command, and has no `cd` after it.
 
@@ -243,7 +250,7 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 - **THEN** the file is unchanged and the exit status is 0
 
 ### Requirement: Overshare audit triggers
-`cadence warn-overshare` SHALL nudge, never block, with a `Pre-ship audit:` message asking the model to check outgoing content for personal context (health, relationships, non-technical biography), on a Bash command carrying `git push` or a posting segment as defined for `redact-external-content` (a `git commit`, and a `gh api` write that posts no prose field, excepted), and on a Write, Edit or MultiEdit to a path containing `/docs/field-reports/`. Reads, views and listings MUST be allowed.
+`cadence warn-overshare` SHALL nudge, never block, with a `Pre-ship audit:` message to check outgoing content for personal context (health, relationships, non-technical biography). It fires on a Bash command with `git push` or a posting segment as `redact-external-content` defines it (not `git commit`, a `gh api` write with no prose field, or `gh pr merge` with no new text), and on a Write, Edit or MultiEdit to a `/docs/field-reports/` path. Reads, views and listings MUST be allowed.
 
 #### Scenario: Commit with a push nudges
 - **WHEN** a Bash call runs `git commit -m 'x' && git push`, which carries a push as well as the commit
@@ -272,6 +279,18 @@ The `redaction` section of `.claude/cadence.json` SHALL tune the shaped tier onl
 #### Scenario: Post to another repo after a reminder
 - **WHEN** a Bash call has run `git push origin feat` and printed the reminder, and later in the same session a call runs `gh pr comment 5 -R someone/other-repo --body hi` or `git -C ../elsewhere push origin main`
 - **THEN** that call exits 0 with a nudge containing `overshare`
+
+#### Scenario: Merge with no new text
+- **WHEN** a Bash call runs `gh pr merge 5 --squash --delete-branch` or `gh pr merge 5 -R o/r --match-head-commit <sha>`
+- **THEN** the hook exits 0 with no output
+
+#### Scenario: Merge that carries text
+- **WHEN** a `gh pr merge` has `--body`, `--body-file`, `--subject` or a short form of one, a flag the hook does not know, or a variable after the PR selector
+- **THEN** the hook exits 0 with a nudge containing `overshare`
+
+#### Scenario: Merge beside a push or a post
+- **WHEN** a Bash call runs `gh pr merge 5 --squash && gh pr comment 5 --body done`
+- **THEN** the hook exits 0 with a nudge containing `overshare`
 
 ### Requirement: Overshare audit escapes
 `warn-overshare` SHALL allow a write whose path starts with a non-empty `OBSIDIAN_VAULT`. With `CADENCE_SKIP_OVERSHARE_AUDIT=1` exactly, it SHALL allow every call and record a bypass row only for a call that would have nudged; any other value MUST NOT silence it. It MAY also be silenced through the `nudges` map of `.claude/cadence.json`.
@@ -527,3 +546,84 @@ When the term source is read but does not parse as a term list, `redact-external
 #### Scenario: redact-scan on a term source that does not parse
 - **WHEN** `redaction.toml` does not parse and `redact-scan` scans a clean body
 - **THEN** it exits 1 and stderr carries the same message
+
+### Requirement: An underscore ends a word beside an identity term
+`redact-external-content` and `redact-scan` SHALL match an identity term that has an underscore directly before or after it as they match one beside a space. A letter or digit there MUST still prevent the match. A term whose own first or last character is an underscore MUST NOT match when another word character is beside that underscore.
+
+#### Scenario: Term inside an identifier
+- **WHEN** the term source lists `acme` and a posted text carries `ACME_TOKEN` or `my_acme`
+- **THEN** the hook exits 2 and stderr names the term's id and the term without the underscore
+
+#### Scenario: Term that is part of a longer word
+- **WHEN** the term source lists `acme` and a posted text carries `acmecorp_token`
+- **THEN** the hook allows it
+
+### Requirement: A dot joins the words of an identity term
+`redact-external-content` and `redact-scan` SHALL match a multi-word identity term whose words are joined by exactly one dot with nothing else beside it, as they match one joined by a space, `-` or `_`. A dot with a space, a newline or another dot beside it MUST NOT join two words, and neither MUST words with nothing between them. On an edit, a dotted spelling in the replaced text SHALL cover only a dotted one in the new text, while any other spelling covers either.
+
+#### Scenario: Term as a hostname or package name
+- **WHEN** the term source lists `acme widget` and a posted text carries `com.acme.widget`
+- **THEN** the hook exits 2 and stderr names the term's id and `acme.widget`
+
+#### Scenario: Sentence break or camelCase
+- **WHEN** the term source lists `acme widget` and a posted text carries `Acme. Widget` or `AcmeWidget`
+- **THEN** the hook allows it
+
+#### Scenario: Edit that respells a dotted term
+- **WHEN** the term source lists `acme widget` and an Edit to a repo file replaces `acme.widget` with `acme widget`
+- **THEN** the hook exits 2, while an Edit that keeps `acme.widget` is allowed
+
+### Requirement: An underscore does not hide a credential token
+`redact-external-content` and `redact-scan` SHALL match a credential token that has an underscore directly before it. A body there that reads as the rest of an identifier or as a placeholder (no digit in an AWS or Slack token; no mix of digits, upper and lower case in the others) MUST NOT match.
+
+#### Scenario: Token after an underscore
+- **WHEN** a posted text carries `X_` directly followed by a credential token
+- **THEN** the hook exits 2
+
+#### Scenario: Identifier that holds a token prefix
+- **WHEN** a posted text carries `test_github_pat_rejects_expired_tokens` or `REGION_ASIAPACIFICSOUTHEAST1`
+- **THEN** the hook allows it
+
+### Requirement: File write block names the file write
+When the identity tier blocks a Write or Edit, `redact-external-content` SHALL say the terms are in a file write, that the call posts nothing, and that the text can leave the machine later without another scan. It MUST NOT call the text outgoing content.
+
+#### Scenario: Edit of a tracked settings file
+- **WHEN** an Edit of a `settings.json` inside a repo introduces an identity term
+- **THEN** the hook exits 2 and stderr says the term is in a file write and that the call posts nothing
+
+### Requirement: Shell writes to the term source nudge
+On PreToolUse for Bash, `warn-term-source-write` SHALL nudge (exit 0) when a redirect, `tee`, `cp`, `mv`, `rm` or `sed -i` writes, moves or deletes the term source by its exact path: absolute, or spelled `~/`, `$HOME/` or `${HOME}/`. The nudge MUST ask for the operator to make the edit in their own terminal and say it is not a block. The hook MUST NOT block, and a per-repo nudge setting MUST NOT silence it.
+
+#### Scenario: Weakening or removing the file
+- **WHEN** a Bash command runs `sed -i s/block/warn/ ~/.config/cadence/redaction.toml`, `echo x >> ~/.config/cadence/redaction.toml`, `mv ~/.config/cadence/redaction.toml /tmp/x` or `rm "$HOME/.config/cadence/redaction.toml"`
+- **THEN** the hook exits 0 with a nudge naming the operator's own terminal
+
+#### Scenario: Reading or copying the file out
+- **WHEN** a Bash command runs `cat ~/.config/cadence/redaction.toml` or `cp -t /tmp ~/.config/cadence/redaction.toml`
+- **THEN** the hook allows silently
+
+#### Scenario: Path the hook does not resolve
+- **WHEN** a Bash command runs `cd ~/.config/cadence && rm redaction.toml`, `rm -rf ~/.config/cadence` or `rm "$CFG/redaction.toml"` with `CFG` not set in the command
+- **THEN** the hook allows silently
+
+### Requirement: Identity scan of MultiEdit and NotebookEdit
+`redact-external-content` SHALL scan a MultiEdit and a NotebookEdit as it scans an Edit. Each MultiEdit edit counts against its own `old_string`. A NotebookEdit that replaces a cell counts against that cell's source on disk, found by its `id` or by its `cell-<index>` position; when the cell cannot be read, all of the new source counts as introduced. The `new_source` of a `delete` MUST NOT be scanned.
+
+#### Scenario: A term in a new cell
+- **WHEN** a NotebookEdit inserts a cell holding an identity term into a notebook inside a repo
+- **THEN** the hook exits 2
+
+#### Scenario: A term the cell already holds
+- **WHEN** a NotebookEdit replaces a cell that holds an identity term once with source that holds it once
+- **THEN** the hook exits 0
+
+### Requirement: Overshare git commands before a push
+`warn-overshare` SHALL still read a push's destination exactly when the git commands before it in the same command are only `add`, `commit`, `diff`, `fetch`, `log`, `ls-remote`, `merge`, `merge-base`, `push`, `rev-list`, `rev-parse`, `show` or `status`. Any other git command there MUST make the destination unreadable, so the push reminds.
+
+#### Scenario: Merge from main, then push
+- **WHEN** a push has nudged in a repository, and the session runs `git fetch origin && git merge origin/main && git push` there
+- **THEN** that call exits 0 with no output
+
+#### Scenario: Remote changed, then push
+- **WHEN** a push has nudged in a repository, and the session runs `git remote set-url origin <url> && git push` there
+- **THEN** that call exits 0 with a nudge

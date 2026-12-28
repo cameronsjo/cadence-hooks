@@ -9,7 +9,7 @@
 //! matching messages, the marker isn't found, or the range is empty — mirroring
 //! the bash "emit nothing, skip the commit" behavior.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
@@ -128,11 +128,15 @@ pub struct TokenScanner<'a> {
     marker: &'a str,
     started: bool,
     marker_seen: bool,
+    /// The scan began after the marker's last billed line ([`Self::resumed`]).
+    resumed: bool,
     tokens: Tokens,
     by_model: BTreeMap<String, Tokens>,
     /// Usage already counted per message id: Claude Code writes one line per
     /// content block and repeats the message's usage on each.
     counted: HashMap<String, Tokens>,
+    /// Message ids an earlier commit row of this session already billed.
+    billed: Option<&'a HashSet<String>>,
     messages_scanned: usize,
     last_id: Option<String>,
     last_model: Option<String>,
@@ -152,9 +156,11 @@ impl<'a> TokenScanner<'a> {
             marker,
             started,
             marker_seen: started,
+            resumed: false,
             tokens: Tokens::default(),
             by_model: BTreeMap::new(),
             counted: HashMap::new(),
+            billed: None,
             messages_scanned: 0,
             last_id: None,
             last_model: None,
@@ -169,7 +175,19 @@ impl<'a> TokenScanner<'a> {
         Self {
             started: true,
             marker_seen: true,
+            resumed: true,
             ..Self::new(Some(marker))
+        }
+    }
+
+    /// Add no tokens for messages in `billed`. Lines of one message can fall
+    /// on both sides of a commit, and `from` names only the last message
+    /// before it (cameronsjo/cadence-hooks#1786).
+    #[must_use]
+    fn skipping(self, billed: &'a HashSet<String>) -> Self {
+        Self {
+            billed: Some(billed),
+            ..self
         }
     }
 
@@ -262,16 +280,39 @@ impl<'a> TokenScanner<'a> {
         // The previous range ended at the marker's LAST line (that is the
         // offset it recorded), so everything between an earlier marker line
         // and this one was billed there too. A scan from byte 0 starts at the
-        // first marker line, so it starts over here, as the resume path does
+        // first marker line, so it starts over here
         // (#1711: lines `m1, m2, m1` with marker `m1` billed `m2` twice).
+        //
+        // Not when the scan resumed after that last line, nor when the billed
+        // ids already leave out what was billed: a message between marker
+        // lines is then new, and starting over would lose it (#1786).
         if !self.marker.is_empty() && id == self.marker {
-            if self.messages_scanned > 0 && self.last_id.as_deref() != Some(self.marker) {
+            let billed_ids_cover_it = self.billed.is_some_and(|b| b.contains(&id));
+            if !self.resumed
+                && !billed_ids_cover_it
+                && self.messages_scanned > 0
+                && self.last_id.as_deref() != Some(self.marker)
+            {
                 self.tokens = Tokens::default();
                 self.by_model.clear();
                 self.counted.clear();
                 self.messages_scanned = 0;
                 self.last_model = None;
             }
+            self.messages_scanned += 1;
+            self.last_id = Some(id);
+            if self.last_model.is_none() {
+                self.last_model = model;
+            }
+            self.last_message_offset = Some(line_offset);
+            return;
+        }
+
+        // A later line of a message some earlier commit row billed, handled as
+        // the marker's own later lines are: scanned, moves the marker, adds no
+        // tokens. Output that grew after the commit is not billed either, so
+        // the commit rows can fall short of the session row, never pass it.
+        if self.billed.is_some_and(|billed| billed.contains(&id)) {
             self.messages_scanned += 1;
             self.last_id = Some(id);
             if self.last_model.is_none() {
@@ -401,25 +442,25 @@ pub fn scan_tokens_reader<R: BufRead>(
     from: Option<&str>,
     initial_offset: u64,
 ) -> std::io::Result<Option<(ScanResult, u64)>> {
-    scan_with(TokenScanner::new(from), reader, initial_offset)
+    scan_with(TokenScanner::new(from), reader, initial_offset).map(|read| read.result)
+}
+
+/// What one pass of a [`TokenScanner`] over a reader found.
+struct ReaderScan {
+    result: Option<(ScanResult, u64)>,
+    /// The `from` marker was seen. A `None` result alone cannot tell "marker
+    /// absent" from "marker seen, nothing after it", and the tail fallback
+    /// must treat those two differently.
+    marker_seen: bool,
+    /// See [`FileScan::counted_ids`].
+    counted_ids: Vec<String>,
 }
 
 fn scan_with<R: BufRead>(
-    scanner: TokenScanner<'_>,
-    reader: R,
-    initial_offset: u64,
-) -> std::io::Result<Option<(ScanResult, u64)>> {
-    scan_with_marker_state(scanner, reader, initial_offset).map(|(result, _)| result)
-}
-
-/// [`scan_with`], also reporting whether the `from` marker was seen. A `None`
-/// result alone cannot tell "marker absent" from "marker seen, nothing after
-/// it", and the tail fallback must treat those two differently.
-fn scan_with_marker_state<R: BufRead>(
     mut scanner: TokenScanner<'_>,
     mut reader: R,
     initial_offset: u64,
-) -> std::io::Result<(Option<(ScanResult, u64)>, bool)> {
+) -> std::io::Result<ReaderScan> {
     let mut buf = Vec::new();
     let mut pos = initial_offset;
     loop {
@@ -439,8 +480,11 @@ fn scan_with_marker_state<R: BufRead>(
         let line = text.trim_end_matches(['\r', '\n']);
         scanner.feed_line_at(line, line_offset);
     }
-    let marker_seen = scanner.marker_seen;
-    Ok((scanner.finish_with_offset(), marker_seen))
+    Ok(ReaderScan {
+        marker_seen: scanner.marker_seen,
+        counted_ids: scanner.counted.keys().cloned().collect(),
+        result: scanner.finish_with_offset(),
+    })
 }
 
 /// What [`scan_tokens_file_capped`] read: the scan, and whether the file ran
@@ -449,6 +493,9 @@ fn scan_with_marker_state<R: BufRead>(
 pub struct FileScan {
     pub result: Option<(ScanResult, u64)>,
     pub partial: bool,
+    /// Ids of the messages `result` counts tokens for, in no order. A later
+    /// scan passes them as `billed`.
+    pub counted_ids: Vec<String>,
 }
 
 /// Stream token usage from a transcript file, seeking directly to `hint_offset`
@@ -464,11 +511,19 @@ pub fn scan_tokens_file(
     from: Option<&str>,
     hint_offset: Option<u64>,
 ) -> std::io::Result<Option<(ScanResult, u64)>> {
-    scan_tokens_file_capped(path, from, hint_offset, TRANSCRIPT_SCAN_MAX_BYTES).map(|s| s.result)
+    scan_tokens_file_capped(
+        path,
+        from,
+        hint_offset,
+        &HashSet::new(),
+        TRANSCRIPT_SCAN_MAX_BYTES,
+    )
+    .map(|s| s.result)
 }
 
 /// [`scan_tokens_file`] with the read bounded to `max_bytes` from where the
-/// scan starts (the verified marker line, or byte 0).
+/// scan starts (the verified marker line, or byte 0), and no tokens added for
+/// the messages in `billed`.
 ///
 /// The path must be a regular file: a FIFO, a device, a directory, or a
 /// symlink to one is refused with an error before anything blocks
@@ -479,6 +534,7 @@ pub fn scan_tokens_file_capped(
     path: &Path,
     from: Option<&str>,
     hint_offset: Option<u64>,
+    billed: &HashSet<String>,
     max_bytes: u64,
 ) -> std::io::Result<FileScan> {
     let mut file = open_transcript(path).ok_or_else(|| {
@@ -504,14 +560,15 @@ pub fn scan_tokens_file_capped(
                 });
             if matched {
                 // Verified the marker line at `offset`; stream only the tail.
-                let result = scan_with(
-                    TokenScanner::resumed(marker),
+                let read = scan_with(
+                    TokenScanner::resumed(marker).skipping(billed),
                     &mut reader,
                     offset + n as u64,
                 )?;
                 return Ok(FileScan {
-                    result,
+                    result: read.result,
                     partial: reader.truncated(),
+                    counted_ids: read.counted_ids,
                 });
             }
             // Hint was stale (file truncated/rewritten): rewind and scan from 0.
@@ -520,18 +577,22 @@ pub fn scan_tokens_file_capped(
         }
     }
     let mut reader = CappedLines::new(BufReader::new(&mut file), max_bytes);
-    let result = scan_tokens_reader(&mut reader, from, 0)?;
+    let read = scan_with(TokenScanner::new(from).skipping(billed), &mut reader, 0)?;
     let partial = reader.truncated();
     drop(reader);
     if let Some(marker) = from.filter(|m| !m.is_empty())
         && partial
-        && result.is_none()
+        && read.result.is_none()
     {
         // The head window ended before the marker: it sits past the cap, so
         // a head-only scan would drop the commit's row with no trace.
-        return scan_tail_for_marker(&mut file, marker, max_bytes);
+        return scan_tail_for_marker(&mut file, marker, billed, max_bytes);
     }
-    Ok(FileScan { result, partial })
+    Ok(FileScan {
+        result: read.result,
+        partial,
+        counted_ids: read.counted_ids,
+    })
 }
 
 /// The fallback when a from-0 scan hit the cap before `marker`: scan the last
@@ -549,6 +610,7 @@ pub fn scan_tokens_file_capped(
 fn scan_tail_for_marker(
     file: &mut std::fs::File,
     marker: &str,
+    billed: &HashSet<String>,
     max_bytes: u64,
 ) -> std::io::Result<FileScan> {
     use std::io::Read as _;
@@ -575,24 +637,29 @@ fn scan_tail_for_marker(
 
     file.seek(SeekFrom::Start(base))?;
     let mut reader = CappedLines::new(BufReader::new(&mut *file), max_bytes);
-    let (found, marker_seen) =
-        scan_with_marker_state(TokenScanner::new(Some(marker)), &mut reader, base)?;
-    if marker_seen {
+    let read = scan_with(
+        TokenScanner::new(Some(marker)).skipping(billed),
+        &mut reader,
+        base,
+    )?;
+    if read.marker_seen {
         // Found in the tail: the range after it is exact, even when it is
         // empty (the marker is the newest message, so there is no row).
         return Ok(FileScan {
-            result: found,
+            result: read.result,
             partial: reader.truncated(),
+            counted_ids: read.counted_ids,
         });
     }
     drop(reader);
 
     file.seek(SeekFrom::Start(base))?;
     let mut reader = CappedLines::new(BufReader::new(&mut *file), max_bytes);
-    let result = scan_with(TokenScanner::new(None), &mut reader, base)?;
+    let read = scan_with(TokenScanner::new(None).skipping(billed), &mut reader, base)?;
     Ok(FileScan {
-        result,
+        result: read.result,
         partial: true,
+        counted_ids: read.counted_ids,
     })
 }
 
@@ -767,6 +834,48 @@ mod tests {
         assert_eq!(only_marker.tokens, Tokens::default());
         assert_eq!(only_marker.last_message_id, "m1");
         assert_eq!(scan(None), (only_marker, offset));
+    }
+
+    /// #1786: `m1` has lines on both sides of the commit whose marker is `m2`.
+    #[test]
+    fn a_billed_message_adds_no_tokens_and_still_moves_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let line = |id: &str, output: u64| {
+            format!(
+                r#"{{"message":{{"id":"{id}","role":"assistant","model":"claude-opus-4-7","usage":{{"input_tokens":10,"output_tokens":{output}}}}}}}"#
+            ) + "\n"
+        };
+        let text = [line("m1", 1), line("m2", 1), line("m3", 1), line("m1", 9)].concat();
+        std::fs::write(&path, &text).unwrap();
+        let offset = line("m1", 1).len() as u64;
+        let billed = HashSet::from(["m1".to_string(), "m2".to_string()]);
+        // Resuming at the marker's offset and scanning from byte 0 agree.
+        for hint in [Some(offset), None] {
+            let scan = scan_tokens_file_capped(&path, Some("m2"), hint, &billed, u64::MAX).unwrap();
+            let (result, end) = scan.result.unwrap();
+            assert_eq!(result.tokens.input, 10, "only m3 counts");
+            assert_eq!(result.tokens.output, 1, "m1's later output is not billed");
+            assert_eq!(result.messages_scanned, 2);
+            assert_eq!(result.last_message_id, "m1");
+            assert_eq!(end, (text.len() - line("m1", 9).len()) as u64);
+            assert_eq!(scan.counted_ids, ["m3"]);
+        }
+    }
+
+    /// #1786: `m2` is new, so a later line of the marker `m1` must not drop it.
+    #[test]
+    fn a_new_message_before_a_late_marker_line_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let text = ["m1", "m2", "m1"].map(|id| repeated(id, &[7])).join("\n");
+        std::fs::write(&path, text).unwrap();
+        let billed = HashSet::from(["m1".to_string()]);
+        for hint in [Some(0), None] {
+            let scan = scan_tokens_file_capped(&path, Some("m1"), hint, &billed, u64::MAX).unwrap();
+            assert_eq!(scan.result.unwrap().0.tokens.output, 7, "hint {hint:?}");
+            assert_eq!(scan.counted_ids, ["m2"], "hint {hint:?}");
+        }
     }
 
     #[test]
@@ -1149,7 +1258,7 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         // The cap ends one byte into m2's line: m2 is dropped whole.
         let cap = (text.rfind('\n').unwrap() + 2) as u64;
-        let scan = scan_tokens_file_capped(&path, None, None, cap).unwrap();
+        let scan = scan_tokens_file_capped(&path, None, None, &HashSet::new(), cap).unwrap();
         assert!(scan.partial);
         let (result, _) = scan.result.unwrap();
         assert_eq!(result.tokens.input, 10);
@@ -1161,7 +1270,8 @@ mod tests {
         let line3 = r#"{"message":{"id":"m3","role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":30,"output_tokens":3}}}"#;
         std::fs::write(&path, format!("{line1}\n{line2}\n{line3}\n")).unwrap();
         let cap = (line1.len() + 1 + line2.len() + 1) as u64;
-        let resumed = scan_tokens_file_capped(&path, Some("m1"), Some(0), cap).unwrap();
+        let resumed =
+            scan_tokens_file_capped(&path, Some("m1"), Some(0), &HashSet::new(), cap).unwrap();
         assert!(resumed.partial);
         let (result, _) = resumed.result.unwrap();
         assert_eq!(result.tokens.input, 20, "m2 only; m3 is past the cap");
@@ -1173,7 +1283,14 @@ mod tests {
         let path = dir.path().join("t.jsonl");
         let text = fixture();
         std::fs::write(&path, &text).unwrap();
-        let scan = scan_tokens_file_capped(&path, None, None, TRANSCRIPT_SCAN_MAX_BYTES).unwrap();
+        let scan = scan_tokens_file_capped(
+            &path,
+            None,
+            None,
+            &HashSet::new(),
+            TRANSCRIPT_SCAN_MAX_BYTES,
+        )
+        .unwrap();
         assert!(!scan.partial);
         let (result, _) = scan.result.unwrap();
         let in_memory = scan_tokens(&text, None).unwrap();
@@ -1182,7 +1299,8 @@ mod tests {
         assert_eq!(result.last_message_id, in_memory.last_message_id);
         assert_eq!(result.messages_scanned, in_memory.messages_scanned);
         // Exactly at the cap is whole as well.
-        let exact = scan_tokens_file_capped(&path, None, None, text.len() as u64).unwrap();
+        let exact =
+            scan_tokens_file_capped(&path, None, None, &HashSet::new(), text.len() as u64).unwrap();
         assert!(!exact.partial);
     }
 
@@ -1212,7 +1330,8 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
 
         // Marker m5 sits in the last two lines; the range after it is m6.
-        let scan = scan_tokens_file_capped(&path, Some("m5"), None, 2 * line).unwrap();
+        let scan =
+            scan_tokens_file_capped(&path, Some("m5"), None, &HashSet::new(), 2 * line).unwrap();
         assert!(!scan.partial, "the range after the marker was read whole");
         let (result, offset) = scan.result.unwrap();
         assert_eq!(result.tokens.input, 60);
@@ -1220,7 +1339,8 @@ mod tests {
         assert_eq!(offset, 5 * line, "offsets stay absolute");
 
         // Same with a cap that starts mid-line: the fragment is skipped.
-        let scan = scan_tokens_file_capped(&path, Some("m5"), None, 2 * line + 7).unwrap();
+        let scan = scan_tokens_file_capped(&path, Some("m5"), None, &HashSet::new(), 2 * line + 7)
+            .unwrap();
         assert_eq!(scan.result.unwrap().0.tokens.input, 60);
     }
 
@@ -1232,7 +1352,8 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
 
         // Marker m3: past the 2-line head window, before the 2-line tail.
-        let scan = scan_tokens_file_capped(&path, Some("m3"), None, 2 * line).unwrap();
+        let scan =
+            scan_tokens_file_capped(&path, Some("m3"), None, &HashSet::new(), 2 * line).unwrap();
         assert!(scan.partial);
         let (result, offset) = scan.result.unwrap();
         assert_eq!(result.tokens.input, 50 + 60, "the tail window, m5 and m6");
@@ -1240,7 +1361,8 @@ mod tests {
         assert_eq!(offset, 5 * line);
 
         // Under the cap a missing marker still yields no row (unchanged).
-        let whole = scan_tokens_file_capped(&path, Some("nope"), None, 100 * line).unwrap();
+        let whole = scan_tokens_file_capped(&path, Some("nope"), None, &HashSet::new(), 100 * line)
+            .unwrap();
         assert!(whole.result.is_none());
         assert!(!whole.partial);
     }
@@ -1254,7 +1376,8 @@ mod tests {
         let (text, line) = six_messages();
         std::fs::write(&path, &text).unwrap();
 
-        let scan = scan_tokens_file_capped(&path, Some("m6"), None, 2 * line).unwrap();
+        let scan =
+            scan_tokens_file_capped(&path, Some("m6"), None, &HashSet::new(), 2 * line).unwrap();
         assert!(scan.result.is_none(), "nothing after m6, so no row");
         assert!(!scan.partial);
     }

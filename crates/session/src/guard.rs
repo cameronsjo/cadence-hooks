@@ -382,7 +382,7 @@ mod tests {
     }
 
     fn with_session(mut input: HookInput) -> HookInput {
-        input.session_id = Some("self-session".into());
+        input.session_id = Some("00000000-0000-4000-8000-000000000001".into());
         input
     }
 
@@ -548,7 +548,7 @@ mod tests {
                         let row = rows.last().unwrap();
                         assert_eq!(row["check"], *check);
                         assert_eq!(row["tool"], "Bash");
-                        assert_eq!(row["sessionId"], "self-session");
+                        assert_eq!(row["sessionId"], "00000000-0000-4000-8000-000000000001");
                         assert_eq!(row["peerCount"], 1);
                     }
                     None => {

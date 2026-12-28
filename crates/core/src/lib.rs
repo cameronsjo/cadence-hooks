@@ -9,6 +9,7 @@
 //! entry points print usage guidance and exit 1 rather than blocking on a
 //! read that would never see EOF.
 
+pub mod acknowledged_switches;
 pub mod branch_diff;
 pub mod bypass;
 pub mod capability;
@@ -512,12 +513,21 @@ const FILE_OPERATION_KEYS: &[&str] = &[
     "new_string",
     "old_string",
     "edits",
+    "notebook_path",
+    "new_source",
     "tool_input",
 ];
 
 /// Tools whose `tool_input` Claude Code always sends as an object, so a
 /// non-object value there cannot be ordinary per-tool variance.
 const OBJECT_INPUT_TOOLS: &[&str] = &["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// Tools whose `tool_input` a logger reads a row from and Claude Code always
+/// sends as an object. Any other shape is drift: `log-skill` would write a row
+/// with a null `skill`, and `log-ask-user-question` none, with nothing to say
+/// why. The guarded tools in [`OBJECT_INPUT_TOOLS`] are not here, because a
+/// guard already records an unreadable input for them.
+const LOGGED_OBJECT_INPUT_TOOLS: &[&str] = &["AskUserQuestion", "Skill"];
 
 /// Tool-specific fields from the hook input.
 ///
@@ -551,6 +561,19 @@ pub struct ToolInput {
     pub replace_all: Option<bool>,
     /// MultiEdit tool: sequence of edit operations applied in order.
     pub edits: Option<Vec<EditOperation>>,
+    /// NotebookEdit tool: the notebook it writes. Read it through
+    /// [`HookInput::notebook_path`]; [`HookInput::file_path`] does not see it.
+    pub notebook_path: Option<String>,
+    /// NotebookEdit tool: the cell's whole new source.
+    pub new_source: Option<String>,
+    /// NotebookEdit tool: the cell to change, or to insert after. Lenient: it
+    /// only finds the text being replaced, so a mistyped one never blocks.
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub cell_id: Option<String>,
+    /// NotebookEdit tool: `replace` (the default), `insert` or `delete`.
+    /// Lenient: an unreadable mode reads as `replace`, which is still scanned.
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub edit_mode: Option<String>,
     /// AskUserQuestion tool: the questions being asked, each with its options.
     pub questions: Option<Vec<AskQuestion>>,
     /// Agent/Task tool: which subagent type the dispatch spawns. Absent for a
@@ -639,6 +662,27 @@ pub struct AskQuestion {
 pub struct AskOption {
     pub label: Option<String>,
     pub description: Option<String>,
+}
+
+/// The parts of an `.ipynb` file [`HookInput::notebook_replaced_source`]
+/// reads. Outputs and metadata are skipped, not kept.
+#[derive(Deserialize)]
+struct Notebook {
+    cells: Vec<NotebookCell>,
+}
+
+#[derive(Deserialize)]
+struct NotebookCell {
+    id: Option<String>,
+    source: Option<CellSource>,
+}
+
+/// A cell's source: one string, or a list of lines that keep their newlines.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CellSource {
+    Text(String),
+    Lines(Vec<String>),
 }
 
 /// Apply a single old→new replacement to a document.
@@ -743,7 +787,8 @@ fn drop_foreign_args(value: &mut serde_json::Value) {
 /// `lenient_option`'s degradation (cadence-hooks#364).
 ///
 /// A non-object `tool_input`/`tool_response` (a `Read` string, a `Glob` array)
-/// is expected per-tool variance and is not reported. An object only fails on
+/// is expected per-tool variance and is not reported, except a `tool_input` for
+/// one of [`LOGGED_OBJECT_INPUT_TOOLS`] (cadence-hooks#1697). An object only fails on
 /// a wrong-typed *declared* field, since neither struct denies unknown fields,
 /// so that case is what a Claude Code rename or reshape looks like. MCP tools
 /// (`mcp__*`) are skipped: their input and response shapes belong to
@@ -757,14 +802,25 @@ fn schema_drift(value: &serde_json::Value) -> Vec<SchemaDrift> {
     if is_mcp {
         return Vec::new();
     }
+    let logged_tool = value
+        .get("tool_name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| LOGGED_OBJECT_INPUT_TOOLS.contains(&name));
     let mut drift = Vec::new();
-    if let Some(v @ serde_json::Value::Object(map)) = value.get("tool_input")
-        && ToolInput::deserialize(v).is_err()
-    {
-        drift.push(SchemaDrift {
-            key: "tool_input",
-            field: first_mistyped::<ToolInput>(map, TOOL_INPUT_KEYS, "tool_input"),
-        });
+    match value.get("tool_input") {
+        Some(v @ serde_json::Value::Object(map)) if ToolInput::deserialize(v).is_err() => {
+            drift.push(SchemaDrift {
+                key: "tool_input",
+                field: first_mistyped::<ToolInput>(map, TOOL_INPUT_KEYS, "tool_input"),
+            });
+        }
+        Some(v) if logged_tool && !v.is_object() && !v.is_null() => {
+            drift.push(SchemaDrift {
+                key: "tool_input",
+                field: "tool_input",
+            });
+        }
+        _ => {}
     }
     if let Some(v @ serde_json::Value::Object(map)) = value.get("tool_response")
         && ToolResponse::deserialize(v).is_err()
@@ -787,7 +843,8 @@ pub struct SchemaDrift {
     /// The alphabetically first modeled field whose value fails its typed
     /// shape on its own, from [`TOOL_INPUT_KEYS`] or [`TOOL_RESPONSE_KEYS`].
     /// Equals [`Self::key`] when every field passes alone and only their
-    /// combination fails (duplicate aliases such as `source` + `sourcePath`).
+    /// combination fails (duplicate aliases such as `source` + `sourcePath`),
+    /// or when the value is not an object ([`LOGGED_OBJECT_INPUT_TOOLS`]).
     pub field: &'static str,
 }
 
@@ -846,6 +903,8 @@ const TOOL_INPUT_KEYS: &[&str] = &[
     "old_string",
     "replace_all",
     "edits",
+    "notebook_path",
+    "new_source",
     "questions",
     "subagent_type",
     "isolation",
@@ -1648,6 +1707,57 @@ impl HookInput {
         None
     }
 
+    /// The `tool_input` of a NotebookEdit call, `None` for any other tool.
+    fn notebook_input(&self) -> Option<&ToolInput> {
+        (self.normalized_tool_name() == Some("NotebookEdit"))
+            .then_some(self.tool_input.as_ref())
+            .flatten()
+    }
+
+    /// The notebook a NotebookEdit call writes, exactly as the harness sent it.
+    ///
+    /// Kept apart from [`Self::file_path`] so only a guard that asks for
+    /// notebooks judges them.
+    pub fn notebook_path(&self) -> Option<&str> {
+        self.notebook_input()?.notebook_path.as_deref()
+    }
+
+    /// The cell text a NotebookEdit call writes. `None` for a `delete`, which
+    /// writes none of its `new_source`.
+    pub fn notebook_new_source(&self) -> Option<&str> {
+        let ti = self.notebook_input()?;
+        if ti.edit_mode.as_deref() == Some("delete") {
+            return None;
+        }
+        ti.new_source.as_deref()
+    }
+
+    /// The on-disk source of the cell a NotebookEdit call replaces, so a guard
+    /// can tell introduced text from text the cell already held. The payload
+    /// carries only the new source.
+    ///
+    /// The cell is found by its `id`, else by the `cell-<index>` name Claude
+    /// Code gives a cell without one. `None` for an insert or a delete, and
+    /// when the notebook or the cell cannot be read.
+    pub fn notebook_replaced_source(&self) -> Option<String> {
+        let ti = self.notebook_input()?;
+        if matches!(ti.edit_mode.as_deref(), Some("insert" | "delete")) {
+            return None;
+        }
+        let cell_id = ti.cell_id.as_deref()?;
+        let raw = std::fs::read_to_string(ti.notebook_path.as_deref()?).ok()?;
+        let mut cells = serde_json::from_str::<Notebook>(&raw).ok()?.cells;
+        let index = cells
+            .iter()
+            .position(|cell| cell.id.as_deref() == Some(cell_id))
+            .or_else(|| cell_id.strip_prefix("cell-")?.parse().ok())
+            .filter(|index| *index < cells.len())?;
+        Some(match cells.swap_remove(index).source? {
+            CellSource::Text(text) => text,
+            CellSource::Lines(lines) => lines.concat(),
+        })
+    }
+
     /// The full document the tool call will produce.
     ///
     /// - Write (`content` present) → the content as-is.
@@ -1888,9 +1998,6 @@ pub struct MetricsInput {
     pub tool_input: Option<ToolInput>,
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
-    pub parent_session_id: Option<String>,
-    pub parent_agent_id: Option<String>,
-    pub source_agent_id: Option<String>,
     pub duration_ms: Option<u64>,
     /// SessionEnd exit reason (e.g. `other`, `prompt_input_exit`, `resume`),
     /// when the payload carries it. Recorded on the `sessions.jsonl` row so a
@@ -2135,6 +2242,13 @@ pub struct CheckResult {
     /// what happens. A `group` does not render it; no hook that sets it can
     /// join one.
     pub system_message: Option<String>,
+    /// Which rule of the hook decided, recorded in the `rule` field of its
+    /// `denials.jsonl` row (cameronsjo/cadence-hooks#1754). A short kebab-case
+    /// name, unique within the hook: readers count by it, so renaming one
+    /// splits its history. `&'static str` keeps it a string in the source; it
+    /// must never be built from the payload, which the ledger does not record.
+    /// `None` for an allow, and for a hook that names no rules yet.
+    pub rule: Option<&'static str>,
 }
 
 impl CheckResult {
@@ -2146,6 +2260,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2157,6 +2272,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2168,6 +2284,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2182,6 +2299,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2197,6 +2315,7 @@ impl CheckResult {
             bypass: None,
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2212,6 +2331,7 @@ impl CheckResult {
             bypass: Some(bypass),
             updated_tool_output: None,
             system_message: None,
+            rule: None,
         }
     }
 
@@ -2251,6 +2371,13 @@ impl CheckResult {
 
     pub fn with_bypass(mut self, bypass: BypassProvenance) -> Self {
         self.bypass = Some(bypass);
+        self
+    }
+
+    /// Name the rule of this hook that decided, for the `denials.jsonl` row
+    /// (cameronsjo/cadence-hooks#1754). See [`CheckResult::rule`].
+    pub fn with_rule(mut self, rule: &'static str) -> Self {
+        self.rule = Some(rule);
         self
     }
 }
@@ -3967,6 +4094,66 @@ mod tests {
     }
 
     #[test]
+    fn notebook_accessors_read_only_a_notebook_edit() {
+        use crate::test_builders::make_notebook_edit;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        std::fs::write(
+            &path,
+            r#"{"cells":[{"id":"c1","source":["a\n","b"]},{"source":"c"},{"metadata":{}}]}"#,
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        let replaced =
+            |cell, mode| make_notebook_edit(path, cell, mode, "x").notebook_replaced_source();
+        assert_eq!(replaced(Some("c1"), "replace").as_deref(), Some("a\nb"));
+        assert_eq!(replaced(Some("cell-1"), "replace").as_deref(), Some("c"));
+        for cell in [None, Some("cell-2"), Some("cell-9"), Some("nope")] {
+            assert_eq!(replaced(cell, "replace"), None, "{cell:?}");
+        }
+        assert_eq!(replaced(Some("c1"), "insert"), None);
+        assert_eq!(
+            make_notebook_edit("/nonexistent/a.ipynb", Some("c1"), "replace", "x")
+                .notebook_replaced_source(),
+            None
+        );
+
+        let edit = make_notebook_edit(path, Some("c1"), "replace", "x");
+        assert_eq!(edit.notebook_path(), Some(path));
+        assert_eq!(edit.notebook_new_source(), Some("x"));
+        assert_eq!(edit.file_path(), None);
+        assert_eq!(
+            make_notebook_edit(path, Some("c1"), "delete", "x").notebook_new_source(),
+            None
+        );
+
+        let mut other = edit;
+        other.tool_name = Some("mcp__jupyter__edit_cell".into());
+        assert_eq!(other.notebook_path(), None);
+        assert_eq!(other.notebook_new_source(), None);
+    }
+
+    #[test]
+    fn mistyped_notebook_fields_are_unreadable_only_where_judged() {
+        let unreadable = |field: &str| {
+            HookInput::from_json(&format!(
+                r#"{{"tool_name":"NotebookEdit","tool_input":{{"notebook_path":"/a.ipynb","new_source":"x",{field}}}}}"#
+            ))
+            .unwrap()
+            .unreadable_operation_fields()
+        };
+        // A mistyped cell or mode still leaves the text judgeable.
+        assert!(unreadable(r#""cell_id":3,"edit_mode":3"#).is_empty());
+        let source = r#"{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"/a.ipynb","new_source":["x"]}}"#;
+        assert_eq!(
+            HookInput::from_json(source)
+                .unwrap()
+                .unreadable_operation_fields(),
+            ["new_source"]
+        );
+    }
+
+    #[test]
     fn edit_fragments_none_for_bash() {
         let input = make_input(Some("Bash"), None, None, Some("ls"), None, None);
         assert_eq!(input.edit_fragments(), None);
@@ -4408,9 +4595,6 @@ mod tests {
             "tool_input": {"command": "git commit -m x"},
             "agent_id": "a1",
             "agent_type": "Explore",
-            "parent_session_id": "ps1",
-            "parent_agent_id": "pa1",
-            "source_agent_id": "src1",
             "duration_ms": 1234
         }"#;
         let input = MetricsInput::from_json(json).unwrap();

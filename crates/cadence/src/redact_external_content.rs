@@ -64,7 +64,7 @@
 
 use cadence_hooks_core::gh_bodies::{
     ApiField, ApiRequest, BodyFileError, BodyRead, BodySource, extract_body_reads, flag_values,
-    parse_gh_api, read_body_file, read_body_flag, strip_flag_prefix,
+    parse_gh_api, read_body_file, read_body_file_head, read_body_flag, strip_flag_prefix,
 };
 use cadence_hooks_core::shell::{
     command_segments, command_word, executable_tokens, executable_tokens_marked, gh_command_path,
@@ -77,6 +77,7 @@ mod context;
 mod identity;
 
 pub(crate) use context::is_local_temp_file;
+pub(crate) use identity::terms_path;
 
 use crate::credential_scan;
 use regex::Regex;
@@ -359,7 +360,7 @@ type Posted = (String, BodySource);
 #[derive(Default)]
 struct Sink {
     texts: Vec<Posted>,
-    /// One stderr line per text the identity scan could not read
+    /// One stderr line per text the identity scan could not read in full
     /// (cadence-hooks#1171). Never a verdict: the scan still fails open.
     notes: Vec<String>,
     /// Set while collecting one segment: a flag names standard input.
@@ -377,33 +378,52 @@ impl Sink {
     }
 
     /// Fold one body flag's outcome in: text kept, standard input flagged,
-    /// an unread file reported.
-    fn read(&mut self, read: BodyRead) {
+    /// an unread file reported, with the start of an over-long one scanned.
+    fn read(&mut self, read: BodyRead, base_dir: &str) {
         match read {
             BodyRead::Text(text, source) => self.texts.push((text, source)),
             BodyRead::Stdin => self.stdin = true,
-            BodyRead::Unread { path, why } => self.notes.push(unread_note(&path, why)),
+            BodyRead::Unread { path, why } => {
+                self.notes.push(unread_note(&path, why));
+                self.head(&path, why, base_dir);
+            }
+        }
+    }
+
+    /// The start of a file refused only for its size, scanned as posted text:
+    /// a term in it is in the post, while what lies past the cap is the note's
+    /// to say (cadence-hooks#1876). An over-long `--input` JSON is cut
+    /// mid-document, so it is scanned as raw text with its escapes in place.
+    fn head(&mut self, path: &str, why: BodyFileError, base_dir: &str) {
+        if why == BodyFileError::OverCap
+            && let Some(text) = read_body_file_head(path, base_dir)
+        {
+            self.texts.push((text, BodySource::File));
         }
     }
 
     /// A file-valued flag's contents (`-` is standard input).
     fn file(&mut self, path: &str, base_dir: &str) {
-        self.read(read_body_flag(path, base_dir));
+        self.read(read_body_flag(path, base_dir), base_dir);
     }
 }
 
-/// The stderr line for a file the identity scan could not read. The path is
-/// the operator's own text, so it goes through [`stderr_safe`] like every
-/// other value this guard prints.
+/// The stderr line for a file the identity scan could not read, or was too
+/// long to read past its start. The path is the operator's own text, so it
+/// goes through [`stderr_safe`] like every other value this guard prints.
 fn unread_note(path: &str, why: BodyFileError) -> String {
     let why = match why {
         BodyFileError::Unreadable => "missing or unreadable".to_string(),
         BodyFileError::NotRegular => "not a regular file".to_string(),
         BodyFileError::NotUtf8 => "not valid UTF-8".to_string(),
-        BodyFileError::OverCap => format!(
-            "over {} bytes",
-            cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES
-        ),
+        BodyFileError::OverCap => {
+            return format!(
+                "redact-external-content: identity scan covers at most the first {} bytes \
+                 of {}; the rest is not checked",
+                cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES,
+                stderr_safe(path)
+            );
+        }
     };
     format!(
         "redact-external-content: identity scan could not read {}: {why}",
@@ -455,7 +475,7 @@ fn posted_texts(
         api_texts(&req, base_dir, sink);
     } else {
         for read in extract_body_reads(segment, base_dir) {
-            sink.read(read);
+            sink.read(read, base_dir);
         }
         headline_texts(argv, base_dir, sink);
     }
@@ -655,6 +675,8 @@ fn literal_path(path: &str) -> Option<String> {
 /// is, never a block: no guard refuses a command for being hard to read
 /// (ADR-0046 rule 3). The notes say which file and why.
 ///
+/// One over the read cap is scanned up to it ([`Sink::head`]).
+///
 /// A file the same command writes before posting it (`cat > F <<EOF … &&
 /// gh … "$(cat F)"`) may not exist yet, or may still hold an older draft,
 /// when the hook runs. So the text that writes it is scanned too: the
@@ -721,9 +743,14 @@ fn read_named_file(sink: &mut Sink, path: &str, reads: &ReadCtx<'_>, stdin: &mut
     }
     match read_body_file(&literal, &reads.dir) {
         Ok(text) => sink.texts.push((text, BodySource::File)),
-        // A file the command writes first, from text in view above.
-        Err(_) if covered => {}
-        Err(why) => sink.notes.push(unread_note(&literal, why)),
+        Err(why) => {
+            // No note for a file the command writes first, from text in view
+            // above. One that is there and too long still gets its note.
+            if !covered || why == BodyFileError::OverCap {
+                sink.notes.push(unread_note(&literal, why));
+            }
+            sink.head(&literal, why, &reads.dir);
+        }
     }
 }
 
@@ -1336,7 +1363,7 @@ fn api_texts(req: &ApiRequest, base_dir: &str, sink: &mut Sink) {
                 }
                 Err(_) => sink.texts.push((raw, BodySource::File)),
             },
-            other => sink.read(other),
+            other => sink.read(other, base_dir),
         },
         Some(ApiField::Stdin) => sink.stdin = true,
         _ => {}
@@ -1659,6 +1686,12 @@ impl Check for RedactExternalContent {
         // table skips the identity tier only, so the term source is not even
         // loaded for it.
         if input.is_mcp() {
+            // The MCP counterpart of the `Write`/`Edit` refusal in
+            // `run_command_or_edit`: a write that only drops a term or sets
+            // `mode = "warn"` adds nothing the scan below would find (#1778).
+            if mcp_writes_term_source(input) {
+                return CheckResult::block(term_source_edit_message());
+            }
             let identity =
                 (!is_identity_exempt_mcp_tool(input.tool_name.as_deref())).then(identity::load);
             let verdict = run_mcp(input, identity.as_ref());
@@ -1686,17 +1719,17 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
     // wiring this runs on every tool call, and a file read plus TOML parse
     // per no-op call is pure waste (#580).
     let command = input.command();
-    if command.is_none() && input.edit_fragments().is_none() {
+    if command.is_none()
+        && input.edit_fragments().is_none()
+        && input.notebook_new_source().is_none()
+    {
         return CheckResult::allow();
     }
 
     // Phase 1 — route by surface. Only Bash carries a postable command; a
     // Write/Edit runs the identity pass ONLY (see `run_edit`).
     let Some(command) = command else {
-        let file_path = input
-            .tool_input
-            .as_ref()
-            .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
+        let file_path = written_path(input);
         // An agent edit to the term source blocks (#1627, ADR-0046 rule 2: an
         // agent edit to a guard's own deny or allow source). Adding a term or
         // an `allow` entry changes what this guard lets through, so the
@@ -1857,7 +1890,14 @@ fn run_command_or_edit(input: &HookInput) -> CheckResult {
         }
     };
 
-    let folded = combine(&identity_hits, &hits, &warnings, &notes, identity_list.mode);
+    let folded = combine(
+        &identity_hits,
+        &hits,
+        &warnings,
+        &notes,
+        identity_list.mode,
+        Surface::Post,
+    );
     with_credential_block(&cred_hits, folded)
 }
 
@@ -2087,6 +2127,12 @@ fn is_local_code_or_config(file_path: Option<&str>) -> bool {
     code_or_config && context::is_provably_local(file_path)
 }
 
+/// The file a Write, Edit, MultiEdit or NotebookEdit writes, as the harness
+/// sent it.
+fn written_path(input: &HookInput) -> Option<&str> {
+    input.literal_file_path().or_else(|| input.notebook_path())
+}
+
 /// The Write/Edit surface: the identity pass **only**, over introduced
 /// fragments.
 ///
@@ -2119,13 +2165,7 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     if !identity_list.is_armed() {
         return CheckResult::allow();
     }
-    let Some(fragments) = input.edit_fragments() else {
-        return CheckResult::allow();
-    };
-    let file_path = input
-        .tool_input
-        .as_ref()
-        .and_then(|ti| ti.file_path.as_deref().or(ti.path.as_deref()));
+    let file_path = written_path(input);
 
     // Code or config proven local (in a fixed local config or temp location,
     // outside every work tree, synced tree and network mount) never leaves
@@ -2139,6 +2179,18 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     if is_local_code_or_config(file_path) {
         return CheckResult::allow();
     }
+
+    // A notebook payload carries no old text, so the replaced cell is read
+    // from disk. When that fails, everything in the new cell counts as added.
+    let Some(fragments) = input.edit_fragments().or_else(|| {
+        let new = input.notebook_new_source()?.to_string();
+        Some(vec![(
+            new,
+            input.notebook_replaced_source().unwrap_or_default(),
+        )])
+    }) else {
+        return CheckResult::allow();
+    };
 
     // A draft in the harness's per-user scratch tree carries no project
     // segment in its path, so the term source's `scratch_cwd` allows judge it
@@ -2162,11 +2214,19 @@ fn run_edit(input: &HookInput, identity_list: &identity::IdentityList) -> CheckR
     {
         return CheckResult::nudge(local_note_message(&identity_hits));
     }
-    combine(&identity_hits, &[], &[], &[], identity_list.mode)
+    combine(
+        &identity_hits,
+        &[],
+        &[],
+        &[],
+        identity_list.mode,
+        Surface::FileWrite,
+    )
 }
 
 /// The identity hits each `(new, old)` pair introduces: each term's matches in
-/// `new` beyond that term's matches in `old`.
+/// `new` beyond that term's matches in `old`, where a dotted spelling in `old`
+/// (`acme.widget`) offsets only dotted ones.
 ///
 /// Scan only what the edit introduces. A term already present in `old` is
 /// pre-existing: it is not this edit's doing, and blocking on it would make
@@ -2187,7 +2247,7 @@ fn introduced_identity_hits<'a>(
     let mut identity_hits: Vec<identity::IdentityHit> = Vec::new();
     for (new, old) in fragments {
         let mut by_term: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
-        for hit in identity::scan_identity_in(new, identity_list, file_path, None, scratch_cwd) {
+        for hit in identity::scan_every_term_in(new, identity_list, file_path, None, scratch_cwd) {
             by_term.entry(hit.id.clone()).or_default().push(hit);
         }
         if by_term.is_empty() {
@@ -2196,18 +2256,33 @@ fn introduced_identity_hits<'a>(
         // Count `old` with the same term matcher, so a carried-through term
         // whose case or spelling variant changed is not "introduced" (the
         // matcher is case-insensitive; a literal substring count is not).
-        let mut already: HashMap<String, usize> = HashMap::new();
+        // A dotted spelling (`acme.widget`) in `old` covers only dotted ones in
+        // `new`: rewriting it as `acme widget` introduces the plain spelling.
+        // A plain one covers either. That exchange counts every term's hit on
+        // both sides: a literal `\n` on one side merges the hits of nested
+        // terms under one id there, and only there. Plain against plain keeps
+        // the merged count.
+        let mut already: HashMap<String, Vec<identity::IdentityHit>> = HashMap::new();
         if !old.is_empty() {
-            for hit in identity::scan_identity_in(old, identity_list, file_path, None, scratch_cwd)
+            for hit in
+                identity::scan_every_term_in(old, identity_list, file_path, None, scratch_cwd)
             {
-                *already.entry(hit.id).or_default() += 1;
+                already.entry(hit.id.clone()).or_default().push(hit);
             }
         }
         for (id, found) in by_term {
             // Report only the surplus — the occurrences this edit added beyond
             // what was already there.
-            let skip = already.get(&id).copied().unwrap_or(0);
-            identity_hits.extend(found.into_iter().skip(skip));
+            let (old_dotted, old_plain): (Vec<_>, Vec<_>) = already
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .partition(|h| h.dotted);
+            let (dotted, plain): (Vec<_>, Vec<_>) = found.into_iter().partition(|h| h.dotted);
+            let spare = old_plain.len().saturating_sub(plain.len());
+            let old_merged = old_plain.iter().filter(|h| !h.repeat).count();
+            identity_hits.extend(plain.into_iter().filter(|h| !h.repeat).skip(old_merged));
+            identity_hits.extend(dotted.into_iter().skip(old_dotted.len() + spare));
         }
     }
     identity_hits
@@ -2282,12 +2357,13 @@ const REA_SERVER: &str = "rea";
 /// exactly and case-sensitively, so a case variant is scanned too.
 ///
 /// Refresh against a newer rea: run
-/// `scripts/generate-rea-local-tools.py <rea>/src/contracts/toolEffects.ts`
-/// and paste its output here (it prints the list sorted), or pass
+/// `node scripts/print-rea-tool-effects.mjs <rea-agents package dir>` and pipe
+/// it to `scripts/generate-rea-local-tools.py -`. Paste the output here (it
+/// prints the list sorted), or pass
 /// `--check crates/cadence/src/redact_external_content.rs` to see the
-/// difference. Update the rea commit above, and move any tool that left the
-/// list into the scanned rows of `rea_local_tools_are_its_closed_world_tools`.
-/// The check is manual: rea's source is in another repo, so CI cannot run
+/// difference. Replace the rea commit above with the `rea-agents` version you
+/// read, and move any tool that left the list into the scanned rows of `rea_local_tools_are_its_closed_world_tools`.
+/// The check is manual: rea is another project's package, so CI does not run
 /// it. Whoever adopts a newer rea runs it.
 const REA_LOCAL_TOOLS: &[&str] = &[
     "address_name",
@@ -2494,6 +2570,123 @@ fn mcp_object_texts<'a>(
     }
 }
 
+/// Words in an MCP tool's own name that say it changes the file it is given.
+const FILE_WRITE_VERBS: &[&str] = &[
+    "append",
+    "create",
+    "delete",
+    "edit",
+    "insert",
+    "modify",
+    "move",
+    "overwrite",
+    "patch",
+    "remove",
+    "rename",
+    "replace",
+    "save",
+    "update",
+    "write",
+];
+
+/// First words of a tool name that make the whole tool a read, whatever verb
+/// follows: `get_last_update`, `view_edit_history`, `preview_edit`.
+const FILE_READ_LEADS: &[&str] = &["get", "list", "preview", "read", "view"];
+
+/// Keys an MCP file tool names its one file under. In a copy it is the source.
+const FILE_PATH_KEYS: &[&str] = &["path", "file_path", "filePath"];
+
+/// Keys a copy, move or rename names the file it replaces under.
+const FILE_DESTINATION_KEYS: &[&str] = &[
+    "destination",
+    "destination_path",
+    "destinationPath",
+    "new_path",
+    "newPath",
+    "target",
+    "target_path",
+    "targetPath",
+];
+
+/// Keys a move or rename names the file it takes away under.
+const FILE_SOURCE_KEYS: &[&str] = &["source", "source_path", "sourcePath", "old_path", "oldPath"];
+
+/// The `command` values that change the file in an editor tool shaped like
+/// Claude's own (`str_replace_based_edit_tool`), whose name covers `view` too.
+const EDITOR_WRITE_COMMANDS: &[&str] = &["create", "str_replace", "insert", "undo_edit"];
+
+/// The lower-cased words of a tool name: `write_file`, `write-file` and
+/// `writeFile` all give `write`, `file`.
+fn tool_name_words(tool: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut after_lower = false;
+    for c in tool.chars() {
+        if !c.is_ascii_alphanumeric() || (c.is_ascii_uppercase() && after_lower) {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.push(c.to_ascii_lowercase());
+        }
+        after_lower = c.is_ascii_lowercase();
+    }
+    words.retain(|w| !w.is_empty());
+    words
+}
+
+/// Whether this MCP call writes, moves or deletes the redaction term source.
+///
+/// Read from the tool's own name ([`FILE_WRITE_VERBS`]) and a top-level path
+/// key, so a read of the file, or a copy *of* it to another place, is not a
+/// write. Only an absolute path or the `~` spelling counts: a relative path
+/// belongs to the server (`.config/cadence/redaction.toml` in a GitHub
+/// dotfiles repo is not this file). A call shaped any other way goes on to the
+/// content scan (ADR-0046 rule 3).
+fn mcp_writes_term_source(input: &HookInput) -> bool {
+    let Some((_, tool)) = input.tool_name.as_deref().and_then(mcp_server_and_tool) else {
+        return false;
+    };
+    let Some(raw) = &input.mcp_tool_input else {
+        return false;
+    };
+    let words = tool_name_words(tool);
+    if words
+        .first()
+        .is_some_and(|lead| FILE_READ_LEADS.contains(&lead.as_str()))
+    {
+        return false;
+    }
+    let has = |verb: &str| words.iter().any(|w| w == verb);
+    let command = raw.get("command").and_then(serde_json::Value::as_str);
+    let writes = match command {
+        Some(command) if has("editor") || has("edit") => EDITOR_WRITE_COMMANDS.contains(&command),
+        _ => FILE_WRITE_VERBS.iter().any(|verb| has(verb)),
+    };
+    let dry_run = ["dryRun", "dry_run"]
+        .iter()
+        .any(|key| raw.get(*key).and_then(serde_json::Value::as_bool) == Some(true));
+    // A copy leaves its source alone, so only its destination counts.
+    let copies = !writes && has("copy");
+    if dry_run || !(writes || copies) {
+        return false;
+    }
+    let takes_source = has("move") || has("rename");
+    let keys = FILE_DESTINATION_KEYS
+        .iter()
+        .chain(FILE_PATH_KEYS.iter().filter(|_| !copies))
+        .chain(FILE_SOURCE_KEYS.iter().filter(|_| takes_source));
+    let listed = raw.get("paths").and_then(serde_json::Value::as_array);
+    keys.filter_map(|key| raw.get(*key))
+        .chain(listed.into_iter().flatten().filter(|_| !copies))
+        .filter_map(serde_json::Value::as_str)
+        .any(|path| {
+            path == "~/.config/cadence/redaction.toml"
+                || (std::path::Path::new(path).is_absolute()
+                    && identity::is_term_source(Some(path)))
+        })
+}
+
 /// The MCP surface: the identity and credential tiers over EVERY string the
 /// call carries.
 ///
@@ -2625,7 +2818,14 @@ fn run_mcp(
     }
     let folded = if identity_list.is_armed() {
         let identity_hits = introduced_identity_hits(unique, identity_list, None, None);
-        combine(&identity_hits, &[], &[], &[], identity_list.mode)
+        combine(
+            &identity_hits,
+            &[],
+            &[],
+            &[],
+            identity_list.mode,
+            Surface::Post,
+        )
     } else {
         CheckResult::allow()
     };
@@ -2699,6 +2899,16 @@ fn sensitive_terms_bypass() -> Option<String> {
         .filter(|v| !v.is_empty() && v != "0")
 }
 
+/// Where the judged text goes, so a block can say so. It changes the wording
+/// only, never the verdict.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// A post, a commit message or an MCP call's input.
+    Post,
+    /// The text a `Write` or `Edit` puts in a file.
+    FileWrite,
+}
+
 /// Fold the two passes and any config warnings into one result.
 ///
 /// Outcome is the max severity across the tiers ([`Outcome::merge`]), and the
@@ -2711,6 +2921,7 @@ fn combine(
     warnings: &[String],
     notes: &[String],
     mode: identity::Mode,
+    surface: Surface,
 ) -> CheckResult {
     let bypass = sensitive_terms_bypass();
 
@@ -2722,6 +2933,7 @@ fn combine(
             identity_hits,
             mode,
             bypass.is_some(),
+            surface,
         ));
     }
     if !hits.is_empty() {
@@ -2757,7 +2969,8 @@ fn combine(
     }
 }
 
-/// The block for an agent `Write`/`Edit` to the term source (#1627).
+/// The block for an agent `Write`/`Edit` (#1627) or MCP file write (#1778) to
+/// the term source.
 ///
 /// Prints the `~` form of the path, never the resolved account home: the
 /// message reaches the transcript, and the operator knows where their home is.
@@ -2820,11 +3033,18 @@ fn build_identity_message(
     hits: &[identity::IdentityHit],
     mode: identity::Mode,
     bypassed: bool,
+    surface: Surface,
 ) -> String {
+    let blocks = mode == identity::Mode::Enforce && !bypassed;
     let header = match (mode, bypassed) {
-        (identity::Mode::Enforce, false) => {
-            "⛔  redact-external-content: BLOCKED — work-identifiable terms in outgoing content:"
-        }
+        (identity::Mode::Enforce, false) => match surface {
+            Surface::Post => {
+                "⛔  redact-external-content: BLOCKED — work-identifiable terms in outgoing content:"
+            }
+            Surface::FileWrite => {
+                "⛔  redact-external-content: BLOCKED — work-identifiable terms in a file write:"
+            }
+        },
         (identity::Mode::Enforce, true) => {
             "⚠️  redact-external-content: work-identifiable terms found; block suppressed by \
              CADENCE_ALLOW_SENSITIVE_TERMS (logged):"
@@ -2836,6 +3056,14 @@ fn build_identity_message(
     let mut out = String::from(header);
     out.push('\n');
     push_identity_terms(&mut out, hits);
+    // A blocked file write reads as a misfire unless it says why a write is
+    // checked at all (cameronsjo/cadence-hooks#1673).
+    if blocks && surface == Surface::FileWrite {
+        out.push_str(
+            "This call posts nothing, but the text can leave this machine later without another \
+             scan, for example in a commit of the file.\n",
+        );
+    }
     out.push_str(
         "Remove the term. If this context is genuinely benign, ask the operator to add a \
          narrow `pattern` allow entry for it in the term source; do not edit the term source \
@@ -2846,7 +3074,7 @@ fn build_identity_message(
     // the same assistant message still run (measured across transcripts,
     // cameronsjo/cadence-hooks#1673). Say so on the blocking arm only: under
     // warn mode or the bypass this call itself runs, so "did not run" is false.
-    if mode == identity::Mode::Enforce && !bypassed {
+    if blocks {
         out.push('\n');
         out.push_str(cadence_hooks_core::BATCH_NOTE);
     }
@@ -4075,6 +4303,13 @@ mod tests {
         RedactExternalContent.run(&make_bash(cmd))
     }
 
+    /// Run the hook on `input` with no term source set. Without the lock, a
+    /// concurrent test's malformed or missing source turns the verdict into a
+    /// Block.
+    fn run_input(input: &HookInput) -> CheckResult {
+        with_terms_cleared(|| RedactExternalContent.run(input))
+    }
+
     #[test]
     fn a_nested_hold_clears_and_restores_no_ambient_post_env() {
         let outer = lock_terms_env();
@@ -4330,7 +4565,8 @@ mod tests {
 
     #[test]
     fn body_file_oversized_fails_open() {
-        // One byte over the 1 MiB cap → rejected, same as read_untrusted_config.
+        // One byte over the 1 MiB cap: its size alone never blocks. A term in
+        // the part that is read does (an_oversized_file_is_scanned_up_to_the_cap).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.md");
         std::fs::write(&path, vec![b'x'; (1024 * 1024) + 1]).unwrap();
@@ -4592,7 +4828,7 @@ mod tests {
         let repo = temp_repo_with_config("{}");
         let cmd = "gh pr create --body \"rename tool_input everywhere\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        assert_eq!(run_input(&input).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -4605,7 +4841,7 @@ mod tests {
         let repo = temp_repo_with_config("{}");
         let cmd = "gh pr create --body \"the test harness needs work\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4615,7 +4851,7 @@ mod tests {
         let repo = temp_repo_with_config("{}");
         let cmd = "gh pr create --body \"parse the transcript correctly\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4692,7 +4928,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence:writing-skills"]}"#);
         let cmd = "gh issue create --body \"document cadence:writing-skills\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4701,7 +4937,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence:writing-skills"]}"#);
         let cmd = "gh issue create --body \"see cadence:writing-skills and cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("cadence:attune"));
@@ -4715,7 +4951,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence-forge"]}"#);
         let cmd = "gh pr create --body \"ran cadence-forge:polish then cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(
@@ -4735,7 +4971,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["cadence"]}"#);
         let cmd = "gh pr create --body \"ran cadence-forge:polish\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         assert!(result.message.unwrap().contains("cadence-forge:polish"));
     }
@@ -4749,7 +4985,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["tool_input"]}"#);
         let cmd = "gh pr create --body \"rename tool_input everywhere\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -4759,7 +4995,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["tool_input"]}"#);
         let cmd = "gh pr create --body \"the tool_response payload changed\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        assert_eq!(run_input(&input).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -4770,7 +5006,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"allowlist":["/Users/alice/x"]}"#);
         let cmd = "gh pr create --body \"edit /Users/alice/x\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     /// Meta-repo `meta/` gitignoring `nested/`, an independent repo; each
@@ -4989,7 +5225,7 @@ mod tests {
         );
         let cmd = "gh pr create --body \"deployed for ACME-INC today\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("ACME-INC"));
@@ -5004,7 +5240,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         let cmd = "gh pr create --body \"plain clean text\"";
         let input = make_bash_with_cwd(cmd, dir.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Allow);
+        assert_eq!(run_input(&input).outcome, Outcome::Allow);
     }
 
     #[test]
@@ -5013,7 +5249,7 @@ mod tests {
         // Universal scan still works despite the broken config.
         let cmd = "gh pr create --body \"see cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        assert_eq!(RedactExternalContent.run(&input).outcome, Outcome::Nudge);
+        assert_eq!(run_input(&input).outcome, Outcome::Nudge);
     }
 
     #[test]
@@ -5027,7 +5263,7 @@ mod tests {
         );
         let cmd = "gh pr create --body \"rename tool_input everywhere\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         // The suppression works (no harness-noun hit), and the drop is named
         // in the transcript instead of silent: outcome is a Nudge carrying
         // the config warning, not a clean Allow.
@@ -5050,7 +5286,7 @@ mod tests {
         let repo = temp_repo_with_config(r#"{"additionalPatterns":["zorblax"]}"#);
         let cmd = "gh pr create --body \"see cadence:attune\"";
         let input = make_bash_with_cwd(cmd, repo.path().to_str().unwrap());
-        let result = RedactExternalContent.run(&input);
+        let result = run_input(&input);
         assert_eq!(result.outcome, Outcome::Nudge);
         let msg = result.message.unwrap();
         assert!(msg.contains("cadence:attune"));
@@ -5515,6 +5751,111 @@ id = "T1"
 term = "acmecorp"
 "#;
 
+    /// A file over the 1 MiB read cap: `head`, then filler to `cap + 1` bytes
+    /// (`é` so the cap lands inside a character), then `tail`.
+    fn oversized_file(path: &std::path::Path, head: &str, tail: &str) {
+        let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+        let mut text = format!("{head}\n");
+        if text.len().is_multiple_of(2) {
+            text.push(' ');
+        }
+        while text.len() <= cap {
+            text.push('é');
+        }
+        assert!(
+            !text.is_char_boundary(cap),
+            "the cap must split a character"
+        );
+        text.push_str(tail);
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_file_is_scanned_up_to_the_cap() {
+        // cadence-hooks#1876: a file over the cap used to post with none of it
+        // scanned. What fits the cap is read; what lies past it is not, and
+        // that alone never blocks (ADR-0046 rule 3).
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let named = dir.path().join("named.md");
+            let past = dir.path().join("past.md");
+            oversized_file(&named, "about acmecorp", "");
+            oversized_file(&past, "clean", " acmecorp ");
+            let (named, past) = (named.display(), past.display());
+            for cmd in [
+                format!("gh pr create --body-file {named}"),
+                format!("gh pr create --body-file={named}"),
+                format!("git commit -F {named}"),
+                format!("git commit --file={named}"),
+                format!("gh api repos/o/r/issues -F body=@{named}"),
+                format!("gh api repos/o/r/issues --input {named}"),
+                format!("gh issue create --title t --body \"$(cat {named})\""),
+                format!("gh issue create --title t --body \"$(< {named})\""),
+                format!("gh pr create --body-file - < {named}"),
+                format!("cat {named} | gh pr create --body-file -"),
+            ] {
+                assert_eq!(run(&cmd).outcome, Outcome::Block, "must block: {cmd}");
+            }
+            for cmd in [
+                format!("gh pr create --body-file {past}"),
+                format!("gh pr create --body-file - < {past}"),
+                format!("gh secret set N --body-file {named}"),
+            ] {
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_oversized_file_does_not_block_on_a_split_word_or_a_binary() {
+        with_terms(FIXTURE, || {
+            let dir = tempfile::tempdir().unwrap();
+            let cap = cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES as usize;
+            // The cap lands inside `acmecorporate`, right after the term.
+            let split = dir.path().join("split.md");
+            let mut text = "- ".repeat(cap / 2);
+            text.truncate(cap - "acmecorp".len());
+            text.push_str("acmecorporate");
+            std::fs::write(&split, text).unwrap();
+            // A binary does not block for its size: a small one is not read.
+            let binary = dir.path().join("big.bin");
+            let mut bytes = b"\xff\xfe acmecorp ".to_vec();
+            bytes.resize(cap + 1, 0xff);
+            std::fs::write(&binary, bytes).unwrap();
+            for path in [split, binary] {
+                let cmd = format!("gh api repos/o/r/issues --input {}", path.display());
+                assert_eq!(run(&cmd).outcome, Outcome::Allow, "must allow: {cmd}");
+            }
+        });
+    }
+
+    #[test]
+    fn an_oversized_file_the_scan_cut_short_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.md");
+        oversized_file(&path, "clean", "");
+        let cwd = dir.path().to_str().unwrap();
+        for cmd in [
+            "gh pr create --body-file big.md",
+            "gh pr create --body \"$(cat big.md)\"",
+            "gh api repos/o/r/issues --input big.md",
+            // An append is in view, but the text already there posts too.
+            "printf 'more' >> big.md && gh pr create --body \"$(cat big.md)\"",
+        ] {
+            let (texts, notes) = gather_posted(cmd, cwd);
+            assert!(
+                texts.iter().any(|(t, _)| t.starts_with("clean")),
+                "the head is read: {cmd}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("big.md") && n.contains("at most the first 1048576 bytes")),
+                "the note names the file and the limit: {notes:?}"
+            );
+        }
+    }
+
     #[test]
     fn quoted_or_escaped_posting_subcommand_still_reaches_identity_block() {
         // cadence-hooks#817: the gate read `strip_quotes` while the extractor
@@ -5667,6 +6008,81 @@ term = "acmecorp"
                 "an added occurrence still blocks"
             );
         });
+    }
+
+    #[test]
+    fn an_edit_counts_dotted_spellings_of_a_term_apart() {
+        let terms = "version = 1\n[[terms]]\nid = \"T1\"\nterm = \"acme widget\"\n";
+        with_terms(terms, || {
+            for (old, new, want) in [
+                ("x acme.widget", "y acme.widget", Outcome::Allow),
+                ("acme.widget", "a client", Outcome::Allow),
+                ("acme widget", "acme.widget", Outcome::Allow),
+                (
+                    "acme widget acme.widget",
+                    "acme.widget acme.widget",
+                    Outcome::Allow,
+                ),
+                ("a client", "acme.widget", Outcome::Block),
+                ("acme.widget", "acme.widget acme.widget", Outcome::Block),
+                ("acme widget", "acme widget acme.widget", Outcome::Block),
+                // Blocked before a dotted spelling matched at all, and still.
+                ("acme.widget", "acme widget", Outcome::Block),
+            ] {
+                let r = run_mcp_call(
+                    "mcp__fs__edit_file",
+                    serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                );
+                assert_eq!(r.outcome, want, "{old:?} -> {new:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn dotted_matches_do_not_disturb_the_plain_count_of_an_edit() {
+        // Two spellings under one id, in both orders, and a term whose first
+        // and last words repeat. `\n` is a literal escape, which adds the
+        // rendered view on that side only.
+        for (terms, cases) in [
+            (
+                &["acme corp", "acme"][..],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
+                ][..],
+            ),
+            (
+                &["acme", "acme corp"],
+                &[
+                    ("acme.corp", r"acme.corp acme.corp\n", Outcome::Block),
+                    (r"acme.corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme.corp\n", r"acme\n", Outcome::Allow),
+                    (r"acme corp\n", r"acme.corp\n", Outcome::Allow),
+                    ("acme corp", r"acme.corp\n", Outcome::Allow),
+                    (r"acme corp\n", "acme.corp", Outcome::Allow),
+                    (r"acme\n", r"acme.corp\n", Outcome::Block),
+                ],
+            ),
+            (&["go go"], &[("go.go x", "go.go go", Outcome::Block)]),
+        ] {
+            let source = terms.iter().fold("version = 1\n".to_string(), |s, t| {
+                s + &format!("[[terms]]\nid = \"T1\"\nterm = \"{t}\"\n")
+            });
+            with_terms(&source, || {
+                for (old, new, want) in cases {
+                    let r = run_mcp_call(
+                        "mcp__fs__edit_file",
+                        serde_json::json!({"path": "docs/x.md", "edits": [{"oldText": old, "newText": new}]}),
+                    );
+                    assert_eq!(r.outcome, *want, "{terms:?}: {old:?} -> {new:?}");
+                }
+            });
+        }
     }
 
     #[test]
@@ -6046,14 +6462,182 @@ term = "acmecorp"
     }
 
     #[test]
-    fn an_mcp_write_to_the_term_source_is_scanned() {
-        // A `Write`/`Edit` to the term source blocks by path (#1627). An MCP
-        // call naming that path, absolute or relative, is scanned by content.
+    fn an_mcp_write_to_the_term_source_is_blocked() {
+        // #1778: these add no listed term, so the content scan has nothing to
+        // find, yet each weakens the tier. Judged by path, like `Write`/`Edit`.
         with_terms(FIXTURE, || {
             let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
+            let weak = "mode = \"warn\"\n";
+            for (tool, input) in [
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": terms, "content": weak}),
+                ),
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": "~/.config/cadence/redaction.toml", "content": weak}),
+                ),
+                (
+                    "mcp__filesystem__edit_file",
+                    serde_json::json!({"path": terms, "edits": [{"oldText": "enforce", "newText": "warn"}]}),
+                ),
+                (
+                    "mcp__desktop-commander__edit_block",
+                    serde_json::json!({"file_path": terms, "old_string": "enforce", "new_string": "warn"}),
+                ),
+                (
+                    "mcp__filesystem__move_file",
+                    serde_json::json!({"source": terms, "destination": "/tmp/old.toml"}),
+                ),
+                (
+                    "mcp__filesystem__move_file",
+                    serde_json::json!({"source": "/tmp/new.toml", "destination": terms}),
+                ),
+                (
+                    "mcp__fs__copyFile",
+                    serde_json::json!({"source": "/tmp/new.toml", "destination": terms}),
+                ),
+                (
+                    "mcp__fs__deleteFile",
+                    serde_json::json!({"filePath": terms}),
+                ),
+                (
+                    "mcp__fs__delete",
+                    serde_json::json!({"paths": ["/tmp/a", terms]}),
+                ),
+                (
+                    "mcp__fs__rename_file",
+                    serde_json::json!({"old_path": terms, "new_path": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__rename_file",
+                    serde_json::json!({"old_path": "/tmp/n", "new_path": terms}),
+                ),
+                (
+                    "mcp__fs__renameFile",
+                    serde_json::json!({"oldPath": "/tmp/n", "newPath": terms}),
+                ),
+                (
+                    "mcp__fs__renameFile",
+                    serde_json::json!({"oldPath": terms, "newPath": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"sourcePath": terms, "destinationPath": "/tmp/c"}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"sourcePath": "/tmp/n", "destinationPath": terms}),
+                ),
+                (
+                    "mcp__fs__move_file",
+                    serde_json::json!({"source": "/tmp/n", "target": terms}),
+                ),
+                (
+                    "mcp__fs__move_file",
+                    serde_json::json!({"source": "/tmp/n", "target_path": terms}),
+                ),
+                (
+                    "mcp__fs__moveFile",
+                    serde_json::json!({"source": "/tmp/n", "targetPath": terms}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"path": "/tmp/n", "new_path": terms}),
+                ),
+                (
+                    "mcp__filesystem__modify_file",
+                    serde_json::json!({"path": terms, "find": "enforce", "replace": "warn"}),
+                ),
+                (
+                    "mcp__text-editor__text_editor",
+                    serde_json::json!({"command": "str_replace", "path": terms, "old_str": "enforce", "new_str": "warn"}),
+                ),
+            ] {
+                let r = run_mcp_call(tool, input.clone());
+                assert_eq!(r.outcome, Outcome::Block, "{tool} {input}");
+                assert!(
+                    r.message.unwrap_or_default().contains("own terminal"),
+                    "{tool} {input}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn an_mcp_call_that_leaves_the_term_source_alone_is_not_blocked() {
+        with_terms(FIXTURE, || {
+            let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
+            for (tool, input) in [
+                (
+                    "mcp__filesystem__read_text_file",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__filesystem__get_file_info",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"source": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__fs__copy_file",
+                    serde_json::json!({"path": terms, "destination": "/tmp/backup.toml"}),
+                ),
+                (
+                    "mcp__fs__copyFile",
+                    serde_json::json!({"sourcePath": terms, "targetPath": "/tmp/backup.toml"}),
+                ),
+                // A leading read word outranks a write word after it.
+                (
+                    "mcp__fs__get_last_update",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__fs__view_edit_history",
+                    serde_json::json!({"path": terms}),
+                ),
+                ("mcp__fs__preview_edit", serde_json::json!({"path": terms})),
+                ("mcp__fs__list_move_log", serde_json::json!({"path": terms})),
+                (
+                    "mcp__fs__read_patch_log",
+                    serde_json::json!({"path": terms}),
+                ),
+                (
+                    "mcp__ed__str_replace_based_edit_tool",
+                    serde_json::json!({"command": "view", "path": terms}),
+                ),
+                (
+                    "mcp__filesystem__edit_file",
+                    serde_json::json!({"path": terms, "edits": [], "dryRun": true}),
+                ),
+                (
+                    "mcp__filesystem__write_file",
+                    serde_json::json!({"path": format!("{terms}.bak"), "content": "x"}),
+                ),
+                (
+                    "mcp__github__create_or_update_file",
+                    serde_json::json!({"path": ".config/cadence/redaction.toml", "content": "x"}),
+                ),
+                (
+                    "mcp__github__create_issue",
+                    serde_json::json!({"title": "t", "body": format!("see {terms}")}),
+                ),
+            ] {
+                let r = run_mcp_call(tool, input.clone());
+                assert_eq!(r.outcome, Outcome::Allow, "{tool} {input}: {:?}", r.message);
+            }
+        });
+    }
+
+    #[test]
+    fn an_mcp_write_to_the_term_source_blocks_with_the_tier_unarmed() {
+        with_terms("mode = \"warn\"\n", || {
+            let terms = std::env::var("CADENCE_REDACTION_TERMS").unwrap();
             let r = run_mcp_call(
-                "mcp__fs__write_file",
-                serde_json::json!({"path": terms, "content": "[[terms]]\nterm = \"acmecorp\"\n"}),
+                "mcp__filesystem__write_file",
+                serde_json::json!({"path": terms, "content": ""}),
             );
             assert_eq!(r.outcome, Outcome::Block, "{:?}", r.message);
         });
@@ -7111,8 +7695,10 @@ term = "acmecorp"
             id: "T\u{1b}1".to_string(),
             snippet: "acme\u{1b}[2J\u{9b}corp\r\u{7}".to_string(),
             offset: 0,
+            dotted: false,
+            repeat: false,
         }];
-        let msg = build_identity_message(&hits, identity::Mode::Enforce, false);
+        let msg = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         let hit_line = msg.lines().nth(1).expect("one hit line");
         assert!(!hit_line.chars().any(char::is_control), "{hit_line:?}");
         assert!(
@@ -7130,20 +7716,32 @@ term = "acmecorp"
             id: "T1".to_string(),
             snippet: "acmecorp".to_string(),
             offset: 0,
+            dotted: false,
+            repeat: false,
         }];
         let batch = "Other tool calls sent in the same message";
-        let block = build_identity_message(&hits, identity::Mode::Enforce, false);
+        let block = build_identity_message(&hits, identity::Mode::Enforce, false, Surface::Post);
         assert!(
             block.contains(batch),
             "blocking arm names the batch: {block}"
         );
-        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true);
+        let bypass = build_identity_message(&hits, identity::Mode::Enforce, true, Surface::Post);
         assert!(
             !bypass.contains(batch),
             "bypass arm runs the call: {bypass}"
         );
-        let warn = build_identity_message(&hits, identity::Mode::Warn, false);
+        let warn = build_identity_message(&hits, identity::Mode::Warn, false, Surface::Post);
         assert!(!warn.contains(batch), "warn arm runs the call: {warn}");
+        // A file write that goes through says nothing about being blocked.
+        for (mode, bypassed) in [
+            (identity::Mode::Enforce, true),
+            (identity::Mode::Warn, false),
+        ] {
+            assert_eq!(
+                build_identity_message(&hits, mode, bypassed, Surface::FileWrite),
+                build_identity_message(&hits, mode, bypassed, Surface::Post)
+            );
+        }
     }
 
     #[test]
@@ -7156,6 +7754,8 @@ term = "acmecorp"
             id: "T1".to_string(),
             snippet: "acmecorp".to_string(),
             offset,
+            dotted: false,
+            repeat: false,
         }];
         let lines = identity_scan_lines(text, &hits, identity::Mode::Enforce, false);
         assert_eq!(lines.len(), 2, "one header plus one hit: {lines:?}");
@@ -7202,6 +7802,8 @@ term = "acmecorp"
                 id: id.to_string(),
                 snippet: snippet.clone(),
                 offset: 0,
+                dotted: false,
+                repeat: false,
             }];
             let lines = identity_scan_lines("x", &hits, identity::Mode::Enforce, false);
             assert_eq!(lines[1], want, "id={id:?} snippet={snippet:?}");
@@ -7314,6 +7916,46 @@ term = "acmecorp"
     }
 
     #[test]
+    fn a_blocked_file_edit_is_not_called_outgoing_content() {
+        // cameronsjo/cadence-hooks#1673: nothing is posted by an Edit of a
+        // tracked settings file, so the block says it is a file write and why
+        // that is checked. A post keeps the "outgoing content" header.
+        with_terms(FIXTURE, || {
+            let input = HookInput {
+                tool_name: Some("Edit".into()),
+                tool_input: Some(cadence_hooks_core::ToolInput {
+                    file_path: Some(in_repo("settings.json")),
+                    old_string: Some("{}".into()),
+                    new_string: Some(r#"{"modelSettings": {"acmecorp-model": {}}}"#.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let edit = RedactExternalContent.run(&input);
+            assert_eq!(edit.outcome, Outcome::Block, "the verdict does not change");
+            let msg = edit.message.unwrap_or_default();
+            assert!(!msg.contains("outgoing content"), "nothing goes out: {msg}");
+            assert!(msg.contains("in a file write"), "names the surface: {msg}");
+            assert!(msg.contains("This call posts nothing"), "says so: {msg}");
+            assert!(msg.contains("without another scan"), "says why: {msg}");
+            assert!(msg.contains("[T1] acmecorp"), "names the term: {msg}");
+            assert!(msg.contains("same message"), "names the batch: {msg}");
+
+            let post = run("gh issue create --title t --body \"acmecorp\"");
+            let mcp = run_mcp_call(
+                "mcp__github__create_issue",
+                serde_json::json!({"owner": "o", "repo": "r", "title": "t", "body": "acmecorp"}),
+            );
+            for r in [post, mcp] {
+                assert_eq!(r.outcome, Outcome::Block);
+                let msg = r.message.unwrap_or_default();
+                assert!(msg.contains("in outgoing content:"), "{msg}");
+                assert!(!msg.contains("posts nothing"), "{msg}");
+            }
+        });
+    }
+
+    #[test]
     fn edit_removing_a_preexisting_term_is_not_blocked() {
         // The introduced-only rule, in its most load-bearing case: the
         // remediation edit itself must be possible.
@@ -7399,6 +8041,114 @@ term = "acmecorp"
                 assert!(!msg.contains("add an `allow` entry beside it"), "{msg}");
             }
         });
+    }
+
+    #[test]
+    fn notebook_edit_scans_the_cell_source() {
+        use cadence_hooks_core::test_builders::make_notebook_edit;
+        let terms = tempfile::tempdir().unwrap();
+        let source = terms.path().join("redaction.toml");
+        std::fs::write(&source, FIXTURE).unwrap();
+        let _guard = lock_terms_env();
+        let _cleanup = EnvCleanup(&["CADENCE_REDACTION_TERMS"]);
+        // Serialized by TERMS_ENV_LOCK, held for this whole test.
+        unsafe { std::env::set_var("CADENCE_REDACTION_TERMS", &source) };
+
+        // A notebook in a work tree whose first cell already holds a term.
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".git")).unwrap();
+        let nb = repo.path().join("a.ipynb");
+        std::fs::write(
+            &nb,
+            r##"{"cells":[
+                {"id":"c1","cell_type":"markdown","source":["# acmecorp\n","plan"]},
+                {"cell_type":"code","source":"x = 1","outputs":[{"data":{}}]}
+            ],"nbformat":4}"##,
+        )
+        .unwrap();
+        let nb = nb.to_str().unwrap();
+        let run = |cell: Option<&str>, mode: &str, text: &str| {
+            RedactExternalContent
+                .run(&make_notebook_edit(nb, cell, mode, text))
+                .outcome
+        };
+
+        for (why, cell, mode, text, want) in [
+            (
+                "a term in a new cell",
+                None,
+                "insert",
+                "# acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "a term new to its cell",
+                Some("cell-1"),
+                "replace",
+                "# acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "a second occurrence",
+                Some("c1"),
+                "replace",
+                "acmecorp and acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "inserting after a cell that has it",
+                Some("c1"),
+                "insert",
+                "acmecorp",
+                Outcome::Block,
+            ),
+            (
+                "the term the cell already had",
+                Some("c1"),
+                "replace",
+                "# acmecorp\nplans",
+                Outcome::Allow,
+            ),
+            (
+                "the same cell by position",
+                Some("cell-0"),
+                "replace",
+                "# acmecorp\nplans",
+                Outcome::Allow,
+            ),
+            (
+                "removing the term",
+                Some("c1"),
+                "replace",
+                "# plan",
+                Outcome::Allow,
+            ),
+            (
+                "deleting a cell",
+                Some("c1"),
+                "delete",
+                "acmecorp",
+                Outcome::Allow,
+            ),
+            (
+                "an ordinary cell",
+                Some("cell-1"),
+                "replace",
+                "x = 2",
+                Outcome::Allow,
+            ),
+        ] {
+            assert_eq!(run(cell, mode, text), want, "{why}");
+        }
+
+        // The term source is refused by its path here too.
+        let r = RedactExternalContent.run(&make_notebook_edit(
+            source.to_str().unwrap(),
+            None,
+            "insert",
+            "x",
+        ));
+        assert_eq!(r.outcome, Outcome::Block);
     }
 
     #[test]
@@ -7692,7 +8442,6 @@ term = "acmecorp"
     fn a_file_the_identity_scan_cannot_read_is_named_on_stderr_and_still_allows() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().to_str().unwrap();
-        std::fs::write(dir.path().join("big.md"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
         std::fs::write(dir.path().join("bin.md"), [0xff, 0xfe, 0xfd]).unwrap();
         std::fs::write(dir.path().join("ok.md"), "clean text").unwrap();
         std::fs::create_dir(dir.path().join("adir")).unwrap();
@@ -7706,7 +8455,6 @@ term = "acmecorp"
                 "missing or unreadable",
             ),
             ("gh pr create -F missing.md", "missing or unreadable"),
-            ("gh pr create --body-file big.md", "over 1048576 bytes"),
             ("gh pr create --body-file bin.md", "not valid UTF-8"),
             ("gh pr create --body-file adir", "not a regular file"),
             (
@@ -7716,10 +8464,6 @@ term = "acmecorp"
             (
                 "gh api repos/o/r/issues --input missing.json",
                 "missing or unreadable",
-            ),
-            (
-                "gh api repos/o/r/issues --input big.md",
-                "over 1048576 bytes",
             ),
             ("git commit -F missing.md", "missing or unreadable"),
             (
@@ -7737,7 +8481,10 @@ term = "acmecorp"
                     && notes[0].ends_with(why),
                 "{cmd:?}: {notes:?}"
             );
-            assert!(texts.iter().all(|(t, _)| !t.contains("aaaa")), "{cmd:?}");
+            assert!(
+                texts.iter().all(|(_, source)| *source == BodySource::Word),
+                "{cmd:?}"
+            );
             // The verdict is unchanged: the same command with the term armed
             // still allows, because there is nothing to scan.
             with_terms(FIXTURE, || {

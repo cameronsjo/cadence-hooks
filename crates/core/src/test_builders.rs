@@ -131,6 +131,29 @@ pub fn make_multi_edit(path: &str, edits: &[(&str, &str)]) -> HookInput {
     }
 }
 
+/// Parse a `NotebookEdit` payload the way the binary does, from the JSON
+/// Claude Code sends. `cell_id` is left out when `None`, as on an insert at
+/// the top of the notebook.
+pub fn make_notebook_edit(
+    path: &str,
+    cell_id: Option<&str>,
+    edit_mode: &str,
+    new_source: &str,
+) -> HookInput {
+    let mut tool_input = serde_json::json!({
+        "notebook_path": path,
+        "edit_mode": edit_mode,
+        "new_source": new_source,
+    });
+    if let Some(id) = cell_id {
+        tool_input["cell_id"] = id.into();
+    }
+    HookInput::from_json(
+        &serde_json::json!({ "tool_name": "NotebookEdit", "tool_input": tool_input }).to_string(),
+    )
+    .expect("a NotebookEdit payload parses")
+}
+
 /// Build a `HookInput` for a PostToolUse `Bash` invocation with a tool response stdout.
 ///
 /// Used to test PostToolUse checks that inspect the command's output (e.g.

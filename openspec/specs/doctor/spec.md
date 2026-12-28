@@ -56,6 +56,17 @@ In default mode without `--root`, `doctor` SHALL warn about: an installed hook-s
 - **WHEN** the plugin's `enabledPlugins` value is `false`
 - **THEN** no unenabled finding is reported for it
 
+### Requirement: Remembered orphan sizes
+The orphan warning's size SHALL be an estimate that `doctor` may reuse from `<metrics_dir>/state/orphan-sizes.json` while the version directory's own mtime and its `.orphaned_at` marker are unchanged. A directory with no such marker MUST be measured every run, a size measured while part of the directory could not be read MUST NOT be saved, a missing or unreadable file MUST fall back to measuring, and `doctor` MUST NOT create a missing metrics directory for it. `doctor --prune` MUST NOT read it.
+
+#### Scenario: Second run with nothing changed
+- **WHEN** `doctor` runs twice and no orphaned version was added, changed or removed
+- **THEN** the second run reports the same sizes without reading inside those directories
+
+#### Scenario: Version orphaned again
+- **WHEN** a version directory's `.orphaned_at` marker is rewritten between two runs
+- **THEN** the second run measures that directory again
+
 ### Requirement: Telemetry and environment checks
 In default mode without `--root`, `doctor` SHALL warn about: stale or flatlined telemetry; zero-row core ledgers when siblings wrote; recent legacy metrics dir writes; 7-day telemetry health (the metrics spec's verdict, sole owner of `schema_drift` and unpriced models); other fail-open rows; slow hooks and `hookTime` p95 over budget; 64 MiB+ ledgers; overdue rotation; 500 MiB+ archives; cloud-synced paths; inert `Bash(...)` permission rows. It SHALL write at most one `health.jsonl` row per 24h.
 
@@ -201,3 +212,29 @@ With `CADENCE_DOCTOR_TIMINGS=1`, `doctor` SHALL print one line per check to stde
 #### Scenario: Profiling a quiet run
 - **WHEN** `CADENCE_DOCTOR_TIMINGS=1 cadence-hooks doctor --quiet` runs with no blockers
 - **THEN** stdout is empty, the exit status is 0, and stderr has one timing line per check that ran
+
+### Requirement: Lost metrics rows
+In default mode without `--root`, `doctor` SHALL warn when `failopen.jsonl` holds a `ledger_write_failed` row from the last 7 days, quoting the last error, and when the metrics directory (or its nearest existing parent) or `failopen.jsonl` cannot be written, naming the path and the reason. Neither SHALL block or show under `--quiet`. The check MUST create nothing. It does not detect a full disk.
+
+#### Scenario: Metrics path is a file
+- **WHEN** `CADENCE_METRICS_DIR` names a regular file
+- **THEN** `doctor` warns that hooks cannot write metrics and says the path is not a directory
+
+#### Scenario: Metrics directory not created yet
+- **WHEN** the metrics directory does not exist and its nearest existing parent is writable
+- **THEN** `doctor` reports nothing about it and does not create it
+
+### Requirement: Acknowledged switches are listed
+In default mode without `--root`, `doctor` SHALL print one line per folder the acknowledged-switches file acknowledges (text report only). It SHALL warn when the file is refused, with the reason, and for each stale entry: a path that is missing, not a folder, or resolves elsewhere. It SHALL also warn when the folder's own settings do not set `CADENCE_ALLOW_MAIN`, but MUST NOT call that entry stale: user settings or the shell can set it. A missing file yields nothing.
+
+#### Scenario: Stale entry
+- **WHEN** the file lists `/p/notes` and that folder does not exist
+- **THEN** `doctor` lists the entry, warns that it is stale, and exits 1
+
+#### Scenario: Switch not set by the folder
+- **WHEN** the file lists `/p/notes` and that folder's settings do not set `CADENCE_ALLOW_MAIN`
+- **THEN** `doctor` warns that this folder's settings do not set it, and says to remove the line only if nothing else does
+
+#### Scenario: Refused file
+- **WHEN** the file is writable by its group
+- **THEN** `doctor` lists no entry and warns that the file acknowledges nothing because its group or others can write to it

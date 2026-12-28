@@ -426,13 +426,6 @@ On a `gh pr` or `gh issue` write verb that takes a `<number> | <url> | <branch>`
 - **WHEN** the command is `HOME=/x; cd "$HOME/up" && gh pr create --title t`
 - **THEN** the hook allows, because it cannot follow the directory
 
-### Requirement: gh writes the guard does not judge
-`guard-gh-write` MUST allow, as an accepted gap, the gh writes outside its write set, whatever their target: `gh repo unarchive`, `gh repo sync`, `gh pr revert`, `gh pr update-branch`, `gh issue pin`, `unpin` and `develop`, `gh run rerun`, `cancel` and `delete`, `gh cache delete`, and `gh discussion create`, `edit` and `comment`.
-
-#### Scenario: Run rerun on an unowned repo
-- **WHEN** the command is `gh run rerun 1 -R evil/x`
-- **THEN** the hook allows
-
 ### Requirement: Pushes the push guard does not judge
 `guard-push-remote` SHALL allow with no output a push whose remote it did not read exactly (cadence-ecosystem ADR-0046 rule 3): a target or directory the shell builds at run time, a redirected or wrapped push, a `-c` override, a bare push after a possible branch switch, a URL with no `owner/repo`, or a remote git cannot resolve.
 
@@ -511,3 +504,66 @@ When `guard-gh-write` fills a `gh api` `repos/{owner}/…` placeholder from `GH_
 #### Scenario: Placeholder sent to another host
 - **WHEN** the same allowlists hold and the command is `GH_REPO=cameronsjo/tool gh api -X POST https://ghe.work.com/api/v3/repos/{owner}/{repo}/issues -f title=x`, or `GH_REPO=github.com/cameronsjo/tool gh api --hostname ghe.work.com -X POST repos/{owner}/{repo}/issues -f title=x`
 - **THEN** the hook exits 2, because gh writes to `cameronsjo/tool` on `ghe.work.com`, which the allowlist does not cover
+
+### Requirement: Run, cache, revert and unarchive writes
+`guard-gh-write` SHALL treat `gh run delete`, `cancel` and `rerun`, `gh cache delete` and `gh pr revert` as writes, judged on the same targets as every other `-R` write. It SHALL treat `gh repo unarchive` as a write, judged on its argument, a URL included, or on the checkout when it has none. A bare name, which gh takes as a repo of the logged-in user, and an argument it cannot read MUST be allowed. With `--help` or `-h`, none of these six is a write.
+
+#### Scenario: Run, cache and revert writes on an unowned repo
+- **WHEN** the command is `gh run delete 1`, `gh run cancel 1`, `gh run rerun 1`, `gh cache delete --all` or `gh pr revert 1`, with `-R evil/x`
+- **THEN** the hook exits 2 naming `evil/x`, and the fix names the allowed owner with `<repo>`, never the target's own name
+
+#### Scenario: The same writes on an owned repo
+- **WHEN** one of those commands has `-R cameronsjo/tool`, a no-value flag (`--force`, `--failed`) or an attached value (`-j7`) before it included, in a checkout of `evil/up`, or runs with no `-R` in a checkout of `cameronsjo/tool`
+- **THEN** the hook allows
+
+#### Scenario: Unarchive on an unowned repo
+- **WHEN** the command is `gh repo unarchive evil/x --yes`
+- **THEN** the hook exits 2, and the fix is `gh repo unarchive cameronsjo/<repo>`, because the verb has no `-R` flag
+
+#### Scenario: Unarchive of an owned URL or a bare name
+- **WHEN** the command is `gh repo unarchive https://github.com/cameronsjo/x --yes` or `gh repo unarchive x --yes`, in a checkout of `evil/up`
+- **THEN** the hook allows
+
+### Requirement: gh writes left out of the write set
+`guard-gh-write` MUST allow, as an accepted gap, the gh writes outside its write set, whatever their target: `gh repo sync`, `gh pr update-branch`, `gh issue pin`, `unpin` and `develop`, and `gh discussion create`, `edit` and `comment`.
+
+#### Scenario: Issue pin on an unowned repo
+- **WHEN** the command is `gh issue pin 1 -R evil/x`
+- **THEN** the hook allows
+
+### Requirement: gh write in a subshell
+`guard-gh-write` and `inject-gh-write-context` SHALL read a `gh` write directly after a subshell's opening parenthesis, `(gh …)`, as they read it after a blank, also behind `do`, `then`, `else`, `elif`, `while`, `until`, `if`, `!`, `time` or `{`, and SHALL NOT read the closing parenthesis as part of its last word.
+
+#### Scenario: Unowned write glued to the paren
+- **WHEN** the command is `(gh issue create -R evil/x --title t)`
+- **THEN** `guard-gh-write` exits 2 naming `evil/x`
+
+#### Scenario: Owned write glued to the paren
+- **WHEN** the command is `(gh pr merge 5 -R cameronsjo/x)`, with or without a redirect such as `2>&1` after it, and only the repository `cameronsjo/x` is allowed
+- **THEN** `guard-gh-write` allows
+
+### Requirement: GH_REPO exported inside a child shell
+`guard-gh-write` SHALL apply a literal `export GH_REPO=` in the script of a shell wrapper (`bash -c '…'`, `sh -c '…'`) to the later `gh` writes in that same script, beside the checkout. It MUST NOT apply it to a command after the wrapper. When the whole command is one single-quoted `bash -c` or `sh -c` script that is the export followed only by plain `gh` commands, the checkout SHALL NOT be judged, as when that script is typed.
+
+#### Scenario: Export and write in one child shell
+- **WHEN** the command is `bash -c 'export GH_REPO=evil/x; gh issue comment 1 --body hi'`, in a checkout of `cameronsjo/tool`
+- **THEN** the hook exits 2 naming `evil/x`
+
+#### Scenario: Owned export over an unowned checkout
+- **WHEN** the command is `bash -c 'export GH_REPO=cameronsjo/x; gh pr merge 5'`, in a checkout whose `github` or `origin` remote is `evil/x`
+- **THEN** the hook allows
+
+#### Scenario: Export in a subshell
+- **WHEN** the command is `(export GH_REPO=evil/x; gh pr merge 5)`, in a checkout of `cameronsjo/tool`
+- **THEN** the hook allows, an accepted gap: an `export` in a parenthesized group is not read
+
+### Requirement: Remote named github
+In a checkout with no `upstream` remote, `guard-gh-write` SHALL judge an untargeted write on a remote named `github` as well as on `origin`, because gh ranks its remotes `upstream`, `github`, `origin`. The write MUST be owned on both, and a block SHALL name each remote. When git config has a `remote.<name>.gh-resolved` value (`gh repo set-default`) and `github`'s is not `base`, the `github` remote SHALL NOT be judged.
+
+#### Scenario: Unowned github remote beside an owned origin
+- **WHEN** the command is `gh issue create --title t`, in a checkout whose `origin` is `cameronsjo/x` and whose `github` remote is `evil/x`
+- **THEN** the hook exits 2 naming both remotes and offering `-R cameronsjo/x` for `origin`
+
+#### Scenario: Default repository set to origin
+- **WHEN** the same command runs after `gh repo set-default` picked `origin`
+- **THEN** the hook allows

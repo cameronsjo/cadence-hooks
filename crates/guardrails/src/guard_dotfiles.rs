@@ -2,8 +2,10 @@
 //!
 //! Users who manage dotfiles with chezmoi should edit the source templates
 //! (`~/.dotfiles/dot_<name>`) and run `chezmoi apply`, not edit the deployed
-//! files directly. This check blocks edits to the protected set and redirects
-//! to the correct workflow.
+//! files directly. This check nudges on edits to the protected set and names the
+//! correct workflow. It does not block: `chezmoi apply` overwriting the edit
+//! costs a redo, not one of the harms a block is for
+//! (cameronsjo/cadence-hooks#1638).
 //!
 //! **Opt-in:** Set `CADENCE_GUARD_DOTFILES=1` to enable. When unset (or any
 //! value other than `"1"`), the check is a clean no-op.
@@ -23,7 +25,7 @@ const PROTECTED_BASENAMES: &[&str] = &[
 
 /// Pure decision function — no env reads, no I/O.
 ///
-/// Returns `Some(deny_message)` if the target should be blocked, `None` to allow.
+/// Returns `Some(message)` if the edit should draw a nudge, `None` to allow.
 ///
 /// # Arguments
 /// * `enabled` — whether `CADENCE_GUARD_DOTFILES=1` is set
@@ -35,7 +37,7 @@ pub fn judge_dotfile(enabled: bool, home: &str, target: &str) -> Option<String> 
     }
 
     // Exact match only — no prefix/suffix checks, no symlink resolution.
-    // $HOME/.zshrc blocks; $HOME/.zshrc.local does not.
+    // $HOME/.zshrc nudges; $HOME/.zshrc.local does not.
     for basename in PROTECTED_BASENAMES {
         let protected = format!("{home}/{basename}");
         if target == protected {
@@ -44,9 +46,10 @@ pub fn judge_dotfile(enabled: bool, home: &str, target: &str) -> Option<String> 
             //   .tmux.conf → dot_tmux.conf
             let chezmoi_name = format!("dot_{}", basename.trim_start_matches('.'));
             return Some(format!(
-                "🚫 guard-dotfiles: Direct edit to production dotfile blocked.\n   \
+                "⚠️  guard-dotfiles: direct edit to a production dotfile; the next \
+                 `chezmoi apply` overwrites it.\n   \
                  Found:  {target}\n   \
-                 Fix:    Edit ~/.dotfiles/{chezmoi_name} instead, then run 'chezmoi apply'",
+                 Fix:    Make the same change in ~/.dotfiles/{chezmoi_name}, then run 'chezmoi apply'",
             ));
         }
     }
@@ -79,7 +82,7 @@ impl Check for GuardDotfiles {
             .unwrap_or_default();
 
         match judge_dotfile(enabled, &home, &target) {
-            Some(msg) => CheckResult::block(msg),
+            Some(msg) => CheckResult::nudge(msg),
             None => CheckResult::allow(),
         }
     }
@@ -113,9 +116,9 @@ mod tests {
 
     // Case 1: enabled + $HOME/.zshrc → deny, message names dot_zshrc + chezmoi apply
     #[test]
-    fn enabled_zshrc_is_blocked() {
+    fn enabled_zshrc_nudges() {
         let msg = judge_dotfile(true, HOME, &zshrc());
-        assert!(msg.is_some(), "expected block for ~/.zshrc");
+        assert!(msg.is_some(), "expected a nudge for ~/.zshrc");
         let msg = msg.unwrap();
         assert!(
             msg.contains("dot_zshrc"),
@@ -129,9 +132,9 @@ mod tests {
 
     // Case 2: enabled + $HOME/.gitconfig → deny, names dot_gitconfig
     #[test]
-    fn enabled_gitconfig_is_blocked() {
+    fn enabled_gitconfig_nudges() {
         let msg = judge_dotfile(true, HOME, &gitconfig());
-        assert!(msg.is_some(), "expected block for ~/.gitconfig");
+        assert!(msg.is_some(), "expected a nudge for ~/.gitconfig");
         let msg = msg.unwrap();
         assert!(
             msg.contains("dot_gitconfig"),
@@ -155,9 +158,9 @@ mod tests {
 
     // Case 5: enabled + $HOME/.tmux.conf → deny, names dot_tmux.conf
     #[test]
-    fn enabled_tmux_conf_is_blocked() {
+    fn enabled_tmux_conf_nudges() {
         let msg = judge_dotfile(true, HOME, &tmux_conf());
-        assert!(msg.is_some(), "expected block for ~/.tmux.conf");
+        assert!(msg.is_some(), "expected a nudge for ~/.tmux.conf");
         let msg = msg.unwrap();
         assert!(
             msg.contains("dot_tmux.conf"),
@@ -187,7 +190,7 @@ mod tests {
     // --- edge cases ---
 
     #[test]
-    fn all_protected_files_blocked_when_enabled() {
+    fn all_protected_files_nudge_when_enabled() {
         let protected = [
             ".zshrc",
             ".zprofile",
@@ -200,7 +203,7 @@ mod tests {
         for name in protected {
             let path = format!("{HOME}/{name}");
             let msg = judge_dotfile(true, HOME, &path);
-            assert!(msg.is_some(), "expected block for ~/{name}, got None");
+            assert!(msg.is_some(), "expected a nudge for ~/{name}, got None");
         }
     }
 
@@ -213,7 +216,7 @@ mod tests {
     #[test]
     fn tilde_prefixed_path_is_not_matched() {
         // The check uses $HOME expansion; a literal "~/.zshrc" string
-        // (not expanded) should not be blocked — we match the $HOME form only.
+        // (not expanded) should not nudge — we match the $HOME form only.
         let result = judge_dotfile(true, HOME, "~/.zshrc");
         assert!(result.is_none(), "literal tilde path should not be matched");
     }

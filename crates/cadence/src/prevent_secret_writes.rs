@@ -1,25 +1,30 @@
 //! Prevent writing or deleting secret files.
 //!
-//! Blocks Write/Edit on .env files, credentials, private keys, and keystores.
+//! Blocks Write, Edit, MultiEdit and NotebookEdit on .env files, credentials, private keys, and keystores.
 //! Blocks Bash commands that redirect to a `.env`-family file or hand one to
 //! a writer verb (`tee`, `cp`/`mv`/`install`/`ln`, `dd`, `truncate`, `touch`,
 //! `rm`/`shred`/`unlink`) (#76, #816), behind any command runner core peels.
-//! Safe templates (.env.example, .env.test) are always allowed.
+//! Safe templates (.env.example, .env.test) are always allowed, and so is a
+//! plain `cp` of one onto a `.env` file that does not exist yet
+//! ([`fresh_template_copies`], cadence-hooks#1761).
 
 use crate::forgectl_hint::{HintKind, with_forgectl_hint};
 use crate::prevent_secret_leaks::{argv_program_opens, unquoted_substitution_bodies};
 use crate::secret_patterns::{
     Filename, ProgramOpen, curl_write_targets, envrc_carveout_allows, is_ambiguous, is_blocked,
-    is_dangerous_secret_token_at, is_safe_template, is_secret_scan_exempt, scan_secret_values,
-    unresolved_parameter_cause, wget_write_targets,
+    is_dangerous_secret_token_at, is_dotenv_template, is_safe_template, is_secret_scan_exempt,
+    scan_secret_values, unresolved_parameter_cause, wget_write_targets,
 };
 use cadence_hooks_core::shell::{
     carries_substitution, command_segments, command_word, executable_tokens,
-    git_rm_exemption_is_trusted, git_rm_is_dry_run, git_rm_keeps_the_tree, peel_command_runners,
-    redirect_operator_span, redirect_targets, skip_git_global_options, strip_group_wrappers,
-    tokenize, unescape_word,
+    git_rm_exemption_is_trusted, git_rm_is_dry_run, git_rm_keeps_the_tree, is_plain_command,
+    peel_command_runners, redirect_operator_span, redirect_targets, segment_work_dirs,
+    skip_git_global_options, split_segments_with_ops, strip_group_wrappers, tokenize,
+    unescape_word,
 };
-use cadence_hooks_core::{Check, CheckResult, HookInput};
+use cadence_hooks_core::{Check, CheckResult, HookInput, normalize_path};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// The argv of the command a segment actually runs: core's shared runner peel
 /// ([`peel_command_runners`] over [`executable_tokens`]) — `sudo -u root`,
@@ -632,12 +637,243 @@ fn bash_targets_env_file(command: &str) -> bool {
 /// without a second parse that could disagree with the first. The token is
 /// used only for that classification; it is never echoed into the message,
 /// because it comes out of the agent's own command text.
+///
+/// Reads no directory, so no template copy is excused; the hook asks
+/// [`matched_secret_write_target_in`].
+#[cfg(test)]
 fn matched_secret_write_target(command: &str) -> Option<String> {
-    matched_secret_write_target_at(command, 0)
+    matched_secret_write_target_in(command, None)
 }
 
-/// [`matched_secret_write_target`] at a program-command nesting depth.
-fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String> {
+/// [`matched_secret_write_target`] for a command run in `cwd`, passing over
+/// the copies [`fresh_template_copies`] excuses. The filesystem is read only
+/// once the command is known to block.
+fn matched_secret_write_target_in(command: &str, cwd: Option<&str>) -> Option<String> {
+    let target = matched_secret_write_target_at(command, 0, &HashSet::new())?;
+    let excused = cwd.map_or_else(HashSet::new, |cwd| fresh_template_copies(command, cwd));
+    if excused.is_empty() {
+        return Some(target);
+    }
+    matched_secret_write_target_at(command, 0, &excused)
+}
+
+/// The source and target of a segment that is only a `cp` from a safe template
+/// to a `.env` or `.env.<name>` file: a plain command with no runner, two
+/// operands, and no option that changes where or what `cp` writes.
+fn template_copy_operands(segment: &str) -> Option<(String, String)> {
+    const LONG_OPTIONS: &[&str] = &[
+        "--archive",
+        "--force",
+        "--interactive",
+        "--no-clobber",
+        "--no-target-directory",
+        "--preserve",
+        "--verbose",
+    ];
+    if !is_plain_command(segment) {
+        return None;
+    }
+    let tokens = executable_tokens(strip_group_wrappers(segment));
+    // A runner can change the directory (`env -C`, `sudo -D`) or add operands
+    // (`xargs`), so `cp` itself has to be the command word.
+    let (first, args) = tokens.split_first()?;
+    if first != "cp" {
+        return None;
+    }
+    let mut operands: Vec<&String> = Vec::new();
+    for arg in args {
+        if let Some(flags) = arg.strip_prefix('-') {
+            let plain = LONG_OPTIONS.contains(&arg.as_str())
+                || (!flags.is_empty() && flags.chars().all(|c| "afinpvT".contains(c)));
+            if !plain {
+                return None;
+            }
+        } else if arg.contains(['~', '\\']) {
+            // Not the path as the filesystem spells it.
+            return None;
+        } else {
+            operands.push(arg);
+        }
+    }
+    let [source, target] = operands[..] else {
+        return None;
+    };
+    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let target_name = name(target);
+    (is_dotenv_template(&name(source).to_lowercase())
+        && (target_name == ".env" || target_name.starts_with(".env.")))
+    .then(|| (source.clone(), target.clone()))
+}
+
+/// Does `command` hold a shape that can run a `cp` in a directory
+/// [`segment_work_dirs`] does not report, or feed a script it does not read: a
+/// substitution, a heredoc, a function, or a loop, whose next pass starts
+/// where the last one ended (its `do` shows one behind `then` or `time`)? Read from the text, so a quoted mention counts
+/// too and the command blocks as it always did.
+fn hides_a_directory_change<'a>(
+    command: &str,
+    mut segments: impl Iterator<Item = &'a str>,
+) -> bool {
+    ["$(", "`", "<(", ">(", "<<", "()", "( )", "function "]
+        .iter()
+        .any(|shape| command.contains(shape))
+        || segments.any(|raw| {
+            tokenize(strip_group_wrappers(raw))
+                .first()
+                .is_some_and(|word| {
+                    ["for", "while", "until", "select", "do"].contains(&word.as_str())
+                })
+        })
+}
+
+/// Is this segment on the short list of commands that cannot create a file: a
+/// test, an `echo` or `printf` with no redirect, a `cd` to a literal directory,
+/// `ls`, `pwd`, `true`, `mkdir`, or only a word that closes a compound command?
+/// Output sent to `/dev/null` creates nothing either.
+///
+/// An allowlist on purpose. A list of the commands that can put a file in
+/// place missed one more at each review of cadence-hooks#1761 (a glob,
+/// `rsync`, `git stash pop`).
+fn cannot_create_a_file(segment: &str) -> bool {
+    let redirects = redirect_targets(segment);
+    if redirects.iter().any(|target| target != "/dev/null") {
+        return false;
+    }
+    let tokens = executable_tokens(segment);
+    let Some((first, args)) = tokens.split_first() else {
+        return true;
+    };
+    match first.as_str() {
+        "[" | "[[" | "test" | "ls" | "pwd" | "true" | "mkdir" => true,
+        "echo" | "printf" => redirects.is_empty(),
+        "cd" => is_plain_command(segment) && matches!(args, [dir] if !dir.starts_with(['-', '~'])),
+        "then" | "else" | "fi" => args.is_empty(),
+        _ => false,
+    }
+}
+
+/// The last component of `path`, lowercase.
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_lowercase()
+}
+
+/// The segments of `command` that copy a safe template to a `.env` file that
+/// does not exist yet, the usual setup step (`cp .env.example .env`). It
+/// destroys nothing and types no value into the command, so the owner ruled it
+/// an allow (cadence-hooks#1761).
+///
+/// Only a copy this can read exactly counts: in every directory the segment
+/// may run in ([`segment_work_dirs`]), the template is a regular file and the
+/// target is confirmed missing. A symlink at the target counts as existing,
+/// even a dangling one, because `cp` would write through it. A template the
+/// same command writes does not count: its content may be a value typed into
+/// the command. Neither does a copy that also appears in a nested script,
+/// which can run in a directory this does not follow. The target is looked up
+/// before the command runs, so every earlier segment has to be one that cannot
+/// put a file there: on the short list in [`cannot_create_a_file`], or another
+/// such copy to a different target.
+///
+/// The directory walk only ever adds a verdict for its other callers, while
+/// here it removes one, so a command holding a shape the walk does not follow
+/// ([`hides_a_directory_change`]) excuses nothing.
+fn fresh_template_copies(command: &str, cwd: &str) -> HashSet<String> {
+    let mut fresh = HashSet::new();
+    if !Path::new(cwd).is_absolute() {
+        return fresh;
+    }
+    let located = segment_work_dirs(command, cwd);
+    if hides_a_directory_change(command, located.iter().map(|s| s.raw.as_str())) {
+        return fresh;
+    }
+    let mut stale = HashSet::new();
+    for segment in &located {
+        let raw = segment.raw.trim();
+        let Some((source, target)) = template_copy_operands(raw) else {
+            continue;
+        };
+        let dir = Path::new(&*segment.dir);
+        let is_file = std::fs::symlink_metadata(dir.join(&source)).is_ok_and(|m| m.is_file());
+        let is_missing = std::fs::symlink_metadata(dir.join(&target))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if is_file && is_missing {
+            fresh.insert(raw.to_string());
+        } else {
+            stale.insert(raw.to_string());
+        }
+    }
+    let mut harmless_so_far = true;
+    let mut copied = HashSet::new();
+    for segment in &located {
+        let raw = segment.raw.trim();
+        if !fresh.contains(raw) {
+            harmless_so_far &= cannot_create_a_file(raw);
+        } else if let Some((_, target)) = template_copy_operands(raw)
+            && !(copied.insert(Path::new(&*segment.dir).join(target)) && harmless_so_far)
+        {
+            stale.insert(raw.to_string());
+        }
+    }
+    fresh.retain(|raw| !stale.contains(raw));
+    if fresh.is_empty() {
+        return fresh;
+    }
+
+    let mut written = Vec::new();
+    collect_write_targets(command, 0, &mut written);
+    let written: HashSet<String> = written
+        .iter()
+        .map(|t| file_name(&unescape_word(t)))
+        .collect();
+    // An interpreter's own code can write the template (`python3 -c
+    // "open('.env.example', 'w')…"`), so any other segment that names it has to
+    // be a plain command, whose writes are in `written`, a `[ … ]` test, or an
+    // `echo` or `printf` that only prints it.
+    let piped = split_segments_with_ops(command)
+        .iter()
+        .any(|(_, op)| matches!(op, Some("|" | "|&")));
+    let unread: Vec<&str> = located
+        .iter()
+        .map(|segment| segment.raw.trim())
+        .filter(|raw| {
+            !fresh.contains(*raw)
+                && !is_plain_command(raw)
+                && !executable_tokens(raw)
+                    .first()
+                    .is_some_and(|word| match word.as_str() {
+                        "[" | "[[" => true,
+                        // Piped text can be a script (`echo '…' | sh`).
+                        "echo" | "printf" => !piped && redirect_targets(raw).is_empty(),
+                        _ => false,
+                    })
+        })
+        .collect();
+    let nested: HashSet<String> = located
+        .iter()
+        .map(|segment| segment.raw.trim())
+        .filter(|raw| !fresh.contains(*raw))
+        .flat_map(command_segments)
+        .map(|segment| segment.trim().to_string())
+        .collect();
+    fresh.retain(|raw| {
+        !nested.contains(raw)
+            && template_copy_operands(raw).is_some_and(|(source, _)| {
+                let source = file_name(&source);
+                !written.contains(&source)
+                    && !unread
+                        .iter()
+                        .any(|raw| raw.to_lowercase().contains(&source))
+            })
+    });
+    fresh
+}
+
+/// [`matched_secret_write_target`] at a program-command nesting depth, passing
+/// over the segments in `excused`.
+fn matched_secret_write_target_at(
+    command: &str,
+    depth: usize,
+    excused: &HashSet<String>,
+) -> Option<String> {
     // No raw-substring prefilter here, deliberately (#655). A quote-split
     // target (`.en''v`) resolves to `.env` only AFTER tokenizing, so any gate
     // that reads the raw command text vetoes the resolver that would have
@@ -652,6 +888,9 @@ fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String>
     // `sh -c '…'` is still seen. Targets are judged by the shared
     // component-based classifier, so `settings.environment` stays clean (#86).
     for segment in command_segments(command) {
+        if excused.contains(segment.trim()) {
+            continue;
+        }
         if let Some(target) = segment_write_candidates(&segment)
             .into_iter()
             // Every token here is a redirection target or a writer verb's
@@ -664,7 +903,7 @@ fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String>
         if depth < PROGRAM_COMMAND_DEPTH
             && let Some(target) = program_commands(&segment)
                 .iter()
-                .find_map(|inner| matched_secret_write_target_at(inner, depth + 1))
+                .find_map(|inner| matched_secret_write_target_at(inner, depth + 1, &HashSet::new()))
         {
             return Some(target);
         }
@@ -673,7 +912,8 @@ fn matched_secret_write_target_at(command: &str, depth: usize) -> Option<String>
     None
 }
 
-/// Blocks writing, editing, or deleting secret files via Write, Edit, or Bash.
+/// Blocks writing, editing, or deleting secret files via Write, Edit, MultiEdit,
+/// NotebookEdit, or Bash.
 pub struct SecretWritesGuard {
     /// Is `forgectl` installed? Injected rather than called directly so unit
     /// tests pin both answers without touching the process `PATH` — the
@@ -690,6 +930,81 @@ impl Default for SecretWritesGuard {
     }
 }
 
+/// The text a NotebookEdit adds: the lines of the new cell source that the
+/// replaced cell does not already hold, plus the whole of any private-key
+/// block that gains key text.
+///
+/// The payload always carries the whole cell, so scanning all of it would
+/// block an unrelated change to a cell that already holds a secret. A replaced
+/// token sits on a changed line, so it is still scanned. Lines are compared
+/// without their indentation and counted, so a second copy of a held line is
+/// added text. A swapped private key changes only its body, and only its
+/// header matches the scan, so the header is scanned with the new body.
+fn notebook_added_text(input: &HookInput) -> Option<String> {
+    let new = input.notebook_new_source()?;
+    let Some(old) = input.notebook_replaced_source() else {
+        return Some(new.to_string());
+    };
+    let mut held: HashMap<&str, usize> = HashMap::new();
+    for line in old.lines() {
+        *held.entry(line.trim()).or_default() += 1;
+    }
+    let lines: Vec<&str> = new.lines().collect();
+    let mut added: Vec<bool> = lines
+        .iter()
+        .map(|line| match held.get_mut(line.trim()) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    for start in 0..lines.len() {
+        let end = start + private_key_block_len(&lines[start..]);
+        if (start..end).any(|i| added[i] && is_key_text(lines[i])) {
+            added[start..end].fill(true);
+        }
+    }
+    let added: Vec<&str> = lines
+        .into_iter()
+        .zip(added)
+        .filter_map(|(line, added)| added.then_some(line))
+        .collect();
+    Some(added.join("\n"))
+}
+
+/// How many of `lines` the PEM private key opening on the first one spans: to
+/// its END line, or through the key text right under the header when it has
+/// none. 0 when no private key opens there.
+fn private_key_block_len(lines: &[&str]) -> usize {
+    let Some((header, body)) = lines.split_first() else {
+        return 0;
+    };
+    if !(header.contains("-----BEGIN ") && header.contains("PRIVATE KEY-----")) {
+        return 0;
+    }
+    let boundary = body
+        .iter()
+        .position(|line| line.contains("-----BEGIN ") || line.contains("-----END "));
+    match boundary {
+        Some(i) if body[i].contains("-----END ") => i + 2,
+        _ => 1 + body.iter().take_while(|line| is_key_text(line)).count(),
+    }
+}
+
+/// Could `line` be a line of a PEM body, bare or as a string literal? One
+/// unbroken base64 word. Code between two PEM markers is not.
+fn is_key_text(line: &str) -> bool {
+    let quoting = |c: char| c.is_whitespace() || "\"'`,+()#\\".contains(c);
+    let word = line.trim_matches(quoting);
+    let word = word.strip_suffix("\\n").unwrap_or(word);
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=-_".contains(c))
+}
+
 impl Check for SecretWritesGuard {
     fn name(&self) -> &str {
         "prevent-secret-writes"
@@ -699,8 +1014,11 @@ impl Check for SecretWritesGuard {
         let tool = input.normalized_tool_name().unwrap_or("");
 
         match tool {
-            "Write" | "Edit" => {
-                let Some(path) = input.file_path() else {
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
+                let Some(path) = input
+                    .file_path()
+                    .or_else(|| input.notebook_path().map(normalize_path))
+                else {
                     return CheckResult::allow();
                 };
 
@@ -711,15 +1029,18 @@ impl Check for SecretWritesGuard {
                 // a secret — or editing elsewhere in a file that already holds
                 // one — is never blocked. Skips this repo's own fixtures only
                 // (see is_secret_scan_exempt). The matched value is never echoed.
-                if !is_secret_scan_exempt(&path)
-                    && let Some(fragments) = input.edit_fragments()
-                {
-                    for (introduced, _removed) in &fragments {
-                        if let Some(kind) = scan_secret_values(introduced) {
+                if !is_secret_scan_exempt(&path) {
+                    let edits = input.edit_fragments().unwrap_or_default();
+                    let introduced = edits
+                        .iter()
+                        .map(|(introduced, _removed)| introduced.clone())
+                        .chain(notebook_added_text(input));
+                    for introduced in introduced {
+                        if let Some(kind) = scan_secret_values(&introduced) {
                             return CheckResult::block(format!(
                                 "🚫 BLOCKED: prevent-secret-writes: the content introduces what looks \
                                  like a live secret ({kind}).\n\
-                                 A real credential must never be written into a tracked file.\n\
+                                 A real credential must never be written into a file, inside a repo or outside one.\n\
                                  Fix: replace it with a placeholder or an env-var reference. If this is \
                                  a genuine false positive (test fixture, documentation), write it \
                                  manually outside Claude Code.\n{}",
@@ -775,7 +1096,8 @@ impl Check for SecretWritesGuard {
                     return CheckResult::allow();
                 };
 
-                if let Some(target) = matched_secret_write_target(command) {
+                if let Some(target) = matched_secret_write_target_in(command, input.cwd.as_deref())
+                {
                     // The matched target classifies the shape; it is never
                     // rendered. The hint's path is the literal `<path>`
                     // placeholder, so nothing derived from the command text
@@ -797,7 +1119,7 @@ impl Check for SecretWritesGuard {
                     let mut message = "🚫 BLOCKED: prevent-secret-writes: command would write or delete a secret file\n\
                          Found: a redirect or writer verb (tee, cp/mv/install, dd, truncate, sed -i, perl -i, rm) targeting a deny-set secret file (.env family, id_rsa, .aws/credentials, .git-credentials, .pgpass, .kube/config, .netrc, …)\n\
                          Fix: modify secret files manually outside Claude Code.\n\
-                         Allowed: safe templates (.env.example, id_rsa.pub, …) and non-secret targets.".to_string();
+                         Allowed: safe templates (.env.example, id_rsa.pub, …), non-secret targets, and a plain `cp <template> .env` when that .env does not exist yet.".to_string();
                     // #248: a Bash write to `.envrc` keeps blocking, but the
                     // Write tool can land a pure-loader one.
                     if target
@@ -827,7 +1149,240 @@ impl Check for SecretWritesGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cadence_hooks_core::test_builders::make_bash;
+    use cadence_hooks_core::Outcome;
+    use cadence_hooks_core::test_builders::{make_bash, make_multi_edit, make_notebook_edit};
+
+    /// The guard's verdict and message for one call, `forgectl` absent.
+    fn verdict(input: &HookInput) -> (Outcome, String) {
+        let r = SecretWritesGuard { detect: || false }.run(input);
+        (r.outcome, r.message.unwrap_or_default())
+    }
+
+    /// A GitHub-token-shaped value, built so this file holds none.
+    fn token() -> String {
+        format!("ghp_{}", "a".repeat(36))
+    }
+
+    #[test]
+    fn multi_edit_is_judged_like_edit() {
+        let live = format!("token = {}", token());
+        for (why, input, want) in [
+            (
+                "a token in the second edit",
+                make_multi_edit("/p/notes.md", &[("a", "b"), ("c", &live)]),
+                Outcome::Block,
+            ),
+            (
+                "a protected file",
+                make_multi_edit("/p/.env", &[("A=1", "A=2")]),
+                Outcome::Block,
+            ),
+            (
+                "an ambiguous key file",
+                make_multi_edit("/p/server.pem", &[("a", "b")]),
+                Outcome::Nudge,
+            ),
+            (
+                "an ordinary edit",
+                make_multi_edit("/p/src/lib.rs", &[("a", "b"), ("c", "d")]),
+                Outcome::Allow,
+            ),
+            (
+                "removing a token",
+                make_multi_edit("/p/notes.md", &[(&live, "token = $TOKEN")]),
+                Outcome::Allow,
+            ),
+            (
+                "a safe template",
+                make_multi_edit("/p/.env.example", &[("A=", "A=changeme")]),
+                Outcome::Allow,
+            ),
+        ] {
+            let (outcome, message) = verdict(&input);
+            assert_eq!(outcome, want, "{why}: {message}");
+            assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
+
+    #[test]
+    fn notebook_edit_is_judged_like_write() {
+        let live = format!("token = '{}'", token());
+        for (why, input, want) in [
+            (
+                "a token in a replaced cell",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "replace", &live),
+                Outcome::Block,
+            ),
+            (
+                "a token in a new cell",
+                make_notebook_edit("/p/a.ipynb", None, "insert", &live),
+                Outcome::Block,
+            ),
+            (
+                "a notebook with a protected name",
+                make_notebook_edit("/p/.env.ipynb", Some("c1"), "replace", "x = 1"),
+                Outcome::Block,
+            ),
+            (
+                "an ordinary cell",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "replace", "x = 1"),
+                Outcome::Allow,
+            ),
+            (
+                "a cell reading the token from the environment",
+                make_notebook_edit(
+                    "/p/a.ipynb",
+                    Some("c1"),
+                    "replace",
+                    "token = os.environ['GITHUB_TOKEN']",
+                ),
+                Outcome::Allow,
+            ),
+            (
+                "deleting a cell, whose new_source is not written",
+                make_notebook_edit("/p/a.ipynb", Some("c1"), "delete", &live),
+                Outcome::Allow,
+            ),
+        ] {
+            let (outcome, message) = verdict(&input);
+            assert_eq!(outcome, want, "{why}: {message}");
+            assert!(!message.contains(&token()), "{why} echoed the value");
+        }
+    }
+
+    #[test]
+    fn notebook_edit_of_a_cell_that_already_holds_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        let (first, second) = (token(), format!("ghp_{}", "b".repeat(36)));
+        let cell = format!("a = '{first}'\nb = '{second}'\nx = 1");
+        std::fs::write(
+            &path,
+            serde_json::json!({"cells": [{"id": "c1", "source": cell}]}).to_string(),
+        )
+        .unwrap();
+        let other = format!("ghp_{}", "c".repeat(36));
+        for (why, mode, source, want) in [
+            (
+                "changing another line",
+                "replace",
+                cell.replace("x = 1", "x = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "removing one of two",
+                "replace",
+                format!("a = '{first}'\nx = 1"),
+                Outcome::Allow,
+            ),
+            (
+                "swapping one for another",
+                "replace",
+                cell.replace(&first, &other),
+                Outcome::Block,
+            ),
+            (
+                "copying it into a new cell",
+                "insert",
+                cell.clone(),
+                Outcome::Block,
+            ),
+        ] {
+            let input = make_notebook_edit(path.to_str().unwrap(), Some("c1"), mode, &source);
+            assert_eq!(verdict(&input).0, want, "{why}");
+        }
+    }
+
+    /// The verdict on replacing a cell that holds `old` with `new`.
+    fn replace_cell(old: &str, new: &str) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ipynb");
+        let notebook = serde_json::json!({"cells": [{"id": "c1", "source": old}]});
+        std::fs::write(&path, notebook.to_string()).unwrap();
+        verdict(&make_notebook_edit(
+            path.to_str().unwrap(),
+            Some("c1"),
+            "replace",
+            new,
+        ))
+        .0
+    }
+
+    #[test]
+    fn notebook_edit_counts_copies_of_a_held_token_line() {
+        let line = format!("a = '{}'", token());
+        let twice = format!("{line}\n{line}");
+        assert_eq!(replace_cell(&line, &twice), Outcome::Block);
+        assert_eq!(replace_cell(&twice, &twice), Outcome::Allow);
+        assert_eq!(replace_cell(&twice, &line), Outcome::Allow);
+    }
+
+    #[test]
+    fn notebook_edit_may_reindent_a_held_token_line() {
+        let line = format!("a = '{}'", token());
+        let indented = format!("if x:\n    {line}");
+        assert_eq!(replace_cell(&line, &indented), Outcome::Allow);
+        assert_eq!(
+            replace_cell(&line, &format!("{indented}\n    {line}")),
+            Outcome::Block
+        );
+    }
+
+    #[test]
+    fn notebook_edit_that_changes_a_private_key_body() {
+        let header = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+        let footer = format!("-----END RSA {} KEY-----", "PRIVATE");
+        let body = |c: &str| format!("{}\n{}", c.repeat(64), c.repeat(20));
+        let key = |c| format!("k = \"\"\"{header}\n{}\n{footer}\"\"\"\nx = 1", body(c));
+        let literal = |c: &str| {
+            format!(
+                "k = (\"{header}\\n\"\n  \"{}\\n\"\n  \"{footer}\")",
+                c.repeat(64)
+            )
+        };
+        let code = |middle| format!("a = s.find('{header}')\n{middle}\nb = s.find('{footer}')");
+        for (why, old, new, want) in [
+            ("a key swap", key("A"), key("B"), Outcome::Block),
+            (
+                "a key swap in string literals",
+                literal("A"),
+                literal("B"),
+                Outcome::Block,
+            ),
+            (
+                "a body pasted under a bare header",
+                format!("{header}\nx = 1"),
+                format!("{header}\n{}\nx = 1", body("B")),
+                Outcome::Block,
+            ),
+            (
+                "a line outside the key",
+                key("A"),
+                key("A").replace("x = 1", "x = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "a line after a header with no key",
+                format!("s.find('{header}')\nx = 1"),
+                format!("s.find('{header}')\nx = 2"),
+                Outcome::Allow,
+            ),
+            (
+                "code between two markers",
+                code("s = s.strip()"),
+                code("s = s.lstrip()"),
+                Outcome::Allow,
+            ),
+            (
+                "taking the body out",
+                key("A"),
+                key("A").replace(&body("A"), "..."),
+                Outcome::Allow,
+            ),
+        ] {
+            assert_eq!(replace_cell(&old, &new), want, "{why}");
+        }
+    }
 
     #[test]
     fn env_files_blocked() {
@@ -2288,6 +2843,20 @@ mod tests {
     }
 
     #[test]
+    fn content_block_does_not_call_the_file_tracked() {
+        // The scan covers every path but this repo's own sources and never asks
+        // git, so the reason must hold for a scratch file too (#1761).
+        let body = format!("token: ghp_{}", "a".repeat(36));
+        let result = SecretWritesGuard::default().run(
+            &cadence_hooks_core::test_builders::make_write("/tmp/scratch/notes.md", &body),
+        );
+        assert_eq!(result.outcome, cadence_hooks_core::Outcome::Block);
+        let message = result.message.expect("a block has a message");
+        assert!(!message.contains("tracked"), "{message}");
+        assert!(message.contains("outside one"), "{message}");
+    }
+
+    #[test]
     fn edit_introducing_github_token_blocked() {
         let new = format!("token: ghp_{}", "a".repeat(36));
         let result = SecretWritesGuard::default().run(&make_edit_input(
@@ -3125,5 +3694,204 @@ mod tests {
             let result = SecretWritesGuard::default().run(&make_bash(command));
             assert_eq!(result.outcome, outcome, "{command}");
         }
+    }
+
+    // --- A template copy onto a missing `.env` (cadence-hooks#1761) ---
+
+    /// `app/` and `other/` hold templates; `other/` also has a real `.env`.
+    fn template_dirs(tag: &str) -> cadence_hooks_core::git_fixtures::Scratch {
+        let scratch = cadence_hooks_core::git_fixtures::Scratch::outside_checkout(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/secretwrites-scratch"),
+            tag,
+        );
+        for dir in ["app", "other"] {
+            let dir = scratch.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for name in [".env.example", "example.env", "notes.txt"] {
+                std::fs::write(dir.join(name), "KEY=\n").unwrap();
+            }
+        }
+        std::fs::write(scratch.path().join("other/.env"), "KEY=real\n").unwrap();
+        scratch
+    }
+
+    fn outcome_in(dir: &Path, command: &str) -> Outcome {
+        SecretWritesGuard { detect: || false }
+            .run(&cadence_hooks_core::test_builders::make_bash_with_cwd(
+                command,
+                dir.to_str().unwrap(),
+            ))
+            .outcome
+    }
+
+    #[test]
+    fn a_template_copy_onto_a_missing_env_is_allowed() {
+        let scratch = template_dirs("template-fresh");
+        let app = scratch.path().join("app");
+        let absolute = format!("cp {0}/.env.example {0}/.env", app.display());
+        for command in [
+            "cp .env.example .env",
+            "cp -n .env.example .env",
+            "cp -pv ./.env.example ./.env.local",
+            "cp --no-clobber example.env .env",
+            "cp '.env.example' \".env\"",
+            "[ -f .env ] || cp .env.example .env",
+            "[ -f .env.example ] && cp .env.example .env",
+            "test -f .env || cp .env.example .env",
+            "[[ -f .env ]] || cp .env.example .env",
+            "if [ ! -f .env ]; then cp .env.example .env; fi",
+            "cp .env.example .env && cp .env.example .env.local && npm install",
+            "cd ../app && cp .env.example .env",
+            "(cd ../app && cp .env.example .env)",
+            "cd .. && cp other/.env.example app/.env",
+            // Printing the template's name writes nothing.
+            "[ ! -f .env ] && cp .env.example .env && echo 'created .env from .env.example'",
+            "cp .env.example .env && printf 'copied %s\\n' '.env.example'",
+            "if [ -f .env ]; then echo 'kept .env'; else cp .env.example .env; echo 'from .env.example!'; fi",
+            // No earlier step can create the target.
+            "ls .env >/dev/null 2>&1 || cp .env.example .env",
+            "pwd; ls -la; true; cp .env.example .env",
+            "echo 'setting up'; mkdir -p data && cp .env.example .env",
+            "if [ -d data ]; then ls data; fi; cp .env.example .env",
+            "if [ -d data ]\nthen\nls data\nelse\npwd\nfi\ncp .env.example .env",
+            // What runs after the copy is not looked at here.
+            "cp .env.example .env && cp .env ../backup",
+            "cp .env.example .env && mv notes.txt old.txt && npm install",
+        ] {
+            assert_eq!(outcome_in(&app, command), Outcome::Allow, "{command}");
+        }
+        if cfg!(unix) {
+            assert_eq!(outcome_in(&app, &absolute), Outcome::Allow, "{absolute}");
+        }
+    }
+
+    #[test]
+    fn a_template_copy_over_an_existing_env_blocks() {
+        let scratch = template_dirs("template-existing");
+        let app = scratch.path().join("app");
+        let other = scratch.path().join("other");
+        for command in ["cp .env.example .env", "cp -n .env.example .env"] {
+            assert_eq!(outcome_in(&other, command), Outcome::Block, "{command}");
+        }
+        for command in [
+            "cd ../other && cp .env.example .env",
+            "cp .env.example ../other/.env",
+            // Fresh in one directory, an overwrite in the other.
+            "cp .env.example .env; cd ../other; cp .env.example .env",
+            // The nested script runs where the walk does not follow.
+            "sh -c 'cd ../other && cp .env.example .env'",
+            "cp .env.example .env; sh -c 'cd ../other && cp .env.example .env'",
+            "env -C ../other cp .env.example .env",
+            // A directory change the walk does not follow.
+            "out=$(cd ../other && cp -v .env.example .env) && echo \"$out\"",
+            "cp .env.example .env; echo `cd ../other && cp .env.example .env`",
+            "cat <(cd ../other && cp .env.example .env)",
+            "for i in 1 2; do cp .env.example .env; cd ../other; done",
+            "while true; do cp .env.example .env; cd ../other; done",
+            "if true; then for i in 1 2; do cp .env.example .env; cd ../other; done; fi",
+            "time for i in 1 2; do cp .env.example .env; cd ../other; done",
+            "(for i in 1 2; do cp .env.example .env; cd ../other; done)",
+            "setup() { cp .env.example .env; }; cd ../other; setup",
+            "cp .env.example .env; bash <<'EOF'\ncd ../other\ncp .env.example .env\nEOF",
+        ] {
+            assert_eq!(outcome_in(&app, command), Outcome::Block, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_template_copy_after_a_file_lands_on_the_target_blocks() {
+        let scratch = template_dirs("template-placed");
+        let app = scratch.path().join("app");
+        for command in [
+            "mv ../other/.env . && cp .env.example .env",
+            "mv ../other/.env . ; cp .env.example .env",
+            "ln -s ../other/.env . && cp .env.example .env",
+            "cp ../other/.env . && cp .env.example .env",
+            "install -m 600 ../other/.env . && cp .env.example .env",
+            "mv -t . ../other/.env && cp .env.example .env",
+            "sudo mv ../other/.env . && cp .env.example .env",
+            "sh -c 'mv ../other/.env .' && cp .env.example .env",
+            "if [ -f ../other/.env ]; then mv ../other/.env .; fi; cp .env.example .env",
+            // The file name is not in the command.
+            "mv ../other/.env* . ; cp .env.example .env",
+            "mv ../other/.[!.]* . && cp .env.example .env",
+            "rsync -a ../other/ . && cp .env.example .env",
+            "scp host:app/.env . && cp .env.example .env",
+            "git stash pop && cp .env.example .env",
+            // Not on the list of steps that cannot create a file.
+            "cat .env.example && cp .env.example .env",
+            "mv notes.txt old.txt && cp .env.example .env",
+            "ls ../other > $F; cp .env.example .env",
+            "echo hi > /dev/null; cp .env.example .env",
+            "cp .env.example .env.local; ./setup.sh; cp .env.example .env",
+            // The same copy twice, with a step between that brings a file in.
+            "cp .env.example .env; mv ../other/.env* . ; cp .env.example .env",
+            // Not a different target.
+            "cp .env.example .env && cp ./.env.example ./.env",
+        ] {
+            assert_eq!(outcome_in(&app, command), Outcome::Block, "{command}");
+        }
+        if cfg!(unix) {
+            // Not a literal directory, though the copy does not depend on it.
+            for cd in ["cd \"$D\"", "cd -", "cd ~/x"] {
+                let command = format!("{cd}; cp {0}/.env.example {0}/.env", app.display());
+                assert_eq!(outcome_in(&app, &command), Outcome::Block, "{command}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_template_copy_onto_a_symlink_blocks() {
+        let scratch = template_dirs("template-symlink");
+        let app = scratch.path().join("app");
+        std::os::unix::fs::symlink("nowhere", app.join(".env")).unwrap();
+        assert_eq!(outcome_in(&app, "cp .env.example .env"), Outcome::Block);
+    }
+
+    #[test]
+    fn only_a_plain_template_copy_is_excused() {
+        let scratch = template_dirs("template-shapes");
+        let app = scratch.path().join("app");
+        for command in [
+            // Values typed into the command, directly or through the template.
+            "echo KEY=x > .env.local",
+            "cp .env.example .env && echo KEY=x >> .env",
+            "echo KEY=x > .env.example && cp .env.example .env",
+            "sed -i s/a/b/ .env.example; cp .env.example .env",
+            "python3 -c \"open('.env.example','w').write('KEY=x')\" && cp .env.example .env",
+            "bash <<'EOF'\necho KEY=x > .env.example\nEOF\ncp .env.example .env",
+            "echo 'echo KEY=x > .env.example' | sh && cp .env.example .env",
+            "echo 'KEY=x!' > .env.example && cp .env.example .env",
+            // Not a template, or one that is not there.
+            "cp notes.txt .env",
+            "cp .env.sample .env",
+            // Other verbs, other targets, other shapes.
+            "mv .env.example .env",
+            "install .env.example .env",
+            "ln -s .env.example .env",
+            "cp .env.example .envrc",
+            "cp .env.example id_rsa",
+            "cp -t .env .env.example",
+            "cp .env.example notes.txt .env",
+            "cp .env.example $D/.env",
+            "cd \"$D\" && cp .env.example .env",
+            "cp .env.example .env > .env.local",
+            "echo .env | xargs cp .env.example",
+        ] {
+            let want = if command.contains("xargs") {
+                // The target is on stdin; this guard never saw it.
+                Outcome::Allow
+            } else {
+                Outcome::Block
+            };
+            assert_eq!(outcome_in(&app, command), want, "{command}");
+        }
+        // No directory to look in: nothing is confirmed missing.
+        let no_cwd = cadence_hooks_core::test_builders::make_bash("cp .env.example .env");
+        assert_eq!(
+            SecretWritesGuard { detect: || false }.run(&no_cwd).outcome,
+            Outcome::Block
+        );
     }
 }

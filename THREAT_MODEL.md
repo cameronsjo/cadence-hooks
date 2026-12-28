@@ -65,9 +65,9 @@ marked **unverified** could not be confirmed in this repository's code.
 | The release pipeline and its dependencies | Trusted, with controls | Supply chain; see `SECURITY.md`. |
 
 A cooperative actor gets nudges and blocks for the costly cases. An adversarial actor's
-content is parsed as data and is never run, with one exception: `stop-check` runs the
-`scripts/check.sh` of a checkout whose `HEAD` opted in (boundary 18, and Known gaps for
-branches from outsiders).
+content is parsed as data and is never run, with one exception: `stop-check` runs a
+checkout's `scripts/check.sh` when the `HEAD` of the session's project opted in (boundary
+18, and Known gaps for branches from outsiders).
 
 ## Trust boundaries
 
@@ -120,6 +120,15 @@ Each line names where the control is enforced.
    `ARMED_SWITCHES` includes `CADENCE_DISABLE`, so any non-empty `CADENCE_DISABLE` is
    named at session start, protected names or not; its value is shown only when it is a
    plain list of hook names (`safe_disable_value`), else it reads "value withheld".
+   One name can be left out: `CADENCE_ALLOW_MAIN`, when
+   `~/.config/cadence/acknowledged-switches` lists the session's exact folder
+   (`crates/core/src/acknowledged_switches.rs`). The home comes from the account
+   database (`paths::account_home`) and the folder from the hook payload, so a
+   repository's settings can neither supply the file nor match another entry. A symlink,
+   a file another user owns or can write to, and a file with any malformed line suppress
+   nothing. Only the file itself is checked: its parent folders are not, so a symlinked
+   `~/.config` or `~/.config/cadence` is followed. The agent runs as the operator, so it
+   can edit the file; `doctor` lists every entry.
 8. **Folder trust.** A trusted project's `.claude/settings.json` `env` block reaches the
    hook's environment, so it can set every `CADENCE_*` variable. The binary cannot tell a
    project value from a user value. Claude Code's folder-trust prompt is the control
@@ -184,7 +193,9 @@ Each line names where the control is enforced.
     (`write_atomically` in `src/migrate.rs`).
 15. **Ledger privacy.** `log_denial` (`crates/metrics/src/log_denial.rs`) records which
     guard fired on which tool in which repo, never the command, path or content; a unit
-    test checks this. Parse-failure rows carry only the binary's own message, not payload
+    test checks this. `guard_outcome` (`crates/metrics/src/guard_outcome.rs`) keeps a
+    digest of the fired call in a `0600` local marker until the next call, and writes
+    only tool names to its ledger. Parse-failure rows carry only the binary's own message, not payload
     text (`parse_or_exit`).
 16. **Panics.** The dispatch seam catches panics (`catch_unwind` in `src/dispatch.rs`)
     and a panic exits 1, not 2 (`src/main.rs`); the build refuses `panic = "abort"`
@@ -207,7 +218,7 @@ Each line names where the control is enforced.
     or SIGHUP. Two variables weaken it: any `CADENCE_STOP_CHECK_RUNNING` value skips the
     check (the hook sets it so a check cannot start itself again), and
     `CADENCE_STOP_CHECK_DEADLINE_MS` shortens the limit, never lengthens it; a check cut
-    short lets the worker stop, recorded as unknown. Output is masked and stripped of control characters before the model sees
+    short lets the worker stop, recorded as `timed out`. Output is masked and stripped of control characters before the model sees
     it. It writes `~/.local/state/cadence/stop-check.jsonl` (mode 0600, no symlink
     followed) and, with `FORGECTL_LEDGER` set, sends the coordinator a message through
     `forgectl surface send`.

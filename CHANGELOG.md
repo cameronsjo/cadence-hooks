@@ -6,6 +6,103 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.151.0] - 2026-12-26
+
+### Changed
+
+- **`doctor` is about ten times faster on a machine with many old plugin versions.** It added up the size of every orphaned plugin-cache version on each run. It now keeps each size in `<metrics_dir>/state/orphan-sizes.json` and measures only new or changed versions. `claude --version` also runs beside the other checks. The findings are the same, and orphan findings now come in a fixed order. `doctor --prune` still measures every directory.
+
+## [0.150.0] - 2026-12-26
+
+### Changed
+
+- **Three repeated messages are quieter.** The `gh pr merge` checklist shows once per session per agent, `warn-overshare` skips a merge that carries no new text and recognises a push after `git merge` or a read-only git query, and `~/.config/cadence/acknowledged-switches` can acknowledge `CADENCE_ALLOW_MAIN` for one exact folder; `doctor` lists those entries (#2053).
+
+## [0.149.0] - 2026-12-25
+
+### Added
+
+- **`warn-term-source-write` nudges on a shell write to the redaction term source.** A command that writes, moves or deletes `~/.config/cadence/redaction.toml` gets a reminder that the operator makes that edit. It never blocks, and it does nothing until the cadence plugin wires it (#1778).
+
+### Changed
+
+- **Five small guards nudge instead of blocking.** `guard-dotfiles`, `guard-held-close`, `memory-guard`, `lint-plan-shape` and `validate-frontmatter` now say what is wrong and let the call go ahead. This loosens them: a held issue can be closed, and a plan with no settled `Panel:` line is shown (#1638).
+- **`guard-critical-grade` blocks only a label it can read.** `--add-label impact:critical` still blocks; `--add-label "$L"` and a request body the guard cannot read are now allowed (#1638).
+- **`trash-guard` blocks only a deletion it read exactly.** `npm test && rm -rf /tmp/out`, `rm -rf /tmp/build-*`, `find /tmp/x -delete` and scripts that delete a temp dir no longer block when run from inside the vault. This loosens the guard: `rm -rf "$DIR"`, `ls | xargs rm`, `for f in *.md; do rm "$f"; done` and `ln -s <vault> /tmp/l; rm -rf /tmp/l/` are now allowed, and can delete notes unseen. A literal vault path, a relative glob (`rm *.md`) and `find . -delete` still block (#1638).
+
+### Fixed
+
+- **A review with open findings no longer reads as reviewed.** `warn-unreviewed-ready-flip` now counts only `cadence-review` markers your own account posted, and warns while any reviewer's critical or important findings are open, even if another reviewer's is clean. `guard-gh-merge` now blocks on open important findings as well as critical ones; repeating the command still passes once.
+- **A dot no longer hides a multi-word term.** With `acme widget` in `redaction.toml`, `redact-external-content` and `redact-scan` now also match `acme.widget`, as in a hostname or package name. A sentence break (`Acme. Widget`) still does not match. `AcmeWidget` does not either; to catch it, list `acmewidget` as its own term. To excuse a dotted name, add a `pattern` allow for it. (#1774)
+- **The maintainer script that derives the rea tools `redact-external-content` exempts from its identity check reads rea's evaluated tool effects.** It used to pattern-match rea's TypeScript, which could print too long a list without an error and could not read rea's current source at all. The shipped list is unchanged (#1626).
+- **`prevent-secret-writes` allows a first `cp .env.example .env`.** A plain copy from a safe template to a `.env` or `.env.<name>` that does not exist yet goes through. Overwriting an existing file, and values typed into a command, still block (#1761).
+- **`prevent-secret-push` warns when it cannot read a diff header.** It used to block the push. It now scans the content under that header, and a secret found there still blocks (#1761).
+- **`guard-sops-decrypt` no longer blocks a large brace range that has nothing to do with sops.** `./x.sh {1..5000}` and `touch {a..z}{a..z}{0..9}.sh` blocked with a message about decrypted secrets. A range past about 4,096 words now blocks only when the command text contains `sops`.
+
+### Security
+
+- **`prevent-secret-writes` and `redact-external-content` read MultiEdit and NotebookEdit.** `prevent-secret-writes` allowed every call to either tool, and `redact-external-content` could not read a notebook cell. Both now judge them like an Edit. They run on these tools once the plugin's matcher names them (#1796).
+
+## [0.148.0] - 2026-12-24
+
+### Added
+
+- **`cadence-hooks antigravity` runs the hooks in Google Antigravity.** It takes Antigravity's hook payload on stdin, runs the hooks you name, and prints the answer Antigravity expects, so the guards give the same verdicts there as in Claude Code. `docs/antigravity.md` has the wiring and the limits (#1691).
+- **The metrics record what happened after a guard fired.** Each deny, ask or nudge on a tool call gets a `guard-outcomes.jsonl` row that says what the session's next call seen by a cadence hook was: the same command again, a changed one, another tool, or none. Rows hold tool names, never a command (#1602).
+
+### Fixed
+
+- **Commit rows after a resume no longer bill a message twice.** A resumed session forgot which messages its earlier commits had billed, and did not remember new ones, so its `commits.jsonl` rows could still add up to more than its `sessions.jsonl` row, or leave a message out. `log-session` now keeps the billed message ids for a resume within 7 days (#1786).
+- **`guard-gh-write` catches three writes it missed.** It now judges a write directly after a parenthesis (`(gh issue create -R them/x)`), a write under an `export GH_REPO=` inside `bash -c '…'`, and an untargeted write in a checkout whose remote named `github` belongs to someone else, because gh prefers that remote to `origin` (#1642).
+- **One `guard-outcomes.jsonl` row per guard fire on Windows.** When several hooks ran at once for the next tool call, more than one could write a row for the same fire. Now only the hook that locks the fire's marker writes it, and the lock is never waited for.
+- **`log-commit` writes one row per commit on macOS.** When two `log-commit` processes ran for the same commit, both could write a row to `commits.jsonl`. Now only the process that locks the `.before` marker writes it, and the lock is never waited for.
+- **`redact-external-content` no longer calls a local file edit "outgoing content".** When it blocks a Write or Edit, the message now says the term is in a file write, that the call posts nothing, and why file writes are checked. What blocks does not change (#1673).
+- **`guard-sops-decrypt` nudges on a script file that prints a decrypt.** `sops -d s.yaml | grep token` blocks when typed but passed in silence as `bash probe.sh`. Running such a script by a literal path (`bash F`, `./F`, `source F`) now gets a nudge that names the script and line, and the command still runs. Only plain top-level commands in the script are read, and a decrypt inside a script never blocks. The nudge waits on a filter change in the plugin: until then the hook starts only when the typed command contains `sops` (#1639).
+- **`redact-secret-output` masks an unquoted webhook setting whose comment names a secret.** `WEBHOOK=enabled # password hunter2` printed the password, because a short plain word does not look like a credential. A `#` comment that holds a word such as `password`, `token` or `credentials` now masks along with the setting, even in ordinary prose (`# token rotation is manual`). A very long line of tab-separated webhook fields no longer slows the filter down. (#2009)
+
+## [0.147.0] - 2026-12-24
+
+### Added
+
+- **A denial row says which rule fired.** `denials.jsonl` rows have a new `rule` field. `git-safety` and `warn-overshare` fill it with a short fixed name such as `force-push-protected`; every other hook records null for now (#1754).
+- **`warn-post-provenance` checks the provenance block in a PR or issue body.** It nudges when `gh` posts bare `Session-Id:` lines or Linear's `>>> Provenance` to a repo you own, and prints the right block filled in. Bare lines stay fine in a PR whose repo squashes with the PR body. It never blocks, and it runs once the cadence-guardrails plugin wires it (#1966).
+
+### Changed
+
+- **`commits`, `subagents`, `skills` and `polish_nudges` rows no longer carry parent or source agent ids.** `parentSessionId`, `parentAgentId` and `sourceAgentId` were null on every row, because no hook payload carries them. `sessionId` and `agentId` still tie a subagent to its session. `skills.jsonl` rows are now `schemaVersion` 2 (#1752).
+- **`guard-gh-write` blocks six more writes on a repo you don't own:** `gh run delete`, `gh run cancel`, `gh run rerun`, `gh cache delete`, `gh pr revert` and `gh repo unarchive`. On your own repos they still run. One that names no repo now gets the same reminder as other `gh` writes (#1527).
+- **A worker is no longer sent back because a tool is missing.** When a repo's `scripts/check.sh` exits 69, `session stop-check` lets the worker stop, says the result is unknown, and records it. Other failures still send the worker back.
+- **Unattended workers in this repo are sent back while its checks fail.** The repo opts in to `session stop-check` without the test suite, which stays in CI. `THREAT_MODEL.md` now says that the project's `HEAD` decides the opt-in and that a check cut short is recorded as `timed out`.
+- **Metrics rows from hand-piped payloads stay out of the live ledgers.** A row whose `sessionId` is present but not a UUID now goes to `<ledger>.testrows.jsonl`, and `metrics cat <ledger> --include-test-rows` prints it. Rows with no session id stay where they were. A harness whose session ids are not UUIDs has its rows in the side file too (#1751).
+
+### Fixed
+
+- **`trash-guard` allows scripts that fill, use and delete a fresh `mktemp` file.** From inside the vault, `t=$(mktemp); git diff > "$t"; rm -f "$t"` and the `gh pr create --body-file "$body"` form blocked. When every deletion is of a path `mktemp` just made, `gh`, `curl`, `jq`, `date`, `du`, text filters and `git` subcommands that read, commit, clone or send now pass beside it. So do a `/` in the call (`mktemp /tmp/x.XXXX`), `-pVault`, and a `trap` action with a `/dev/null` redirect or a `[ … ]` test. `mv`, `tee`, an interpreter, or any other deletion in the command keeps the block. (#1536)
+- **The issue-link reminder reads a commit message piped in as a heredoc.** `warn-pr-issue-link` stayed silent when the only `Fixes #N` was in a heredoc fed to `git commit`, although the pull request body had no link. It now reminds, as it does for `git commit -m "Fixes #N"` (#1963).
+- **`git -C <dir> commit` is logged in the repo it names.** `snapshot` and `log-commit` read HEAD there when it is the session's repo or one inside its tree, the same limit a leading `cd` has. The cadence-metrics plugin needs a matching `if:` entry before the hooks run on that shape (#1767).
+- **The flatline notice says a quiet `commits.jsonl` can be normal.** Commits made by a script are not logged (#1767).
+- **A commit row no longer mixes two repos.** When a `cd` leaves the session's tree, `log-commit` wrote one repo's HEAD as `commitHashBefore` and another's as `commitHashAfter`, or a row for a commit that never happened. It now writes no row, and the session's next commit row carries the tokens. Worktrees of one repo still count as the same repo (#1768).
+- **Commit rows no longer bill a message twice.** When a message had transcript lines on both sides of a commit, the next `commits.jsonl` row charged it again, so a session's commit rows could add up to more than its `sessions.jsonl` row. The session row is the authoritative total; commit rows are a split of it (#1786).
+- **A commit row no longer loses a message.** A new message followed by a late line of the last billed one was dropped from every commit row (#1786).
+- **A metrics row that cannot be written is no longer lost in silence.** The hook adds a `ledger_write_failed` row to `failopen.jsonl` once a day per ledger, and `doctor` warns about it and about a metrics folder that cannot be written at all. A `Skill` or `AskUserQuestion` call with an unreadable input is recorded as `schema_drift` (#1697).
+- **A local note named `herdr-worker-*.md` warns, and a note name linked to a patch file blocks.** `redact-external-content` read the file's own name as a worker folder, and checked for `.patch`, `.diff` and `.mbox` only on the name as written, not on the file a link leads to.
+- **Three small misreads in the newest guards.** `guard-oauth-token` allows `declare -xp` and `typeset -xp`, which only print the variable. `warn-plugin-cache-delete` and `warn-hc-send` no longer read a redirection such as `2> file` as something `rm` deletes or as message text.
+- **Opus 5.6 and Sonnet 5.6 sessions are priced.** `prices.json` had no row for either, so `metrics price` reported their cost as unpriced (#1998).
+- **The `plan-driver` prompt knows which models read Opus 5.6's reasoning.** Leaving Opus 5.6 now warns that earlier reasoning is dropped, and moving from Opus 5.5 to Sonnet 5.6 no longer gives that warning, because Sonnet 5.6 can read it (#1998).
+- **`enforce-worktree` reads `$HOME` in `GIT_DIR`.** `GIT_DIR=$HOME/repo/.git git commit`, or the same path exported, now blocks when it commits into a primary checkout and passes quietly when it commits into a worktree. Before, both only warned (#1841).
+- **The README no longer offers a WinGet install.** `winget install cameronsjo.cadence-hooks` failed because the package was never published. On Windows, use Scoop or the release `.zip`. (#1958)
+- **`warn-unreviewed-ready-flip` counts only a code or security review.** A clean `cadence-review` marker from any reviewer used to silence the warning, even a specialist who never looks for bugs. Now the marker must name a `pr-reviewer` or `security-reviewer` seat, alone or `+`-joined, which is the rule the review loop's poller already uses. A marker naming only `code-reviewer`, the older name, no longer counts (#1961).
+- **`metrics rotate` no longer loses daily denial counts when a run is killed.** A kill or a full disk partway through writing `rollups/denials-daily.jsonl` no longer drops the rest of that segment's counts, and a row that was half-written when the run died is counted once it is finished (#1757). The archived rows were never affected.
+- **`redact-external-content` scans the start of a body file over 1 MiB.** Such a file (`--body-file`, `git commit -F`, `gh api --input`, `$(cat F)`, `< F`, `cat F |`) used to post with none of it scanned. Its first 1 MiB is now scanned for credentials and work-identifiable terms, and a match blocks. A match past that point still posts, and stderr says the rest is not checked. A long JSON `--input` is scanned as raw text, so a term glued to a `\uXXXX` escape is missed, and a binary is not scanned. (#1876)
+- **The git reminder no longer calls an unread branch "non-protected".** When a script force-pushes without naming a branch (`git push --force`), or names it with a variable, `git-safety` now says "branch not checked". It never looked that branch up, so the old wording was wrong on the default branch (#1965).
+- **`prevent-secret-writes` no longer calls a scratch file "tracked".** When it blocks a Write or Edit that adds a live-looking credential, the reason now says the rule covers any file, inside a repo or outside one. What it blocks is unchanged. (#1761)
+- **`session start` runs no `git` process in an ordinary checkout.** When the default branch is level with `origin` and there is no linked worktree, it reads that from the git directory instead. On a busy machine each process start is most of the hook's time (#1858).
+- **`redact-external-content` blocks an MCP file write to its own term source.** A `Write` or `Edit` to `~/.config/cadence/redaction.toml` already blocked, but an MCP tool could still set `mode = "warn"`, drop a term, move the file or delete it. A call whose tool name says it changes a file, and whose path is the term source, now blocks with the same message. Reading it, or copying it elsewhere, is unchanged. (#1778)
+- **An underscore no longer hides a term or a token.** `redact-external-content` and `redact-scan` now match a work-identifiable term joined to other text by `_` (`ACME_TOKEN`, `my_acme`), and they and `prevent-secret-push` match a credential written right after one (`X_` + token). After an underscore the token's body must also look real, so names such as `test_github_pat_rejects_expired_tokens` and `REGION_ASIAPACIFICSOUTHEAST1` still pass. If a listed term is also part of an ordinary identifier, excuse it with a `pattern` allow in `redaction.toml`. (#1774)
+- **The vault git guard reads past `${#files[@]}`.** The guard took the `#` in an array count for a comment and ignored the rest of the line, so `[ ${#files[@]} -gt 0 ] && git add .` was not blocked. The same went for `${line%% #*}`. It also failed open on a path with a combining accent before `/git`. Both are now judged (#1962).
+- **`redact-secret-output` leaves a bare `webhook` setting readable, and reads XML held in a CDATA body.** A name whose last segment is `webhook` (`webhook:`, `SLACK_WEBHOOK=`) now leaves its value readable when that value is one plain setting word that ends the field on its own (letters, digits, `_`, `.`, `-`, not credential- or id-shaped, followed by nothing or a `#` comment with no `/`, `=` or `:` and no credential-shaped word), so `webhook: enabled` and `webhook: cert-manager-webhook` pass through. Any other value, a strong word before `webhook` (`SECRET_WEBHOOK`) and a `*WEBHOOK_URL` name mask to the end of the field as before. XML inside an unmasked CDATA body (`<config><![CDATA[<password>V</password>]]></config>`, a NuGet `ClearTextPassword` in a JUnit `<system-out>`) is now scanned by the same rules. The secret-reads spec also names the `<string>` child a secret-named attribute masks. (#1846)
+- **`redact-secret-output` masks more XML and URL secrets.** A secret's value in XML is now masked when a comment or a `<description>` sits between its name and its value, when it is in a property list's `<data>`, and when the tag holds an unquoted apostrophe. URL signatures are also masked after `#`, inside a redirect parameter, and in quotes, and so are Zapier and Mattermost hook URLs (#2010).
+
 ## [0.146.0] - 2026-12-23
 
 ### Changed

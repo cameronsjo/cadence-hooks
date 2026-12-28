@@ -22,7 +22,6 @@ use crate::common;
 use cadence_hooks_core::{HookInput, Outcome};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The state subdirectory that holds each session's pending blocks.
@@ -69,7 +68,7 @@ fn marker_path(state_dir: &Path, session_id: &str, hook: &str) -> Option<PathBuf
 }
 
 /// Hex SHA-256 of the tool name and input, as JSON. Stays in local state.
-fn input_digest(input: &HookInput) -> String {
+pub(crate) fn input_digest(input: &HookInput) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.tool_name.as_deref().unwrap_or("").as_bytes());
     hasher.update([0]);
@@ -81,7 +80,7 @@ fn input_digest(input: &HookInput) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -148,9 +147,6 @@ fn read_marker(marker: &Path) -> Option<(String, u64)> {
 
 fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
     let dir = common::metrics_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
     let row = json!({
         "ts": common::utc_timestamp(),
         "hook": hook,
@@ -160,11 +156,7 @@ fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
         "harness": common::harness(),
         "machineId": common::machine_id(),
     });
-    if let Ok(mut file) = common::open_ledger(dir.join("block-verdicts.jsonl")) {
-        let mut line = row.to_string();
-        line.push('\n');
-        let _ = file.write_all(line.as_bytes());
-    }
+    common::append_row(&dir, "block-verdicts.jsonl", &row);
 }
 
 #[cfg(test)]

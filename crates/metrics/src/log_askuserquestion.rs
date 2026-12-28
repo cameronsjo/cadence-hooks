@@ -33,7 +33,6 @@ use cadence_hooks_core::{AskQuestion, Logger, MetricsInput};
 use cadence_hooks_rules::askuserquestion::{is_recommended_label, stance};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
 
 /// Appends an `asked`/`answered` line to `askuserquestion.jsonl`.
 pub struct LogAskUserQuestion;
@@ -84,17 +83,7 @@ impl Logger for LogAskUserQuestion {
         };
 
         let dir = common::metrics_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-
-        if let Ok(mut file) = common::open_ledger(dir.join("askuserquestion.jsonl")) {
-            // Single `write_all` of record + newline so concurrent appends from
-            // other sessions can't interleave (mirrors log_commit / log_polish_nudge).
-            let mut line = record.to_string();
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
-        }
+        common::append_row(&dir, "askuserquestion.jsonl", &record);
     }
 }
 
@@ -251,7 +240,7 @@ mod tests {
 
     fn input_with_model(model: Option<&str>) -> MetricsInput {
         MetricsInput {
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             model: model.map(str::to_string),
             ..Default::default()
         }
@@ -260,7 +249,7 @@ mod tests {
     fn pre_input(questions: Vec<AskQuestion>) -> MetricsInput {
         MetricsInput {
             hook_event_name: Some("PreToolUse".into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             tool_input: Some(ToolInput {
                 questions: Some(questions),
                 ..Default::default()
@@ -273,7 +262,7 @@ mod tests {
     fn post_input(questions: Vec<AskQuestion>, answers: HashMap<String, Value>) -> MetricsInput {
         MetricsInput {
             hook_event_name: Some("PostToolUse".into()),
-            session_id: Some("s1".into()),
+            session_id: Some("00000000-0000-4000-8000-000000000001".into()),
             tool_input: Some(ToolInput {
                 questions: Some(questions),
                 ..Default::default()
@@ -369,7 +358,7 @@ mod tests {
         assert_eq!(rec["multiSelect"], false);
         assert_eq!(rec["nQuestions"], 1);
         assert_eq!(rec["nOptions"], 3);
-        assert_eq!(rec["sessionId"], "s1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         // Pre/PostToolUse payloads carry no model (cameronsjo/cadence-hooks#1591);
         // the input sets one so a returning key would fail here.
         assert!(rec.get("model").is_none());
@@ -440,7 +429,7 @@ mod tests {
         assert_eq!(rec["schemaVersion"], 2);
         assert_eq!(rec["phase"], "answered");
         assert_eq!(rec["ts"], "2026-07-09T00:00:00Z");
-        assert_eq!(rec["sessionId"], "s1");
+        assert_eq!(rec["sessionId"], "00000000-0000-4000-8000-000000000001");
         assert!(rec.get("model").is_none());
         let answered = rec["answers"].as_array().unwrap();
         assert_eq!(answered.len(), 1);
