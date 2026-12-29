@@ -246,7 +246,7 @@ fn a_failing_check_sends_the_worker_back_with_its_last_lines() {
         (tail[0], tail[78], tail[79]),
         ("line 122", "line 200", "broken")
     );
-    assert!(!told.contains("/cadence:feedback"), "{told}");
+    assert!(!told.contains("/cadence:file-issue feedback"), "{told}");
 
     let state = w.state_files();
     assert_eq!(state.len(), 1);

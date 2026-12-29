@@ -13,10 +13,10 @@ Claude Code hooks run on every tool invocation. Shell scripts accumulate startup
 | Namespace | Plugin | Hooks | Focus |
 |-----------|--------|-------|-------|
 | `cadence` | cadence | 16 | Terminology, secret guards, git safety, memory limits, docs nudges |
-| `guardrails` | git-guardrails | 39 | Push & gh-write allowlists, branch/PR/issue nudges, the forgectl-fed merge gate, dotfile & vault guards, container-removal confirm |
-| `rules` | cadence-rules | 4 | Frontmatter validation + a security anti-pattern scan |
-| `obsidian` | cadence-obsidian | 3 | Block `rm`, empty `Write`s, and non-`.claude/` git writes inside the Obsidian vault; SessionStart liveness check |
-| `metrics` | cadence-metrics | 9 | Cost-per-commit and subagent JSONL loggers (never block) |
+| `guardrails` | cadence | 39 | Push & gh-write allowlists, branch/PR/issue nudges, the forgectl-fed merge gate, dotfile & vault guards, container-removal confirm |
+| `rules` | cadence | 4 | Frontmatter validation + a security anti-pattern scan |
+| `obsidian` | cadence | 3 | Block `rm`, empty `Write`s, and non-`.claude/` git writes inside the Obsidian vault; SessionStart liveness check |
+| `metrics` | cadence | 9 | Cost-per-commit and subagent JSONL loggers (never block) |
 | `session` | cadence | 17 | Multi-session identity, peer disclosure, lane warnings, living-plan guards, desk-watch reminder, worker stop check |
 
 **Full catalog:** [docs/hooks.md](docs/hooks.md) — every hook with its event and behavior, plus the CLI actions (`session declare`/`status`, `dismiss-main-branch-warn`) that are commands rather than hooks.
@@ -164,7 +164,7 @@ There is no separate per-repo tracker; the meta-repo `CLAUDE.md` issue-filing
 rule is the single source of truth. When reporting a binary bug, capture
 `cadence-hooks --version`, OS, plugin namespace, hook name, relevant `CADENCE_*`
 env, and a repro (a payload via `cadence-hooks try …`). The fastest path from a
-hook firing in error is `/cadence:feedback`.
+hook firing in error is `/cadence:file-issue feedback`.
 
 ## License
 

@@ -1,5 +1,5 @@
 name: Feedback (session friction)
-description: A cadence-hooks guard fired in error or a hook behavior created friction. Mirrors /cadence:feedback.
+description: A cadence-hooks guard fired in error or a hook behavior created friction. Mirrors /cadence:file-issue feedback.
 title: "feedback(cadence-hooks): "
 labels: ["feedback"]
 body:

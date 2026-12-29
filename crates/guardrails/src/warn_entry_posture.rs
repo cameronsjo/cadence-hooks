@@ -1,7 +1,7 @@
 //! Warn on the first write of a session in a linked worktree whose branch has
 //! no upstream, or no open PR (cameronsjo/cadence-hooks#620).
 //!
-//! `using-worktrees` § Session Entry Posture has two steps that are checkable
+//! `cadence:git` worktrees § Session Entry Posture has two steps that are checkable
 //! and were prose-only: push the branch with `-u` immediately (step 3) and
 //! open a draft PR at entry (step 5). Both exist so a lane is visible to
 //! peers and recoverable before any work lands in it.
@@ -135,7 +135,7 @@ pub fn decide(
             "warn-entry-posture: this worktree's branch{named} has no upstream. The \
              entry posture pushes it right away (`git push -u origin {push_arg}`) so the \
              lane is visible to peers and recoverable, then opens a draft PR \
-             (`gh pr create --draft`). See `using-worktrees` § Session Entry Posture. \
+             (`gh pr create --draft`). See `cadence:git` worktrees § Session Entry Posture. \
              Advisory only; checked once per session."
         )),
         Upstream::OtherBranch => {
@@ -148,7 +148,7 @@ pub fn decide(
                 "warn-entry-posture: this worktree's branch{named} is not pushed{note}. The \
                  entry posture pushes it right away (`git push -u origin {push_arg}`) so the \
                  lane is visible to peers and recoverable, then opens a draft PR \
-                 (`gh pr create --draft`). See `using-worktrees` § Session Entry Posture. \
+                 (`gh pr create --draft`). See `cadence:git` worktrees § Session Entry Posture. \
                  Advisory only; checked once per session."
             ))
         }
@@ -157,7 +157,7 @@ pub fn decide(
             false => Some(format!(
                 "warn-entry-posture: branch{named} is pushed but has no open PR. The \
                  entry posture opens a draft PR at entry (`gh pr create --draft`) so the \
-                 lane is visible before the work lands. See `using-worktrees` § Session \
+                 lane is visible before the work lands. See `cadence:git` worktrees § Session \
                  Entry Posture. Advisory only; checked once per session."
             )),
         },

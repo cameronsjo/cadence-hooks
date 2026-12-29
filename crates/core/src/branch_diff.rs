@@ -377,7 +377,7 @@ pub fn branch_touches_code(files: &[String]) -> bool {
 /// Polish's code/docs boundary for a single path.
 ///
 /// Markdown is code when it is *behavioral*: named `CLAUDE.md` / `SKILL.md` /
-/// `AGENTS.md`, or living under a `skills/`, `agents/`, `commands/`, or
+/// `AGENTS.md`, or living under a `skills/`, `pages/`, `agents/`, `commands/`, or
 /// `rules/` segment (instructions Claude executes). Every non-markdown file
 /// counts as code — config, scripts, and manifests are all in a full polish
 /// pass's scope, and this predicate only ever feeds a nudge, so the
@@ -388,10 +388,12 @@ fn is_polish_code_path(path: &str) -> bool {
         // Sentinels compared case-insensitively: on a case-insensitive
         // filesystem `claude.md` IS `CLAUDE.md`, and this predicate only
         // feeds a nudge, so counting is the conservative direction.
-        return matches!(name.as_str(), "claude.md" | "skill.md" | "agents.md")
-            || path
-                .split('/')
-                .any(|seg| matches!(seg, "skills" | "agents" | "commands" | "rules"));
+        return matches!(
+            name.as_str(),
+            "claude.md" | "skill.md" | "page.md" | "agents.md"
+        ) || path
+            .split('/')
+            .any(|seg| matches!(seg, "skills" | "pages" | "agents" | "commands" | "rules"));
     }
     true
 }
@@ -418,6 +420,10 @@ mod tests {
             "plugins/cadence/agents/code-reviewer.md"
         ])));
         assert!(branch_touches_code(&s(&[".claude/commands/ship.md"])));
+        // A skill's page folder: instructions the parent SKILL.md opens.
+        assert!(branch_touches_code(&s(&[
+            "plugins/cadence/pages/write-pr/references/merging.md"
+        ])));
         assert!(branch_touches_code(&s(&["rules/cadence-rules.md"])));
         assert!(branch_touches_code(&s(&["CLAUDE.md"])));
         assert!(branch_touches_code(&s(&["plugins/x/CLAUDE.md"])));

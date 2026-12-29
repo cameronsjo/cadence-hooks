@@ -89,7 +89,7 @@ Rules for wiring:
 | `warn-docs-update` | PreToolUse (Bash) | Nudge to review docs when creating a PR (`gh pr create`) | run |
 | `warn-changelog-entry` | PreToolUse (Bash) | Nudge to add a CHANGELOG.md entry when shipping code changes. A repo that tracks a root `changes/README.md` keeps entries as files: a file the branch adds under `changes/` (under `changes/<plugin>/` for a plugin in a monorepo) counts, and the nudge names that folder | run |
 | `warn-overshare` | PreToolUse (Bash, Write, Edit) | Nudge to audit about-to-ship content for personal-context overshare | run |
-| `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/polish` (cadence-forge:polish) before `gh pr create` | run |
+| `nudge-polish-before-pr` | PreToolUse (Bash) | Nudge to run `/cadence:polish` before `gh pr create` | run |
 | `guard-held-close` | PreToolUse (Bash) | Nudge on `gh issue close` when a candidate target is on the HELD ledger (`--ledger <file>` of `owner/repo#N` entries; `CADENCE_DRAIN_HELD` overrides). Errs toward nudging: every issue-shaped operand counts, an unreadable repo matches the number anywhere on the ledger. The nudge names the `gh issue reopen` that undoes the close | run |
 | `redact-external-content` | PreToolUse (Write, Edit, MultiEdit, NotebookEdit, every `mcp__*` tool, Bash) | Nudge when an external post mentions internal harness vocabulary; block a work-identifiable term in a post, an authored file, or any string of an MCP call (a note in a temp or local config folder outside any repo warns instead), and a credential token in a post or any MCP call. Named local tools (`c3`, `easel`, `herdr-bridge` `panes`/`read`, the `qmd` notes search, `rea` tools that neither launch a process, reach the network, nor write files) skip the identity tier only; no path exempts an MCP call. MultiEdit and NotebookEdit wait on the plugin matcher | run |
 | `warn-term-source-write` | PreToolUse (Bash) | Nudge when a command writes, moves or deletes the redaction term source (`~/.config/cadence/redaction.toml`) with a redirect, `tee`, `cp`, `mv`, `rm` or `sed -i`, by its exact path: absolute, `~/`, `$HOME/` or `${HOME}/`. Asks for the operator to make the edit. Never blocks; a path reached by `cd`, a glob, a directory or a variable the command does not set passes (unwired until the plugin entry lands) | run |
@@ -226,7 +226,7 @@ scan with no setup. For configurable patterns plus model-backed diff and commit
 review, install the official `security-guidance` plugin
 (`/plugin install security-guidance@claude-plugins-official`).
 
-## obsidian (cadence-obsidian)
+## obsidian
 
 | Hook | Event | What it does | Remote |
 |------|-------|--------------|--------|
@@ -265,7 +265,7 @@ verb list (`srm x`), or one behind a runner option the grammar does not model
 rather than being guessed past, so an unmodelled spelling costs a block here and
 never creates a spurious one.
 
-## metrics (cadence-metrics)
+## metrics
 
 These are **loggers**, not guards: they append JSONL event records and always
 exit 0. They never block a tool call (see

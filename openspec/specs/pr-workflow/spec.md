@@ -43,7 +43,7 @@ When the branch's diff against `origin/main` touches code, `nudge-polish-before-
 
 #### Scenario: Security arm skipped
 - **WHEN** the marker records `security=skipped` and the branch diff touches code
-- **THEN** the hook nudges that the SECURITY arm did not run and names `cadence-forge:security-reviewer`
+- **THEN** the hook nudges that the SECURITY arm did not run and names `cadence:security-reviewer`
 
 #### Scenario: Wrong family
 - **WHEN** the marker records `security=ran` with `--arm-model security=sonnet` on a code branch

@@ -135,16 +135,16 @@ fn rules_absence_line_from(config_dir: &Path) -> Option<String> {
         return Some(
             "cadence-rules.md is installed at the old flat path (rules/cadence-rules.md under \
              the Claude config dir), not rules/cadence/. It still loads. Claude: tell the user \
-             it can move to the current layout by re-running the cadence-groundwork \
-             initializing-cadence skill, which also clears legacy rules files."
+             it can move to the current layout by re-running \
+             /cadence:setup-cadence, which also clears legacy rules files."
                 .to_string(),
         );
     }
     Some(
         "cadence-rules.md is NOT installed (rules/cadence/ under the Claude config dir) — \
          sessions on this machine run with none of the cadence doctrine (principles, plan \
-         execution, verification). Claude: tell the user, and offer to install it with the \
-         cadence-groundwork initializing-cadence skill (cadence#942)."
+         execution, verification). Claude: tell the user, and offer to install it with \
+         /cadence:setup-cadence (cadence#942)."
             .to_string(),
     )
 }
@@ -669,14 +669,14 @@ fn stale_worktrees_line(cwd: &str) -> Option<String> {
             details.push(format!("{prunable} prunable"));
         }
         return Some(format!(
-            "Worktrees: {} ({total_linked} linked total) — run /outro or /tend to clean up",
+            "Worktrees: {} ({total_linked} linked total) — run /cadence:wrap-up or /cadence:clean-up",
             details.join(", ")
         ));
     }
 
     if total_linked >= LINKED_WORKTREE_SURFACING_THRESHOLD {
         return Some(format!(
-            "Worktrees: {total_linked} linked worktrees (squash-merged trees do not show as git ancestors) — run /outro or /tend to clean up merged ones"
+            "Worktrees: {total_linked} linked worktrees (squash-merged trees do not show as git ancestors) — run /cadence:wrap-up or /cadence:clean-up merged ones"
         ));
     }
 
@@ -712,7 +712,7 @@ mod machine_lines_tests {
                 .expect("flat layout must draw the migrate line");
             assert!(!line.contains("NOT installed"), "{line}");
             assert!(line.contains("old flat path"), "{line}");
-            assert!(line.contains("initializing-cadence"), "{line}");
+            assert!(line.contains("/cadence:setup-cadence"), "{line}");
             assert_eq!(rules_absence_line_from(config.path()), None);
         });
     }
@@ -729,7 +729,7 @@ mod machine_lines_tests {
             let line = rules_absence_line_from(config.path())
                 .expect("missing rules file must draw the line");
             assert!(line.contains("cadence-rules.md is NOT installed"));
-            assert!(line.contains("initializing-cadence"));
+            assert!(line.contains("/cadence:setup-cadence"));
             assert!(
                 line.contains("Claude: tell the user"),
                 "actor named (#358): {line}"

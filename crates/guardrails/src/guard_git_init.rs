@@ -283,7 +283,7 @@ impl Check for GuardGitInit {
                 "New repo detected. Run /a-star-is-born to scaffold project standards \
                  (.gitignore, README, CONTRIBUTING, CHANGELOG, LICENSE, Makefile, linting, CI/CD). \
                  The license is the author's decision — confirm which license they want before \
-                 assuming one; /cadence-groundwork:choosing-license helps compare options.",
+                 assuming one; /cadence:new-project license helps compare options.",
             );
         }
 

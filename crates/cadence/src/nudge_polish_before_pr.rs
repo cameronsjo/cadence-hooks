@@ -567,7 +567,7 @@ const SCOPE_CLAUSES: &str = "Skill / agent / command / rule markdown and \
 /// Allow + warn; the model proceeds (CP1 fail-open floor, ADR-0001).
 fn nudge_message() -> String {
     format!(
-        "No polish recorded for this branch — run `/polish` (cadence-forge:polish) \
+        "No polish recorded for this branch — run `/cadence:polish` \
          before this PR ships: a branch-scoped quality pass vs `origin/main`; it \
          records the marker when it completes. {SCOPE_CLAUSES} Skip ONLY for a \
          trivial one-liner or an already-polished branch — say so and why, don't \
@@ -628,7 +628,7 @@ fn security_nudge_message() -> String {
         "Polish ran on this branch, but its record says the SECURITY arm did not \
          (an explicit security=skipped, or a docs-scoped pass) — and this branch's \
          diff vs origin/main touches code. Run the security arm before this PR \
-         ships: dispatch `cadence-forge:security-reviewer` (Opus) against the \
+         ships: dispatch `cadence:security-reviewer` (Opus) against the \
          branch diff, then re-run `cadence-hooks cadence record-polish` with \
          `--arm security=ran --arm-model security=opus --arm-report \
          security=<report-path>` so the marker attests which family ran it. \
@@ -662,7 +662,7 @@ fn unattested_security_nudge_message() -> String {
          branch's diff vs origin/main touches code. Record which family ran the security arm: \
          if an Opus-family reviewer ran it, re-record with `cadence-hooks cadence record-polish \
          --arm security=ran --arm-model security=opus` from this worktree; if not, run \
-         `cadence-forge:security-reviewer` (Opus) first. {SCOPE_CLAUSES}"
+         `cadence:security-reviewer` (Opus) first. {SCOPE_CLAUSES}"
     )
 }
 
@@ -697,7 +697,7 @@ fn wrong_family_nudge_message(family: &str) -> String {
          satisfy the independent Opus-family requirement for security judgment (Usage Principle \
          U9: security judgment does not economize), and this branch's diff vs origin/main touches \
          code. Re-run the arm with an Opus-family reviewer: dispatch \
-         `cadence-forge:security-reviewer` against the branch diff, then re-record with \
+         `cadence:security-reviewer` against the branch diff, then re-record with \
          `--arm security=ran --arm-model security=opus`. {SCOPE_CLAUSES}"
     )
 }

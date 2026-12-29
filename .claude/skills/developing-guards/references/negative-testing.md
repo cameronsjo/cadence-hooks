@@ -92,4 +92,4 @@ For a cadence-hooks guard, the evasion tests in
 [testing-patterns.md](testing-patterns.md) are this loop at the unit level: feed
 the guard the violation it exists for and assert it blocks. To go the other way
 and prove a Rust test suite covers a named control (break the code, demand a
-test goes red), use `cadence-forge:mutation-sweeping`.
+test goes red), use `cadence:check-that` (test-the-tests page).

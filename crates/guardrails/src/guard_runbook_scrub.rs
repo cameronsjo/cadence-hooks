@@ -498,7 +498,7 @@ fn echo(text: &str) -> String {
 const FIX_AND_ESCAPE: &str = "Fix: scrub the draft OUTSIDE the runbooks directory, then promote it \
      with the Write tool:\n     \
      1. `python3 scrub.py --apply <draft>`, then `python3 scrub.py <draft>` (check mode) \
-     until it exits 0 — scrub.py ships with the cadence-forge:mining-runbooks skill\n     \
+     until it exits 0 — scrub.py ships with the `cadence:write-up` skill (runbook page)\n     \
      2. `cadence-hooks cadence record-scrub --file <draft>` — records the scrubbed \
      content's SHA-256\n     \
      3. Write that exact content into the runbooks directory; any later change to it \

@@ -679,7 +679,7 @@ fn doctor_warns_on_cadence_rules_drift_then_goes_quiet_when_restored() {
         "finding names the file: {stdout}"
     );
     assert!(
-        stdout.contains("initializing-cadence"),
+        stdout.contains("/cadence:setup-cadence"),
         "finding names the re-deploy path: {stdout}"
     );
 
@@ -730,7 +730,7 @@ fn doctor_rules_drift_reads_claude_config_dir() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        stdout.contains("cadence-rules.md") && stdout.contains("initializing-cadence"),
+        stdout.contains("cadence-rules.md") && stdout.contains("/cadence:setup-cadence"),
         "finding names the config-dir copy: {stdout}"
     );
 }
@@ -772,8 +772,8 @@ fn doctor_default_scan_warns_on_stale_metrics() {
         "diagnosis names staleness: {stdout}"
     );
     assert!(
-        stdout.contains("cadence-metrics"),
-        "finding is attributed to cadence-metrics: {stdout}"
+        stdout.contains("warning [cadence]"),
+        "finding is attributed to the cadence plugin: {stdout}"
     );
 }
 

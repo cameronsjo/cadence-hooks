@@ -4,7 +4,7 @@
 //!
 //! The entry posture opens a draft PR with a placeholder body before the work
 //! exists. The ready flip is where that body is meant to be rewritten
-//! (`using-worktrees` § Session Exit Posture, cameronsjo/cadence#1068), because
+//! (`cadence:git` worktrees § Session Exit Posture, cameronsjo/cadence#1068), because
 //! a squash merge turns it into the durable commit record. This is the
 //! deterministic net under that doctrine, sibling of
 //! `warn-unreviewed-ready-flip` and `warn-plan-ready-flip`, and it shares
@@ -103,7 +103,7 @@ pub fn evaluate(
          and the branch has gained {n} commit{plural} since. The flip is where the \
          placeholder body gets rewritten — a squash merge makes it the durable record. \
          Refresh the title and body to describe what actually shipped (`gh pr edit \
-         {pr_num} --body-file <file>`) before flipping. See `using-worktrees` § Session \
+         {pr_num} --body-file <file>`) before flipping. See `cadence:git` worktrees § Session \
          Exit Posture. Advisory only."
     ))
 }

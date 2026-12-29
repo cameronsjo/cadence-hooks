@@ -2744,7 +2744,7 @@ mod tests {
             "pr-reviewer-generic",
             "security-reviewer-generic",
             "cadence:pr-reviewer",
-            "cadence-forge:security-reviewer",
+            "cadence:security-reviewer",
             "cadence-forge-security-reviewer",
             "pr-reviewer+security-reviewer",
             "agent-experience-reviewer+pr-reviewer",
@@ -2966,7 +2966,7 @@ mod tests {
         for later in [
             "security-reviewer",
             "security-reviewer-generic",
-            "cadence-forge:security-reviewer",
+            "cadence:security-reviewer",
             "pr-reviewer+security-reviewer",
         ] {
             let gh = marked(&[

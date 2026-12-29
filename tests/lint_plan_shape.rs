@@ -237,7 +237,7 @@ fn settled_panel_none_with_no_boxes_nudges_once_and_allows() {
         "one composed line, not one per stanza: {ctx}"
     );
     assert!(
-        ctx.contains("the plan template: `cadence:arrange` `references/plan-template.md`."),
+        ctx.contains("the plan template: `cadence:plan` `references/plan-template.md`."),
         "the nudge names the template's home: {ctx}"
     );
     assert!(

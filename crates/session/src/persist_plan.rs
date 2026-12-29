@@ -5235,7 +5235,7 @@ mod tests {
         assert!(msg.contains("a ## Tasks section"));
         assert!(msg.contains("checkbox tasks"));
         assert!(
-            msg.contains("the plan template: `cadence:arrange` `references/plan-template.md`."),
+            msg.contains("the plan template: `cadence:plan` `references/plan-template.md`."),
             "the gate names the template's home: {msg}"
         );
         assert_eq!(
@@ -5299,7 +5299,7 @@ mod tests {
         assert!(
             msg.contains(
                 "format gate: plan lacks a ## Loop section — the plan template: \
-                 `cadence:arrange` `references/plan-template.md`."
+                 `cadence:plan` `references/plan-template.md`."
             ),
             "the persist-time sentence names the Loop stanza alone: {msg}"
         );
@@ -5347,7 +5347,7 @@ mod tests {
         assert!(
             msg.contains(
                 "format gate: plan lacks a ## Workarounds section — the plan template: \
-                 `cadence:arrange` `references/plan-template.md`."
+                 `cadence:plan` `references/plan-template.md`."
             ),
             "the persist-time sentence names the Workarounds stanza alone: {msg}"
         );

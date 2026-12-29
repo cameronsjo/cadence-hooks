@@ -109,7 +109,7 @@ fn block_writes_one_privacy_safe_deny_row() {
         "block message present: {stderr}"
     );
     assert!(
-        stderr.contains("/cadence:feedback"),
+        stderr.contains("/cadence:file-issue feedback"),
         "feedback footer present: {stderr}"
     );
     assert!(out.stdout.is_empty(), "a block must emit no stdout");

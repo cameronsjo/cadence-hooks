@@ -228,7 +228,7 @@ fn feedback_footer_config_and_env() {
         assert_eq!(out.status.code(), Some(2), "{cfg:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
-            stderr.contains("/cadence:feedback"),
+            stderr.contains("/cadence:file-issue feedback"),
             *shown,
             "{cfg:?} {env:?}: {stderr}"
         );

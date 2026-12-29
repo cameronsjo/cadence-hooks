@@ -333,7 +333,7 @@ pub fn telemetry_verdict(
 pub fn verdict_summary(verdict: &Verdict) -> String {
     match verdict {
         Verdict::Stale(report) => format!(
-            "cadence-metrics telemetry is stale: newest watched write is {}d old ({}).",
+            "cadence metrics telemetry is stale: newest watched write is {}d old ({}).",
             report.age_days, report.newest_file
         ),
         Verdict::Flatline(report) => {

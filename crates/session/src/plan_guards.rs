@@ -898,7 +898,7 @@ mod tests {
         assert!(msg.contains("checkbox tasks"));
         assert!(
             msg.contains(
-                "advisory, from the plan template: `cadence:arrange` `references/plan-template.md`."
+                "advisory, from the plan template: `cadence:plan` `references/plan-template.md`."
             ),
             "the nudge names the template's home: {msg}"
         );
