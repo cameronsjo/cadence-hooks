@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.152.0] - 2026-12-28
+
+### Changed
+
+- **`prevent-secret-writes` lets a listed pins file be edited.** An existing `<stem>.env` file named by `.cadence/secret-name-exceptions` on the remote default branch can now be changed with the Edit and Write tools, as it can already be read and pushed. A change that adds a credential or a secret-named setting such as `DB_PASSWORD=` still blocks, and so do shell writes and names the list cannot spare (`.env`, `production.env`). (#1905, #1436)
+- **`prevent-secret-leaks` honors the published `.cadence/secret-name-exceptions` list.** A `<stem>.env` file of public pins (`deploy/pins.env`) blocked every Read, Grep and `cat`/`grep` by name alone, though the push guard already accepted it once listed. A read now goes ahead when the list on the remote-tracking default branch names the file's repo-relative path, the name is one the push guard can list (no secret stem, not a bare `production.env`), the file stays inside its checkout, and it matches that branch's copy, line endings aside, so a read shows only what is already published. An unpushed entry or a local edit spares nothing, and a block on a listable name now names the list. Edits are unchanged. (#1905, #1790, #1436)
+
 ## [0.151.0] - 2026-12-26
 
 ### Changed
