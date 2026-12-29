@@ -645,15 +645,13 @@ fn listed_edit_target(input: &HookInput) -> Option<PathBuf> {
     .then(|| file.to_path_buf())
 }
 
-/// Does this Write or Edit of a listed file add no secret?
+/// Does this Write or Edit of a listed file add no secret? Asked only of a call
+/// [`changes_one_known_place`] accepts.
 fn adds_only_plain_lines(input: &HookInput, file: &Path) -> bool {
     let (Some(document), Some(fragments)) = (input.effective_content(), input.edit_fragments())
     else {
         return false;
     };
-    if !changes_one_known_place(input, file) {
-        return false;
-    }
     // The lines of the whole resulting document, so an edit of a value alone
     // still shows the setting's name.
     let added = new_lines(&document, file);
@@ -727,9 +725,18 @@ fn is_secret_setting(name: &str) -> bool {
         "token",
         "credential",
     ];
-    const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey"];
-    // Software named for the secrets it manages, so its pin is no secret.
-    const PRODUCTS: &[&str] = &["external_secrets", "sealed_secrets"];
+    const NOT_SECRET: &[&str] = &["bypass", "compass", "valkey", "monkey", "monkeys"];
+    // Whole phrases that name no secret: software named for the secrets it
+    // manages, and keys and tokens that are public or counted.
+    const NOT_SECRET_PHRASES: &[&str] = &[
+        "external_secrets",
+        "sealed_secrets",
+        "secrets_operator",
+        "secrets_store",
+        "public_key",
+        "cache_key_prefix",
+        "max_tokens",
+    ];
     // As the last word only: `IMAGE_PULL_SECRET` is a secret.
     const PIN_ENDINGS: &[&str] = &[
         "version", "ver", "digest", "checksum", "sha", "sha256", "sha512", "tag", "commit", "ref",
@@ -739,39 +746,39 @@ fn is_secret_setting(name: &str) -> bool {
     let is_secret_word = |word: &str| {
         let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
         let singular = word.strip_suffix('s').unwrap_or(word);
-        [word, singular]
-            .iter()
-            .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
+        !NOT_SECRET.contains(&word)
+            && [word, singular]
+                .iter()
+                .any(|w| SECRET.contains(w) || SECRET_ENDINGS.iter().any(|end| w.ends_with(end)))
     };
-    let split = CAPITAL.replace_all(name, "${1}_$2").to_lowercase();
-    if split
+    // `ValKey` is one word, while `COM_PASS` and `githubComPass` are not.
+    let words = name
+        .split('_')
+        .map(|chunk| {
+            let lower = chunk.to_lowercase();
+            if NOT_SECRET.contains(&lower.trim_end_matches(|c: char| c.is_ascii_digit())) {
+                lower
+            } else {
+                CAPITAL.replace_all(chunk, "${1}_$2").to_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("_");
+    if words
         .rsplit('_')
         .next()
         .is_some_and(|w| PIN_ENDINGS.contains(&w))
     {
         return false;
     }
-    let lower = name.to_lowercase();
-    let own_words = PRODUCTS
+    NOT_SECRET_PHRASES
         .iter()
-        .find_map(|product| {
-            let rest = lower.strip_prefix(product)?;
-            (rest.is_empty() || rest.starts_with('_')).then(|| &name[product.len()..])
+        .fold(format!("_{words}_"), |rest, phrase| {
+            // A stand-in word, so the words around it do not join up.
+            rest.replace(&format!("_{phrase}_"), "_x_")
         })
-        .unwrap_or(name);
-    own_words
         .split('_')
-        .filter(|chunk| {
-            let chunk = chunk.to_lowercase();
-            !NOT_SECRET.contains(&chunk.trim_end_matches(|c: char| c.is_ascii_digit()))
-        })
-        .any(|chunk| {
-            CAPITAL
-                .replace_all(chunk, "${1}_$2")
-                .to_lowercase()
-                .split('_')
-                .any(is_secret_word)
-        })
+        .any(is_secret_word)
 }
 
 /// The lines of `added` that `file` does not hold yet. A Write repeats the
@@ -1233,6 +1240,11 @@ impl Check for SecretWritesGuard {
                         return CheckResult::allow();
                     }
                     let hint = match listed_edit_target(input) {
+                        Some(file) if !changes_one_known_place(input, &file) => format!(
+                            "\nThis file is in `{EXCEPTIONS_FILE}`, but the edit has several parts \
+                             or changes text that appears more than once. Send each part as its \
+                             own edit, of text that appears once or with every copy replaced."
+                        ),
                         Some(file) if adds_only_plain_lines(input, &file) => {
                             return CheckResult::allow();
                         }
@@ -1692,7 +1704,9 @@ mod tests {
             write(&fx.work, &[(PINS, "A=old\nDB_PASSWORD=old\n")]);
             // Antigravity can point this at the second `old`.
             let mut edit = make_edit(path, "old", "hunter2");
-            assert_eq!(outcome(&edit), Outcome::Block);
+            let result = SecretWritesGuard { detect: || false }.run(&edit);
+            assert_eq!(result.outcome, Outcome::Block);
+            assert!(result.message.unwrap().contains("appears once"));
             // Everywhere: the guard sees the password line change.
             edit.tool_input.as_mut().unwrap().replace_all = Some(true);
             assert_eq!(outcome(&edit), Outcome::Block);
@@ -1701,7 +1715,9 @@ mod tests {
             // Several parts, sent as `Edit`; the second does not match.
             let mut parts = make_multi_edit(path, &[("A=old", "A=2"), ("C=1", "API_KEY=hunter2")]);
             parts.tool_name = Some("Edit".into());
-            assert_eq!(outcome(&parts), Outcome::Block);
+            let result = SecretWritesGuard { detect: || false }.run(&parts);
+            assert_eq!(result.outcome, Outcome::Block);
+            assert!(result.message.unwrap().contains("several parts"));
         }
 
         #[test]
@@ -1720,6 +1736,18 @@ mod tests {
                 "SEALED_SECRETS_PORT=1",
                 "clientSecretVersion=1",
                 "ACCESS_LOG=1",
+                "valkeyPort=1",
+                "compassUrl=1",
+                "externalSecretsPort=1",
+                "HELM_EXTERNAL_SECRETS=1",
+                "VAULT_SECRETS_OPERATOR=1",
+                "SECRETS_STORE_CSI_DRIVER=1",
+                "sshPublicKeyPath=1",
+                "cacheKeyPrefix=1",
+                "MAX_TOKENS=1",
+                "MONKEYS=1",
+                "WEB_HOOK_PORT=1",
+                "ValKey8_PORT=1",
                 "IMG=docker://alpine:3@sha256:abc",
                 "# bump the token",
             ] {
@@ -1744,7 +1772,14 @@ mod tests {
                 "DB_CREDS",
                 "clientSecretValue",
                 "EXTERNAL_SECRETS_TOKEN",
-                "MY_EXTERNAL_SECRETS",
+                "VAULT_SECRETS_OPERATOR_TOKEN",
+                "STORAGE_PRIMARY_KEY",
+                "REDIS_CACHE_KEY",
+                "PUBLIC_EXTERNAL_SECRETS_KEY",
+                "ValKeyToken",
+                "EXAMPLE_COM_PASS",
+                "githubComPass",
+                "VAL_KEY",
             ] {
                 assert!(adds_a_secret(&format!("{secret}=1")), "{secret}");
             }
