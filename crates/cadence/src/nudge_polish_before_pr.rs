@@ -204,7 +204,7 @@ pub enum MarkerState {
 /// escalates on.
 const SATISFYING_SECURITY_FAMILY: &str = "opus";
 
-/// Gates `/polish` (cadence-forge:polish) before opening a PR — conditional on a
+/// Gates `/polish` (cadence:polish) before opening a PR — conditional on a
 /// branch-scoped polish marker recorded by a completed polish pass.
 pub struct NudgePolishBeforePr;
 

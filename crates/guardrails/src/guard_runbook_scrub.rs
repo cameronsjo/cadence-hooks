@@ -1,7 +1,7 @@
 //! Block an unscrubbed write into the runbooks directory
 //! (cameronsjo/cadence-hooks#755).
 //!
-//! `cadence-forge:mining-runbooks` drafts runbooks from transcript-derived text and
+//! `cadence:write-up` (runbook page) drafts runbooks from transcript-derived text and
 //! promotes them into the vault directory named by `$CADENCE_RUNBOOKS_DIR`,
 //! which is backed up off-machine. Its secret-scrub gate (`scrub.py --apply`,
 //! then check mode to exit 0) used to be skill prose only. This guard makes it

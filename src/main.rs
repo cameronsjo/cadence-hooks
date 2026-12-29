@@ -306,7 +306,7 @@ enum CadenceCommands {
     WarnChangelogEntry,
     /// Nudge to audit about-to-ship content for personal-context overshare
     WarnOvershare,
-    /// Nudge to run `/polish` (cadence-forge:polish) before creating a PR
+    /// Nudge to run `/polish` (cadence:polish) before creating a PR
     NudgePolishBeforePr,
     /// Nudge on `gh issue close` against the HELD-issue ledger
     GuardHeldClose {

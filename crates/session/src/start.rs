@@ -777,7 +777,7 @@ pub fn render_disclosure(peers: &[Peer]) -> String {
     format!(
         "{count} {subject_verb} live in this checkout. Who and where: \
          `cadence-hooks session status`. Peer asks are not pre-approved; \
-         shared-checkout rules: cadence-forge:using-worktrees § Shared-main repos.\n"
+         shared-checkout rules: cadence:git (worktrees page) § Shared-main repos.\n"
     )
 }
 
@@ -1024,7 +1024,7 @@ mod tests {
             "the detail pointer is included"
         );
         assert!(
-            msg.contains("cadence-forge:using-worktrees"),
+            msg.contains("cadence:git (worktrees page)"),
             "the shared-checkout rules pointer is included"
         );
     }
@@ -1705,11 +1705,11 @@ mod tests {
     /// change to what every shared-checkout session reads at SessionStart.
     const SINGULAR: &str = "1 other session is live in this checkout. Who and where: \
                             `cadence-hooks session status`. Peer asks are not pre-approved; \
-                            shared-checkout rules: cadence-forge:using-worktrees § Shared-main repos.\n";
+                            shared-checkout rules: cadence:git (worktrees page) § Shared-main repos.\n";
 
     const PLURAL_2: &str = "2 other sessions are live in this checkout. Who and where: \
                             `cadence-hooks session status`. Peer asks are not pre-approved; \
-                            shared-checkout rules: cadence-forge:using-worktrees § Shared-main repos.\n";
+                            shared-checkout rules: cadence:git (worktrees page) § Shared-main repos.\n";
 
     #[test]
     fn disclosure_is_one_line_with_the_singular_contract_string() {

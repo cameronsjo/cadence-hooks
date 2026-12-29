@@ -1404,6 +1404,8 @@ fn rules_tree_drift_findings(
                 by_direction.entry(direction).or_default().push(rel.clone());
             }
         }
+        // The plugin the compared copies came from, so an old install is named as such.
+        let plugin = label.split('@').next().unwrap_or_default();
         for (direction, files) in by_direction {
             let shown: Vec<&str> = files
                 .iter()
@@ -1421,7 +1423,7 @@ fn rules_tree_drift_findings(
                         "{} deployed {} rule file(s) are behind the pinned {} plugin (upstream is newer, deployed adds nothing): {names}",
                         files.len(),
                         surface.deployed,
-                        surface.plugins[0],
+                        plugin,
                     ),
                     "resync is safe: re-run `/cadence:setup-cadence install-rules` (or the plugin's copy step). \
                      If a dotfiles manager tracks these files, update its source too"
@@ -1432,7 +1434,7 @@ fn rules_tree_drift_findings(
                         "{} deployed {} rule file(s) carry content the pinned {} plugin lacks (deployed was edited): {names}",
                         files.len(),
                         surface.deployed,
-                        surface.plugins[0],
+                        plugin,
                     ),
                     "do NOT resync yet, it would destroy the local edit: re-add the change \
                      upstream first, wait for the re-pin, then resync"
@@ -1443,7 +1445,7 @@ fn rules_tree_drift_findings(
                         "{} deployed {} rule file(s) diverged from the pinned {} plugin (each side has lines the other lacks): {names}",
                         files.len(),
                         surface.deployed,
-                        surface.plugins[0],
+                        plugin,
                     ),
                     "diff each file, move the deliberate local lines upstream, then resync"
                         .to_string(),
@@ -7897,7 +7899,7 @@ mod tests {
         };
         assert!(has(&[
             "cadence-rules@workbench",
-            "behind",
+            "behind the pinned cadence-rules plugin",
             "git-workflow.md"
         ]));
         assert!(has(&["edited", "languages/rust.md"]));

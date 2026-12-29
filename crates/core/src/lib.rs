@@ -2434,7 +2434,7 @@ were not stopped by this block and may already have run; check any that depended
 (a deploy, a commit, a push) before you retry.";
 
 /// The feedback-channel footer appended to hard blocks. Points the user at the
-/// `cadence:feedback` skill so a false-positive block becomes one structured
+/// `cadence:file-issue feedback` skill so a false-positive block becomes one structured
 /// issue on the meta-repo instead of silent friction.
 const FEEDBACK_FOOTER: &str = "\n\nIf this fired in error: /cadence:file-issue feedback";
 

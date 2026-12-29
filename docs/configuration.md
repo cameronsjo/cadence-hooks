@@ -133,7 +133,7 @@ kept unprefixed because it's a cross-tool convention.
 |----------|---------|---------|
 | `CADENCE_DISABLE` | all hooks | Hook names to skip, separated by commas or spaces (e.g., `warn-main-branch,warn-overshare`). Not every name is honoured — see [What a disable request resolves to](#what-a-disable-request-resolves-to) |
 | `CADENCE_BYPASS` | all hooks | Set to `1` to skip all enforcement (maintenance bypass); CLI actions stay available, and so does the status check `enforcement-status` — see [What a disable request resolves to](#what-a-disable-request-resolves-to) |
-| `CADENCE_NO_FEEDBACK_FOOTER` | all hooks | Set to any non-empty value to suppress the `If this fired in error: /cadence:feedback` footer appended to hard blocks |
+| `CADENCE_NO_FEEDBACK_FOOTER` | all hooks | Set to any non-empty value to suppress the `If this fired in error: /cadence:file-issue feedback` footer appended to hard blocks |
 | `CADENCE_ALLOWED_OWNERS` | `guard-gh-write`, `guard-push-remote` (a nudge) | Space- or comma-separated usernames; any entry the operator did not intend widens what counts as theirs. **Weakens a protected guard** (`guard-gh-write`; for `guard-push-remote` it only moves which pushes get a nudge) |
 | `CADENCE_ALLOWED_REPOS` | `guard-gh-write` | Space- or comma-separated `owner/repo` pairs. **Weakens a protected guard** |
 | `CADENCE_EXTRA_HOSTS` | `guard-gh-write`, `guard-push-remote` (a nudge) | Self-hosted forge hosts that bare entries (`cameron`) should match in addition to the default host. **Weakens a protected guard** (`guard-gh-write`; for `guard-push-remote` it only moves which pushes get a nudge) |
