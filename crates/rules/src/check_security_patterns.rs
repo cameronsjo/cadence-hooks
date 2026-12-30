@@ -319,6 +319,13 @@ impl Check for SecurityPatternScanner {
     }
 
     fn run(&self, input: &HookInput) -> CheckResult {
+        // Only a write carries code to scan. In a `*` group this check sees
+        // every tool call, and a Read or Bash must not cost a file read.
+        if let Some(tool) = input.normalized_tool_name()
+            && !matches!(tool, "Edit" | "Write" | "MultiEdit")
+        {
+            return CheckResult::allow();
+        }
         let Some(path) = input.file_path() else {
             return CheckResult::allow();
         };
@@ -992,5 +999,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(SecurityPatternScanner.run(&input).outcome, Outcome::Nudge);
+    }
+
+    #[test]
+    fn run_non_write_tools_early_return_allow_without_scanning() {
+        let (_dir, path) = on_disk_source("py", "pickle.loads(data)\n");
+        for tool in ["Read", "Bash", "Grep", "Glob", "Agent"] {
+            let input = HookInput {
+                tool_name: Some(tool.into()),
+                tool_input: Some(cadence_hooks_core::ToolInput {
+                    file_path: Some(path.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                SecurityPatternScanner.run(&input).outcome,
+                Outcome::Allow,
+                "{tool} must short-circuit without reading or nudging"
+            );
+        }
     }
 }

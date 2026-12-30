@@ -589,20 +589,22 @@ mod tests {
             }
         };
         with_marker_dir(markers.path(), || {
-            let mut input = make_bash("gh pr edit 12 -R own/a --body-file b.md");
-            input.session_id = Some("s".into());
-            input.cwd = Some(a.path().to_string_lossy().into_owned());
-            std::fs::write(&body, "one").unwrap();
-            assert!(shown(&input));
-            // Edited and re-posted by the same command inside the window: the
-            // gate swallows it, so the new content stays unrecorded...
-            std::fs::write(&body, "two").unwrap();
-            assert!(!shown(&input));
-            // ...and the next call after the window reminds about it.
-            expire_gate();
-            assert!(shown(&input));
-            expire_gate();
-            assert!(!shown(&input));
+            cadence_hooks_core::markers::with_test_dedupe_hook("warn-overshare", || {
+                let mut input = make_bash("gh pr edit 12 -R own/a --body-file b.md");
+                input.session_id = Some("s".into());
+                input.cwd = Some(a.path().to_string_lossy().into_owned());
+                std::fs::write(&body, "one").unwrap();
+                assert!(shown(&input));
+                // Edited and re-posted by the same command inside the window: the
+                // gate swallows it, so the new content stays unrecorded...
+                std::fs::write(&body, "two").unwrap();
+                assert!(!shown(&input));
+                // ...and the next call after the window reminds about it.
+                expire_gate();
+                assert!(shown(&input));
+                expire_gate();
+                assert!(!shown(&input));
+            });
         });
     }
 

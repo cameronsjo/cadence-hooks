@@ -28,7 +28,17 @@ use serde_json::{Map, Value, json};
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::process::{Command, Stdio};
+
+/// User-level `<claude_config_dir>/settings.{local.,}json` `.env` keys hydrated
+/// into the adapter process when unset in the inherited environment. Antigravity
+/// launches hook processes directly without reading Claude Code's settings file,
+/// so hydrating these three keys keeps vault, repo-ownership, and runbook-scrub
+/// guards armed identically across harnesses.
+const HYDRATED_SETTINGS_ENV_KEYS: &[&str] = &[
+    "OBSIDIAN_VAULT",
+    "CADENCE_ALLOWED_OWNERS",
+    "CADENCE_RUNBOOKS_DIR",
+];
 
 /// The Antigravity hook events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -112,6 +122,9 @@ pub(crate) fn run(flag: Option<Event>, members: &[String]) -> ! {
     // The flag makes the global panic hook return instead of exiting.
     crate::PANIC_GUARDED.with(|guarded| guarded.set(true));
     let reply = catch_unwind(AssertUnwindSafe(|| {
+        // Hydrate process environment on the main thread before any worker or parser
+        // threads are spawned (safe under Rust 2024 `std::env::set_var` rules).
+        hydrate_process_env(payload.as_ref().and_then(project_dir).as_deref());
         answer(event, members, &raw, payload.as_ref())
     }))
     .unwrap_or_else(|_| Reply {
@@ -120,6 +133,35 @@ pub(crate) fn run(flag: Option<Event>, members: &[String]) -> ! {
     });
     crate::PANIC_GUARDED.with(|guarded| guarded.set(false));
     finish(&reply)
+}
+
+fn hydrate_process_env(project: Option<&str>) {
+    let missing: Vec<&str> = HYDRATED_SETTINGS_ENV_KEYS
+        .iter()
+        .copied()
+        .filter(|key| std::env::var_os(key).is_none())
+        .collect();
+    for (key, val) in cadence_hooks_core::config::user_settings_env_vars(&missing) {
+        if !val.is_empty() && !val.contains('\0') {
+            // SAFETY: called once on the main thread before any threads spawn.
+            unsafe {
+                std::env::set_var(key, val);
+            }
+        }
+    }
+    // The harness label on every ledger row (`metrics::common::harness`).
+    // SAFETY: called once on the main thread before any threads spawn.
+    unsafe {
+        std::env::set_var("AI_AGENT", "antigravity");
+    }
+    if let Some(project) = project.filter(|p| !p.contains('\0')) {
+        // Stand in for the `CLAUDE_PROJECT_DIR` Claude Code sets, without which
+        // `session/stop-check` runs nothing.
+        // SAFETY: called once on the main thread before any threads spawn.
+        unsafe {
+            std::env::set_var("CLAUDE_PROJECT_DIR", project);
+        }
+    }
 }
 
 /// Answer a command line clap could not parse. Exits 0 with the neutral
@@ -181,41 +223,45 @@ fn answer(event: Event, members: &[String], raw: &[u8], payload: Option<&Value>)
             "cadence-hooks: Claude Code has no {event:?} event, so no hook ran."
         ));
     };
-    let args = match child_args(members) {
-        Ok(args) => args,
+    let plan = match dispatch_plan(members) {
+        Ok(plan) => plan,
         Err(why) => return neutral(why),
     };
-    // A payload that does not parse goes to the child inside `tool_input`, so
+    // A payload that does not parse goes to the hook inside `tool_input`, so
     // the failure is logged and judged where every other one is: malformed JSON
-    // allows, JSON nested too deeply to inspect blocks a security guard. Sent
-    // bare it would pass: the child's parser skips a key it does not know, such
-    // as `toolCall`, however deep it goes.
+    // allows (except an armed `obsidian/vault-git-guard`), JSON nested too
+    // deeply to inspect blocks a security guard. Sent bare it would pass: the
+    // parser skips a key it does not know, such as `toolCall`, however deep it
+    // goes.
     let translated = payload.map(|p| to_claude(claude_event, p));
     let bytes = match &translated {
         Some((claude, _)) => claude.to_string().into_bytes(),
         None => [&br#"{"tool_input":"#[..], raw, b"}"].concat(),
     };
-    let project = payload.and_then(project_dir);
-    let mut reply = match run_child(&args, &bytes, project.as_deref()) {
-        Ok(child) => from_claude(event, &child),
-        Err(e) => neutral(format!("cadence-hooks: the hook could not be run: {e}")),
-    };
+    let child = run_in_process(&plan, &bytes);
+    let mut reply = from_claude(event, &child);
     if let Some((_, Some(note))) = translated {
         reply.stderr = format!("{note}\n{}", reply.stderr);
     }
     reply
 }
 
-/// The argv that runs `members`: `group` for several, or for one that carries
-/// an option (only `group` reads `=<value>`), and `<namespace> <hook>` for one.
-/// `group` refuses hooks such as `guardrails/enforcement-status` that must run
-/// on their own, which is why one member does not go through it.
-fn child_args(members: &[String]) -> Result<Vec<String>, String> {
+enum DispatchPlan<'a> {
+    Single { namespace: &'a str, hook: &'a str },
+    Group(&'a [String]),
+}
+
+/// How `members` runs in-process: `Group` for several (or zero), or for one
+/// that carries an option (only `group` reads `=<value>`), and `Single` for one
+/// bare `<namespace>/<hook>`. `group` refuses hooks such as
+/// `guardrails/enforcement-status` that must run on their own, which is why one
+/// bare member does not go through it.
+fn dispatch_plan(members: &[String]) -> Result<DispatchPlan<'_>, String> {
     let [member] = members else {
-        return Ok(group_args(members));
+        return Ok(DispatchPlan::Group(members));
     };
     if member.contains('=') {
-        return Ok(group_args(members));
+        return Ok(DispatchPlan::Group(members));
     }
     let known = member
         .split_once('/')
@@ -232,46 +278,22 @@ fn child_args(members: &[String]) -> Result<Vec<String>, String> {
              Antigravity cannot do, so it did not run."
         ));
     }
-    Ok(vec![namespace.to_string(), hook.to_string()])
+    Ok(DispatchPlan::Single { namespace, hook })
 }
 
-fn group_args(members: &[String]) -> Vec<String> {
-    std::iter::once("group".to_string())
-        .chain(members.iter().cloned())
-        .collect()
-}
-
-/// Run the hook. `project` stands in for the `CLAUDE_PROJECT_DIR` Claude Code
-/// sets, without which `session/stop-check` runs nothing.
-fn run_child(
-    args: &[String],
-    payload: &[u8],
-    project: Option<&str>,
-) -> std::io::Result<ChildAnswer> {
-    let mut command = Command::new(std::env::current_exe()?);
-    if let Some(project) = project {
-        command.env("CLAUDE_PROJECT_DIR", project);
+/// Run the hook or group directly in-process without re-execing `cadence-hooks`.
+fn run_in_process(plan: &DispatchPlan<'_>, payload: &[u8]) -> ChildAnswer {
+    let out = match *plan {
+        DispatchPlan::Single { namespace, hook } => {
+            crate::dispatch::run_single_in_process(namespace, hook, payload)
+        }
+        DispatchPlan::Group(specs) => crate::group::run_in_process(specs, payload),
+    };
+    ChildAnswer {
+        code: Some(out.code),
+        stdout: out.stdout,
+        stderr: out.stderr,
     }
-    let mut child = command
-        .args(args)
-        // The harness label on every ledger row (`metrics::common::harness`).
-        .env("AI_AGENT", "antigravity")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A hook that exits before reading closes the pipe. That is not a
-        // failure, and must not kill this process (see `sigpipe`).
-        let _sigpipe = sigpipe::IgnoreGuard::new();
-        let _ = stdin.write_all(payload);
-    }
-    let output = child.wait_with_output()?;
-    Ok(ChildAnswer {
-        code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -863,27 +885,28 @@ mod tests {
 
     #[test]
     fn one_member_runs_alone_and_several_run_as_a_group() {
-        let args = |m: &[&str]| child_args(&m.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(
-            args(&["guardrails/enforcement-status"]).unwrap(),
-            ["guardrails", "enforcement-status"]
-        );
-        assert_eq!(
-            args(&["cadence/git-safety", "cadence/terminology"]).unwrap(),
-            ["group", "cadence/git-safety", "cadence/terminology"]
-        );
-        assert_eq!(
-            args(&["cadence/platform-drift=/b.json"]).unwrap(),
-            ["group", "cadence/platform-drift=/b.json"]
-        );
+        let to_vec = |m: &[&str]| m.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let single = to_vec(&["guardrails/enforcement-status"]);
+        assert!(matches!(
+            dispatch_plan(&single),
+            Ok(DispatchPlan::Single {
+                namespace: "guardrails",
+                hook: "enforcement-status"
+            })
+        ));
+        let multi = to_vec(&["cadence/git-safety", "cadence/terminology"]);
+        assert!(matches!(dispatch_plan(&multi), Ok(DispatchPlan::Group(s)) if s == multi));
+        let opt = to_vec(&["cadence/platform-drift=/b.json"]);
+        assert!(matches!(dispatch_plan(&opt), Ok(DispatchPlan::Group(s)) if s == opt));
         for bad in [
             "cadence/nope",
             "metrics/cat",
             "git-safety",
             "cadence/--help",
+            "guardrails/verify-pr-autoclose-wait",
         ] {
-            assert!(args(&[bad]).is_err(), "{bad}");
+            let bad_vec = to_vec(&[bad]);
+            assert!(dispatch_plan(&bad_vec).is_err(), "{bad}");
         }
-        assert!(args(&["guardrails/verify-pr-autoclose-wait"]).is_err());
     }
 }

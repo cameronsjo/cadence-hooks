@@ -8,7 +8,6 @@
 
 use crate::identity;
 use crate::registry;
-use cadence_hooks_core::shell::git_command;
 
 /// Testable core: upsert the session's record, refreshing mtime and the
 /// last-observed branch. The drift baseline (`declared_branch`) is left alone.
@@ -85,7 +84,8 @@ pub fn beat_if_due(session_id: Option<&str>, cwd: Option<&str>) -> bool {
     let Some(dir) = registry::sessions_dir(cwd) else {
         return false;
     };
-    let branch = git_command(cwd, &["branch", "--show-current"]);
+    // In process when `GitState` can read the checkout; git only as fallback.
+    let branch = registry::current_branch(cwd);
     run_heartbeat(
         &dir,
         Some(global.as_path()),

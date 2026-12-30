@@ -456,35 +456,13 @@ pub(crate) fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Open a regular file for reading, never through a symlink.
 pub(crate) fn open_read_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // O_NONBLOCK so a FIFO planted under a ledger name cannot hang the open.
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io_err(format!(
-            "expected {} to be a regular file",
-            path.display()
-        )));
-    }
-    Ok(file)
+    cadence_hooks_core::paths::open_regular_nofollow_err(path)
 }
 
 /// Create a new `0600` file, failing when the name exists, never through a
 /// symlink.
 fn create_private_new(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    cadence_hooks_core::paths::open_write_private_nofollow(path, true)
 }
 
 fn fsync_dir(dir: &Path) -> std::io::Result<()> {

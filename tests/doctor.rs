@@ -1676,6 +1676,75 @@ fn doctor_prune_limits_proceed_when_every_process_is_registered() {
     assert!(one_day.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_prune_limits_unlock_idle_and_unverified_sessions_when_ps_prints_etime() {
+    // Reproduces a busy developer machine: two running `claude` processes with
+    // `etime` in `ps` (one idle/unregistered, one cleared in place with
+    // `start_verified: false`), a live `<config>/sessions/<pid>.json` with a
+    // millisecond `startedAt`, and a leftover dead-PID `<pid>.json`.
+    let (home, config, metrics, pinned, three_days, one_day) = live_prune_fixture();
+    let now = now_epoch();
+    seed_live_session(&config, "cleared0-0000", now - 60, false, now);
+
+    let pid_sessions = config.join("sessions");
+    std::fs::create_dir_all(&pid_sessions).unwrap();
+    // Live process 4242: `<pid>.json` says 2 days ago (in ms), `ps` says 1 day;
+    // `min(ps_start, pid_json_start)` takes 2 days ago so `three_days` is safe
+    // to prune while `one_day` stays protected.
+    std::fs::write(
+        pid_sessions.join("4242.json"),
+        format!(
+            r#"{{"pid":4242,"sessionId":"older-id","startedAt":{}}}"#,
+            (now - 2 * DAY) * 1000
+        ),
+    )
+    .unwrap();
+    // Reaped child PID guarantees a genuinely dead PID on this host: its
+    // leftover corrupt file must never block pruning.
+    let mut exited = Command::new("true").spawn().unwrap();
+    let dead_pid = exited.id();
+    let _ = exited.wait();
+    std::fs::write(
+        pid_sessions.join(format!("{dead_pid}.json")),
+        "corrupt dead-pid crash leftover {{",
+    )
+    .unwrap();
+
+    let ps = fake_ps(
+        home.path(),
+        &[
+            "  4242 1-00:00:00 claude claude --resume",
+            "  4243 05:03 /usr/local/bin/claude claude",
+        ],
+        0,
+    );
+    let out = live_prune(home.path(), &config, &metrics, &["--older-than", "12h"])
+        .env("CADENCE_DOCTOR_PS", &ps)
+        .output()
+        .expect("failed to execute");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("cannot say when they loaded their plugins"),
+        "known process starts must unlock bounded prune: {stderr}"
+    );
+    assert!(
+        !three_days.exists(),
+        "orphaned before earliest process start: removed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        one_day.exists(),
+        "orphaned after earliest process start: kept\nstdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("keep: a live session may be reading it"),
+        "{stdout}"
+    );
+    assert!(pinned.exists());
+}
+
 #[test]
 fn doctor_prune_dry_run_never_refuses_on_an_unreadable_process_list() {
     let (home, config, metrics, _pinned, three_days, one_day) = live_prune_fixture();

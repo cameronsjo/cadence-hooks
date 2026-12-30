@@ -123,16 +123,12 @@ pub fn acknowledges(file: &Path, folder: &Path) -> bool {
 /// the check and the read.
 #[cfg(unix)]
 fn read_trusted(file: &Path) -> Result<Option<String>, Refusal> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
 
     /// Write permission for group or others.
     const SHARED_WRITE_BITS: u32 = 0o022;
 
-    let opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(file);
-    let handle = match opened {
+    let handle = match paths::open_nofollow_raw(file) {
         Ok(handle) => handle,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(Refusal::Symlink),

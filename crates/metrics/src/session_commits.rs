@@ -262,27 +262,13 @@ fn read_tail_nofollow(path: &Path, max_bytes: u64) -> std::io::Result<String> {
 
 /// Open a state file for reading, never through a symlink.
 fn open_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    cadence_hooks_core::paths::open_regular_nofollow_err(path)
 }
 
 /// Append-only, `0600`, never through a symlink. [`COUNT_FILE`] is created only
 /// from [`start`].
 fn open_count(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(create).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    cadence_hooks_core::paths::open_append_private_nofollow(path, create, false)
 }
 
 #[cfg(test)]

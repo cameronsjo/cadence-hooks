@@ -55,11 +55,12 @@ use cadence_hooks_core::shell::{
     host_and_repo_from_url, pr_flip_segments, pr_selector, pr_url_parts, ship_target,
     skip_transparent_prefixes, strip_group_wrappers, unescape_word,
 };
+use cadence_hooks_core::time::rfc3339_unix_seconds;
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 /// The cadence-review marker: first line of a COMMENT review body.
 /// `crit` and `imp` must both be `0` and `head` must equal the PR's current
@@ -261,6 +262,50 @@ fn own_marker(review: &ParsedReview) -> Option<regex::Captures<'_>> {
 /// autoclose flow's fixtures).
 pub trait GhRunner {
     fn run(&self, args: &[&str]) -> Option<String>;
+
+    /// Execution scope `(cwd, GH_HOST)` of this runner, used to key the
+    /// per-process `repo_cache` memo inside `cadence-hooks group`. Test fakes
+    /// without directory or host state default to `(Path::new(""), None)`.
+    fn cache_context(&self) -> (&Path, Option<&str>) {
+        (Path::new(""), None)
+    }
+}
+
+impl<T: GhRunner + ?Sized> GhRunner for &T {
+    fn run(&self, args: &[&str]) -> Option<String> {
+        (**self).run(args)
+    }
+
+    fn cache_context(&self) -> (&Path, Option<&str>) {
+        (**self).cache_context()
+    }
+}
+
+/// [`crate::bounded_tool::BoundedGhRunner`] paired with
+/// [`GhRunner::cache_context`] so the per-process flip memo keys on the
+/// runner's `cwd` and `GH_HOST`.
+pub(crate) struct ScopedGhRunner(pub crate::bounded_tool::BoundedGhRunner);
+
+impl ScopedGhRunner {
+    pub(crate) fn bounded(cwd: PathBuf, env: Vec<(String, String)>) -> Self {
+        Self(crate::bounded_tool::BoundedGhRunner { cwd, env })
+    }
+}
+
+impl GhRunner for ScopedGhRunner {
+    fn run(&self, args: &[&str]) -> Option<String> {
+        self.0.run(args)
+    }
+
+    fn cache_context(&self) -> (&Path, Option<&str>) {
+        let gh_host = self
+            .0
+            .env
+            .iter()
+            .rev()
+            .find_map(|(k, v)| (k == "GH_HOST").then_some(v.as_str()));
+        (self.0.cwd.as_path(), gh_host)
+    }
 }
 
 /// The tokens of the first `gh pr ready` / `gh pr merge` segment in
@@ -527,15 +572,38 @@ struct ParsedReview {
 /// place (cadence-hooks#838); they never count as a reviewed signal.
 const PR_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
     repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
-    headRefOid author { login } \
-    commits(last: 100) { nodes { commit { oid } } } \
+    headRefOid createdAt lastEditedAt author { login } \
+    commits(last: 100) { nodes { commit { oid committedDate } } } \
     reviews(last: 100) { nodes { databaseId \
     author { login ... on User { databaseId } ... on Bot { databaseId } } \
     state commit { oid } body viewerDidAuthor } } \
     comments(last: 100) { nodes { body } } } } }";
 
-/// The fields [`evaluate`] needs from [`PR_STATE_QUERY`]'s response.
-struct PrState {
+/// Summary of the PR body's edit state against the branch's commits, shared
+/// with `warn-stale-pr-body` so one GraphQL lookup serves both checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BodyState {
+    /// The body has been edited at least once since creation.
+    pub(crate) edited: bool,
+    /// Commits whose committer date is after the PR's creation.
+    pub(crate) commits_since_creation: usize,
+}
+
+/// Optional body-age fields parsed from [`PR_STATE_QUERY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyFields {
+    /// One or more of `createdAt`, `lastEditedAt`, `committedDate` was omitted
+    /// from the response (such as an older unit-test fixture).
+    Absent,
+    /// All body-age fields were present, and a timestamp or type did not parse.
+    Invalid,
+    /// All body-age fields were present and parsed cleanly.
+    Valid(BodyState),
+}
+
+/// The fields [`evaluate`] needs from [`PR_STATE_QUERY`]'s response, plus
+/// optional [`BodyFields`] for `warn-stale-pr-body`.
+pub(crate) struct PrState {
     head: String,
     author: String,
     /// The PR's commit SHAs, oldest first, so the head is last.
@@ -543,13 +611,65 @@ struct PrState {
     reviews: Vec<ParsedReview>,
     /// Issue-comment bodies, oldest first. Empty when the response has none.
     comments: Vec<String>,
+    pub(crate) body: BodyFields,
+}
+
+/// Parse the optional body-age fields on a GraphQL `pullRequest` object.
+fn parse_body_fields(pr: &serde_json::Value) -> BodyFields {
+    let (Some(created_val), Some(edited_val)) = (pr.get("createdAt"), pr.get("lastEditedAt"))
+    else {
+        return BodyFields::Absent;
+    };
+    let Some(nodes) = pr
+        .pointer("/commits/nodes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return BodyFields::Invalid;
+    };
+    if nodes
+        .iter()
+        .any(|node| node.pointer("/commit/committedDate").is_none())
+    {
+        return BodyFields::Absent;
+    }
+    let Some(created) = created_val.as_str().and_then(rfc3339_unix_seconds) else {
+        return BodyFields::Invalid;
+    };
+    let edited = match edited_val {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(_) => true,
+        _ => return BodyFields::Invalid,
+    };
+    let mut commits_since_creation = 0;
+    for node in nodes {
+        let Some(date) = node
+            .pointer("/commit/committedDate")
+            .and_then(serde_json::Value::as_str)
+            .and_then(rfc3339_unix_seconds)
+        else {
+            return BodyFields::Invalid;
+        };
+        if date > created {
+            commits_since_creation += 1;
+        }
+    }
+    BodyFields::Valid(BodyState {
+        edited,
+        commits_since_creation,
+    })
 }
 
 /// Parse a [`PR_STATE_QUERY`] response. `None` on any parse failure or a
 /// missing pull request — the caller reads that as fail-open. A deleted
 /// account (`author: null`) or a review with no commit reads as an empty
 /// string, which matches no login and no head.
+#[cfg(test)]
 fn parse_pr_state(json: &str) -> Option<PrState> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    parse_pr_state_value(&value)
+}
+
+fn parse_pr_state_value(value: &serde_json::Value) -> Option<PrState> {
     let str_at = |v: &serde_json::Value, path: &[&str]| -> String {
         path.iter()
             .try_fold(v, |acc, key| acc.get(key))
@@ -557,7 +677,6 @@ fn parse_pr_state(json: &str) -> Option<PrState> {
             .unwrap_or_default()
             .to_string()
     };
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
     // GraphQL can answer with partial `data` next to `errors`; a verdict
     // built from part of the reviews is worse than none, so fail open.
     if value.get("errors").is_some() {
@@ -611,12 +730,14 @@ fn parse_pr_state(json: &str) -> Option<PrState> {
         .and_then(serde_json::Value::as_array)
         .map(|nodes| nodes.iter().map(|c| str_at(c, &["body"])).collect())
         .unwrap_or_default();
+    let body = parse_body_fields(pr);
     Some(PrState {
         head,
         author: str_at(pr, &["author", "login"]),
         commits,
         reviews,
         comments,
+        body,
     })
 }
 
@@ -932,6 +1053,7 @@ fn changes_requested_sentence(
 /// The repo half of the GraphQL request: explicit `owner`/`name` values, or
 /// gh's `{owner}`/`{repo}` placeholders, which gh fills from the repo it
 /// resolves in the cwd.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum QueryRepo {
     Named { owner: String, name: String },
     Placeholders,
@@ -951,6 +1073,101 @@ impl QueryRepo {
             }
         }
     }
+
+    /// Case-folded key representation; [`QueryRepo::Placeholders`] and
+    /// [`QueryRepo::Named`] remain distinct variants so a fork's cwd default
+    /// and a named repository never collide.
+    fn cache_key(&self) -> Self {
+        match self {
+            QueryRepo::Named { owner, name } => QueryRepo::Named {
+                owner: owner.to_ascii_lowercase(),
+                name: name.to_ascii_lowercase(),
+            },
+            QueryRepo::Placeholders => QueryRepo::Placeholders,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ResolvePrKey {
+    cwd: PathBuf,
+    gh_host: String,
+    repo: Option<String>,
+    selector: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PrStateKey {
+    cwd: PathBuf,
+    gh_host: String,
+    repo: QueryRepo,
+    number: u64,
+}
+
+/// Normalize the effective GitHub host a [`GhRunner`] queries: an explicit
+/// `GH_HOST` on the runner wins, else a non-empty `GH_HOST` in the process
+/// environment, else `gh`'s default `"github.com"`.
+///
+/// This lets `FlipContext` (which leaves `env` empty on `github.com` so a
+/// user's `GH_HOST` is not clobbered) and `GuardGhMerge` (which pins
+/// `GH_HOST=github.com`) share one memo entry whenever both actually target
+/// `github.com`, without colliding when `GH_HOST` points elsewhere.
+fn effective_gh_host(runner_host: Option<&str>) -> String {
+    runner_host
+        .filter(|h| !h.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            std::env::var("GH_HOST")
+                .ok()
+                .filter(|h| !h.is_empty())
+                .map(|h| h.to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "github.com".to_string())
+}
+
+/// Outcome of one [`PR_STATE_QUERY`] call stored in [`PR_STATE_MEMO`]. `None`
+/// in the memo represents a failed `gh` call, invalid JSON, GraphQL `errors`,
+/// or `pullRequest: null`.
+#[derive(Clone)]
+pub(crate) enum CachedPrState {
+    Parsed(Arc<PrState>),
+    /// A `pullRequest` object arrived without `errors`, omitting required
+    /// review-flip fields (as in standalone body-state test fixtures).
+    MissingReviewFields,
+}
+
+type ResolveMemoMap = HashMap<ResolvePrKey, Arc<OnceLock<Option<(QueryRepo, u64)>>>>;
+type PrStateMemoMap = HashMap<PrStateKey, Arc<OnceLock<Option<CachedPrState>>>>;
+
+static RESOLVE_PR_MEMO: LazyLock<Mutex<ResolveMemoMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PR_STATE_MEMO: LazyLock<Mutex<PrStateMemoMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Single-flight per-process memo, active only when
+/// [`cadence_hooks_core::repo_cache::is_enabled`] is true (`cadence-hooks group`).
+/// The map mutex is released before `compute` runs, and concurrent callers for
+/// the same key wait on the shared [`OnceLock`] instead of spawning a second
+/// `gh` subprocess.
+fn single_flight<K, V>(
+    cache: &Mutex<HashMap<K, Arc<OnceLock<V>>>>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> V
+where
+    K: Eq + std::hash::Hash,
+    V: Clone,
+{
+    if !cadence_hooks_core::repo_cache::is_enabled() {
+        return compute();
+    }
+    let cell = {
+        let Ok(mut map) = cache.lock() else {
+            return compute();
+        };
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(OnceLock::new())))
+    };
+    cell.get_or_init(compute).clone()
 }
 
 /// Ask gh which PR a selector-less or non-numeric flip names:
@@ -969,20 +1186,29 @@ fn resolve_with_pr_view(
     repo: Option<&str>,
     selector: Option<&str>,
 ) -> Option<(QueryRepo, u64)> {
-    let mut args = vec!["pr", "view", "--json", "number,url"];
-    if let Some(repo) = repo {
-        args.extend(["-R", repo]);
-    }
-    if let Some(sel) = selector {
-        args.extend(["--", sel]);
-    }
-    let json = gh.run(&args)?;
-    let value: serde_json::Value = serde_json::from_str(&json).ok()?;
-    let (_host, owner, name, number) = pr_url_parts(value.get("url")?.as_str()?)?;
-    if !(is_safe_name(&owner) && is_safe_name(&name)) {
-        return None;
-    }
-    Some((QueryRepo::Named { owner, name }, number))
+    let (cwd, gh_host) = gh.cache_context();
+    let key = ResolvePrKey {
+        cwd: cwd.to_path_buf(),
+        gh_host: effective_gh_host(gh_host),
+        repo: repo.map(str::to_ascii_lowercase),
+        selector: selector.map(str::to_string),
+    };
+    single_flight(&RESOLVE_PR_MEMO, key, || {
+        let mut args = vec!["pr", "view", "--json", "number,url"];
+        if let Some(repo) = repo {
+            args.extend(["-R", repo]);
+        }
+        if let Some(sel) = selector {
+            args.extend(["--", sel]);
+        }
+        let json = gh.run(&args)?;
+        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+        let (_host, owner, name, number) = pr_url_parts(value.get("url")?.as_str()?)?;
+        if !(is_safe_name(&owner) && is_safe_name(&name)) {
+            return None;
+        }
+        Some((QueryRepo::Named { owner, name }, number))
+    })
 }
 
 /// Which PR a flip names: its query repo and number, or `None` when that
@@ -1037,18 +1263,52 @@ pub fn resolve_pr(target: &FlipTarget, gh: &dyn GhRunner) -> Option<(QueryRepo, 
     })
 }
 
-/// One request for the head, the author, and the reviews. Each `gh` call is a
-/// process start plus a network round trip (~0.4s), and this used to make two
-/// in sequence. Owner, name, and number go in as GraphQL variables, so nothing
-/// from the command is spliced into the query text.
-fn fetch_pr_state(gh: &dyn GhRunner, repo: &QueryRepo, number: u64) -> Option<PrState> {
-    let query = format!("query={PR_STATE_QUERY}");
-    let number = format!("number={number}");
-    let (repo_flag, owner, name) = repo.graphql_fields();
-    let state_json = gh.run(&[
-        "api", "graphql", "-f", &query, repo_flag, &owner, repo_flag, &name, "-F", &number,
-    ])?;
-    parse_pr_state(&state_json)
+/// Fetch [`PR_STATE_QUERY`] through the single-flight memo when
+/// [`cadence_hooks_core::repo_cache::is_enabled`] is active. Shared with
+/// `warn-stale-pr-body` and `guard-gh-merge` (`findings_are_open`).
+pub(crate) fn fetch_cached_pr_state(
+    gh: &dyn GhRunner,
+    repo: &QueryRepo,
+    number: u64,
+) -> Option<CachedPrState> {
+    let (cwd, gh_host) = gh.cache_context();
+    let key = PrStateKey {
+        cwd: cwd.to_path_buf(),
+        gh_host: effective_gh_host(gh_host),
+        repo: repo.cache_key(),
+        number,
+    };
+    single_flight(&PR_STATE_MEMO, key, || {
+        let query = format!("query={PR_STATE_QUERY}");
+        let number = format!("number={number}");
+        let (repo_flag, owner, name) = repo.graphql_fields();
+        let state_json = gh.run(&[
+            "api", "graphql", "-f", &query, repo_flag, &owner, repo_flag, &name, "-F", &number,
+        ])?;
+        let value: serde_json::Value = serde_json::from_str(&state_json).ok()?;
+        if value.get("errors").is_some() {
+            return None;
+        }
+        let pr = value.get("data")?.get("repository")?.get("pullRequest")?;
+        if !pr.is_object() {
+            return None;
+        }
+        match parse_pr_state_value(&value) {
+            Some(state) => Some(CachedPrState::Parsed(Arc::new(state))),
+            None => Some(CachedPrState::MissingReviewFields),
+        }
+    })
+}
+
+/// One request for the head, the author, the commits, and the reviews. Each
+/// `gh` call is a process start plus a network round trip (~0.4s), and this
+/// used to make two in sequence. Owner, name, and number go in as GraphQL
+/// variables, so nothing from the command is spliced into the query text.
+fn fetch_pr_state(gh: &dyn GhRunner, repo: &QueryRepo, number: u64) -> Option<Arc<PrState>> {
+    match fetch_cached_pr_state(gh, repo, number)? {
+        CachedPrState::Parsed(state) => Some(state),
+        CachedPrState::MissingReviewFields => None,
+    }
 }
 
 /// Core decision logic, injected with a `GhRunner` for testability. Returns
@@ -1136,14 +1396,22 @@ pub struct FlipContext {
     pub env: Vec<(String, String)>,
 }
 
+/// Resolve the session working directory the way [`FlipContext::for_target`]
+/// does, so every PR-flip check keys the memo on the same path.
+pub(crate) fn session_cwd(input: &HookInput) -> String {
+    match input.cwd.as_deref() {
+        Some(cwd) => cwd.to_string(),
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            .unwrap_or_else(|| ".".to_string()),
+    }
+}
+
 impl FlipContext {
     /// Resolve the context for `target` from the hook payload.
     pub fn for_target(target: &FlipTarget, input: &HookInput) -> Self {
-        let cwd_fallback = std::env::current_dir()
-            .ok()
-            .and_then(|p| p.to_str().map(String::from))
-            .unwrap_or_else(|| ".".to_string());
-        let cwd = input.cwd.as_deref().unwrap_or(&cwd_fallback);
+        let cwd = session_cwd(input);
 
         // Origin's host, from local git config. It is read only when needed:
         // to vet a non-github.com host the command names, or to set
@@ -1155,7 +1423,7 @@ impl FlipContext {
             .any(|h| !h.eq_ignore_ascii_case("github.com"))
             || (target.host.is_none() && target.repo == RepoChoice::GhDefault);
         let origin_host = needs_origin
-            .then(|| git_command(cwd, &["remote", "get-url", "origin"]))
+            .then(|| git_command(&cwd, &["remote", "get-url", "origin"]))
             .flatten()
             .and_then(|url| host_and_repo_from_url(&url))
             .map(|(host, _slug)| host);
@@ -1171,7 +1439,7 @@ impl FlipContext {
             origin_host.clone().filter(|h| h != "github.com")
         });
         FlipContext {
-            cwd: cwd.to_string(),
+            cwd,
             origin_host,
             env: host
                 .map(|h| vec![("GH_HOST".to_string(), h)])
@@ -1274,10 +1542,7 @@ impl Check for WarnUnreviewedReadyFlip {
         // bounded runner's cap reads as no answer, and the nudge stays silent
         // rather than the external hooks.json timeout killing the hook.
         let nudge = combined_nudge(input, |ctx: &FlipContext| {
-            crate::bounded_tool::BoundedGhRunner {
-                cwd: PathBuf::from(&ctx.cwd),
-                env: ctx.env.clone(),
-            }
+            ScopedGhRunner::bounded(PathBuf::from(&ctx.cwd), ctx.env.clone())
         });
         match nudge {
             Some(msg) => CheckResult::nudge(msg),
@@ -1406,12 +1671,6 @@ mod tests {
         ] {
             let result = WarnUnreviewedReadyFlip.run(&review_input(&command, &cwd));
             assert_eq!(result.outcome, Outcome::Allow, "{command}");
-        }
-    }
-
-    impl<T: GhRunner + ?Sized> GhRunner for &T {
-        fn run(&self, args: &[&str]) -> Option<String> {
-            (**self).run(args)
         }
     }
 
@@ -3172,5 +3431,251 @@ mod tests {
         assert_eq!(ask(&[finding], EARLIER), None);
         assert_eq!(ask(&[("other", "security-reviewer", NOW, 0, 1)], NOW), None);
         assert_eq!(findings_are_open(&ErrGh, &repo, 5, NOW), None);
+    }
+
+    #[test]
+    fn memo_disabled_by_default_does_not_cache_across_calls() {
+        assert!(!cadence_hooks_core::repo_cache::is_enabled());
+        let gh = unreviewed_gh();
+        assert!(eval("gh pr merge 5 -R o/r", &gh).is_some());
+        assert!(eval("gh pr merge 5 -R o/r", &gh).is_some());
+        assert_eq!(gh.call_count(), 2);
+    }
+
+    #[test]
+    fn memo_dedupes_three_evaluations_to_one_graphql_call() {
+        use crate::guard_gh_merge::{Review, Snapshot, Verdict, judge};
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        const CHILD_ENV: &str = "PR_FLIP_MEMO_TEST_CHILD";
+        const SENTINEL: &str = "PR_FLIP_MEMO_CHILD_OK";
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "warn_unreviewed_ready_flip::tests::memo_dedupes_three_evaluations_to_one_graphql_call",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env_remove("GH_HOST")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains(SENTINEL),
+                "isolated child test failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status.code(),
+            );
+            assert!(
+                !cadence_hooks_core::repo_cache::is_enabled(),
+                "child repo_cache::enable() must not leak into the parent test process"
+            );
+            return;
+        }
+
+        struct CountingGh {
+            cwd: PathBuf,
+            gh_host: Option<String>,
+            state_json: String,
+            pr_view_number: u64,
+            delay: Duration,
+            graphql_calls: AtomicUsize,
+            pr_view_calls: AtomicUsize,
+        }
+
+        impl CountingGh {
+            fn new(pr_view_number: u64, delay: Duration) -> Self {
+                let state_json = serde_json::json!({
+                    "data": {"repository": {"pullRequest": {
+                        "headRefOid": NOW,
+                        "createdAt": "2026-09-01T10:00:00Z",
+                        "lastEditedAt": null,
+                        "author": {"login": OPERATOR},
+                        "commits": {"nodes": [
+                            {"commit": {"oid": EARLIER, "committedDate": "2026-09-02T10:00:00Z"}},
+                            {"commit": {"oid": NOW, "committedDate": "2026-09-03T10:00:00Z"}}
+                        ]},
+                        "reviews": {"nodes": [
+                            {
+                                "databaseId": 1,
+                                "author": {"login": OPERATOR, "databaseId": 1},
+                                "state": "COMMENTED",
+                                "commit": {"oid": NOW},
+                                "body": format!("<!-- cadence-review: security-reviewer head={NOW} crit=0 imp=1 -->"),
+                                "viewerDidAuthor": true
+                            },
+                            {
+                                "databaseId": 2,
+                                "author": {"login": OPERATOR, "databaseId": 1},
+                                "state": "COMMENTED",
+                                "commit": {"oid": NOW},
+                                "body": format!("<!-- cadence-review: pr-reviewer+security-reviewer head={NOW} crit=0 imp=0 -->"),
+                                "viewerDidAuthor": true
+                            }
+                        ]},
+                        "comments": {"nodes": []}
+                    }}}
+                })
+                .to_string();
+                Self {
+                    cwd: PathBuf::from("/repo-a"),
+                    gh_host: Some("github.com".to_string()),
+                    state_json,
+                    pr_view_number,
+                    delay,
+                    graphql_calls: AtomicUsize::new(0),
+                    pr_view_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+
+        impl GhRunner for CountingGh {
+            fn run(&self, args: &[&str]) -> Option<String> {
+                if !self.delay.is_zero() {
+                    std::thread::sleep(self.delay);
+                }
+                match (args.first(), args.get(1)) {
+                    (Some(&"pr"), Some(&"view")) => {
+                        self.pr_view_calls.fetch_add(1, Ordering::SeqCst);
+                        let n = self.pr_view_number;
+                        Some(format!(
+                            r#"{{"number":{n},"url":"https://github.com/o/r/pull/{n}"}}"#
+                        ))
+                    }
+                    (Some(&"api"), Some(&"graphql")) => {
+                        self.graphql_calls.fetch_add(1, Ordering::SeqCst);
+                        Some(self.state_json.clone())
+                    }
+                    _ => None,
+                }
+            }
+
+            fn cache_context(&self) -> (&Path, Option<&str>) {
+                (self.cwd.as_path(), self.gh_host.as_deref())
+            }
+        }
+
+        let parse_target = |cmd: &str| {
+            let tokens = flip_segment_tokens(cmd).expect("flip command");
+            FlipTarget::from_tokens(&tokens).expect("flip target")
+        };
+
+        let snapshot_for = |number: u64, crit: u32, imp: u32| Snapshot {
+            repo: "o/r".into(),
+            number,
+            state: "OPEN".into(),
+            head: Some(NOW.into()),
+            checks: Some("SUCCESS".into()),
+            review: Some(Review {
+                at_head: 1,
+                crit,
+                imp,
+            }),
+            citl: false,
+            polled_at: "2026-11-27T12:00:00Z".into(),
+        };
+        const SNAP_NOW: i64 = 1_795_780_800 + 60;
+
+        cadence_hooks_core::repo_cache::enable();
+        assert!(cadence_hooks_core::repo_cache::is_enabled());
+
+        // 1. All three evaluations against one counting FakeGh issue exactly
+        //    one GraphQL call and preserve each guard's exact verdict — even
+        //    when FlipContext omits `GH_HOST` (`None`) while GuardGhMerge pins
+        //    `GH_HOST=github.com`.
+        let mut flip_gh = CountingGh::new(7, Duration::ZERO);
+        flip_gh.gh_host = None;
+        let gh = CountingGh::new(7, Duration::ZERO);
+        let target = parse_target("gh pr merge 7 -R o/r");
+        let named_repo = QueryRepo::Named {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        assert_eq!(evaluate(&target, None, &flip_gh), None);
+        let stale_msg = crate::warn_stale_pr_body::evaluate(&target, None, &flip_gh)
+            .expect("unedited body with 2 post-creation commits must nudge");
+        assert!(stale_msg.contains("2 commits"), "{stale_msg}");
+        let merge_verdict = judge(&snapshot_for(7, 0, 1), Some(NOW), SNAP_NOW, |head| {
+            findings_are_open(&gh, &named_repo, 7, head)
+        });
+        assert_eq!(merge_verdict, Verdict::Clear);
+        assert_eq!(
+            flip_gh.graphql_calls.load(Ordering::SeqCst) + gh.graphql_calls.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            flip_gh.pr_view_calls.load(Ordering::SeqCst) + gh.pr_view_calls.load(Ordering::SeqCst),
+            0
+        );
+
+        // `crit > 0` still blocks from the snapshot alone without calling `ask`.
+        let crit_verdict = judge(&snapshot_for(99, 1, 1), Some(NOW), SNAP_NOW, |_| {
+            panic!("crit > 0 must not ask GitHub")
+        });
+        assert!(matches!(crit_verdict, Verdict::Unsafe(_)));
+
+        // 2. Concurrent threads (as inside `cadence-hooks group`) wait on the
+        //    single in-flight call rather than spawning duplicate `gh` runs,
+        //    including `resolve_pr`'s `gh pr view` lookup.
+        let concurrent_gh = CountingGh::new(8, Duration::from_millis(25));
+        let selectorless = parse_target("gh pr merge");
+        let barrier = Barrier::new(3);
+        std::thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                barrier.wait();
+                evaluate(&selectorless, None, &concurrent_gh)
+            });
+            let h2 = s.spawn(|| {
+                barrier.wait();
+                crate::warn_stale_pr_body::evaluate(&selectorless, None, &concurrent_gh)
+            });
+            let h3 = s.spawn(|| {
+                barrier.wait();
+                judge(&snapshot_for(8, 0, 1), Some(NOW), SNAP_NOW, |head| {
+                    findings_are_open(&concurrent_gh, &named_repo, 8, head)
+                })
+            });
+            assert_eq!(h1.join().unwrap(), None);
+            assert!(h2.join().unwrap().is_some_and(|m| m.contains("2 commits")));
+            assert_eq!(h3.join().unwrap(), Verdict::Clear);
+        });
+        assert_eq!(concurrent_gh.pr_view_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(concurrent_gh.graphql_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Key separation: Placeholders vs Named, distinct cwd, distinct
+        //    GH_HOST, and distinct PR numbers never share entries.
+        let placeholder_target = parse_target("gh pr merge 7");
+        assert_eq!(evaluate(&placeholder_target, None, &gh), None);
+        assert_eq!(
+            flip_gh.graphql_calls.load(Ordering::SeqCst) + gh.graphql_calls.load(Ordering::SeqCst),
+            2,
+            "Placeholders and Named must not share a key"
+        );
+
+        let mut other_cwd = CountingGh::new(7, Duration::ZERO);
+        other_cwd.cwd = PathBuf::from("/repo-b");
+        assert_eq!(evaluate(&target, None, &other_cwd), None);
+        assert_eq!(other_cwd.graphql_calls.load(Ordering::SeqCst), 1);
+
+        let mut other_host = CountingGh::new(7, Duration::ZERO);
+        other_host.gh_host = Some("ghe.corp.example".to_string());
+        assert_eq!(
+            evaluate(&target, Some("ghe.corp.example"), &other_host),
+            None
+        );
+        assert_eq!(other_host.graphql_calls.load(Ordering::SeqCst), 1);
+
+        let other_pr = parse_target("gh pr merge 10 -R o/r");
+        assert_eq!(evaluate(&other_pr, None, &gh), None);
+        assert_eq!(
+            flip_gh.graphql_calls.load(Ordering::SeqCst) + gh.graphql_calls.load(Ordering::SeqCst),
+            3
+        );
+
+        println!("{SENTINEL}");
     }
 }

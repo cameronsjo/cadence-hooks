@@ -146,8 +146,8 @@ pub(crate) struct IdentityList {
     /// [`IdentityList::too_new_note`] only; scanning never depends on it.
     #[serde(default)]
     pub min_version: Option<String>,
-    /// Regexes compiled once, on first scan, beside the parsed terms
-    /// (cameronsjo/cadence-hooks#580).
+    /// Pre-filter and lazy per-term regex slots built once, on first scan,
+    /// beside the parsed terms (cameronsjo/cadence-hooks#580).
     #[serde(skip)]
     compiled: std::sync::OnceLock<Compiled>,
 }
@@ -155,34 +155,63 @@ pub(crate) struct IdentityList {
 /// The highest term-source `version` this binary understands.
 pub(crate) const SUPPORTED_VERSION: u32 = 1;
 
-/// Match regexes built from a list, index-aligned with its terms and allows.
+/// A regex pattern string and its lazily compiled [`Regex`], populated on first
+/// need through [`cached_regex`].
+#[derive(Debug, Clone, Default)]
+struct LazyRegex {
+    pattern: Option<String>,
+    regex: std::sync::OnceLock<Option<Regex>>,
+}
+
+impl LazyRegex {
+    fn new(pattern: Option<String>) -> Self {
+        Self {
+            pattern,
+            regex: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&Regex> {
+        let pat = self.pattern.as_deref()?;
+        self.regex.get_or_init(|| cached_regex(pat)).as_ref()
+    }
+}
+
+/// Pre-filter and lazy regex slots built from a list, index-aligned with its
+/// terms and allows.
+///
+/// Only `term_set` compiles upfront; individual term, dotted-term and allow
+/// regexes stay uncompiled until `term_set` reports a candidate match (or
+/// `term_set` falls back to `None`).
 #[derive(Debug, Clone, Default)]
 struct Compiled {
-    terms: Vec<Option<Regex>>,
+    terms: Vec<LazyRegex>,
     /// [`dotted_pattern`] of each multi-word term.
-    dotted_terms: Vec<Option<Regex>>,
-    /// Pre-filter over every valid term pattern so a clean text (the common
-    /// case) runs one combined DFA pass and skips all per-term and allow
-    /// regexes.
+    dotted_terms: Vec<LazyRegex>,
+    /// Pre-filter over every non-empty term pattern so a clean text (the
+    /// common case) runs one combined DFA pass and skips compiling or running
+    /// all per-term and allow regexes.
     term_set: Option<RegexSet>,
     /// Maps each pattern index in `term_set` back to its index in `terms`.
     set_to_term: Vec<usize>,
-    term_allows: Vec<Vec<Option<Regex>>>,
-    global_allows: Vec<Option<Regex>>,
+    term_allows: Vec<Vec<LazyRegex>>,
+    global_allows: Vec<LazyRegex>,
 }
 
-fn compile_allows(allows: &[AllowEntry]) -> Vec<Option<Regex>> {
+fn compile_allows(allows: &[AllowEntry]) -> Vec<LazyRegex> {
     allows
         .iter()
         .map(|a| {
             // A `scratch_cwd` entry stands alone; its `pattern` excuses nothing.
-            if a.scratch_root().is_some() {
-                return None;
-            }
-            a.pattern
-                .as_deref()
-                .filter(|p| !p.is_empty())
-                .and_then(cached_regex)
+            let pat = if a.scratch_root().is_some() {
+                None
+            } else {
+                a.pattern
+                    .as_deref()
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+            };
+            LazyRegex::new(pat)
         })
         .collect()
 }
@@ -196,18 +225,14 @@ impl IdentityList {
             let mut set_to_term = Vec::with_capacity(self.terms.len());
             for (i, t) in self.terms.iter().enumerate() {
                 let dotted_pat = dotted_pattern(&t.term);
-                dotted_terms.push(dotted_pat.as_deref().and_then(cached_regex));
-                if let Some(pat) = term_pattern(&t.term) {
-                    let re = cached_regex(&pat);
-                    if re.is_some() {
-                        // The dotted pattern matches every plain spelling too.
-                        patterns.push(dotted_pat.unwrap_or(pat));
-                        set_to_term.push(i);
-                    }
-                    terms.push(re);
-                } else {
-                    terms.push(None);
+                let plain_pat = term_pattern(&t.term);
+                if let Some(pat) = plain_pat.as_ref() {
+                    // The dotted pattern matches every plain spelling too.
+                    patterns.push(dotted_pat.clone().unwrap_or_else(|| pat.clone()));
+                    set_to_term.push(i);
                 }
+                terms.push(LazyRegex::new(plain_pat));
+                dotted_terms.push(LazyRegex::new(dotted_pat));
             }
             let term_set = RegexSet::new(&patterns).ok();
             Compiled {
@@ -310,7 +335,7 @@ fn version_newer(a: &str, b: &str) -> bool {
 /// caller that logs — the block message names the term verbatim (ruled: the
 /// threat model is irrevocable public artifacts, and a block you cannot act on
 /// is not a control), but a log line is a different surface.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IdentityHit {
     pub id: String,
     pub snippet: String,
@@ -976,9 +1001,10 @@ fn scan_terms(
     let map = view.map(|(_, m)| m);
     let compiled = list.compiled();
     let mut hits: Vec<(usize, IdentityHit)> = Vec::new();
+    let mut has_dot: Option<bool> = None;
     let mut check_term = |i: usize| {
         let term = &list.terms[i];
-        let Some(re) = compiled.terms[i].as_ref() else {
+        let Some(re) = compiled.terms[i].get() else {
             return;
         };
         let allows = term
@@ -986,7 +1012,8 @@ fn scan_terms(
             .iter()
             .zip(&compiled.term_allows[i])
             .chain(list.allow.iter().zip(&compiled.global_allows));
-        // A whole-text allow (matching `path` or destination-only) skips the term.
+        // A whole-text allow (matching `path`, destination-only or `scratch_cwd`)
+        // skips the term before compiling any allow regex.
         if allows
             .clone()
             .any(|(a, _)| excuses_whole_text(a, file_path, destination, scratch_cwd))
@@ -999,7 +1026,7 @@ fn scan_terms(
             if !destination_admits(&a.destinations, destination) {
                 continue;
             }
-            let Some(allow_re) = pat.as_ref() else {
+            let Some(allow_re) = pat.get() else {
                 continue;
             };
             raw_allow_spans.extend(allow_re.find_iter(raw).map(|m| (m.start(), m.end())));
@@ -1007,8 +1034,15 @@ fn scan_terms(
                 view_allow_spans.extend(allow_re.find_iter(text).map(|m| (m.start(), m.end())));
             }
         }
-        let dotted_matches = compiled.dotted_terms[i]
-            .iter()
+        let dotted_re = if compiled.dotted_terms[i].pattern.is_some()
+            && *has_dot.get_or_insert_with(|| text.contains('.'))
+        {
+            compiled.dotted_terms[i].get()
+        } else {
+            None
+        };
+        let dotted_matches = dotted_re
+            .into_iter()
             .flat_map(|re| term_matches(re, text))
             .filter(|(_, dotted)| *dotted);
         for (m, dotted) in term_matches(re, text).chain(dotted_matches) {
@@ -1877,5 +1911,535 @@ scratch_cwd = "~/Projects/team"
                 .any(|e| e.contains("allow[5]") || e.contains("allow[6]")),
             "the well-formed entries are reported: {errors:#?}"
         );
+    }
+
+    #[test]
+    fn clean_scan_compiles_no_per_term_or_allow_regexes() {
+        let mut list = list_of(&[
+            ("T1", "acmecorp"),
+            ("T2", "acme widget"),
+            ("T3", "_acme_edge"),
+            ("T4", ""),
+        ]);
+        list.terms[0].allow.push(AllowEntry {
+            pattern: Some(r"(?i)acmecorp\s+public".into()),
+            ..Default::default()
+        });
+        list.terms[1].allow.push(AllowEntry {
+            path: Some("docs/".into()),
+            pattern: Some(r"(?i)acme\s+widget\s+spec".into()),
+            ..Default::default()
+        });
+        list.allow.push(AllowEntry {
+            pattern: Some(r"(?i)global\s+benign".into()),
+            ..Default::default()
+        });
+
+        for clean in [
+            "ordinary commit message with v1.2.3 release notes.",
+            "\x1b[31mclean escaped\\ntext%0Awith.dots\x1b[0m",
+        ] {
+            assert!(
+                scan_identity(clean, &list, Some("src/lib.rs"), Some("me/repo")).is_empty(),
+                "clean text must produce no hits: {clean:?}"
+            );
+        }
+
+        let compiled = list.compiled();
+        assert!(compiled.term_set.is_some(), "valid terms build a RegexSet");
+        assert!(
+            compiled.terms.iter().all(|t| t.regex.get().is_none()),
+            "no per-term regex may compile on a clean scan"
+        );
+        assert!(
+            compiled
+                .dotted_terms
+                .iter()
+                .all(|t| t.regex.get().is_none()),
+            "no dotted-term regex may compile on a clean scan"
+        );
+        assert!(
+            compiled
+                .term_allows
+                .iter()
+                .flatten()
+                .all(|a| a.regex.get().is_none()),
+            "no term-allow regex may compile on a clean scan"
+        );
+        assert!(
+            compiled
+                .global_allows
+                .iter()
+                .all(|a| a.regex.get().is_none()),
+            "no global-allow regex may compile on a clean scan"
+        );
+    }
+
+    #[test]
+    fn lazy_compilation_gates_allows_and_dotted_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let team_root = dir.path().join("team");
+        let team_repo = team_root.join("repo");
+        std::fs::create_dir_all(&team_repo).unwrap();
+        let canon_repo = team_repo.canonicalize().unwrap();
+
+        test_seam::with_account_home(dir.path(), || {
+            let make_list = || {
+                let mut l = list_of(&[("T1", "acme widget"), ("T2", "widgetco")]);
+                l.terms[0].allow.push(AllowEntry {
+                    path: Some("docs/".into()),
+                    ..Default::default()
+                });
+                l.terms[0].allow.push(AllowEntry {
+                    destinations: vec!["me/*".into()],
+                    pattern: Some(r"(?i)acme[\s.]+widget\s+internal".into()),
+                    ..Default::default()
+                });
+                l.terms[0].allow.push(AllowEntry {
+                    pattern: Some(r"(?i)acme[\s.]+widget\s+public".into()),
+                    ..Default::default()
+                });
+                l.terms[0].allow.push(AllowEntry {
+                    scratch_cwd: Some("~/team".into()),
+                    ..Default::default()
+                });
+                l.terms[1].allow.push(AllowEntry {
+                    pattern: Some(r"(?i)widgetco\s+ok".into()),
+                    ..Default::default()
+                });
+                l.allow.push(AllowEntry {
+                    destinations: vec!["corp/only".into()],
+                    pattern: Some(r"(?i)corp\s+acme".into()),
+                    ..Default::default()
+                });
+                l.allow.push(AllowEntry {
+                    pattern: Some(r"(?i)global\s+acme[\s.]+widget".into()),
+                    ..Default::default()
+                });
+                l
+            };
+
+            // 1. Whole-text `path` allow short-circuits before any allow or dotted regex compiles.
+            let l_path = make_list();
+            assert!(scan_identity("acme.widget", &l_path, Some("docs/a.md"), None).is_empty());
+            let c_path = l_path.compiled();
+            assert!(c_path.terms[0].regex.get().is_some());
+            assert!(c_path.terms[1].regex.get().is_none());
+            assert!(c_path.dotted_terms[0].regex.get().is_none());
+            assert!(
+                c_path
+                    .term_allows
+                    .iter()
+                    .flatten()
+                    .all(|a| a.regex.get().is_none()),
+                "whole-text path allow must skip compiling term allow regexes"
+            );
+            assert!(
+                c_path.global_allows.iter().all(|a| a.regex.get().is_none()),
+                "whole-text path allow must skip compiling global allow regexes"
+            );
+
+            // 2. Whole-text `scratch_cwd` allow also short-circuits before any allow regex compiles.
+            let l_scratch = make_list();
+            assert!(
+                scan_identity_in("acme widget", &l_scratch, None, None, Some(&canon_repo))
+                    .is_empty()
+            );
+            let c_scratch = l_scratch.compiled();
+            assert!(
+                c_scratch
+                    .term_allows
+                    .iter()
+                    .flatten()
+                    .all(|a| a.regex.get().is_none())
+            );
+            assert!(
+                c_scratch
+                    .global_allows
+                    .iter()
+                    .all(|a| a.regex.get().is_none())
+            );
+
+            // 3. Hit without '.' compiles only matched term and destination-admitted allows.
+            let l_nodot = make_list();
+            assert_eq!(
+                scan_identity(
+                    "acme widget leak",
+                    &l_nodot,
+                    Some("src/a.rs"),
+                    Some("other/repo")
+                )
+                .len(),
+                1
+            );
+            let c_nodot = l_nodot.compiled();
+            assert!(c_nodot.terms[0].regex.get().is_some());
+            assert!(c_nodot.terms[1].regex.get().is_none());
+            assert!(
+                c_nodot.dotted_terms[0].regex.get().is_none(),
+                "text without '.' must not compile dotted_terms"
+            );
+            assert!(
+                c_nodot.term_allows[0][0].regex.get().is_none(),
+                "path-only entry has no pattern"
+            );
+            assert!(
+                c_nodot.term_allows[0][1].regex.get().is_none(),
+                "destination-rejected term allow must stay uncompiled"
+            );
+            assert!(
+                c_nodot.term_allows[0][2].regex.get().is_some(),
+                "unscoped term allow pattern must compile on hit"
+            );
+            assert!(
+                c_nodot.term_allows[1][0].regex.get().is_none(),
+                "unmatched term's allow stays uncompiled"
+            );
+            assert!(
+                c_nodot.global_allows[0].regex.get().is_none(),
+                "destination-rejected global allow must stay uncompiled"
+            );
+            assert!(
+                c_nodot.global_allows[1].regex.get().is_some(),
+                "admitted global allow must compile on hit"
+            );
+
+            // 4. Hit with '.' compiles dotted_terms[0] and finds dotted match.
+            let l_dot = make_list();
+            let hits = scan_identity("acme.widget leak", &l_dot, Some("src/a.rs"), Some("me/app"));
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].dotted);
+            let c_dot = l_dot.compiled();
+            assert!(c_dot.dotted_terms[0].regex.get().is_some());
+            assert!(
+                c_dot.term_allows[0][1].regex.get().is_some(),
+                "destination-admitted allow compiles when destination matches"
+            );
+        });
+    }
+
+    struct EagerReference<'a> {
+        list: &'a IdentityList,
+        terms: Vec<Option<Regex>>,
+        dotted_terms: Vec<Option<Regex>>,
+        term_allows: Vec<Vec<Option<Regex>>>,
+        global_allows: Vec<Option<Regex>>,
+    }
+
+    impl<'a> EagerReference<'a> {
+        fn new(list: &'a IdentityList) -> Self {
+            let eager_allows = |allows: &[AllowEntry]| -> Vec<Option<Regex>> {
+                allows
+                    .iter()
+                    .map(|a| {
+                        if a.scratch_root().is_some() {
+                            return None;
+                        }
+                        a.pattern
+                            .as_deref()
+                            .filter(|p| !p.is_empty())
+                            .and_then(|p| Regex::new(p).ok())
+                    })
+                    .collect()
+            };
+            Self {
+                list,
+                terms: list
+                    .terms
+                    .iter()
+                    .map(|t| term_pattern(&t.term).and_then(|p| Regex::new(&p).ok()))
+                    .collect(),
+                dotted_terms: list
+                    .terms
+                    .iter()
+                    .map(|t| dotted_pattern(&t.term).and_then(|p| Regex::new(&p).ok()))
+                    .collect(),
+                term_allows: list.terms.iter().map(|t| eager_allows(&t.allow)).collect(),
+                global_allows: eager_allows(&list.allow),
+            }
+        }
+
+        /// Differential reference scanner using upfront `Regex::new` compilation.
+        fn scan_every(
+            &self,
+            text: &str,
+            file_path: Option<&str>,
+            destination: Option<&str>,
+            scratch_cwd: Option<&Path>,
+        ) -> Vec<IdentityHit> {
+            let list = self.list;
+            if !list.is_armed() {
+                return Vec::new();
+            }
+            let pass = |raw: &str, view: Option<(&str, &[usize])>| -> Vec<(usize, IdentityHit)> {
+                let body = view.map_or(raw, |(v, _)| v);
+                let map = view.map(|(_, m)| m);
+                let mut out = Vec::new();
+                for (i, term) in list.terms.iter().enumerate() {
+                    let Some(re) = self.terms[i].as_ref() else {
+                        continue;
+                    };
+                    let allows = term
+                        .allow
+                        .iter()
+                        .zip(&self.term_allows[i])
+                        .chain(list.allow.iter().zip(&self.global_allows));
+                    if allows
+                        .clone()
+                        .any(|(a, _)| excuses_whole_text(a, file_path, destination, scratch_cwd))
+                    {
+                        continue;
+                    }
+                    let mut raw_spans = Vec::new();
+                    let mut view_spans = Vec::new();
+                    for (a, pat) in allows {
+                        if !destination_admits(&a.destinations, destination) {
+                            continue;
+                        }
+                        let Some(allow_re) = pat.as_ref() else {
+                            continue;
+                        };
+                        raw_spans.extend(allow_re.find_iter(raw).map(|m| (m.start(), m.end())));
+                        if view.is_some() {
+                            view_spans
+                                .extend(allow_re.find_iter(body).map(|m| (m.start(), m.end())));
+                        }
+                    }
+                    let dotted_iter = self.dotted_terms[i]
+                        .iter()
+                        .flat_map(|re| term_matches(re, body))
+                        .filter(|(_, d)| *d);
+                    for (m, dotted) in term_matches(re, body).chain(dotted_iter) {
+                        let excused = match map {
+                            Some(map) => {
+                                is_covered((m.start(), m.end()), &view_spans)
+                                    || span_in_raw(m, map)
+                                        .is_some_and(|rs| is_covered(rs, &raw_spans))
+                            }
+                            None => is_covered((m.start(), m.end()), &raw_spans),
+                        };
+                        if excused {
+                            continue;
+                        }
+                        let offset = match map {
+                            Some(map) => map.get(m.start()).copied().unwrap_or(m.start()),
+                            None => m.start(),
+                        };
+                        out.push((
+                            i,
+                            IdentityHit {
+                                id: term.id.clone(),
+                                snippet: m.as_str().to_string(),
+                                offset,
+                                dotted,
+                                repeat: false,
+                            },
+                        ));
+                    }
+                }
+                out
+            };
+
+            let mut hits = pass(text, None);
+            if let Some((view, map)) = crate::text_view::scan_view(text) {
+                hits.extend(pass(text, Some((&view, &map))));
+                let mut seen_id = std::collections::HashSet::new();
+                let mut seen_term = std::collections::HashSet::new();
+                hits.retain_mut(|(term, h)| {
+                    h.repeat = !seen_id.insert((h.id.clone(), h.offset, h.dotted));
+                    seen_term.insert((*term, h.offset, h.dotted))
+                });
+            }
+            hits.sort_by_key(|(_, h)| h.offset);
+            hits.into_iter().map(|(_, h)| h).collect()
+        }
+    }
+
+    #[test]
+    fn lazy_parity_across_shapes_allows_and_invalid_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = dir.path().join("team");
+        let team_sub = team.join("sub");
+        let team2 = dir.path().join("team2");
+        std::fs::create_dir_all(&team_sub).unwrap();
+        std::fs::create_dir_all(&team2).unwrap();
+        let canon_sub = team_sub.canonicalize().unwrap();
+        let canon_team2 = team2.canonicalize().unwrap();
+
+        let build_list = || {
+            let mut l = list_of(&[
+                ("T1", "acme"),
+                ("T2", "widget beta"),
+                ("T3", "_edge"),
+                ("T4", "go go"),
+                ("T5", "   "),
+                ("T6", "soloterm"),
+                ("T7", "nest"),
+                ("T7", "nest item"),
+            ]);
+            // Raw/view span allow + path allow + invalid allow regex + destination allow.
+            l.terms[0].allow.push(AllowEntry {
+                pattern: Some("temp.acme".into()),
+                ..Default::default()
+            });
+            l.terms[0].allow.push(AllowEntry {
+                pattern: Some("(".into()),
+                ..Default::default()
+            });
+            l.terms[0].allow.push(AllowEntry {
+                path: Some("docs/allowed".into()),
+                ..Default::default()
+            });
+            l.terms[1].allow.push(AllowEntry {
+                destinations: vec!["me/*".into()],
+                pattern: Some(r"(?i)widget[\s.]+beta\s+ok".into()),
+                ..Default::default()
+            });
+            l.terms[3].allow.push(AllowEntry {
+                pattern: Some(r"go\.go".into()),
+                ..Default::default()
+            });
+            l.terms[5].allow.push(AllowEntry {
+                scratch_cwd: Some("~/team".into()),
+                ..Default::default()
+            });
+            // Invalid mixed scratch_cwd entry excuses nothing.
+            l.terms[5].allow.push(AllowEntry {
+                scratch_cwd: Some("~/team2".into()),
+                pattern: Some("soloterm".into()),
+                ..Default::default()
+            });
+            l.allow.push(AllowEntry {
+                pattern: Some(r"(?i)benign\s+acme".into()),
+                ..Default::default()
+            });
+            l.allow.push(AllowEntry {
+                pattern: Some("[unclosed".into()),
+                ..Default::default()
+            });
+            l.allow.push(AllowEntry {
+                destinations: vec!["private/vault".into()],
+                ..Default::default()
+            });
+            l
+        };
+
+        type ParityCase<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a Path>,
+            usize,
+        );
+        let cases: &[ParityCase<'_>] = &[
+            // Clean
+            (
+                "nothing to see here v1.0.0",
+                Some("src/x.rs"),
+                None,
+                None,
+                0,
+            ),
+            // Plain + word boundary
+            ("Acme and acmecorp", None, None, None, 1),
+            // Dotted vs sentence break
+            ("com.Widget.Beta and Widget. Beta", None, None, None, 1),
+            ("go.go go", None, None, None, 1),
+            // Underscore-boundary and underscore-edged term
+            (
+                "ACME_TOKEN my_acme acme_acme x _edge x_edge",
+                None,
+                None,
+                None,
+                5,
+            ),
+            // Multi-word across separators and ANSI escape, plus nested same-id repeat
+            (
+                "widget-beta and \x1b[1mwidget\x1b[0m\nbeta and \x1b[1mnest\x1b[0m item",
+                None,
+                None,
+                None,
+                4,
+            ),
+            // Raw-only allow (`\t` in C:\temp decodes to TAB in view) + uncovered hit
+            (r"C:\temp\acme and acme", None, None, None, 1),
+            // View-pass global allow with ANSI + uncovered hit after JSON \n
+            ("\x1b[31mBenign acme\x1b[0m\\nacme", None, None, None, 1),
+            // Path allow matching vs non-matching
+            ("acme leak", Some("foo/docs/allowed/f.md"), None, None, 0),
+            ("acme leak", Some("foo/mydocs/allowed/f.md"), None, None, 1),
+            // Destination-scoped pattern allow + global destination-only allow
+            ("widget.beta ok", None, Some("me/app"), None, 0),
+            ("widget.beta ok", None, Some("other/app"), None, 1),
+            ("acme and _edge", None, Some("private/vault"), None, 0),
+            // scratch_cwd allow matching vs sibling prefix with invalid mixed clause
+            ("soloterm", None, None, Some(&canon_sub), 0),
+            ("soloterm", None, None, Some(&canon_team2), 1),
+        ];
+
+        let normal_list = build_list();
+        assert!(normal_list.compiled().term_set.is_some());
+
+        // Exercise `term_set: None` fallback alongside an uncompilable per-term
+        // pattern slot (`"("`), verifying graceful skip and identical verdicts.
+        let mut fallback_list = build_list();
+        fallback_list.terms.push(IdentityTerm {
+            id: "T_BAD".into(),
+            term: String::new(),
+            class: None,
+            allow: Vec::new(),
+        });
+        let mut fb_compiled = Compiled {
+            terms: fallback_list
+                .terms
+                .iter()
+                .map(|t| LazyRegex::new(term_pattern(&t.term)))
+                .collect(),
+            dotted_terms: fallback_list
+                .terms
+                .iter()
+                .map(|t| LazyRegex::new(dotted_pattern(&t.term)))
+                .collect(),
+            term_set: None,
+            set_to_term: Vec::new(),
+            term_allows: fallback_list
+                .terms
+                .iter()
+                .map(|t| compile_allows(&t.allow))
+                .collect(),
+            global_allows: compile_allows(&fallback_list.allow),
+        };
+        if let Some(last) = fb_compiled.terms.last_mut() {
+            *last = LazyRegex::new(Some("(".into()));
+        }
+        fallback_list.compiled.set(fb_compiled).unwrap();
+        assert!(fallback_list.compiled().term_set.is_none());
+
+        test_seam::with_account_home(dir.path(), || {
+            for (label, list) in [("set", &normal_list), ("fallback", &fallback_list)] {
+                let eager = EagerReference::new(list);
+                for &(text, fp, dest, scwd, expected_every_len) in cases {
+                    let got_every = scan_every_term_in(text, list, fp, dest, scwd);
+                    let want_every = eager.scan_every(text, fp, dest, scwd);
+                    assert_eq!(
+                        got_every, want_every,
+                        "[{label}] scan_every_term_in parity failed on {text:?} fp={fp:?} dest={dest:?}"
+                    );
+                    assert_eq!(
+                        got_every.len(),
+                        expected_every_len,
+                        "[{label}] unexpected hit count on {text:?} fp={fp:?} dest={dest:?}: {got_every:?}"
+                    );
+
+                    let got_public = scan_identity_in(text, list, fp, dest, scwd);
+                    let want_public: Vec<_> =
+                        want_every.into_iter().filter(|h| !h.repeat).collect();
+                    assert_eq!(
+                        got_public, want_public,
+                        "[{label}] scan_identity_in parity failed on {text:?}"
+                    );
+                }
+            }
+        });
     }
 }

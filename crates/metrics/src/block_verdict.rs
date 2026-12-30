@@ -93,8 +93,9 @@ pub fn observe(hook: &str, input: &HookInput, winner: Outcome, bypassed: bool) {
     let Some(session) = input.session_id() else {
         return;
     };
-    observe_at(
-        &common::state_dir(),
+    let dir = common::metrics_dir();
+    observe_in(
+        (&dir, &dir.join("state")),
         hook,
         session,
         input,
@@ -104,8 +105,8 @@ pub fn observe(hook: &str, input: &HookInput, winner: Outcome, bypassed: bool) {
     );
 }
 
-fn observe_at(
-    state_dir: &Path,
+pub(crate) fn observe_in(
+    (metrics_dir, state_dir): (&Path, &Path),
     hook: &str,
     session: &str,
     input: &HookInput,
@@ -122,9 +123,11 @@ fn observe_at(
             // the block the session first hit.
             let since = read_marker(&marker).map_or(now, |(_, at)| at);
             if let Some(dir) = marker.parent()
-                && std::fs::create_dir_all(dir).is_ok()
+                && common::create_private_dir(dir).is_ok()
+                && let Ok(mut file) = common::open_state_marker(&marker, false)
             {
-                let _ = std::fs::write(&marker, format!("{} {since}", input_digest(input)));
+                use std::io::Write as _;
+                let _ = file.write_all(format!("{} {since}", input_digest(input)).as_bytes());
             }
         }
         Outcome::Allow | Outcome::Nudge => {
@@ -134,19 +137,39 @@ fn observe_at(
             };
             let _ = std::fs::remove_file(&marker);
             let found = verdict(digest == input_digest(input), bypassed);
-            write_row(hook, session, found, now.saturating_sub(at));
+            write_row_to(metrics_dir, hook, session, found, now.saturating_sub(at));
         }
     }
 }
 
+#[cfg(test)]
+fn observe_at(
+    state_dir: &Path,
+    hook: &str,
+    session: &str,
+    input: &HookInput,
+    winner: Outcome,
+    bypassed: bool,
+    now: u64,
+) {
+    observe_in(
+        (&common::metrics_dir(), state_dir),
+        hook,
+        session,
+        input,
+        winner,
+        bypassed,
+        now,
+    );
+}
+
 fn read_marker(marker: &Path) -> Option<(String, u64)> {
-    let text = cadence_hooks_core::paths::read_capped(marker, 256)?;
+    let text = cadence_hooks_core::paths::read_capped_nofollow(marker, 256)?;
     let (digest, at) = text.trim().split_once(' ')?;
     Some((digest.to_string(), at.parse().ok()?))
 }
 
-fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
-    let dir = common::metrics_dir();
+fn write_row_to(metrics_dir: &Path, hook: &str, session: &str, found: Verdict, after_ms: u64) {
     let row = json!({
         "ts": common::utc_timestamp(),
         "hook": hook,
@@ -156,7 +179,7 @@ fn write_row(hook: &str, session: &str, found: Verdict, after_ms: u64) {
         "harness": common::harness(),
         "machineId": common::machine_id(),
     });
-    common::append_row(&dir, "block-verdicts.jsonl", &row);
+    common::append_row(metrics_dir, "block-verdicts.jsonl", &row);
 }
 
 #[cfg(test)]

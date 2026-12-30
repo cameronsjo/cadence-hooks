@@ -228,6 +228,10 @@ struct HookRef {
     matcher: String,
     /// Whether this hook has an `if` filter
     has_if_filter: bool,
+    /// True when this ref rides inside a `group` entry that already contains at
+    /// least one [`INTENTIONAL_UNFILTERED_BASH_HOOKS`] anchor, so adding it
+    /// spawns zero extra processes on Bash calls.
+    shares_unfiltered_group_anchor: bool,
     /// The hook event type from hooks.json (e.g., "PreToolUse", "PostToolUse")
     event_type: String,
     /// Which matcher block inside `event_type` this hook was declared in.
@@ -464,6 +468,240 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
         "session stop-check",
         "must ride the always-on cadence plugin; `session` is its clap namespace",
     ),
+    // Cross-plugin PreToolUse, PostToolUse, and SessionStart `cadence-hooks group`
+    // consolidation (CAM-3725 / CAM-3726): folding checks from `guardrails`,
+    // `obsidian`, `rules`, and `metrics` into the always-on `cadence` plugin's
+    // per-event groups collapses 40+ process spawns per tool call into one.
+    (
+        "cadence",
+        "guardrails enforce-worktree",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-browser-device",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-container-rm",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-critical-grade",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-dotfiles",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-forge-write",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-gh-dangerous",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-gh-merge",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-gh-write",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-git-init",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-oauth-token",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-op-vault-scan",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-push-remote",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-read-model",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-runbook-scrub",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails guard-sops-decrypt",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails inject-gh-write-context",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails verify-pr-autoclose",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-agent-dispatch",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-branch-base",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-chezmoi-apply",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-cron-datetime",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-entry-posture",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-gh-merge-preflight",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-hc-send",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-issue-tracker",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-main-branch",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-plugin-cache-delete",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-post-provenance",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-pr-issue-link",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-shell-gate-traps",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-stale-pr-body",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-subagent-worktree",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-unreviewed-ready-flip",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-untracked",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails warn-worktree-location",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "guardrails watch-created-pr",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "obsidian trash-guard",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "obsidian trash-guard-liveness",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "obsidian vault-git-guard",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "rules security-patterns",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "rules validate-frontmatter",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "rules warn-empty-answers",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "rules warn-recommended-option",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "metrics log-session-start",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
+    (
+        "cadence",
+        "metrics warn-stale",
+        "cross-plugin group consolidation onto cadence hooks.json (CAM-3725)",
+    ),
 ];
 
 /// Commands a plugin registers MORE THAN ONCE inside a single matcher block —
@@ -483,26 +721,8 @@ const INTENTIONAL_CROSS_PLUGIN_HOOKS: &[(&str, &str, &str)] = &[
 /// developer's working tree, whose freshness varies, so pinning exact
 /// multiplicities would fail on checkout drift rather than on real drift.
 const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
-    "cadence redact-external-content",
-    "cadence warn-overshare",
-    // Wired as three single-rule `if:` entries: a filter can miss a variable set
-    // in front of the command, so the program names have their own.
-    "guardrails guard-oauth-token",
-    "guardrails guard-op-vault-scan",
-    "guardrails verify-pr-autoclose",
-    "guardrails warn-branch-base",
-    "guardrails warn-issue-tracker",
-    // Wired as two single-rule `if:` entries (`Bash(glab *)`, `Bash(tea *)`).
-    "guardrails guard-forge-write",
-    // Wired as two single-rule `if:` entries (`Bash(*gh pr merge*)`,
-    // `Bash(*gh api*/merge*)`).
-    "guardrails guard-gh-merge",
-    "metrics log-polish-nudge",
-    "session guard",
-    // Wired as thirteen single-rule `if:` entries, one per secret-producing CLI
-    // (`security`, `kubectl`, `op`, `aws`, `vault`, …), because `if:`
-    // alternation is unsupported (cameronsjo/cadence#1565).
-    "cadence guard-secret-dump",
+    // All claude-configurations#472 duplicate registrations were consolidated
+    // into single `cadence-hooks group` calls in cameronsjo/cadence#3099.
 ];
 
 /// claude-configurations#472: the binary's dedupe allowlist may only name hooks
@@ -883,7 +1103,12 @@ fn parse_hooks_json(content: &str, _source_dir: &str, expected_plugin: &str) -> 
                 let has_if = hook.get("if").and_then(serde_json::Value::as_str).is_some();
                 // A `group` entry wires each member as if it were its own
                 // entry, so it yields one ref per member.
-                for pair in extract_dispatches(cmd) {
+                let dispatches = extract_dispatches(cmd);
+                let shares_anchor = dispatches.len() > 1
+                    && dispatches
+                        .iter()
+                        .any(|d| INTENTIONAL_UNFILTERED_BASH_HOOKS.contains(&d.as_str()));
+                for pair in dispatches {
                     let plugin = pair.split_whitespace().next().unwrap_or("").to_string();
                     refs.push(HookRef {
                         command: pair,
@@ -892,6 +1117,7 @@ fn parse_hooks_json(content: &str, _source_dir: &str, expected_plugin: &str) -> 
                         is_bash_matcher: is_bash,
                         matcher: matcher_str.to_string(),
                         has_if_filter: has_if,
+                        shares_unfiltered_group_anchor: shares_anchor,
                         event_type: event.clone(),
                         matcher_index,
                     });
@@ -2103,7 +2329,11 @@ fn check_bash_hooks_have_if_filter(subject: &AuditSubject) {
     let mut unfiltered = Vec::new();
     for (dir, refs) in all_refs {
         for r in refs {
-            if r.is_bash_matcher && !r.has_if_filter && !allowed.contains(r.command.as_str()) {
+            if r.is_bash_matcher
+                && !r.has_if_filter
+                && !r.shares_unfiltered_group_anchor
+                && !allowed.contains(r.command.as_str())
+            {
                 unfiltered.push(format!(
                     "  {dir}/hooks.json -> `{}` (Bash matcher, no `if` filter)",
                     r.command
@@ -3200,10 +3430,11 @@ fn persist_plan_approval_stays_on_every_post_tool_use() {
             .filter(|entry| matches!(entry["matcher"].as_str(), None | Some("*") | Some("")))
             .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
             .any(|hook| {
-                hook["command"]
-                    .as_str()
-                    .is_some_and(|c| c.contains("session persist-plan-approval"))
-                    && hook.get("if").is_none()
+                hook["command"].as_str().is_some_and(|c| {
+                    extract_dispatches(c)
+                        .iter()
+                        .any(|d| d == "session persist-plan-approval")
+                }) && hook.get("if").is_none()
             });
         assert!(
             catch_all,
@@ -3618,6 +3849,7 @@ fn settings_dispatch_duplicating_a_plugin_hook_panics() {
             is_bash_matcher: false,
             matcher: String::new(),
             has_if_filter: false,
+            shares_unfiltered_group_anchor: false,
             event_type: "PreToolUse".to_string(),
             matcher_index: 0,
         }],
