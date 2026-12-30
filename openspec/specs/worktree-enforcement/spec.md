@@ -98,7 +98,7 @@ A commit target the guard does read MUST still block from a primary even when th
 - **THEN** the hook exits 0 and a bypass `used` row is recorded
 
 ### Requirement: Path and repo carve-outs
-`enforce-worktree` SHALL allow when the repo root is under a temp directory (`/tmp`, `/private/tmp`, `$TMPDIR`); the edited file is inside a `.claude/` directory, under `docs/plans/` or the repo's `CADENCE_PLANS_DIR` folder, or untracked and gitignored; the repository has no commit on any ref; the edited file is in a different repository than the session's; or an MCP call sends a relative path to a server not known to write local files. The known local servers are those whose server name contains `filesystem` or `desktop-commander`, or has `fs` as a whole word. An absolute path, `~`, `file:` or a drive path in an MCP call MUST still be judged.
+`enforce-worktree` SHALL allow when the repo root is under a temp directory (`/tmp`, `/private/tmp`, `$TMPDIR`); the edited file is inside a `.claude/` directory, under `docs/plans/` or the repo's `CADENCE_PLANS_DIR` folder, or untracked and gitignored; the repository has no commit on any ref; or the edited file is in a different repository than the session's.
 
 #### Scenario: Plan doc on main
 - **WHEN** an Edit writes `docs/plans/2026-10-20-x.md` in the primary checkout
@@ -112,14 +112,6 @@ A commit target the guard does read MUST still block from a primary even when th
 - **WHEN** `CADENCE_PLANS_DIR` names an in-repo symlink to `.` or to `.git`, and an Edit writes `src/x.rs` in the primary checkout
 - **THEN** the hook exits 2: the value names no plans folder, so nothing is exempt
 
-#### Scenario: Relative path to a remote MCP server
-- **WHEN** from a primary checkout, `mcp__notes__create_note` is called twice with `path` `folder/x.md`
-- **THEN** both calls exit 0 with no message, and the checkout is not snoozed
-
-#### Scenario: Relative path to a local filesystem server
-- **WHEN** from a primary checkout, `mcp__filesystem__write_file` is called with `path` `folder/x.md`
-- **THEN** the hook exits 2
-
 #### Scenario: Foreign artifact drop
 - **WHEN** a session in repo A writes a note into a vault repo's primary checkout
 - **THEN** the hook exits 0
@@ -127,6 +119,17 @@ A commit target the guard does read MUST still block from a primary even when th
 #### Scenario: Bootstrap commit
 - **WHEN** a fresh `git init` repo with no commits runs `git commit -m init` in its primary
 - **THEN** the hook exits 0
+
+### Requirement: Relative paths in MCP calls
+`enforce-worktree` SHALL allow an MCP call that sends a relative path to a server not known to write local files. The known local servers are those whose server name contains `filesystem` or `desktop-commander`, or has `fs` as a whole word. An absolute path, `~`, `file:` or a drive path in an MCP call MUST still be judged.
+
+#### Scenario: Relative path to a remote MCP server
+- **WHEN** from a primary checkout, `mcp__notes__create_note` is called twice with `path` `folder/x.md`
+- **THEN** both calls exit 0 with no message, and the checkout is not snoozed
+
+#### Scenario: Relative path to a local filesystem server
+- **WHEN** from a primary checkout, `mcp__filesystem__write_file` is called with `path` `folder/x.md`
+- **THEN** the hook exits 2
 
 ### Requirement: Subprocess mutations in the primary nudge
 When no commit blocks and none rode a bypass, `enforce-worktree` SHALL nudge (exit 0, never block) when a Bash command in the session's own primary checkout runs a package-manager manifest mutator (such as `uv add`, `cargo add`, `npm install`), `sed -i` or `tee` on an existing file, or a `>`/`>>` redirect into an existing file. A redirect to a file outside the repository, or to a path built from a variable, MUST draw no nudge.
