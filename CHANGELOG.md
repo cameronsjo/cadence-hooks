@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.153.0] - 2026-12-30
+
+### Changed
+
+- **`redact-external-content` compiles identity term and allow patterns only when a scan needs them.** Clean file edits, posts and MCP calls now build only the combined pre-filter set, skipping per-term, dotted-term and allow regex compilation until the pre-filter matches. Verdicts and messages are unchanged.
+- **`antigravity` runs hooks in-process and reads user settings env fallbacks.** `cadence-hooks antigravity` now hydrates `OBSIDIAN_VAULT`, `CADENCE_ALLOWED_OWNERS`, and `CADENCE_RUNBOOKS_DIR` from user settings when unset in the environment and dispatches single hooks and `group` specs in-process instead of spawning a child binary.
+- **Lower per-call overhead across `group`, `session`, and `rules`.** `session` skips spawning `git` in directories proven outside any repository and reuses in-process branch reads on heartbeats, `rules security-patterns` short-circuits on non-write tools, and `group` batches per-member telemetry writes.
+- **PR ready and merge checks share one `gh` lookup inside `cadence-hooks group`.** `warn-unreviewed-ready-flip`, `warn-stale-pr-body` and `guard-gh-merge` now reuse one GraphQL query and PR resolution per target instead of starting separate `gh` calls. All verdicts are unchanged.
+
+### Removed
+
+- **Unused `session timer` CLI subcommand.** Removed the unwired `cadence-hooks session timer` stopwatch subcommand.
+
+### Fixed
+
+- **Bounded `doctor --prune` no longer stalls on idle, resumed, or cleared sessions.** `--older-than` and `--keep-newest` now bound running `claude` processes from `ps` elapsed times and live `sessions/<pid>.json` records, ignoring dead PIDs, so sessions idle past the heartbeat window, outside a git repository, or cleared or resumed in place no longer keep old cache versions once every running process has a known start time.
+- **`enforce-worktree` no longer blocks notes written to a remote MCP server.** A relative `path` in such a call was read as a file in the current checkout, and retrying the call switched the guard off there for 30 minutes. Absolute paths and known local filesystem servers are still checked.
+- **`obsidian vault-git-guard` blocks `git archive` and fails closed when configured.** `git archive` inside the vault now blocks because `-o` writes archive files to disk, `--vault <PATH>` and `obsidian/vault-git-guard=<PATH>` configure an explicit vault root alongside `settings.json` fallback, and malformed hook JSON fails closed when a vault root is configured.
+
 ## [0.152.1] - 2026-12-29
 
 ### Fixed
