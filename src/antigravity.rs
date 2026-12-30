@@ -118,14 +118,13 @@ pub(crate) fn run(flag: Option<Event>, members: &[String]) -> ! {
     let payload = serde_json::from_slice::<Value>(&raw).ok();
     let event = Event::of(flag, payload.as_ref());
 
-    // Hydrate process environment on the main thread before any worker or parser
-    // threads are spawned (safe under Rust 2024 `std::env::set_var` rules).
-    hydrate_process_env(payload.as_ref().and_then(project_dir).as_deref());
-
     // A panic must still print an answer: an empty stdout can deny the call.
     // The flag makes the global panic hook return instead of exiting.
     crate::PANIC_GUARDED.with(|guarded| guarded.set(true));
     let reply = catch_unwind(AssertUnwindSafe(|| {
+        // Hydrate process environment on the main thread before any worker or parser
+        // threads are spawned (safe under Rust 2024 `std::env::set_var` rules).
+        hydrate_process_env(payload.as_ref().and_then(project_dir).as_deref());
         answer(event, members, &raw, payload.as_ref())
     }))
     .unwrap_or_else(|_| Reply {
@@ -143,7 +142,7 @@ fn hydrate_process_env(project: Option<&str>) {
         .filter(|key| std::env::var_os(key).is_none())
         .collect();
     for (key, val) in cadence_hooks_core::config::user_settings_env_vars(&missing) {
-        if !val.is_empty() {
+        if !val.is_empty() && !val.contains('\0') {
             // SAFETY: called once on the main thread before any threads spawn.
             unsafe {
                 std::env::set_var(key, val);
@@ -155,7 +154,7 @@ fn hydrate_process_env(project: Option<&str>) {
     unsafe {
         std::env::set_var("AI_AGENT", "antigravity");
     }
-    if let Some(project) = project {
+    if let Some(project) = project.filter(|p| !p.contains('\0')) {
         // Stand in for the `CLAUDE_PROJECT_DIR` Claude Code sets, without which
         // `session/stop-check` runs nothing.
         // SAFETY: called once on the main thread before any threads spawn.

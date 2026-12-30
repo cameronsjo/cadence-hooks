@@ -1983,136 +1983,139 @@ scratch_cwd = "~/Projects/team"
         std::fs::create_dir_all(&team_repo).unwrap();
         let canon_repo = team_repo.canonicalize().unwrap();
 
-        let make_list = || {
-            let mut l = list_of(&[("T1", "acme widget"), ("T2", "widgetco")]);
-            l.terms[0].allow.push(AllowEntry {
-                path: Some("docs/".into()),
-                ..Default::default()
-            });
-            l.terms[0].allow.push(AllowEntry {
-                destinations: vec!["me/*".into()],
-                pattern: Some(r"(?i)acme[\s.]+widget\s+internal".into()),
-                ..Default::default()
-            });
-            l.terms[0].allow.push(AllowEntry {
-                pattern: Some(r"(?i)acme[\s.]+widget\s+public".into()),
-                ..Default::default()
-            });
-            l.terms[0].allow.push(AllowEntry {
-                scratch_cwd: Some(team_root.display().to_string()),
-                ..Default::default()
-            });
-            l.terms[1].allow.push(AllowEntry {
-                pattern: Some(r"(?i)widgetco\s+ok".into()),
-                ..Default::default()
-            });
-            l.allow.push(AllowEntry {
-                destinations: vec!["corp/only".into()],
-                pattern: Some(r"(?i)corp\s+acme".into()),
-                ..Default::default()
-            });
-            l.allow.push(AllowEntry {
-                pattern: Some(r"(?i)global\s+acme[\s.]+widget".into()),
-                ..Default::default()
-            });
-            l
-        };
+        test_seam::with_account_home(dir.path(), || {
+            let make_list = || {
+                let mut l = list_of(&[("T1", "acme widget"), ("T2", "widgetco")]);
+                l.terms[0].allow.push(AllowEntry {
+                    path: Some("docs/".into()),
+                    ..Default::default()
+                });
+                l.terms[0].allow.push(AllowEntry {
+                    destinations: vec!["me/*".into()],
+                    pattern: Some(r"(?i)acme[\s.]+widget\s+internal".into()),
+                    ..Default::default()
+                });
+                l.terms[0].allow.push(AllowEntry {
+                    pattern: Some(r"(?i)acme[\s.]+widget\s+public".into()),
+                    ..Default::default()
+                });
+                l.terms[0].allow.push(AllowEntry {
+                    scratch_cwd: Some("~/team".into()),
+                    ..Default::default()
+                });
+                l.terms[1].allow.push(AllowEntry {
+                    pattern: Some(r"(?i)widgetco\s+ok".into()),
+                    ..Default::default()
+                });
+                l.allow.push(AllowEntry {
+                    destinations: vec!["corp/only".into()],
+                    pattern: Some(r"(?i)corp\s+acme".into()),
+                    ..Default::default()
+                });
+                l.allow.push(AllowEntry {
+                    pattern: Some(r"(?i)global\s+acme[\s.]+widget".into()),
+                    ..Default::default()
+                });
+                l
+            };
 
-        // 1. Whole-text `path` allow short-circuits before any allow or dotted regex compiles.
-        let l_path = make_list();
-        assert!(scan_identity("acme.widget", &l_path, Some("docs/a.md"), None).is_empty());
-        let c_path = l_path.compiled();
-        assert!(c_path.terms[0].regex.get().is_some());
-        assert!(c_path.terms[1].regex.get().is_none());
-        assert!(c_path.dotted_terms[0].regex.get().is_none());
-        assert!(
-            c_path
-                .term_allows
-                .iter()
-                .flatten()
-                .all(|a| a.regex.get().is_none()),
-            "whole-text path allow must skip compiling term allow regexes"
-        );
-        assert!(
-            c_path.global_allows.iter().all(|a| a.regex.get().is_none()),
-            "whole-text path allow must skip compiling global allow regexes"
-        );
+            // 1. Whole-text `path` allow short-circuits before any allow or dotted regex compiles.
+            let l_path = make_list();
+            assert!(scan_identity("acme.widget", &l_path, Some("docs/a.md"), None).is_empty());
+            let c_path = l_path.compiled();
+            assert!(c_path.terms[0].regex.get().is_some());
+            assert!(c_path.terms[1].regex.get().is_none());
+            assert!(c_path.dotted_terms[0].regex.get().is_none());
+            assert!(
+                c_path
+                    .term_allows
+                    .iter()
+                    .flatten()
+                    .all(|a| a.regex.get().is_none()),
+                "whole-text path allow must skip compiling term allow regexes"
+            );
+            assert!(
+                c_path.global_allows.iter().all(|a| a.regex.get().is_none()),
+                "whole-text path allow must skip compiling global allow regexes"
+            );
 
-        // 2. Whole-text `scratch_cwd` allow also short-circuits before any allow regex compiles.
-        let l_scratch = make_list();
-        assert!(
-            scan_identity_in("acme widget", &l_scratch, None, None, Some(&canon_repo)).is_empty()
-        );
-        let c_scratch = l_scratch.compiled();
-        assert!(
-            c_scratch
-                .term_allows
-                .iter()
-                .flatten()
-                .all(|a| a.regex.get().is_none())
-        );
-        assert!(
-            c_scratch
-                .global_allows
-                .iter()
-                .all(|a| a.regex.get().is_none())
-        );
+            // 2. Whole-text `scratch_cwd` allow also short-circuits before any allow regex compiles.
+            let l_scratch = make_list();
+            assert!(
+                scan_identity_in("acme widget", &l_scratch, None, None, Some(&canon_repo))
+                    .is_empty()
+            );
+            let c_scratch = l_scratch.compiled();
+            assert!(
+                c_scratch
+                    .term_allows
+                    .iter()
+                    .flatten()
+                    .all(|a| a.regex.get().is_none())
+            );
+            assert!(
+                c_scratch
+                    .global_allows
+                    .iter()
+                    .all(|a| a.regex.get().is_none())
+            );
 
-        // 3. Hit without '.' compiles only matched term and destination-admitted allows.
-        let l_nodot = make_list();
-        assert_eq!(
-            scan_identity(
-                "acme widget leak",
-                &l_nodot,
-                Some("src/a.rs"),
-                Some("other/repo")
-            )
-            .len(),
-            1
-        );
-        let c_nodot = l_nodot.compiled();
-        assert!(c_nodot.terms[0].regex.get().is_some());
-        assert!(c_nodot.terms[1].regex.get().is_none());
-        assert!(
-            c_nodot.dotted_terms[0].regex.get().is_none(),
-            "text without '.' must not compile dotted_terms"
-        );
-        assert!(
-            c_nodot.term_allows[0][0].regex.get().is_none(),
-            "path-only entry has no pattern"
-        );
-        assert!(
-            c_nodot.term_allows[0][1].regex.get().is_none(),
-            "destination-rejected term allow must stay uncompiled"
-        );
-        assert!(
-            c_nodot.term_allows[0][2].regex.get().is_some(),
-            "unscoped term allow pattern must compile on hit"
-        );
-        assert!(
-            c_nodot.term_allows[1][0].regex.get().is_none(),
-            "unmatched term's allow stays uncompiled"
-        );
-        assert!(
-            c_nodot.global_allows[0].regex.get().is_none(),
-            "destination-rejected global allow must stay uncompiled"
-        );
-        assert!(
-            c_nodot.global_allows[1].regex.get().is_some(),
-            "admitted global allow must compile on hit"
-        );
+            // 3. Hit without '.' compiles only matched term and destination-admitted allows.
+            let l_nodot = make_list();
+            assert_eq!(
+                scan_identity(
+                    "acme widget leak",
+                    &l_nodot,
+                    Some("src/a.rs"),
+                    Some("other/repo")
+                )
+                .len(),
+                1
+            );
+            let c_nodot = l_nodot.compiled();
+            assert!(c_nodot.terms[0].regex.get().is_some());
+            assert!(c_nodot.terms[1].regex.get().is_none());
+            assert!(
+                c_nodot.dotted_terms[0].regex.get().is_none(),
+                "text without '.' must not compile dotted_terms"
+            );
+            assert!(
+                c_nodot.term_allows[0][0].regex.get().is_none(),
+                "path-only entry has no pattern"
+            );
+            assert!(
+                c_nodot.term_allows[0][1].regex.get().is_none(),
+                "destination-rejected term allow must stay uncompiled"
+            );
+            assert!(
+                c_nodot.term_allows[0][2].regex.get().is_some(),
+                "unscoped term allow pattern must compile on hit"
+            );
+            assert!(
+                c_nodot.term_allows[1][0].regex.get().is_none(),
+                "unmatched term's allow stays uncompiled"
+            );
+            assert!(
+                c_nodot.global_allows[0].regex.get().is_none(),
+                "destination-rejected global allow must stay uncompiled"
+            );
+            assert!(
+                c_nodot.global_allows[1].regex.get().is_some(),
+                "admitted global allow must compile on hit"
+            );
 
-        // 4. Hit with '.' compiles dotted_terms[0] and finds dotted match.
-        let l_dot = make_list();
-        let hits = scan_identity("acme.widget leak", &l_dot, Some("src/a.rs"), Some("me/app"));
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].dotted);
-        let c_dot = l_dot.compiled();
-        assert!(c_dot.dotted_terms[0].regex.get().is_some());
-        assert!(
-            c_dot.term_allows[0][1].regex.get().is_some(),
-            "destination-admitted allow compiles when destination matches"
-        );
+            // 4. Hit with '.' compiles dotted_terms[0] and finds dotted match.
+            let l_dot = make_list();
+            let hits = scan_identity("acme.widget leak", &l_dot, Some("src/a.rs"), Some("me/app"));
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].dotted);
+            let c_dot = l_dot.compiled();
+            assert!(c_dot.dotted_terms[0].regex.get().is_some());
+            assert!(
+                c_dot.term_allows[0][1].regex.get().is_some(),
+                "destination-admitted allow compiles when destination matches"
+            );
+        });
     }
 
     struct EagerReference<'a> {
@@ -2297,12 +2300,12 @@ scratch_cwd = "~/Projects/team"
                 ..Default::default()
             });
             l.terms[5].allow.push(AllowEntry {
-                scratch_cwd: Some(team.display().to_string()),
+                scratch_cwd: Some("~/team".into()),
                 ..Default::default()
             });
             // Invalid mixed scratch_cwd entry excuses nothing.
             l.terms[5].allow.push(AllowEntry {
-                scratch_cwd: Some(team2.display().to_string()),
+                scratch_cwd: Some("~/team2".into()),
                 pattern: Some("soloterm".into()),
                 ..Default::default()
             });
@@ -2412,28 +2415,31 @@ scratch_cwd = "~/Projects/team"
         fallback_list.compiled.set(fb_compiled).unwrap();
         assert!(fallback_list.compiled().term_set.is_none());
 
-        for (label, list) in [("set", &normal_list), ("fallback", &fallback_list)] {
-            let eager = EagerReference::new(list);
-            for &(text, fp, dest, scwd, expected_every_len) in cases {
-                let got_every = scan_every_term_in(text, list, fp, dest, scwd);
-                let want_every = eager.scan_every(text, fp, dest, scwd);
-                assert_eq!(
-                    got_every, want_every,
-                    "[{label}] scan_every_term_in parity failed on {text:?} fp={fp:?} dest={dest:?}"
-                );
-                assert_eq!(
-                    got_every.len(),
-                    expected_every_len,
-                    "[{label}] unexpected hit count on {text:?} fp={fp:?} dest={dest:?}: {got_every:?}"
-                );
+        test_seam::with_account_home(dir.path(), || {
+            for (label, list) in [("set", &normal_list), ("fallback", &fallback_list)] {
+                let eager = EagerReference::new(list);
+                for &(text, fp, dest, scwd, expected_every_len) in cases {
+                    let got_every = scan_every_term_in(text, list, fp, dest, scwd);
+                    let want_every = eager.scan_every(text, fp, dest, scwd);
+                    assert_eq!(
+                        got_every, want_every,
+                        "[{label}] scan_every_term_in parity failed on {text:?} fp={fp:?} dest={dest:?}"
+                    );
+                    assert_eq!(
+                        got_every.len(),
+                        expected_every_len,
+                        "[{label}] unexpected hit count on {text:?} fp={fp:?} dest={dest:?}: {got_every:?}"
+                    );
 
-                let got_public = scan_identity_in(text, list, fp, dest, scwd);
-                let want_public: Vec<_> = want_every.into_iter().filter(|h| !h.repeat).collect();
-                assert_eq!(
-                    got_public, want_public,
-                    "[{label}] scan_identity_in parity failed on {text:?}"
-                );
+                    let got_public = scan_identity_in(text, list, fp, dest, scwd);
+                    let want_public: Vec<_> =
+                        want_every.into_iter().filter(|h| !h.repeat).collect();
+                    assert_eq!(
+                        got_public, want_public,
+                        "[{label}] scan_identity_in parity failed on {text:?}"
+                    );
+                }
             }
-        }
+        });
     }
 }

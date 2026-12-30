@@ -462,6 +462,12 @@ pub fn open_nofollow_raw(path: &Path) -> std::io::Result<std::fs::File> {
     }
     #[cfg(not(unix))]
     {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink {}", path.display()),
+            ));
+        }
         std::fs::File::open(path)
     }
 }

@@ -3909,6 +3909,9 @@ fn enumerate_claude_processes_with_starts() -> Result<(Vec<ClaudeProcess>, u64),
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "ps".to_string());
+    // Capture `now` before spawning `ps` so `now - elapsed - 1` never
+    // overestimates a process's start time.
+    let now = session_identity::now_epoch();
     let output = std::process::Command::new(&ps)
         .args(["-axo", "pid=,etime=,comm=,args="])
         .stdin(std::process::Stdio::null())
@@ -3918,7 +3921,6 @@ fn enumerate_claude_processes_with_starts() -> Result<(Vec<ClaudeProcess>, u64),
     if !output.status.success() {
         return Err(format!("`ps` exited with {}", output.status));
     }
-    let now = session_identity::now_epoch();
     let procs = parse_claude_processes(&String::from_utf8_lossy(&output.stdout), now);
     Ok((procs, now))
 }
@@ -4096,6 +4098,7 @@ fn earlier_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// by `sessionId`.
 #[derive(Debug, Default)]
 struct LivePidSessions {
+    live_pids: std::collections::BTreeSet<u32>,
     by_pid: std::collections::BTreeMap<u32, u64>,
     pid_session_id: std::collections::BTreeMap<u32, String>,
     by_session_id: std::collections::BTreeMap<String, u64>,
@@ -4150,6 +4153,7 @@ fn read_live_pid_sessions(
         if pid == 0 || (!ps_claude_pids.contains(&pid) && !pid_alive(pid)) {
             continue;
         }
+        out.live_pids.insert(pid);
         let file_label = session_identity::sanitize_field(
             &path.file_name().unwrap_or_default().to_string_lossy(),
             session_identity::MAX_FIELD_DISPLAY,
@@ -4246,11 +4250,13 @@ fn resolve_live_start(
 
     let mut all_processes_known = false;
     let mut earliest_process_start: Option<u64> = None;
+    let mut total_live_processes = 0usize;
     let mut unvouched_processes = 0usize;
     let mut known_process_pids: Vec<u32> = Vec::new();
 
     if let Some(procs) = processes {
         for proc in procs {
+            total_live_processes += 1;
             let combined = earlier_opt(
                 proc.started_epoch,
                 pid_sessions.by_pid.get(&proc.pid).copied(),
@@ -4267,7 +4273,30 @@ fn resolve_live_start(
                 }
             }
         }
-        all_processes_known = !procs.is_empty() && unvouched_processes == 0;
+        // Also account for live `<pid>.json` records whose PID `ps` missed
+        // (for example, an interpreter invocation `is_claude_command` skips).
+        for &pid in &pid_sessions.live_pids {
+            if ps_claude_pids.contains(&pid) {
+                continue;
+            }
+            total_live_processes += 1;
+            match pid_sessions.by_pid.get(&pid).copied() {
+                Some(start) => {
+                    fold_earliest(start);
+                    earliest_process_start =
+                        Some(earliest_process_start.map_or(start, |e| e.min(start)));
+                    known_process_pids.push(pid);
+                }
+                None => {
+                    unvouched_processes += 1;
+                }
+            }
+        }
+        all_processes_known = total_live_processes > 0 && unvouched_processes == 0;
+    } else {
+        for &start in pid_sessions.by_pid.values() {
+            fold_earliest(start);
+        }
     }
 
     let mut vouched_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -4333,9 +4362,7 @@ fn resolve_live_start(
     for id in &disqualified_vouched_ids {
         vouched_ids.remove(id);
     }
-    if let Some(procs) = processes
-        && unvouched_processes > 0
-    {
+    if processes.is_some() && unvouched_processes > 0 {
         let consumable_known = known_process_pids
             .iter()
             .filter(|pid| match pid_sessions.pid_session_id.get(pid) {
@@ -4345,16 +4372,14 @@ fn resolve_live_start(
             .count();
         let remaining_vouched = vouched_ids.len().saturating_sub(consumable_known);
         if unvouched_processes > remaining_vouched {
-            let note = if procs.len() > vouched_ids.len() {
+            let note = if total_live_processes > vouched_ids.len() {
                 format!(
-                    "{} running claude process(es) but {} live session record(s)",
-                    procs.len(),
+                    "{total_live_processes} running claude process(es) but {} live session record(s)",
                     vouched_ids.len()
                 )
             } else {
                 format!(
-                    "{} running claude process(es) but {} live session record(s)",
-                    unvouched_processes, remaining_vouched
+                    "{unvouched_processes} running claude process(es) but {remaining_vouched} live session record(s)"
                 )
             };
             push_unique(&mut unknown, note);
@@ -11305,6 +11330,49 @@ mod tests {
                 "{names:?}"
             ),
             other => panic!("one unknown process must keep LiveStart::Unknown, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_live_start_folds_unlisted_live_pid_json_and_blocks_without_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_dir = tmp.path().join("sessions");
+        let now = session_identity::now_epoch();
+
+        // PID 202 is alive per `pid_alive` but omitted from `ps`: its older
+        // `startedAt` must tighten `LiveStart::Earliest`.
+        write_pid_json(
+            &pid_dir,
+            "202",
+            &format!(
+                r#"{{"sessionId":"unlisted-older","startedAt":{}}}"#,
+                (now - 5 * DAY) * 1000
+            ),
+        );
+        let procs = [ClaudeProcess {
+            pid: 101,
+            started_epoch: Some(now - DAY),
+        }];
+        assert_eq!(
+            resolve_live_start(None, None, Some(&pid_dir), 600, Some(&procs), now, |p| {
+                p == 202
+            }),
+            LiveStart::Earliest(now - 5 * DAY)
+        );
+
+        // If an unlisted live `<pid>.json` has no `startedAt`, it must keep
+        // `LiveStart::Unknown` instead of claiming every process is known.
+        write_pid_json(&pid_dir, "203", r#"{"sessionId":"unlisted-no-start"}"#);
+        match resolve_live_start(None, None, Some(&pid_dir), 600, Some(&procs), now, |p| {
+            p == 202 || p == 203
+        }) {
+            LiveStart::Unknown(names) => assert!(
+                names.iter().any(|n| n.contains("running claude process")),
+                "{names:?}"
+            ),
+            other => panic!(
+                "unlisted live pid without startedAt must return LiveStart::Unknown, got {other:?}"
+            ),
         }
     }
 

@@ -1911,6 +1911,19 @@ mod tests {
     #[test]
     fn non_repo_directory_skips_git_subprocess_spawn() {
         use std::os::unix::fs::PermissionsExt;
+        const CHILD_ENV: &str = "CADENCE_TEST_NON_REPO_NO_GIT_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "registry::tests::non_repo_directory_skips_git_subprocess_spawn",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn child test");
+            assert!(status.success(), "child test exited {status}");
+            return;
+        }
         let tmp = TempDir::new().unwrap();
         if cadence_hooks_core::paths::find_git_root(&tmp.path().to_string_lossy()).is_some() {
             // CI layout where %TEMP% lives inside an enclosing checkout; skip.

@@ -317,6 +317,19 @@ pub(crate) fn run_single_in_process(
         };
     };
     let canonical_hook = crate::hook_name(&cmd);
+    // Attribute panics inside single-hook in-process runs (such as Antigravity
+    // single-member dispatch) to the running hook rather than argv.
+    struct CurrentHookGuard(Option<(&'static str, &'static str)>);
+    impl Drop for CurrentHookGuard {
+        fn drop(&mut self) {
+            crate::CURRENT_HOOK.with(|current| current.set(self.0));
+        }
+    }
+    let _current_hook = canonical_hook.map(|name| {
+        let ns = crate::registry::namespace_of(name).unwrap_or("unknown");
+        let prev = crate::CURRENT_HOOK.with(|current| current.replace(Some((ns, name))));
+        CurrentHookGuard(prev)
+    });
     let mut pre_stderr = String::new();
 
     if let Some(name) = canonical_hook {
