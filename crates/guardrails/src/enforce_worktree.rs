@@ -5424,6 +5424,44 @@ fn is_ignored_untracked(dir: &Path, input: &HookInput, cwd: &str) -> bool {
     )
 }
 
+/// Is the target a relative path sent to an MCP server not known to write
+/// local files? Such a path is relative to the server's own store (a note in a
+/// remote vault), so joining it to the session cwd blocked a write that never
+/// touched this disk, and a retry then snoozed the guard for real edits.
+///
+/// An absolute path, `~`, `file:` or a drive path names this machine and is
+/// still judged. A local server [`writes_local_files`] does not know goes
+/// unjudged when it is sent a relative path.
+fn is_remote_mcp_path(input: &HookInput) -> bool {
+    let (Some(tool), Some(path)) = (input.tool_name(), input.file_path()) else {
+        return false;
+    };
+    let Some(name) = tool.strip_prefix("mcp__") else {
+        return false;
+    };
+    let names_this_machine = looks_absolute(&path)
+        || path.starts_with('~')
+        || path
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    !names_this_machine && !writes_local_files(name)
+}
+
+/// Is this MCP tool (its name without `mcp__`) on a server known to write files
+/// on this machine? Read from the server segment only: a `filesystem` or
+/// Desktop Commander server under any configured name that keeps the word
+/// (`plugin_x_filesystem`), or one with `fs` as a whole word.
+fn writes_local_files(name: &str) -> bool {
+    let server = name
+        .split_once("__")
+        .map_or(name, |(server, _)| server)
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    server.contains("filesystem")
+        || server.contains("desktop-commander")
+        || server.split('-').any(|word| word == "fs")
+}
+
 /// Testable core: assess the hook input under the given environment.
 #[cfg(test)]
 fn run_enforce(input: &HookInput, cfg: &EnvConfig) -> CheckResult {
@@ -5436,8 +5474,8 @@ fn run_enforce_with(input: &HookInput, cfg: &EnvConfig, probe: &mut GitProbe) ->
     let mut repo_allow = RepoAllowMain::default();
     match input.normalized_tool_name() {
         Some("Edit") | Some("Write") | Some("MultiEdit") => {
-            if input.file_path().is_none() {
-                // No target file — nothing to assess, fail open.
+            if input.file_path().is_none() || is_remote_mcp_path(input) {
+                // No target file on this disk — nothing to assess, fail open.
                 return CheckResult::allow();
             }
             // Worktree discipline is about the checkout the SESSION is working
@@ -7392,6 +7430,160 @@ mod tests {
             run_enforce(&edit, &cfg(false, false)).outcome,
             Outcome::Allow
         );
+    }
+
+    // --- MCP calls with a relative path ---
+
+    /// A payload as the harness sends it, with the session in `cwd`.
+    fn tool_call(tool: &str, tool_input: serde_json::Value, cwd: &Path) -> HookInput {
+        let payload = serde_json::json!({
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "cwd": cwd.to_string_lossy(),
+        });
+        HookInput::from_json(&payload.to_string()).expect("a valid payload")
+    }
+
+    #[test]
+    fn mcp_relative_path_is_not_judged_and_arms_nothing() {
+        // The path is the server's own (a note in a remote store), so joining
+        // it to the session cwd blocked a write that never touched this disk,
+        // and the retry snoozed the guard for real edits.
+        let scratch = scratch("mcp-relative");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        let markers = tempfile::tempdir().unwrap();
+        cadence_hooks_core::test_builders::with_marker_dir(markers.path(), || {
+            for (tool, key) in [
+                ("mcp__stand_in__create_note", "path"),
+                ("mcp__stand_in__update_note", "file_path"),
+                // `fs` and `filesystem` count only in the server name.
+                ("mcp__stand_in__write_filesystem_note", "path"),
+                ("mcp__offsite__create_note", "path"),
+            ] {
+                for call in ["t1", "t2"] {
+                    let input = tool_call(
+                        tool,
+                        serde_json::json!({key: "folder/x.md", "content": "x"}),
+                        &primary,
+                    );
+                    let r = run_confirmed(
+                        &confirm_attempt(input, Some("s1"), None, call),
+                        &cfg(false, false),
+                    );
+                    assert_eq!(r.outcome, Outcome::Allow, "{tool} {call}: {:?}", r.message);
+                    assert!(r.bypass.is_none(), "{tool} {call}: nothing to confirm");
+                }
+            }
+            assert!(!snoozed(&primary), "no snooze armed");
+            assert_eq!(
+                std::fs::read_dir(markers.path()).unwrap().count(),
+                0,
+                "no confirm state written"
+            );
+        });
+    }
+
+    #[test]
+    fn local_filesystem_server_relative_path_still_blocks() {
+        let scratch = scratch("mcp-local-server");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        for tool in [
+            "mcp__filesystem__write_file",
+            "mcp__plugin_tools_filesystem__edit_file",
+            "mcp__fs__create_file",
+            "mcp__desktop-commander__write_file",
+            "mcp__Desktop_Commander__write_file",
+        ] {
+            let input = tool_call(
+                tool,
+                serde_json::json!({"path": "folder/x.md", "content": "x"}),
+                &primary,
+            );
+            let r = run_enforce(&input, &cfg(false, false));
+            assert_eq!(r.outcome, Outcome::Block, "{tool}");
+        }
+    }
+
+    #[test]
+    fn mcp_local_absolute_spellings_still_block() {
+        let scratch = scratch("mcp-absolute");
+        let (primary, wt) = primary_and_worktree(&scratch);
+        let verdict = |path: &str| {
+            let input = tool_call(
+                "mcp__stand_in__create_note",
+                serde_json::json!({"path": path, "content": "x"}),
+                &primary,
+            );
+            run_enforce(&input, &cfg(false, false)).outcome
+        };
+        let absolute = primary.join("x.md").to_string_lossy().into_owned();
+        assert_eq!(verdict(&absolute), Outcome::Block);
+        assert_eq!(
+            verdict(&wt.join("x.md").to_string_lossy()),
+            Outcome::Allow,
+            "an absolute path still resolves to its own checkout"
+        );
+        assert_eq!(verdict(&format!("file://{absolute}")), Outcome::Block);
+        // The rest on the predicate: the verdict for `~/x.md` depends on the
+        // machine, since a global `*~` ignore rule matches a `~` directory.
+        for path in [
+            "~/x.md",
+            "~",
+            "FILE:///x.md",
+            "C:/x.md",
+            "C:\\x.md",
+            "\\\\host\\x.md",
+        ] {
+            let input = tool_call(
+                "mcp__stand_in__create_note",
+                serde_json::json!({"path": path, "content": "x"}),
+                &primary,
+            );
+            assert!(!is_remote_mcp_path(&input), "{path}");
+        }
+    }
+
+    #[test]
+    fn native_relative_paths_are_judged_as_before() {
+        let scratch = scratch("native-relative");
+        let (primary, _wt) = primary_and_worktree(&scratch);
+        for (tool, tool_input) in [
+            (
+                "Write",
+                serde_json::json!({"file_path": "folder/x.md", "content": "x"}),
+            ),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "x.md", "old_string": "a", "new_string": "b"}),
+            ),
+            (
+                "MultiEdit",
+                serde_json::json!({
+                    "file_path": "x.md",
+                    "edits": [{"old_string": "a", "new_string": "b"}],
+                }),
+            ),
+            (
+                "apply_patch",
+                serde_json::json!("*** Begin Patch\n*** Add File: x.md\n+x\n*** End Patch"),
+            ),
+        ] {
+            for input in tool_call(tool, tool_input, &primary)
+                .normalized_inputs()
+                .unwrap()
+            {
+                let r = run_enforce(&input, &cfg(false, false));
+                assert_eq!(r.outcome, Outcome::Block, "{tool}");
+            }
+        }
+        // NotebookEdit has never had an arm here, for any path spelling.
+        let notebook = tool_call(
+            "NotebookEdit",
+            serde_json::json!({"notebook_path": "x.ipynb", "new_source": "x"}),
+            &primary,
+        );
+        let r = run_enforce(&notebook, &cfg(false, false));
+        assert_eq!(r.outcome, Outcome::Allow);
     }
 
     // --- confirm tier (cameronsjo/cadence-hooks#1658) ---
