@@ -446,6 +446,45 @@ pub fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+/// Open `path` for reading without following a symlink at its final component
+/// and without blocking on a FIFO (`O_NOFOLLOW | O_NONBLOCK | O_NOCTTY |
+/// O_CLOEXEC` on Unix), returning the raw OS error (e.g. `NotFound`, `ELOOP`).
+/// Callers that also require a regular file should prefer
+/// [`open_regular_nofollow`] or [`open_regular_nofollow_err`].
+pub fn open_nofollow_raw(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to follow symlink {}", path.display()),
+            ));
+        }
+        std::fs::File::open(path)
+    }
+}
+
+/// [`open_regular_nofollow`], preserving the `io::Error` (returning
+/// `ErrorKind::InvalidInput` when the opened handle is not a regular file).
+pub fn open_regular_nofollow_err(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = open_nofollow_raw(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("expected {} to be a regular file", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 /// Open `path` as a regular file WITHOUT following a symlink at its final
 /// component and without blocking on a FIFO: `O_NOFOLLOW | O_NONBLOCK |
 /// O_NOCTTY | O_CLOEXEC`, then the OPENED handle must `fstat` as a regular
@@ -455,24 +494,298 @@ pub fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
 /// stat-then-open window: the verdict is on the handle actually read. Off
 /// Unix it is a plain open plus the same handle check.
 pub fn open_regular_nofollow(path: &Path) -> Option<std::fs::File> {
-    #[cfg(unix)]
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
-            .open(path)
-            .ok()?
-    };
-    #[cfg(not(unix))]
-    let file = std::fs::File::open(path).ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
+    open_regular_nofollow_err(path).ok()
 }
 
 /// [`read_capped`] through [`open_regular_nofollow`]: whole-file UTF-8 read of
 /// a regular, non-symlink file of at most `max_bytes`, else `None`.
 pub fn read_capped_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
     read_opened_capped(open_regular_nofollow(path)?, max_bytes).ok()
+}
+
+/// Create `dir` and any missing parents, each new one mode `0700` on Unix, so
+/// per-session state and metrics directories are private to their owner.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Open a private (`0600`) file for writing without following a symlink on
+/// Unix. When `exclusive` is true (`create_new`), fails with `AlreadyExists`
+/// if the path exists; otherwise creates or truncates and verifies the opened
+/// handle is a regular file.
+pub fn open_write_private_nofollow(path: &Path, exclusive: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    if !exclusive && !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Open a private (`0600`) regular file for appending without following a
+/// symlink or blocking on a FIFO (`O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` on
+/// Unix). When `tighten_existing` is true, clears any group/other permission
+/// bits on an already-existing file through the open handle.
+pub fn open_append_private_nofollow(
+    path: &Path,
+    create: bool,
+    tighten_existing: bool,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(create).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        let file = options.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        if tighten_existing {
+            let mode = meta.permissions().mode() & 0o7777;
+            if mode & 0o077 != 0 {
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & !0o077));
+            }
+        }
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tighten_existing;
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("not a regular file"));
+        }
+        Ok(file)
+    }
+}
+
+/// The candidate's path components below `root`, or `None` when it is not
+/// lexically under `root` as given or under its canonical form, or when any
+/// component is not a plain name (`..`, a root, a prefix).
+fn contained_relative_names<'p>(
+    path: &'p Path,
+    root: &Path,
+    canonical_root: &Path,
+) -> Option<Vec<&'p std::ffi::OsStr>> {
+    let relative = path
+        .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(canonical_root))
+        .ok()?;
+    let mut names = Vec::new();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(name) => names.push(name),
+            _ => return None,
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// Open `path` only if it resolves to a single-link regular file strictly
+/// inside `store_root`, refusing symlinks at every level below the root.
+///
+/// - **Unix:** canonicalizes and opens `store_root` with `O_DIRECTORY`, then
+///   walks every component below it via `openat` (`O_DIRECTORY | O_NOFOLLOW`
+///   on intermediate directories, `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY |
+///   O_CLOEXEC` on the leaf), then verifies `is_file()` and `nlink == 1` on
+///   the opened handle.
+/// - **Windows:** verifies handle identity (`GetFileInformationByHandle`
+///   volume serial + 64-bit file index + `links == 1` + `!is_dir`) and final
+///   path (`GetFinalPathNameByHandleW` under the canonical root).
+pub fn open_contained_regular(path: &Path, store_root: &Path) -> Option<std::fs::File> {
+    let file = open_contained_inner(path, store_root)?;
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && single_link(&meta)).then_some(file)
+}
+
+#[cfg(unix)]
+fn open_contained_inner(path: &Path, store_root: &Path) -> Option<std::fs::File> {
+    let canonical_root = store_root.canonicalize().ok()?;
+    let names = contained_relative_names(path, store_root, &canonical_root)?;
+    let (last, dirs) = names.split_last()?;
+    let mut dir = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(&canonical_root)
+            .ok()?
+    };
+    for name in dirs {
+        dir = openat(
+            &dir,
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+    }
+    openat(
+        &dir,
+        last,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+    )
+}
+
+#[cfg(unix)]
+fn openat(
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> Option<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+    // SAFETY: `dir` is an open descriptor for the duration of the call and
+    // `name` is a NUL-terminated string; a non-negative return is a fresh
+    // descriptor this function takes sole ownership of.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HandleIdentity {
+    volume_serial: u32,
+    file_index: u64,
+    links: u32,
+    is_dir: bool,
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn windows_identity_ok(
+    opened: HandleIdentity,
+    at_canonical: HandleIdentity,
+    final_path: &Path,
+    canonical_root: &Path,
+) -> bool {
+    !opened.is_dir
+        && opened.links == 1
+        && opened.volume_serial == at_canonical.volume_serial
+        && opened.file_index == at_canonical.file_index
+        && final_path.starts_with(canonical_root)
+}
+
+#[cfg(windows)]
+fn handle_identity(file: &std::fs::File) -> Option<HandleIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle,
+    };
+    // SAFETY: an all-zero struct is a valid out-parameter, and the handle is
+    // open for the duration of the call.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    (ok != 0).then(|| HandleIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        links: info.nNumberOfLinks,
+        is_dir: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
+    })
+}
+
+#[cfg(windows)]
+fn handle_final_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+    let mut buf = vec![0u16; 1024];
+    loop {
+        // SAFETY: `buf` is valid for `buf.len()` u16 writes; the handle is open.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_DOS,
+            )
+        } as usize;
+        if n == 0 {
+            return None;
+        }
+        if n < buf.len() {
+            return Some(std::ffi::OsString::from_wide(&buf[..n]).into());
+        }
+        if n > 32 * 1024 {
+            return None;
+        }
+        buf.resize(n, 0);
+    }
+}
+
+#[cfg(windows)]
+fn open_contained_inner(path: &Path, store_root: &Path) -> Option<std::fs::File> {
+    let canonical_root = store_root.canonicalize().ok()?;
+    contained_relative_names(path, store_root, &canonical_root)?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(&canonical_root) {
+        return None;
+    }
+    let again = std::fs::File::open(&canonical).ok()?;
+    windows_identity_ok(
+        handle_identity(&file)?,
+        handle_identity(&again)?,
+        &handle_final_path(&file)?,
+        &canonical_root,
+    )
+    .then_some(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_contained_inner(path: &Path, store_root: &Path) -> Option<std::fs::File> {
+    let canonical_root = store_root.canonicalize().ok()?;
+    contained_relative_names(path, store_root, &canonical_root)?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    let canonical = path.canonicalize().ok()?;
+    if !canonical.starts_with(&canonical_root) {
+        return None;
+    }
+    let at_path = std::fs::metadata(&canonical).ok()?;
+    let same = opened.len() == at_path.len()
+        && opened.modified().ok() == at_path.modified().ok()
+        && opened.created().ok() == at_path.created().ok();
+    same.then_some(file)
+}
+
+#[cfg(unix)]
+fn single_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn single_link(_meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// [`read_capped`], reporting *why* instead of collapsing to `None`. The single
@@ -776,6 +1089,53 @@ mod tests {
                 want,
                 "{}",
                 path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn windows_identity_ok_is_table_driven() {
+        let id = |serial, index, links, is_dir| HandleIdentity {
+            volume_serial: serial,
+            file_index: index,
+            links,
+            is_dir,
+        };
+        let root = Path::new("C:/store");
+        let inside = Path::new("C:/store/plan.md");
+        let good = id(7, 42, 1, false);
+        for (name, opened, other, fin, want) in [
+            ("same file, inside", good, good, inside, true),
+            (
+                "hardlink (links 2)",
+                id(7, 42, 2, false),
+                good,
+                inside,
+                false,
+            ),
+            ("zero links", id(7, 42, 0, false), good, inside, false),
+            ("directory", id(7, 42, 1, true), good, inside, false),
+            ("swapped index", good, id(7, 43, 1, false), inside, false),
+            ("other volume", good, id(8, 42, 1, false), inside, false),
+            (
+                "outside root",
+                good,
+                good,
+                Path::new("C:/elsewhere/plan.md"),
+                false,
+            ),
+            (
+                "sibling prefix",
+                good,
+                good,
+                Path::new("C:/store2/plan.md"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                windows_identity_ok(opened, other, fin, root),
+                want,
+                "{name}"
             );
         }
     }

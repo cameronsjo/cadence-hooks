@@ -18,8 +18,8 @@
 
 use crate::dispatch::{self, GroupMember};
 use crate::{
-    CadenceCommands, Commands, check_plan, group_logger_plan, hook_name, is_known_cli_action,
-    parse_plain_hook_command,
+    CadenceCommands, Commands, ObsidianCommands, check_plan, group_logger_plan, hook_name,
+    is_known_cli_action, parse_plain_hook_command,
 };
 use cadence_hooks_core::HookEvent;
 use cadence_hooks_core::bypass::{self, BypassState};
@@ -62,6 +62,11 @@ fn with_option(cmd: Commands, value: &str) -> Result<Commands, Rejected> {
         Commands::Cadence(CadenceCommands::GuardHeldClose { .. }) => {
             Ok(Commands::Cadence(CadenceCommands::GuardHeldClose {
                 ledger: Some(value.to_string()),
+            }))
+        }
+        Commands::Obsidian(ObsidianCommands::VaultGitGuard { .. }) => {
+            Ok(Commands::Obsidian(ObsidianCommands::VaultGitGuard {
+                vault: Some(value.to_string()),
             }))
         }
         _ => Err(Rejected::NoOption),
@@ -110,10 +115,10 @@ pub(crate) fn resolve(spec: &str) -> Result<(&'static str, dispatch::CheckPlan),
     Ok((name, plan))
 }
 
-/// Resolve every member, apply `CADENCE_DISABLE` per member, and run the group.
-pub(crate) fn run(specs: &[String]) -> ! {
+fn resolve_members(specs: &[String]) -> (Vec<GroupMember>, Vec<String>, Vec<String>) {
     let mut members: Vec<GroupMember> = Vec::new();
     let mut notices: Vec<String> = Vec::new();
+    let mut stderr_lines: Vec<String> = Vec::new();
     let bypass_env = std::env::var(bypass::BYPASS_VAR).ok();
     let disable_env = std::env::var(bypass::DISABLE_VAR).ok();
     let is_remote = cadence_hooks_core::remote::is_remote();
@@ -161,14 +166,16 @@ pub(crate) fn run(specs: &[String]) -> ! {
         // same stderr trace (#89).
         match bypass::resolve_from(bypass_env.as_deref(), disable_env.as_deref(), name) {
             BypassState::Disabled => {
-                eprintln!("⚠️  cadence-hooks: '{name}' disabled via CADENCE_DISABLE");
+                stderr_lines.push(format!(
+                    "⚠️  cadence-hooks: '{name}' disabled via CADENCE_DISABLE"
+                ));
                 continue;
             }
-            BypassState::DisableRefused => eprintln!(
+            BypassState::DisableRefused => stderr_lines.push(format!(
                 "⚠️  cadence-hooks: refusing to disable protected guard '{name}' \
                  via CADENCE_DISABLE (it still runs). Use CADENCE_BYPASS=1 for a \
                  blanket maintenance bypass."
-            ),
+            )),
             BypassState::Bypassed | BypassState::Enforced => {}
         }
         // Cloud sessions: a self-disabled member is skipped like a disabled one.
@@ -183,7 +190,42 @@ pub(crate) fn run(specs: &[String]) -> ! {
             only_on: lifecycle_event(name),
         });
     }
+    (members, notices, stderr_lines)
+}
+
+/// Resolve every member, apply `CADENCE_DISABLE` per member, and run the group.
+pub(crate) fn run(specs: &[String]) -> ! {
+    let (members, notices, stderr_lines) = resolve_members(specs);
+    for line in stderr_lines {
+        eprintln!("{line}");
+    }
     dispatch::run_logged_group(members, notices);
+}
+
+/// In-process counterpart to [`run`], used by [`crate::antigravity`] so the
+/// adapter runs hook groups without spawning a child `cadence-hooks` process.
+pub(crate) fn run_in_process(specs: &[String], payload: &[u8]) -> dispatch::InProcessOutput {
+    if bypass::bypass_engaged() {
+        crate::record_global_gate(
+            cadence_hooks_core::BypassKind::GlobalBypass,
+            "CADENCE_BYPASS=1",
+            Some("group"),
+        );
+        let mut lines = bypass_gate_notices(specs.iter().cloned());
+        lines.push("⚠️  cadence-hooks: all enforcement bypassed (CADENCE_BYPASS=1)".to_string());
+        return dispatch::InProcessOutput {
+            code: 0,
+            stdout: String::new(),
+            stderr: format!("{}\n", lines.join("\n")),
+        };
+    }
+    let (members, notices, stderr_lines) = resolve_members(specs);
+    let pre_stderr = if stderr_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", stderr_lines.join("\n"))
+    };
+    dispatch::run_logged_group_bytes(members, notices, payload, pre_stderr)
 }
 
 fn rejection_notice(spec: &str, why: &Rejected) -> String {
@@ -332,6 +374,10 @@ mod tests {
         let (name, _) = resolve("cadence/platform-drift=/some/dir/platform-baseline.json")
             .expect("platform-drift takes a baseline path");
         assert_eq!(name, "platform-drift");
+        let (vault_name, vault_plan) = resolve("obsidian/vault-git-guard=/some/vault")
+            .expect("vault-git-guard takes an optional vault path");
+        assert_eq!(vault_name, "vault-git-guard");
+        assert!(vault_plan.fails_closed_on_parse_error());
         assert_eq!(
             resolve("session/start=/x").err(),
             Some(Rejected::NoOption),

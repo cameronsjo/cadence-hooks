@@ -100,7 +100,7 @@ fn times_path(state_dir: &Path, session_id: &str) -> Option<PathBuf> {
         .then(|| state_dir.join(KIND).join(session_id).join("times"))
 }
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var("CADENCE_HOOK_TIMING_ROLLUP").as_deref() != Ok("0")
 }
 
@@ -108,10 +108,18 @@ fn enabled() -> bool {
 /// its time could only recreate the directory it just removed.
 const ROLLUP_HOOK: &str = "log-session";
 
-/// Append one hook run. A name with a tab or newline is skipped, so a line
-/// always splits into three fields.
-pub fn record(state_dir: &Path, session_id: &str, hook: &str, event: &str, elapsed_ms: u128) {
-    if !enabled() || hook == ROLLUP_HOOK || [hook, event].iter().any(|s| s.contains(['\t', '\n'])) {
+/// Format one hook timing line when valid and eligible, or `None` when skipped.
+pub(crate) fn format_line(hook: &str, event: &str, elapsed_ms: u128) -> Option<String> {
+    if hook == ROLLUP_HOOK || [hook, event].iter().any(|s| s.contains(['\t', '\n'])) {
+        return None;
+    }
+    Some(format!("{hook}\t{event}\t{elapsed_ms}\n"))
+}
+
+/// Write pre-formatted timing lines to `<state_dir>/hooktime/<session_id>/times`
+/// in one open + `write_all` (`0600`, `O_NOFOLLOW`).
+pub(crate) fn append_lines(state_dir: &Path, session_id: &str, lines: &str) {
+    if lines.is_empty() {
         return;
     }
     let Some(path) = times_path(state_dir, session_id) else {
@@ -122,15 +130,21 @@ pub fn record(state_dir: &Path, session_id: &str, hook: &str, event: &str, elaps
     {
         return;
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
+    if let Ok(mut file) =
+        cadence_hooks_core::paths::open_append_private_nofollow(&path, true, false)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let _ = file.write_all(lines.as_bytes());
     }
-    if let Ok(mut file) = options.open(&path) {
-        let _ = file.write_all(format!("{hook}\t{event}\t{elapsed_ms}\n").as_bytes());
+}
+
+/// Append one hook run. A name with a tab or newline is skipped, so a line
+/// always splits into three fields.
+pub fn record(state_dir: &Path, session_id: &str, hook: &str, event: &str, elapsed_ms: u128) {
+    if !enabled() {
+        return;
+    }
+    if let Some(line) = format_line(hook, event, elapsed_ms) {
+        append_lines(state_dir, session_id, &line);
     }
 }
 

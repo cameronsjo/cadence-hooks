@@ -210,31 +210,64 @@ impl std::fmt::Display for AllowEntry {
 /// `read_disabled_hooks` is a candidate for later consolidation onto it — NOT
 /// done here.
 pub fn repo_env_flag(repo_root: &Path, key: &str) -> Option<String> {
-    let claude_dir = repo_root.join(".claude");
-    for name in ["settings.local.json", "settings.json"] {
-        let Some(content) = read_untrusted_config(&claude_dir.join(name)) else {
-            continue;
-        };
-        // Tolerate a leading UTF-8 BOM and JSONC (comments, trailing commas).
-        // Editors and hand-authoring often prepend a BOM or leave `//` comments;
-        // strict serde_json rejects both, which would silently drop a *declared*
-        // CADENCE_ALLOW_MAIN and false-block a by-design-main repo
-        // (cadence-hooks#239 F10, #246). parse_jsonc strips them before parsing;
-        // still-malformed input yields None and falls through.
-        let Some(json) = parse_jsonc(&content) else {
-            continue;
-        };
-        let Some(val) = json.get("env").and_then(|env| env.get(key)) else {
-            continue;
-        };
-        match val {
-            serde_json::Value::String(s) => return Some(s.clone()),
-            serde_json::Value::Bool(b) => return Some(b.to_string()),
-            serde_json::Value::Number(n) => return Some(n.to_string()),
-            _ => continue, // null/array/object — not a declared scalar
+    settings_env_vars_from_dir(&repo_root.join(".claude"), &[key])
+        .into_iter()
+        .next()
+        .map(|(_, val)| val)
+}
+
+/// Read `env.<key>` from the user's Claude config directory
+/// ([`crate::paths::claude_config_dir`]), honoring `settings.local.json` over
+/// `settings.json`. Fail-open `None` on missing/unreadable/malformed files.
+pub fn user_env_flag(key: &str) -> Option<String> {
+    settings_env_vars_from_dir(&crate::paths::claude_config_dir(), &[key])
+        .into_iter()
+        .next()
+        .map(|(_, val)| val)
+}
+
+/// Read multiple `env.<key>` entries in one pass from the user's Claude config
+/// directory (`settings.local.json` overriding `settings.json` per key).
+pub fn user_settings_env_vars(keys: &[&str]) -> Vec<(String, String)> {
+    settings_env_vars_from_dir(&crate::paths::claude_config_dir(), keys)
+}
+
+/// Pure-directory form of [`user_settings_env_vars`]: parse `settings.local.json`
+/// and `settings.json` inside `claude_dir` at most once and return the first
+/// scalar value found for each requested key, preserving `keys` order.
+pub fn settings_env_vars_from_dir(claude_dir: &Path, keys: &[&str]) -> Vec<(String, String)> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let parsed: Vec<serde_json::Value> = ["settings.local.json", "settings.json"]
+        .into_iter()
+        .filter_map(|name| {
+            let content = read_untrusted_config(&claude_dir.join(name))?;
+            parse_jsonc(&content)
+        })
+        .collect();
+    if parsed.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for &key in keys {
+        for json in &parsed {
+            let Some(val) = json.get("env").and_then(|env| env.get(key)) else {
+                continue;
+            };
+            let scalar = match val {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(s) = scalar {
+                out.push((key.to_string(), s));
+                break;
+            }
         }
     }
-    None
+    out
 }
 
 /// Parse settings/config content as JSONC: tolerate a leading UTF-8 BOM plus

@@ -53,16 +53,26 @@ pub fn log_timing(
         return;
     }
 
-    let record = build_timing_record(hook, namespace, event, elapsed_ms, session_id);
-
     let dir = common::metrics_dir();
-    common::append_row(&dir, "hooks.jsonl", &record);
+    record_slow_to(&dir, hook, namespace, event, elapsed_ms, session_id);
+}
+
+pub(crate) fn record_slow_to(
+    metrics_dir: &std::path::Path,
+    hook: &str,
+    namespace: Option<&str>,
+    event: &str,
+    elapsed_ms: u128,
+    session_id: Option<&str>,
+) {
+    let record = build_timing_record(hook, namespace, event, elapsed_ms, session_id);
+    common::append_row(metrics_dir, "hooks.jsonl", &record);
 }
 
 /// The slow-hook threshold in milliseconds. Reads
 /// `CADENCE_HOOK_TIMING_THRESHOLD_MS`; a missing or unparseable value falls back
 /// to [`DEFAULT_THRESHOLD_MS`].
-fn threshold_ms() -> u128 {
+pub(crate) fn threshold_ms() -> u128 {
     std::env::var("CADENCE_HOOK_TIMING_THRESHOLD_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -72,7 +82,7 @@ fn threshold_ms() -> u128 {
 /// True when `elapsed_ms` strictly exceeds `threshold`. Pure — the elapsed value
 /// is passed in so the gate is unit-testable without sleeping. Strict `>` so a
 /// hook landing exactly on the threshold is *not* logged.
-fn over_threshold(elapsed_ms: u128, threshold: u128) -> bool {
+pub(crate) fn over_threshold(elapsed_ms: u128, threshold: u128) -> bool {
     elapsed_ms > threshold
 }
 

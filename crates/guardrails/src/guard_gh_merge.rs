@@ -41,9 +41,11 @@ use cadence_hooks_core::time::{now_unix_seconds, rfc3339_unix_seconds};
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use serde::Deserialize;
 
-use crate::bounded_tool::{BoundedGhRunner, run_tool};
+use crate::bounded_tool::run_tool;
 use crate::verify_pr_autoclose::{MergeTarget, merge_target, parse_remote};
-use crate::warn_unreviewed_ready_flip::{QueryRepo, findings_are_open};
+use crate::warn_unreviewed_ready_flip::{
+    QueryRepo, ScopedGhRunner, findings_are_open, session_cwd,
+};
 
 /// A snapshot older than this is not read as a fact: checks may have gone
 /// green since. The poller runs every 90 seconds by default.
@@ -403,11 +405,11 @@ impl Check for GuardGhMerge {
         let verdict = match parse_snapshot(&stdout, &slug, number) {
             Some(snap) => judge(&snap, match_head.as_deref(), now_unix_seconds(), |head| {
                 let (owner, name) = slug.split_once('/')?;
-                let gh = BoundedGhRunner {
-                    cwd: cwd.into(),
+                let gh = ScopedGhRunner::bounded(
+                    session_cwd(input).into(),
                     // forgectl reads github.com only, so ask the same server.
-                    env: vec![("GH_HOST".into(), "github.com".into())],
-                };
+                    vec![("GH_HOST".into(), "github.com".into())],
+                );
                 let repo = QueryRepo::Named {
                     owner: owner.into(),
                     name: name.into(),

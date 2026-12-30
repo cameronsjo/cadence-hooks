@@ -172,6 +172,20 @@ impl CheckPlan {
     pub fn event(&self) -> HookEvent {
         self.event
     }
+
+    /// Whether an unparseable JSON payload must block (exit 2) while this
+    /// check is armed.
+    pub fn fails_closed_on_parse_error(&self) -> bool {
+        self.check.fails_closed_on_parse_error()
+    }
+}
+
+/// Output captured from an in-process hook or group run (used by `antigravity`).
+#[derive(Debug, Default)]
+pub(crate) struct InProcessOutput {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 /// A [`Logger`] run as a group member. A group parses one [`HookInput`], so
@@ -235,12 +249,13 @@ pub fn run_logged_plan(plan: CheckPlan, hook: Option<&str>) -> ! {
     // Hoisted above the stdin parse so both the parse-failure arm and the
     // decided-result arm below can record against the same canonical name.
     let hook_name = hook.unwrap_or_else(|| plan.check.name());
-    let (input, expanded_inputs) = parse_or_exit(&[hook_name]);
+    let fail_closed = plan.fails_closed_on_parse_error();
+    let (input, expanded_inputs) = parse_or_exit(&[hook_name], fail_closed);
     let normalized_inputs = expanded_inputs
         .as_deref()
         .unwrap_or(std::slice::from_ref(&input));
     let rewake = crate::registry::is_async_rewake(hook_name);
-    match decide_member(&plan, hook_name, &input, normalized_inputs, started) {
+    match decide_member(&plan, hook_name, &input, normalized_inputs, started, None) {
         MemberVerdict::Silent => process::exit(Outcome::Allow.code()),
         // An async-rewake hook wakes Claude on exit 2 and on nothing else, so
         // its own fault exits 0: the panic row is already written, and a
@@ -267,6 +282,241 @@ pub fn run_logged_plan(plan: CheckPlan, hook: Option<&str>) -> ! {
         // it keeps the louder exit.
         MemberVerdict::Panicked => process::exit(1),
         MemberVerdict::Emit(result, event) => emit_and_exit(&result, event),
+    }
+}
+
+/// Run a single `<namespace> <hook>` invocation in-process against `payload`,
+/// mirroring `main` + [`run_logged_plan`] / [`run_logged_logger`] without
+/// spawning a child `cadence-hooks` process.
+pub(crate) fn run_single_in_process(
+    namespace: &str,
+    hook: &str,
+    payload: &[u8],
+) -> InProcessOutput {
+    use cadence_hooks_core::bypass::{self, BypassState};
+
+    if bypass::bypass_engaged() && !crate::is_bypass_exempt(Some(namespace), Some(hook)) {
+        let label = format!("{namespace} {hook}");
+        crate::record_global_gate(
+            cadence_hooks_core::BypassKind::GlobalBypass,
+            "CADENCE_BYPASS=1",
+            Some(&label),
+        );
+        return InProcessOutput {
+            code: 0,
+            stdout: String::new(),
+            stderr: "⚠️  cadence-hooks: all enforcement bypassed (CADENCE_BYPASS=1)\n".to_string(),
+        };
+    }
+
+    let Some(cmd) = crate::parse_plain_hook_command(namespace, hook) else {
+        return InProcessOutput {
+            code: 1,
+            stdout: String::new(),
+            stderr: format!("cadence-hooks: '{namespace}/{hook}' is not a known hook.\n"),
+        };
+    };
+    let canonical_hook = crate::hook_name(&cmd);
+    // Attribute panics inside single-hook in-process runs (such as Antigravity
+    // single-member dispatch) to the running hook rather than argv.
+    struct CurrentHookGuard(Option<(&'static str, &'static str)>);
+    impl Drop for CurrentHookGuard {
+        fn drop(&mut self) {
+            crate::CURRENT_HOOK.with(|current| current.set(self.0));
+        }
+    }
+    let _current_hook = canonical_hook.map(|name| {
+        let ns = crate::registry::namespace_of(name).unwrap_or("unknown");
+        let prev = crate::CURRENT_HOOK.with(|current| current.replace(Some((ns, name))));
+        CurrentHookGuard(prev)
+    });
+    let mut pre_stderr = String::new();
+
+    if let Some(name) = canonical_hook {
+        match bypass::resolve(name) {
+            BypassState::Disabled => {
+                crate::record_global_gate(
+                    cadence_hooks_core::BypassKind::GlobalDisable,
+                    "CADENCE_DISABLE",
+                    Some(name),
+                );
+                return InProcessOutput {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: format!("⚠️  cadence-hooks: '{name}' disabled via CADENCE_DISABLE\n"),
+                };
+            }
+            BypassState::DisableRefused => {
+                pre_stderr.push_str(&format!(
+                    "⚠️  cadence-hooks: refusing to disable protected guard '{name}' \
+                     via CADENCE_DISABLE (it still runs). Use CADENCE_BYPASS=1 for a \
+                     blanket maintenance bypass.\n"
+                ));
+            }
+            BypassState::Bypassed => {
+                pre_stderr.push_str(&format!(
+                    "⚠️  cadence-hooks: '{name}' is exempt from CADENCE_BYPASS by argv but is \
+                     not in bypass::BYPASS_EXEMPT_HOOKS — running it anyway. The two lists \
+                     disagree; fix them so this notice stops.\n"
+                ));
+            }
+            BypassState::Enforced => {}
+        }
+        match crate::registry::remote_gate(name, cadence_hooks_core::remote::is_remote()) {
+            None | Some(crate::registry::RemotePolicy::Run) => {}
+            Some(crate::registry::RemotePolicy::SelfDisable) => {
+                return InProcessOutput {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: pre_stderr,
+                };
+            }
+            Some(crate::registry::RemotePolicy::BlockWithReason(reason)) => {
+                pre_stderr.push_str(&format!(
+                    "cadence-hooks: {name} is blocked in cloud sessions: {reason}\n"
+                ));
+                return InProcessOutput {
+                    code: 2,
+                    stdout: String::new(),
+                    stderr: pre_stderr,
+                };
+            }
+        }
+    }
+
+    if let Some(plan) = crate::check_plan(&cmd) {
+        return run_logged_plan_bytes(plan, canonical_hook, payload, pre_stderr);
+    }
+    if let Some(logger) = crate::standalone_logger(&cmd) {
+        return run_logged_logger_bytes(logger.as_ref(), canonical_hook, payload, pre_stderr);
+    }
+    InProcessOutput {
+        code: 1,
+        stdout: String::new(),
+        stderr: pre_stderr,
+    }
+}
+
+fn run_logged_plan_bytes(
+    plan: CheckPlan,
+    hook: Option<&str>,
+    payload: &[u8],
+    mut stderr: String,
+) -> InProcessOutput {
+    let started = Instant::now();
+    cadence_hooks_core::deadline::arm();
+    let hook_name = hook.unwrap_or_else(|| plan.check.name());
+    let fail_closed = plan.fails_closed_on_parse_error();
+    let (input, expanded_inputs) = match parse_payload_bytes(payload, &[hook_name], fail_closed) {
+        Ok(parsed) => parsed,
+        Err(mut early) => {
+            if !stderr.is_empty() {
+                stderr.push_str(&early.stderr);
+                early.stderr = stderr;
+            }
+            return early;
+        }
+    };
+    let normalized_inputs = expanded_inputs
+        .as_deref()
+        .unwrap_or(std::slice::from_ref(&input));
+    let rewake = crate::registry::is_async_rewake(hook_name);
+    match decide_member(&plan, hook_name, &input, normalized_inputs, started, None) {
+        MemberVerdict::Silent => InProcessOutput {
+            code: Outcome::Allow.code(),
+            stdout: String::new(),
+            stderr,
+        },
+        MemberVerdict::Panicked if rewake => InProcessOutput {
+            code: 0,
+            stdout: String::new(),
+            stderr,
+        },
+        MemberVerdict::Emit(result, _) if rewake => {
+            let (err, code) = rewake_output(&result);
+            if let Some(err) = err {
+                stderr.push_str(&err);
+            }
+            InProcessOutput {
+                code,
+                stdout: String::new(),
+                stderr,
+            }
+        }
+        MemberVerdict::Panicked => InProcessOutput {
+            code: 1,
+            stdout: String::new(),
+            stderr,
+        },
+        MemberVerdict::Emit(result, event) => {
+            let (out, err, code) = cadence_hooks_core::render_result_with_code(&result, event);
+            if let Some(err) = err {
+                stderr.push_str(&err);
+            }
+            InProcessOutput {
+                code,
+                stdout: out.unwrap_or_default(),
+                stderr,
+            }
+        }
+    }
+}
+
+fn run_logged_logger_bytes(
+    logger: &dyn Logger,
+    hook: Option<&str>,
+    payload: &[u8],
+    stderr: String,
+) -> InProcessOutput {
+    let started = Instant::now();
+    cadence_hooks_core::deadline::arm();
+    let namespace = crate::registry::namespace_of(hook.unwrap_or(""));
+    let mut session_id: Option<String> = None;
+    match MetricsInput::from_slice(payload) {
+        Ok(input) => {
+            session_id = input.session_id.clone();
+            let _session_guard = SessionIdGuard::arm(session_id.as_deref());
+            log_schema_drift(
+                &input.schema_drift,
+                input.tool_name.as_deref(),
+                namespace,
+                hook,
+                session_id.as_deref(),
+            );
+            let _guard = PanicGuard::arm();
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                test_panic_trigger();
+                logger.run(&input)
+            }));
+        }
+        Err(e) => {
+            cadence_hooks_metrics::log_failopen(
+                "parse",
+                namespace,
+                hook,
+                env!("CARGO_PKG_VERSION"),
+                Some(&e),
+                None,
+            );
+        }
+    }
+    log_deadline_degradation(
+        hook.unwrap_or("unknown"),
+        namespace,
+        false,
+        session_id.as_deref(),
+    );
+    cadence_hooks_metrics::log_timing(
+        hook.unwrap_or("unknown"),
+        namespace,
+        "logger",
+        started.elapsed().as_millis(),
+        session_id.as_deref(),
+    );
+    InProcessOutput {
+        code: 0,
+        stdout: String::new(),
+        stderr,
     }
 }
 
@@ -307,13 +557,17 @@ const UNENUMERABLE_PATCH_MESSAGE: &str = "cadence-hooks: blocked because securit
 targets could not be enumerated. Review the patch and retry with a parseable operation, or apply \
 it yourself.";
 
-/// Block a payload no guard could judge: `message` on stderr, then the batch
-/// line every PreToolUse block carries (#1792), and exit 2.
-///
-/// The event is the payload's own when this binary models it, else the first
-/// hook's registered one: a payload that did not parse names no event.
-fn block_unjudged(message: &str, hook_names: &[&str], payload_event: Option<&str>) -> ! {
-    eprintln!("{message}");
+/// Format a block response for a payload no guard could judge: `message` on
+/// stderr, then the batch line every PreToolUse block carries (#1792), and
+/// exit code 2.
+fn format_unjudged_block(
+    mut stderr: String,
+    message: &str,
+    hook_names: &[&str],
+    payload_event: Option<&str>,
+) -> InProcessOutput {
+    stderr.push_str(message);
+    stderr.push('\n');
     let event = payload_event.and_then(HookEvent::from_name).or_else(|| {
         let first = hook_names.first()?;
         crate::registry::HOOKS
@@ -322,32 +576,81 @@ fn block_unjudged(message: &str, hook_names: &[&str], payload_event: Option<&str
             .event()
     });
     if event == Some(HookEvent::PreToolUse) {
-        eprintln!("{}", cadence_hooks_core::BATCH_NOTE);
+        stderr.push_str(cadence_hooks_core::BATCH_NOTE);
+        stderr.push('\n');
     }
-    process::exit(2);
+    InProcessOutput {
+        code: 2,
+        stdout: String::new(),
+        stderr,
+    }
 }
 
 /// Parse the stdin payload once and normalize it, or exit.
+fn parse_or_exit(
+    hook_names: &[&str],
+    fail_closed_on_parse_error: bool,
+) -> (HookInput, Option<Vec<HookInput>>) {
+    use std::io::Read as _;
+    let mut raw = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut raw) {
+        let msg = format!("Failed to read stdin: {e}");
+        eprintln!("cadence-hooks: {msg}");
+        for hook_name in hook_names {
+            cadence_hooks_metrics::log_failopen(
+                "parse",
+                crate::registry::namespace_of(hook_name),
+                Some(hook_name),
+                env!("CARGO_PKG_VERSION"),
+                Some(&msg),
+                None,
+            );
+        }
+        if fail_closed_on_parse_error {
+            let out = format_unjudged_block(
+                String::new(),
+                "BLOCKED: obsidian-vault-git-guard could not parse hook input JSON while a \
+                 vault is configured. Retry with a valid hook JSON payload.",
+                hook_names,
+                None,
+            );
+            eprint!("{}", out.stderr);
+            process::exit(out.code);
+        }
+        process::exit(0);
+    }
+    match parse_payload_bytes(&raw, hook_names, fail_closed_on_parse_error) {
+        Ok(parsed) => parsed,
+        Err(out) => {
+            if !out.stderr.is_empty() {
+                eprint!("{}", out.stderr);
+            }
+            process::exit(out.code);
+        }
+    }
+}
+
+/// Parse `raw` payload bytes once and normalize them, or return the exit/stderr
+/// [`InProcessOutput`] to emit.
 ///
 /// A parse or normalization failure is recorded against **every** hook in
 /// `hook_names` (one for a standalone hook, one per member for a `group`), so
 /// the failopen ledger counts exactly what separate processes would have
-/// counted. The fail-closed arm fires when any of them is security-critical:
-/// a separate process for that hook would have blocked, and a group must not
-/// be a way around that.
-fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
-    let mut input = match HookInput::from_stdin_detailed() {
+/// counted. The fail-closed arm fires when any of them is security-critical
+/// (for unenumerable patches / nesting depth) or explicitly fails closed on
+/// malformed JSON when armed (`obsidian/vault-git-guard` with a configured vault).
+fn parse_payload_bytes(
+    raw: &[u8],
+    hook_names: &[&str],
+    fail_closed_on_parse_error: bool,
+) -> Result<(HookInput, Option<Vec<HookInput>>), InProcessOutput> {
+    let mut input = match HookInput::from_slice_detailed(raw) {
         Ok(input) => input,
         Err(e) => {
             let unenumerable_patch = e.patch_targets_unenumerable;
             let nesting_depth_exceeded = e.nesting_depth_exceeded;
             let e = e.message;
-            eprintln!("cadence-hooks: {e}");
-            // `e` is this binary's own message: the error kind, line, column,
-            // and payload byte length only, built in `json_parse_failure`
-            // (crates/core/src/lib.rs) and never from serde's `Display`, which
-            // quotes the offending value. Recording it keeps the no-payload
-            // posture (cameronsjo/cadence-hooks#959).
+            let stderr = format!("cadence-hooks: {e}\n");
             for hook_name in hook_names {
                 cadence_hooks_metrics::log_failopen(
                     "parse",
@@ -358,31 +661,40 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                     None,
                 );
             }
-            // Fail CLOSED on a security-critical hook for two specific parse
-            // failures where the guard cannot inspect the operation:
-            // 1. An `apply_patch` body whose targets could not be enumerated.
-            // 2. A payload whose JSON nesting exceeded the parser's depth limit
-            //    (cameronsjo/cadence-hooks#1624).
-            // Ordinary malformed JSON still fails open (ADR-0001), and
-            // non-critical hooks fail open on all parse failures.
             if unenumerable_patch && any_security_critical(hook_names) {
-                block_unjudged(UNENUMERABLE_PATCH_MESSAGE, hook_names, None);
+                return Err(format_unjudged_block(
+                    stderr,
+                    UNENUMERABLE_PATCH_MESSAGE,
+                    hook_names,
+                    None,
+                ));
             }
             if nesting_depth_exceeded && any_security_critical(hook_names) {
-                block_unjudged(
+                return Err(format_unjudged_block(
+                    stderr,
                     "cadence-hooks: blocked because hook input JSON exceeded the \
                      nesting depth limit and could not be inspected by a \
                      security-critical guard. Retry with a shallower payload.",
                     hook_names,
                     None,
-                );
+                ));
             }
-            process::exit(0);
+            if fail_closed_on_parse_error {
+                return Err(format_unjudged_block(
+                    stderr,
+                    "BLOCKED: obsidian-vault-git-guard could not parse hook input JSON while a \
+                     vault is configured. Retry with a valid hook JSON payload.",
+                    hook_names,
+                    None,
+                ));
+            }
+            return Err(InProcessOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr,
+            });
         }
     };
-    // One payload, one set of drift rows: a `group` fan-out shares the parse,
-    // so the rows are attributed to its first member rather than repeated per
-    // member.
     if let Some(first) = hook_names.first() {
         log_schema_drift(
             &input.schema_drift,
@@ -392,17 +704,8 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
             input.session_id(),
         );
     }
-    // A payload whose operation-bearing field is present but unreadable (a
-    // `command` array, a numeric `file_path`) must not read as "no command"
-    // and allow (cadence-hooks#1087). Not an ADR-0001 case: the guard has no
-    // bug, the input is partly unreadable, so a security-critical guard cannot
-    // prove the operation safe and says so — the same reasoning as the
-    // unenumerable-patch arm below. Non-critical hooks run on the salvaged
-    // input, which still carries every field that did parse.
     let unreadable = input.unreadable_operation_fields();
     if !unreadable.is_empty() && any_security_critical(hook_names) {
-        // Static field names only (`core::TOOL_INPUT_KEYS`), never values, so
-        // the row keeps the ledger's no-payload posture.
         let fields = unreadable.join(", ");
         for hook_name in hook_names {
             cadence_hooks_metrics::log_failopen(
@@ -414,11 +717,12 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                 input.session_id(),
             );
         }
-        block_unjudged(
+        return Err(format_unjudged_block(
+            String::new(),
             &unreadable_operation_message(&unreadable),
             hook_names,
             input.hook_event_name.as_deref(),
-        );
+        ));
     }
     let mut expanded_inputs = match input.normalized_inputs_if_expanded() {
         Ok(inputs) => inputs,
@@ -433,47 +737,29 @@ fn parse_or_exit(hook_names: &[&str]) -> (HookInput, Option<Vec<HookInput>>) {
                     input.session_id(),
                 );
             }
-            // The diagnostic names why normalization gave up without ever
-            // echoing the patch body — `error` is this binary's own message and
-            // every `patch::parse` error is a static string.
-            eprintln!("cadence-hooks: {error}");
-            // Fail CLOSED on a security-critical hook, unconditionally.
-            //
-            // This arm used to be gated on the Codex harness, but that gate was
-            // never really a gate: the only payload that reaches it carries
-            // `tool_name: "apply_patch"`, which armed the harness sniff by
-            // itself, so it fired with no env var set. Retiring the harness
-            // (#1040) therefore silently turned a live fail-closed path into a
-            // fail-open one — caught by an Opus review's old-vs-new differential,
-            // not by the suite.
-            //
-            // `patch.rs` and the guards that consume it were retained
-            // deliberately, so the route keeps its partner. The asymmetry the
-            // original design warned about — normalization unconditional,
-            // hardening conditional — is the exact shape being avoided here.
-            //
-            // Not an ADR-0001 violation: that rule protects the user from a
-            // guard's OWN failure. This is the input being unparseable, so the
-            // guard cannot prove the operation safe and says so.
+            let stderr = format!("cadence-hooks: {error}\n");
             if any_security_critical(hook_names) {
-                block_unjudged(
+                return Err(format_unjudged_block(
+                    stderr,
                     UNENUMERABLE_PATCH_MESSAGE,
                     hook_names,
                     input.hook_event_name.as_deref(),
-                );
+                ));
             }
-            process::exit(0);
+            return Err(InProcessOutput {
+                code: 0,
+                stdout: String::new(),
+                stderr,
+            });
         }
     };
-    // Resolve literal directory variables once up front so `group` members
-    // don't repeat the scan per check.
     input.resolve_dir_variables_in_place();
     if let Some(inputs) = expanded_inputs.as_mut() {
         for item in inputs {
             item.resolve_dir_variables_in_place();
         }
     }
-    (input, expanded_inputs)
+    Ok((input, expanded_inputs))
 }
 
 /// The block message for a payload whose operation could not be read
@@ -499,10 +785,11 @@ fn decide_member(
     input: &HookInput,
     normalized_inputs: &[HookInput],
     started: Instant,
+    batch: Option<&cadence_hooks_metrics::BatchTelemetry>,
 ) -> MemberVerdict {
     let event = plan.event;
     if plan.logger {
-        return decide_logger_member(plan, hook_name, input, started);
+        return decide_logger_member(plan, hook_name, input, started, batch);
     }
     // A panicking check must not skip the telemetry writes or reach the user as
     // a hard exit. `PANIC_GUARDED` tells the global panic hook (src/main.rs) to
@@ -518,19 +805,27 @@ fn decide_member(
     // panic stopped nothing, so it always passes `false`.
     let _session_guard = SessionIdGuard::arm(input.session_id());
     let emit_telemetry_tail = |enforced: bool| {
-        log_deadline_degradation(
-            hook_name,
-            crate::registry::namespace_of(hook_name),
-            enforced,
-            input.session_id(),
-        );
-        cadence_hooks_metrics::log_timing(
-            hook_name,
-            crate::registry::namespace_of(hook_name),
-            event.name(),
-            started.elapsed().as_millis(),
-            input.session_id(),
-        );
+        let namespace = crate::registry::namespace_of(hook_name);
+        log_deadline_degradation(hook_name, namespace, enforced, input.session_id());
+        let elapsed_ms = started.elapsed().as_millis();
+        match batch {
+            Some(b) => {
+                b.record_timing(
+                    hook_name,
+                    namespace,
+                    event.name(),
+                    elapsed_ms,
+                    input.session_id(),
+                );
+            }
+            None => cadence_hooks_metrics::log_timing(
+                hook_name,
+                namespace,
+                event.name(),
+                elapsed_ms,
+                input.session_id(),
+            ),
+        }
     };
     let decided = {
         let _guard = PanicGuard::arm();
@@ -593,19 +888,35 @@ fn decide_member(
             // record that a guardrail was stepped outside of.
             let fire =
                 cadence_hooks_metrics::log_denial(hook_name, event, input, &outcomes, result.rule);
-            // Settle the fires this call answers, then follow this one (#1602).
-            cadence_hooks_metrics::guard_outcome::observe(hook_name, event, input, fire.as_ref());
-            if result.outcome == Outcome::Allow {
-                cadence_hooks_metrics::allow_counts::record(hook_name);
+            match batch {
+                Some(b) => {
+                    b.observe_guard_outcome(hook_name, event, input, fire.as_ref());
+                    if result.outcome == Outcome::Allow {
+                        b.record_allow(hook_name);
+                    }
+                    b.observe_block_verdict(hook_name, input, result.outcome, !bypasses.is_empty());
+                }
+                None => {
+                    // Settle the fires this call answers, then follow this one (#1602).
+                    cadence_hooks_metrics::guard_outcome::observe(
+                        hook_name,
+                        event,
+                        input,
+                        fire.as_ref(),
+                    );
+                    if result.outcome == Outcome::Allow {
+                        cadence_hooks_metrics::allow_counts::record(hook_name);
+                    }
+                    // Settle or open this hook's pending block, so a later run can say
+                    // whether the block was a catch or a false alarm (#1737).
+                    cadence_hooks_metrics::block_verdict::observe(
+                        hook_name,
+                        input,
+                        result.outcome,
+                        !bypasses.is_empty(),
+                    );
+                }
             }
-            // Settle or open this hook's pending block, so a later run can say
-            // whether the block was a catch or a false alarm (#1737).
-            cadence_hooks_metrics::block_verdict::observe(
-                hook_name,
-                input,
-                result.outcome,
-                !bypasses.is_empty(),
-            );
             for provenance in &bypasses {
                 cadence_hooks_metrics::log_bypass(cadence_hooks_metrics::BypassEvent::used(
                     hook_name, input, provenance,
@@ -637,6 +948,7 @@ fn decide_logger_member(
     hook_name: &str,
     input: &HookInput,
     started: Instant,
+    batch: Option<&cadence_hooks_metrics::BatchTelemetry>,
 ) -> MemberVerdict {
     let _session_guard = SessionIdGuard::arm(input.session_id());
     let ran = {
@@ -648,13 +960,23 @@ fn decide_logger_member(
     };
     let namespace = crate::registry::namespace_of(hook_name);
     log_deadline_degradation(hook_name, namespace, false, input.session_id());
-    cadence_hooks_metrics::log_timing(
-        hook_name,
-        namespace,
-        "logger",
-        started.elapsed().as_millis(),
-        input.session_id(),
-    );
+    let elapsed_ms = started.elapsed().as_millis();
+    match batch {
+        Some(b) => b.record_timing(
+            hook_name,
+            namespace,
+            "logger",
+            elapsed_ms,
+            input.session_id(),
+        ),
+        None => cadence_hooks_metrics::log_timing(
+            hook_name,
+            namespace,
+            "logger",
+            elapsed_ms,
+            input.session_id(),
+        ),
+    }
     match ran {
         Ok(_) => MemberVerdict::Silent,
         Err(_) => MemberVerdict::Panicked,
@@ -792,13 +1114,71 @@ fn test_group_stall() {
 /// `notices` are problems found while resolving the members (an unknown hook,
 /// a duplicate). They ride the merged output so they stay visible.
 pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
+    use std::io::Read as _;
+    guard_interactive_terminal("group", members.first().map(|m| m.plan.event), None);
+    let mut raw = Vec::new();
+    if let Err(e) = std::io::stdin().read_to_end(&mut raw) {
+        let names: Vec<&'static str> = members.iter().map(|m| m.hook).collect();
+        let fail_closed = members.iter().any(|m| m.plan.fails_closed_on_parse_error());
+        let msg = format!("Failed to read stdin: {e}");
+        eprintln!("cadence-hooks: {msg}");
+        for hook_name in &names {
+            cadence_hooks_metrics::log_failopen(
+                "parse",
+                crate::registry::namespace_of(hook_name),
+                Some(hook_name),
+                env!("CARGO_PKG_VERSION"),
+                Some(&msg),
+                None,
+            );
+        }
+        if fail_closed {
+            let out = format_unjudged_block(
+                String::new(),
+                "BLOCKED: obsidian-vault-git-guard could not parse hook input JSON while a \
+                 vault is configured. Retry with a valid hook JSON payload.",
+                &names,
+                None,
+            );
+            eprint!("{}", out.stderr);
+            process::exit(out.code);
+        }
+        process::exit(0);
+    }
+    let output = run_logged_group_bytes(members, notices, &raw, String::new());
+    if !output.stdout.is_empty() {
+        cadence_hooks_core::outln!("{}", output.stdout);
+    }
+    if !output.stderr.is_empty() {
+        eprint!("{}", output.stderr);
+    }
+    process::exit(output.code);
+}
+
+/// Shared core of [`run_logged_group`] and `group::run_in_process`: executes a
+/// resolved `group` against `raw` payload bytes and returns the merged output.
+pub(crate) fn run_logged_group_bytes(
+    members: Vec<GroupMember>,
+    notices: Vec<String>,
+    raw: &[u8],
+    mut pre_stderr: String,
+) -> InProcessOutput {
     let started = Instant::now();
     // Share `find_git_root`, `GitState::resolve`, and `.claude/cadence.json`
     // lookups across all members of this single-shot group process.
     cadence_hooks_core::repo_cache::enable();
-    guard_interactive_terminal("group", members.first().map(|m| m.plan.event), None);
     let names: Vec<&'static str> = members.iter().map(|m| m.hook).collect();
-    let (input, expanded_inputs) = parse_or_exit(&names);
+    let fail_closed = members.iter().any(|m| m.plan.fails_closed_on_parse_error());
+    let (input, expanded_inputs) = match parse_payload_bytes(raw, &names, fail_closed) {
+        Ok(parsed) => parsed,
+        Err(mut early) => {
+            if !pre_stderr.is_empty() {
+                pre_stderr.push_str(&early.stderr);
+                early.stderr = pre_stderr;
+            }
+            return early;
+        }
+    };
     let mut degraded = notices;
     let payload_event = input.hook_event_name.as_deref();
     let members: Vec<GroupMember> = members
@@ -825,6 +1205,7 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
                 .first()
                 .map_or(HookEvent::PreToolUse, |m| m.plan.event)
         });
+    let batch = Arc::new(cadence_hooks_metrics::BatchTelemetry::new(&input));
     let shared = Arc::new((input, expanded_inputs));
     let mut verdicts: Vec<Option<MemberVerdict>> = names.iter().map(|_| None).collect();
 
@@ -846,6 +1227,7 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
         }
         let tx = tx.clone();
         let thread_shared = Arc::clone(&shared);
+        let thread_batch = Arc::clone(&batch);
         let hook = member.hook;
         let spawned = std::thread::Builder::new()
             .name(format!("group:{hook}"))
@@ -866,7 +1248,14 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
                     let normalized = expanded_inputs
                         .as_deref()
                         .unwrap_or(std::slice::from_ref(input));
-                    decide_member(&member.plan, hook, input, normalized, Instant::now())
+                    decide_member(
+                        &member.plan,
+                        hook,
+                        input,
+                        normalized,
+                        Instant::now(),
+                        Some(&thread_batch),
+                    )
                 }))
                 .unwrap_or(MemberVerdict::Panicked);
                 let _ = tx.send((index, verdict));
@@ -899,7 +1288,14 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
             let _guard = PanicGuard::arm();
             let verdict = catch_unwind(AssertUnwindSafe(|| {
                 cadence_hooks_core::deadline::arm();
-                decide_member(&member.plan, hook, input, normalized, Instant::now())
+                decide_member(
+                    &member.plan,
+                    hook,
+                    input,
+                    normalized,
+                    Instant::now(),
+                    Some(&batch),
+                )
             }))
             .unwrap_or(MemberVerdict::Panicked);
             crate::CURRENT_HOOK.with(|current| current.set(prev));
@@ -918,6 +1314,8 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
             }
         }
     }
+
+    batch.flush(shared.0.session_id());
 
     let mut decided: Vec<CheckResult> = Vec::new();
     for (hook, verdict) in names.iter().zip(verdicts) {
@@ -939,13 +1337,14 @@ pub fn run_logged_group(members: Vec<GroupMember>, notices: Vec<String>) -> ! {
         }
     }
     let output = merge_group_output(event, &decided, &degraded);
-    if let Some(out) = output.stdout {
-        cadence_hooks_core::outln!("{out}");
-    }
     if let Some(err) = output.stderr {
-        eprint!("{err}");
+        pre_stderr.push_str(&err);
     }
-    process::exit(output.code);
+    InProcessOutput {
+        code: output.code,
+        stdout: output.stdout.unwrap_or_default(),
+        stderr: pre_stderr,
+    }
 }
 
 /// A `failopen.jsonl` row for a group member that produced no decision.
@@ -1925,26 +2324,28 @@ mod tests {
     fn dedupe_suppresses_a_repeat_nudge() {
         let tmp = tempfile::tempdir().unwrap();
         cadence_hooks_core::test_builders::with_marker_dir(tmp.path(), || {
-            let input = fanout_input("git push");
-            let nudge = CheckResult::nudge("mind the overshare");
+            cadence_hooks_core::markers::with_test_dedupe_hook("warn-overshare", || {
+                let input = fanout_input("git push");
+                let nudge = CheckResult::nudge("mind the overshare");
 
-            assert!(
-                claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"),
-                "the first process of the fan-out must emit"
-            );
-            assert!(
-                !claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"),
-                "a second identical registration must stay silent"
-            );
-            assert!(
-                claim_emission(
-                    &CheckResult::nudge("a different advisory"),
-                    &input,
-                    HookEvent::PreToolUse,
-                    "warn-overshare"
-                ),
-                "a genuinely different message is different information and must reach the operator"
-            );
+                assert!(
+                    claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"),
+                    "the first process of the fan-out must emit"
+                );
+                assert!(
+                    !claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"),
+                    "a second identical registration must stay silent"
+                );
+                assert!(
+                    claim_emission(
+                        &CheckResult::nudge("a different advisory"),
+                        &input,
+                        HookEvent::PreToolUse,
+                        "warn-overshare"
+                    ),
+                    "a genuinely different message is different information and must reach the operator"
+                );
+            });
         });
     }
 
@@ -1952,28 +2353,30 @@ mod tests {
     fn dedupe_never_suppresses_a_block() {
         let tmp = tempfile::tempdir().unwrap();
         cadence_hooks_core::test_builders::with_marker_dir(tmp.path(), || {
-            let input = fanout_input("git push --force origin main");
-            let block = CheckResult::block("blocked");
-            let ask = CheckResult {
-                outcome: Outcome::Ask,
-                message: Some("confirm?".to_string()),
-                block_metadata: None,
-                bypass: None,
-                updated_tool_output: None,
-                system_message: None,
-                rule: None,
-            };
+            cadence_hooks_core::markers::with_test_dedupe_hook("git-safety", || {
+                let input = fanout_input("git push --force origin main");
+                let block = CheckResult::block("blocked");
+                let ask = CheckResult {
+                    outcome: Outcome::Ask,
+                    message: Some("confirm?".to_string()),
+                    block_metadata: None,
+                    bypass: None,
+                    updated_tool_output: None,
+                    system_message: None,
+                    rule: None,
+                };
 
-            for _ in 0..3 {
-                assert!(
-                    claim_emission(&block, &input, HookEvent::PreToolUse, "git-safety"),
-                    "an enforcement message must never be deduped away"
-                );
-                assert!(
-                    claim_emission(&ask, &input, HookEvent::PreToolUse, "git-safety"),
-                    "an Ask gates the operator and must always carry its reason"
-                );
-            }
+                for _ in 0..3 {
+                    assert!(
+                        claim_emission(&block, &input, HookEvent::PreToolUse, "git-safety"),
+                        "an enforcement message must never be deduped away"
+                    );
+                    assert!(
+                        claim_emission(&ask, &input, HookEvent::PreToolUse, "git-safety"),
+                        "an Ask gates the operator and must always carry its reason"
+                    );
+                }
+            });
         });
     }
 
@@ -1988,17 +2391,22 @@ mod tests {
     fn dedupe_collapses_a_multi_command_fan_out_to_one_emission() {
         let tmp = tempfile::tempdir().unwrap();
         cadence_hooks_core::test_builders::with_marker_dir(tmp.path(), || {
-            let input = fanout_input("git commit -m 'ship it' && git push && gh pr create --fill");
-            let nudge = CheckResult::nudge("possible overshare in the outgoing content");
+            cadence_hooks_core::markers::with_test_dedupe_hook("warn-overshare", || {
+                let input =
+                    fanout_input("git commit -m 'ship it' && git push && gh pr create --fill");
+                let nudge = CheckResult::nudge("possible overshare in the outgoing content");
 
-            let emissions = (0..3)
-                .filter(|_| claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"))
-                .count();
+                let emissions = (0..3)
+                    .filter(|_| {
+                        claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare")
+                    })
+                    .count();
 
-            assert_eq!(
-                emissions, 1,
-                "three overlapping registrations of one tool event must nudge once"
-            );
+                assert_eq!(
+                    emissions, 1,
+                    "three overlapping registrations of one tool event must nudge once"
+                );
+            });
         });
     }
 
@@ -2013,30 +2421,32 @@ mod tests {
     fn non_allowlisted_hook_is_never_gated() {
         let tmp = tempfile::tempdir().unwrap();
         cadence_hooks_core::test_builders::with_marker_dir(tmp.path(), || {
-            let input = fanout_input("irrelevant — the payload is identical either way");
-            let nudge = CheckResult::nudge("that answer set looks empty");
+            cadence_hooks_core::markers::with_test_dedupe_hook("warn-overshare", || {
+                let input = fanout_input("irrelevant — the payload is identical either way");
+                let nudge = CheckResult::nudge("that answer set looks empty");
 
-            for _ in 0..5 {
+                for _ in 0..5 {
+                    assert!(
+                        claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-empty-answers"),
+                        "a hook outside DEDUPE_ELIGIBLE_HOOKS must never be suppressed, \
+                         however identical the event looks"
+                    );
+                }
+
+                // Positive control: the same identical repeat IS collapsed for an
+                // allowlisted hook, so the assertion above proves the allowlist and
+                // not a dead gate.
+                assert!(claim_emission(
+                    &nudge,
+                    &input,
+                    HookEvent::PreToolUse,
+                    "warn-overshare"
+                ));
                 assert!(
-                    claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-empty-answers"),
-                    "a hook outside DEDUPE_ELIGIBLE_HOOKS must never be suppressed, \
-                     however identical the event looks"
+                    !claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"),
+                    "the gate must still collapse a real fan-out"
                 );
-            }
-
-            // Positive control: the same identical repeat IS collapsed for an
-            // allowlisted hook, so the assertion above proves the allowlist and
-            // not a dead gate.
-            assert!(claim_emission(
-                &nudge,
-                &input,
-                HookEvent::PreToolUse,
-                "warn-overshare"
-            ));
-            assert!(
-                !claim_emission(&nudge, &input, HookEvent::PreToolUse, "warn-overshare"),
-                "the gate must still collapse a real fan-out"
-            );
+            });
         });
     }
 

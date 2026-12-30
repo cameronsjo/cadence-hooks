@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.152.1] - 2026-12-29
+
+### Fixed
+
+- **`prevent-secret-leaks` warns on more ways to print a variable.** `declare -p API_TOKEN`, `typeset -p`, zsh's `print` and `launchctl getenv` now warn like `echo` and `printenv` do, and so do a bare `set`, `export`, `declare` or `typeset`, which list everything. `declare -x NAME=value` no longer warns, because it only sets the variable.
+- **`prevent-secret-writes` says why it cannot place an edit of a listed file.** An edit in several parts, or of text that appears more than once, was told it adds a secret. The message now asks for each part as its own edit, of text that appears once or with every copy replaced. Pins such as `valkeyPort=`, `HELM_EXTERNAL_SECRETS=` and `MAX_TOKENS=` no longer block. (#1905)
+
 ## [0.152.0] - 2026-12-28
 
 ### Changed

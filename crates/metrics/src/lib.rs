@@ -16,6 +16,8 @@ pub mod common;
 /// `metrics cat`: one ledger's archives, segments and live file as JSONL.
 /// Per-hook, per-day allow counters as the denominator for deny/nudge rates.
 pub mod allow_counts;
+/// Batched per-group telemetry amortizing directory checks, clocks, and writes.
+pub mod batch;
 /// Infer whether a guard's block was a real catch or a false alarm.
 pub mod block_verdict;
 /// USD cost from token totals and a model name.
@@ -94,6 +96,7 @@ pub use common::{
     read_ledger_recent, read_ledger_since, read_ledger_since_tail,
 };
 
+pub use batch::BatchTelemetry;
 pub use log_askuserquestion::LogAskUserQuestion;
 pub use log_bypass::{
     BypassEvent, log_bypass, summarize as summarize_bypasses, summary_line as bypass_summary_line,

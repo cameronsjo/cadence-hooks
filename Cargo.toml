@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "0.152.0"
+version = "0.152.1"
 edition = "2024"
 license-file = "LICENSE"
 authors = ["Cameron Sjo"]
@@ -32,7 +32,7 @@ libc = "0.2"
 # The Windows profile known folder for `paths::account_home` (cadence-hooks#1617):
 # a home a repo env block cannot redirect. Already in the lock file as a
 # transitive dependency (0.61.2).
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
 
 cadence-hooks-core = { path = "crates/core" }
 cadence-hooks-cadence = { path = "crates/cadence" }

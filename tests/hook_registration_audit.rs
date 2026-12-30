@@ -226,6 +226,10 @@ struct HookRef {
     matcher: String,
     /// Whether this hook has an `if` filter
     has_if_filter: bool,
+    /// True when this ref rides inside a `group` entry that already contains at
+    /// least one [`INTENTIONAL_UNFILTERED_BASH_HOOKS`] anchor, so adding it
+    /// spawns zero extra processes on Bash calls.
+    shares_unfiltered_group_anchor: bool,
     /// The hook event type from hooks.json (e.g., "PreToolUse", "PostToolUse")
     event_type: String,
     /// Which matcher block inside `event_type` this hook was declared in.
@@ -383,25 +387,8 @@ const PENDING_UNFILTERED_BASH_HOOKS: &[(&str, &str)] = &[];
 /// developer's working tree, whose freshness varies, so pinning exact
 /// multiplicities would fail on checkout drift rather than on real drift.
 const KNOWN_DUPLICATE_REGISTRATIONS: &[&str] = &[
-    "cadence redact-external-content",
-    "cadence warn-overshare",
-    // Wired as three single-rule `if:` entries: a filter can miss a variable set
-    // in front of the command, so the program names have their own.
-    "guardrails guard-oauth-token",
-    "guardrails guard-op-vault-scan",
-    "guardrails verify-pr-autoclose",
-    "guardrails warn-branch-base",
-    "guardrails warn-issue-tracker",
-    // Wired as two single-rule `if:` entries (`Bash(glab *)`, `Bash(tea *)`).
-    "guardrails guard-forge-write",
-    // Wired as two single-rule `if:` entries (`Bash(*gh pr merge*)`,
-    // `Bash(*gh api*/merge*)`).
-    "guardrails guard-gh-merge",
-    "metrics log-polish-nudge",
-    // Wired as thirteen single-rule `if:` entries, one per secret-producing CLI
-    // (`security`, `kubectl`, `op`, `aws`, `vault`, …), because `if:`
-    // alternation is unsupported (cameronsjo/cadence#1565).
-    "cadence guard-secret-dump",
+    // All claude-configurations#472 duplicate registrations were consolidated
+    // into single `cadence-hooks group` calls in cameronsjo/cadence#3099.
 ];
 
 /// claude-configurations#472: the binary's dedupe allowlist may only name hooks
@@ -782,7 +769,12 @@ fn parse_hooks_json(content: &str) -> Vec<HookRef> {
                 let has_if = hook.get("if").and_then(serde_json::Value::as_str).is_some();
                 // A `group` entry wires each member as if it were its own
                 // entry, so it yields one ref per member.
-                for pair in extract_dispatches(cmd) {
+                let dispatches = extract_dispatches(cmd);
+                let shares_anchor = dispatches.len() > 1
+                    && dispatches
+                        .iter()
+                        .any(|d| INTENTIONAL_UNFILTERED_BASH_HOOKS.contains(&d.as_str()));
+                for pair in dispatches {
                     let plugin = pair.split_whitespace().next().unwrap_or("").to_string();
                     refs.push(HookRef {
                         command: pair,
@@ -790,6 +782,7 @@ fn parse_hooks_json(content: &str) -> Vec<HookRef> {
                         is_bash_matcher: is_bash,
                         matcher: matcher_str.to_string(),
                         has_if_filter: has_if,
+                        shares_unfiltered_group_anchor: shares_anchor,
                         event_type: event.clone(),
                         matcher_index,
                     });
@@ -1997,7 +1990,11 @@ fn check_bash_hooks_have_if_filter(subject: &AuditSubject) {
     let mut unfiltered = Vec::new();
     for (dir, refs) in all_refs {
         for r in refs {
-            if r.is_bash_matcher && !r.has_if_filter && !allowed.contains(r.command.as_str()) {
+            if r.is_bash_matcher
+                && !r.has_if_filter
+                && !r.shares_unfiltered_group_anchor
+                && !allowed.contains(r.command.as_str())
+            {
                 unfiltered.push(format!(
                     "  {dir}/hooks.json -> `{}` (Bash matcher, no `if` filter)",
                     r.command
@@ -3094,10 +3091,11 @@ fn persist_plan_approval_stays_on_every_post_tool_use() {
             .filter(|entry| matches!(entry["matcher"].as_str(), None | Some("*") | Some("")))
             .flat_map(|entry| entry["hooks"].as_array().into_iter().flatten())
             .any(|hook| {
-                hook["command"]
-                    .as_str()
-                    .is_some_and(|c| c.contains("session persist-plan-approval"))
-                    && hook.get("if").is_none()
+                hook["command"].as_str().is_some_and(|c| {
+                    extract_dispatches(c)
+                        .iter()
+                        .any(|d| d == "session persist-plan-approval")
+                }) && hook.get("if").is_none()
             });
         assert!(
             catch_all,
@@ -3511,6 +3509,7 @@ fn settings_dispatch_duplicating_a_plugin_hook_panics() {
             is_bash_matcher: false,
             matcher: String::new(),
             has_if_filter: false,
+            shares_unfiltered_group_anchor: false,
             event_type: "PreToolUse".to_string(),
             matcher_index: 0,
         }],

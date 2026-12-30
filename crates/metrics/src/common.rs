@@ -309,10 +309,10 @@ pub fn ledger_segments(path: &Path) -> Vec<PathBuf> {
 /// `None` when nothing can be read.
 fn read_joined<'a>(parts: impl Iterator<Item = &'a Path>) -> Option<String> {
     let read = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .and_then(|_| std::fs::read_to_string(p).ok())
+        use std::io::Read as _;
+        let mut file = cadence_hooks_core::paths::open_regular_nofollow(p)?;
+        let mut buf = String::new();
+        file.read_to_string(&mut buf).ok().map(|_| buf)
     };
     let mut all: Option<String> = None;
     for part in parts.filter_map(read) {
@@ -379,10 +379,7 @@ const TAIL_START_BYTES: u64 = 64 * 1024;
 fn read_live_tail_since(path: &Path, since: &str) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    std::fs::symlink_metadata(path)
-        .ok()
-        .filter(std::fs::Metadata::is_file)?;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = cadence_hooks_core::paths::open_regular_nofollow(path)?;
     let len = file.metadata().ok()?.len();
     let mut window = TAIL_START_BYTES;
     loop {
@@ -659,33 +656,14 @@ fn rotate_if_over_cap(
 /// per-session state names (session ids, which switch a session used) are not
 /// listable by other local users.
 pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
+    cadence_hooks_core::paths::create_private_dir(dir)
 }
 
 /// Open a per-session state marker for writing, mode `0600` and never through
 /// a symlink on Unix. `exclusive` fails with `AlreadyExists` when the file is
 /// there; otherwise an existing file is truncated.
 pub fn open_state_marker(path: &Path, exclusive: bool) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    if exclusive {
-        options.create_new(true);
-    } else {
-        options.create(true).truncate(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    cadence_hooks_core::paths::open_write_private_nofollow(path, exclusive)
 }
 
 /// The `.before` marker `snapshot` writes for `log-commit`.
@@ -795,25 +773,7 @@ pub fn same_repo(a: &str, b: &str) -> bool {
 }
 
 fn open_append(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        let file = options.open(path)?;
-        if let Ok(meta) = file.metadata() {
-            let mode = meta.permissions().mode() & 0o7777;
-            if mode & 0o077 != 0 {
-                let _ = file.set_permissions(std::fs::Permissions::from_mode(mode & !0o077));
-            }
-        }
-        Ok(file)
-    }
-    #[cfg(not(unix))]
-    {
-        options.open(path)
-    }
+    cadence_hooks_core::paths::open_append_private_nofollow(path, true, true)
 }
 
 /// Normalize the active harness name for ledger rows (cameronsjo/cadence-hooks#1605).

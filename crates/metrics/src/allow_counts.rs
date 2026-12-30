@@ -74,20 +74,9 @@ fn day_dir(state_dir: &Path, day: &str) -> Option<PathBuf> {
     is_safe_day(day).then(|| state_dir.join(KIND).join(day))
 }
 
-fn counter_path(state_dir: &Path, day: &str, hook: &str) -> Option<PathBuf> {
-    is_safe_hook(hook).then(|| day_dir(state_dir, day).map(|d| d.join(hook)))?
-}
-
 /// Append-only, `0600`, never through a symlink.
 fn open_counter(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+    cadence_hooks_core::paths::open_append_private_nofollow(path, true, false)
 }
 
 /// Increment today's allow counter for `hook` under the resolved metrics dir.
@@ -100,16 +89,33 @@ pub fn record(hook: &str) {
 /// Increment the allow counter for `(day, hook)` under `state_dir`.
 /// Fail-open: unsafe names, symlinks, and I/O errors are ignored.
 pub fn record_in(state_dir: &Path, day: &str, hook: &str) {
-    let Some(path) = counter_path(state_dir, day, hook) else {
-        return;
-    };
-    if let Some(dir) = path.parent()
-        && common::create_private_dir(dir).is_err()
-    {
+    record_many_in(state_dir, day, &[(hook, 1)]);
+}
+
+/// Flush multiple `(hook, count)` allow increments for `day` under `state_dir`,
+/// creating the day directory once and issuing one `write_all` per hook.
+pub(crate) fn record_many_in(state_dir: &Path, day: &str, counts: &[(&str, usize)]) {
+    if counts.is_empty() {
         return;
     }
-    if let Ok(mut file) = open_counter(&path) {
-        let _ = file.write_all(b".");
+    let Some(dir) = day_dir(state_dir, day) else {
+        return;
+    };
+    let mut created = false;
+    for &(hook, count) in counts {
+        if count == 0 || !is_safe_hook(hook) {
+            continue;
+        }
+        if !created {
+            if common::create_private_dir(&dir).is_err() {
+                return;
+            }
+            created = true;
+        }
+        if let Ok(mut file) = open_counter(&dir.join(hook)) {
+            let dots = vec![b'.'; count];
+            let _ = file.write_all(&dots);
+        }
     }
 }
 

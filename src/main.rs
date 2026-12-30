@@ -50,18 +50,18 @@ thread_local! {
 /// so a hook *argument* that happens to equal `list` or `try` cannot buy an
 /// exemption. The `_` on the first arm covers every sub-subcommand and flag of
 /// those commands, `configure guardrails` included.
-fn is_bypass_exempt(first: Option<&str>, second: Option<&str>) -> bool {
+pub(crate) fn is_bypass_exempt(first: Option<&str>, second: Option<&str>) -> bool {
     matches!(
         (first, second),
         (
             Some("list" | "manifest" | "configure" | "doctor" | "try" | "migrate-config"),
             _
         )
-            // Not a hook but an adapter around one: each hook it runs is a
-            // child process that applies the bypass itself. Stopped here it
-            // would print nothing, which Antigravity can read as a denial.
+            // Not a hook but an adapter around one: each hook it runs applies
+            // the bypass itself. Stopped here it would print nothing, which
+            // Antigravity can read as a denial.
             | (Some("antigravity"), _)
-            | (Some("session"), Some("declare" | "status" | "plans" | "timer"))
+            | (Some("session"), Some("declare" | "status" | "plans"))
             // `metrics grade` and `metrics price` are CLI actions, not hooks.
             // Bypassed they would exit 0 having printed nothing, and a caller
             // piping them to `jq` reads the absent output as "no cold
@@ -554,7 +554,11 @@ enum ObsidianCommands {
     /// Report at SessionStart when a trash-guard route no longer judges as contracted
     TrashGuardLiveness,
     /// Block git write operations inside an Obsidian vault unless scoped to .claude/
-    VaultGitGuard,
+    VaultGitGuard {
+        /// Explicit vault root path (overrides OBSIDIAN_VAULT env and settings.json)
+        #[arg(long, value_name = "PATH")]
+        vault: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -674,17 +678,6 @@ enum SessionCommands {
     NudgeDeskWatch,
     /// Run the repo's scripts/check.sh when an unattended worker stops, and send it back while the check fails (Stop)
     StopCheck,
-    /// Wall-clock stopwatch: start, lap, or stop a named timer (stop logs to timers.jsonl)
-    Timer {
-        /// start | lap | stop
-        #[arg(value_enum)]
-        action: TimerActionArg,
-        /// Timer name (letters, digits, '-', '_', '.'); defaults to "default"
-        label: Option<String>,
-        /// Session id override (defaults to $CLAUDE_SESSION_ID)
-        #[arg(long, value_name = "ID")]
-        session_id: Option<String>,
-    },
     /// Ask to confirm a /model switch away from the in-flight plan's Driver family (PreModelSwitch)
     PlanDriver,
     /// Declare what this session is working on, so peers can assess collision risk
@@ -703,25 +696,6 @@ enum SessionCommands {
     Status,
     /// List this repo's in-flight and blocked plans — the detail behind the SessionStart pointer
     Plans,
-}
-
-/// `session timer`'s action, mapped onto the session crate's own enum so the
-/// library stays clap-free.
-#[derive(Clone, Copy, ValueEnum)]
-enum TimerActionArg {
-    Start,
-    Lap,
-    Stop,
-}
-
-impl From<TimerActionArg> for cadence_hooks_session::timer::TimerAction {
-    fn from(arg: TimerActionArg) -> Self {
-        match arg {
-            TimerActionArg::Start => Self::Start,
-            TimerActionArg::Lap => Self::Lap,
-            TimerActionArg::Stop => Self::Stop,
-        }
-    }
 }
 
 /// Fast-path lookup for plain 2-argument `<namespace> <hook>` invocations with
@@ -804,7 +778,7 @@ pub(crate) fn parse_plain_hook_command(namespace: &str, hook: &str) -> Option<Co
         "obsidian" => Commands::Obsidian(match hook {
             "trash-guard" => ObsidianCommands::TrashGuard,
             "trash-guard-liveness" => ObsidianCommands::TrashGuardLiveness,
-            "vault-git-guard" => ObsidianCommands::VaultGitGuard,
+            "vault-git-guard" => ObsidianCommands::VaultGitGuard { vault: None },
             _ => return None,
         }),
         "metrics" => Commands::Metrics(match hook {
@@ -855,7 +829,7 @@ pub(crate) fn is_known_cli_action(namespace: &str, subcommand: &str) -> bool {
                 "dismiss-main-branch-warn" | "dismiss-enforce-worktree"
             )
             | ("metrics", "grade" | "price" | "rotate" | "cat")
-            | ("session", "declare" | "status" | "plans" | "timer")
+            | ("session", "declare" | "status" | "plans")
     )
 }
 
@@ -966,7 +940,7 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
         Commands::Obsidian(o) => Some(match o {
             ObsidianCommands::TrashGuard => "trash-guard",
             ObsidianCommands::TrashGuardLiveness => "trash-guard-liveness",
-            ObsidianCommands::VaultGitGuard => "vault-git-guard",
+            ObsidianCommands::VaultGitGuard { .. } => "vault-git-guard",
         }),
         Commands::Metrics(m) => Some(match m {
             MetricsCommands::Snapshot => "snapshot",
@@ -1004,13 +978,10 @@ fn hook_name(cmd: &Commands) -> Option<&'static str> {
             SessionCommands::NudgeDeskWatch => "nudge-desk-watch",
             SessionCommands::StopCheck => "stop-check",
             SessionCommands::PlanDriver => "plan-driver",
-            // declare, status, plans, and timer are CLI actions, not hooks — no
+            // declare, status, and plans are CLI actions, not hooks — no
             // hooks.json wiring and not subject to CADENCE_DISABLE (same
             // treatment as dismiss-main-branch-warn).
-            SessionCommands::Declare { .. }
-            | SessionCommands::Status
-            | SessionCommands::Plans
-            | SessionCommands::Timer { .. } => {
+            SessionCommands::Declare { .. } | SessionCommands::Status | SessionCommands::Plans => {
                 return None;
             }
         }),
@@ -1326,8 +1297,12 @@ fn check_plan(cmd: &Commands) -> Option<dispatch::CheckPlan> {
                 Box::new(cadence_hooks_obsidian::trash_guard_liveness::TrashGuardLiveness),
                 session,
             ),
-            ObsidianCommands::VaultGitGuard => CheckPlan::new(
-                Box::new(cadence_hooks_obsidian::vault_git_guard::ObsidianVaultGitGuard),
+            ObsidianCommands::VaultGitGuard { vault } => CheckPlan::new(
+                Box::new(
+                    cadence_hooks_obsidian::vault_git_guard::ObsidianVaultGitGuard::new(
+                        vault.clone(),
+                    ),
+                ),
                 pre,
             ),
         },
@@ -1582,10 +1557,48 @@ fn panic_stderr_text(
     }
 }
 
+pub(crate) fn standalone_logger(cmd: &Commands) -> Option<Box<dyn cadence_hooks_core::Logger>> {
+    Some(match cmd {
+        Commands::Metrics(MetricsCommands::Snapshot) => Box::new(cadence_hooks_metrics::Snapshot),
+        Commands::Metrics(MetricsCommands::LogCommit { prices }) => {
+            Box::new(cadence_hooks_metrics::LogCommit {
+                prices_path: prices.clone(),
+            })
+        }
+        Commands::Metrics(MetricsCommands::LogSubagent) => {
+            Box::new(cadence_hooks_metrics::LogSubagent)
+        }
+        Commands::Metrics(MetricsCommands::LogSession { prices }) => {
+            Box::new(cadence_hooks_metrics::LogSession {
+                prices_path: prices.clone(),
+            })
+        }
+        Commands::Metrics(MetricsCommands::LogSessionStart) => {
+            Box::new(cadence_hooks_metrics::LogSessionStart)
+        }
+        Commands::Metrics(MetricsCommands::LogPolishNudge) => {
+            Box::new(cadence_hooks_metrics::LogPolishNudge)
+        }
+        Commands::Metrics(MetricsCommands::LogAskUserQuestion) => {
+            Box::new(cadence_hooks_metrics::LogAskUserQuestion)
+        }
+        Commands::Metrics(MetricsCommands::LogSkill) => Box::new(cadence_hooks_metrics::LogSkill),
+        Commands::Session(SessionCommands::End) => Box::new(cadence_hooks_session::end::End),
+        Commands::Session(SessionCommands::BackstopRecord) => {
+            Box::new(cadence_hooks_session::backstop::BackstopRecord)
+        }
+        _ => return None,
+    })
+}
+
 /// Record a `CADENCE_BYPASS` / `CADENCE_DISABLE` gate firing to `bypasses.jsonl`.
 /// Fail-open (ADR-0001): `log_bypass` swallows every I/O error. Privacy: only the
 /// hook label, the session id from the environment, and the cwd's repo basename.
-fn record_global_gate(kind: cadence_hooks_core::BypassKind, mechanism: &str, hook: Option<&str>) {
+pub(crate) fn record_global_gate(
+    kind: cadence_hooks_core::BypassKind,
+    mechanism: &str,
+    hook: Option<&str>,
+) {
     let session_id = std::env::var("CLAUDE_CODE_SESSION_ID")
         .ok()
         .filter(|s| !s.is_empty());
@@ -2323,16 +2336,6 @@ fn main() {
             SessionCommands::Plans => {
                 process::exit(cadence_hooks_session::cli::run_plans().into());
             }
-            SessionCommands::Timer {
-                action,
-                label,
-                session_id,
-            } => {
-                process::exit(
-                    cadence_hooks_session::timer::run_timer(action.into(), label, session_id)
-                        .into(),
-                );
-            }
             // Hook checks dispatched above, through `check_plan`.
             _ => unreachable!("check subcommands dispatch through check_plan"),
         },
@@ -2439,7 +2442,6 @@ mod tests {
         // a read-only CLI action, and a bypass that silently printed nothing
         // would read as "no plans in flight" rather than "the command never ran".
         assert!(is_bypass_exempt(Some("session"), Some("plans")));
-        assert!(is_bypass_exempt(Some("session"), Some("timer")));
         assert!(!is_bypass_exempt(Some("session"), Some("nudge-afk-gap")));
         // The one enforcement-path hook in the set (cadence-hooks#927).
         assert!(is_bypass_exempt(
@@ -2656,7 +2658,6 @@ mod tests {
             "declare",
             "status",
             "plans",
-            "timer",
             "record-polish",
             "record-scrub",
             "redact-scan",
