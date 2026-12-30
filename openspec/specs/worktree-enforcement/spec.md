@@ -121,7 +121,7 @@ A commit target the guard does read MUST still block from a primary even when th
 - **THEN** the hook exits 0
 
 ### Requirement: Relative paths in MCP calls
-`enforce-worktree` SHALL allow an MCP call that sends a relative path to a server not known to write local files. The known local servers are those whose server name contains `filesystem` or `desktop-commander`, or has `fs` as a whole word. An absolute path, `~`, `file:` or a drive path in an MCP call MUST still be judged.
+`enforce-worktree` SHALL allow an MCP call that sends a relative path to a server not known to write local files. The known local servers are those whose server name contains `filesystem` or `desktopcommander` once `-` and `_` are removed, in any case, or has `fs` as a whole word. An absolute path, `~`, `file:` or a drive path in an MCP call MUST still be judged.
 
 #### Scenario: Relative path to a remote MCP server
 - **WHEN** from a primary checkout, `mcp__notes__create_note` is called twice with `path` `folder/x.md`

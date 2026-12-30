@@ -5449,16 +5449,18 @@ fn is_remote_mcp_path(input: &HookInput) -> bool {
 
 /// Is this MCP tool (its name without `mcp__`) on a server known to write files
 /// on this machine? Read from the server segment only: a `filesystem` or
-/// Desktop Commander server under any configured name that keeps the word
-/// (`plugin_x_filesystem`), or one with `fs` as a whole word.
+/// Desktop Commander server under any configured name that keeps the word,
+/// however it is split (`plugin_x_filesystem`, `file-system`,
+/// `DesktopCommander`), or one with `fs` as a whole word.
 fn writes_local_files(name: &str) -> bool {
     let server = name
         .split_once("__")
         .map_or(name, |(server, _)| server)
         .to_ascii_lowercase()
         .replace('_', "-");
-    server.contains("filesystem")
-        || server.contains("desktop-commander")
+    let joined = server.replace('-', "");
+    joined.contains("filesystem")
+        || joined.contains("desktopcommander")
         || server.split('-').any(|word| word == "fs")
 }
 
@@ -7493,6 +7495,9 @@ mod tests {
             "mcp__fs__create_file",
             "mcp__desktop-commander__write_file",
             "mcp__Desktop_Commander__write_file",
+            "mcp__DesktopCommander__write_file",
+            "mcp__file-system__write_file",
+            "mcp__file_system__write_file",
         ] {
             let input = tool_call(
                 tool,
