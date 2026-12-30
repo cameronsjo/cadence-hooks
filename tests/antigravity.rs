@@ -304,3 +304,125 @@ fn ledger_rows_name_the_harness() {
         .collect();
     assert!(rows.contains(r#""harness":"antigravity""#), "{rows}");
 }
+
+#[test]
+fn hydrates_vault_owners_and_runbooks_from_user_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("claude-cfg");
+    let vault = dir.path().join("vault");
+    let runbooks = dir.path().join("runbooks");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&runbooks).unwrap();
+    std::fs::write(
+        cfg.join("settings.json"),
+        json!({
+            "env": {
+                "OBSIDIAN_VAULT": vault,
+                "CADENCE_ALLOWED_OWNERS": "acme-owner",
+                "CADENCE_RUNBOOKS_DIR": runbooks,
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_with_settings = |hooks: &[&str], payload: &Value| -> Value {
+        let mut args = vec!["antigravity"];
+        args.extend_from_slice(hooks);
+        let mut cmd = command(dir.path(), &args);
+        cmd.env("CLAUDE_CONFIG_DIR", &cfg)
+            .env_remove("OBSIDIAN_VAULT")
+            .env_remove("CADENCE_ALLOWED_OWNERS")
+            .env_remove("CADENCE_RUNBOOKS_DIR");
+        reply(&pipe(cmd, payload.to_string().as_bytes()))
+    };
+
+    // 1. OBSIDIAN_VAULT hydrated -> vault-git-guard denies `git add .` in vault.
+    let vault_add = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "c-hyd-1",
+        "cwd": vault,
+        "toolCall": { "id": "t-1", "name": "run_command", "args": { "CommandLine": "git add ." } }
+    });
+    assert_eq!(
+        run_with_settings(&["obsidian/vault-git-guard"], &vault_add)["decision"],
+        "deny"
+    );
+
+    // 2. CADENCE_ALLOWED_OWNERS hydrated -> guard-gh-write allows owned repo and denies foreign repo.
+    let gh_owned = run_command("gh issue create -R acme-owner/app -t x -b y");
+    let gh_foreign = run_command("gh issue create -R stranger/app -t x -b y");
+    assert_eq!(
+        run_with_settings(&["guardrails/guard-gh-write"], &gh_owned)["decision"],
+        "allow"
+    );
+    assert_eq!(
+        run_with_settings(&["guardrails/guard-gh-write"], &gh_foreign)["decision"],
+        "deny"
+    );
+
+    // 3. CADENCE_RUNBOOKS_DIR hydrated -> guard-runbook-scrub denies unscrubbed write into runbooks.
+    let runbook_write = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "c-hyd-3",
+        "toolCall": {
+            "id": "t-3",
+            "name": "write_file",
+            "args": {
+                "TargetFile": runbooks.join("incident.md"),
+                "Content": "unscrubbed notes"
+            }
+        }
+    });
+    assert_eq!(
+        run_with_settings(&["guardrails/guard-runbook-scrub"], &runbook_write)["decision"],
+        "deny"
+    );
+}
+
+#[test]
+fn vault_git_guard_fails_closed_on_malformed_json_only_when_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+
+    // Configured via `--vault`: malformed JSON exits 2 (block).
+    let mut configured = command(
+        dir.path(),
+        &[
+            "obsidian",
+            "vault-git-guard",
+            "--vault",
+            vault.to_str().unwrap(),
+        ],
+    );
+    configured.env_remove("OBSIDIAN_VAULT");
+    let out = pipe(configured, b"{not valid json");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "configured vault-git-guard must fail closed on malformed JSON"
+    );
+
+    // Configured via `group obsidian/vault-git-guard=<PATH>`: malformed JSON also exits 2.
+    let spec = format!("obsidian/vault-git-guard={}", vault.display());
+    let mut grouped = command(dir.path(), &["group", &spec]);
+    grouped.env_remove("OBSIDIAN_VAULT");
+    let out = pipe(grouped, b"{not valid json");
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "grouped configured vault-git-guard must fail closed on malformed JSON"
+    );
+
+    // Unconfigured (no flag, no env, isolated config dir): malformed JSON fails open (exit 0).
+    let mut unconfigured = command(dir.path(), &["obsidian", "vault-git-guard"]);
+    unconfigured.env_remove("OBSIDIAN_VAULT");
+    let out = pipe(unconfigured, b"{not valid json");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "unconfigured vault-git-guard must keep failing open on machines without a vault"
+    );
+}

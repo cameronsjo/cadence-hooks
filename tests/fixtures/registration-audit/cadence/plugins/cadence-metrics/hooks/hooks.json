@@ -38,18 +38,6 @@
             "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-polish-nudge || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-polish-nudge",
             "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-polish-nudge || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-polish-nudge",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-polish-nudge || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-polish-nudge",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 10
           }
         ]
       },
@@ -69,17 +57,6 @@
           {
             "type": "command",
             "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-ask-user-question || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-ask-user-question",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group metrics/warn-stale metrics/log-session-start || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group metrics/warn-stale metrics/log-session-start",
             "timeout": 5
           }
         ]

@@ -3786,7 +3786,65 @@ fn path_base(s: &str) -> &str {
     s.rsplit(['/', '\\']).next().unwrap_or(s)
 }
 
-/// Count the `claude` processes in `ps -axo pid=,comm=,args=` output.
+/// Parse a POSIX `ps` `etime` field (`[[dd-]hh:]mm:ss`) into elapsed seconds.
+///
+/// Accepts 1- or 2-digit leading `mm` (or `hh` when hours are present), 2-digit
+/// trailing `mm` and `ss` under `60`, `hh` under `24`, and an ASCII-digit day
+/// prefix `dd-` when hours are present. Any other token (such as an executable
+/// name in `pid=,comm=,args=` output) returns `None`.
+fn parse_etime(token: &str) -> Option<u64> {
+    let parse_digits = |s: &str, min_len: usize, max_len: usize| -> Option<u64> {
+        if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    };
+
+    let (days, hms) = match token.split_once('-') {
+        Some((d, rest)) => (Some(parse_digits(d, 1, 20)?), rest),
+        None => (None, token),
+    };
+
+    let mut parts = hms.split(':');
+    let p1 = parts.next()?;
+    let p2 = parts.next()?;
+    let p3 = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+
+    let (hours, mins, secs) = match p3 {
+        None => {
+            if days.is_some() {
+                return None;
+            }
+            let mm = parse_digits(p1, 1, 2).filter(|&m| m < 60)?;
+            let ss = parse_digits(p2, 2, 2).filter(|&s| s < 60)?;
+            (0, mm, ss)
+        }
+        Some(p3) => {
+            let hh = parse_digits(p1, 1, 2).filter(|&h| h < 24)?;
+            let mm = parse_digits(p2, 2, 2).filter(|&m| m < 60)?;
+            let ss = parse_digits(p3, 2, 2).filter(|&s| s < 60)?;
+            (hh, mm, ss)
+        }
+    };
+
+    days.unwrap_or(0)
+        .checked_mul(86_400)?
+        .checked_add(hours * 3_600 + mins * 60 + secs)
+}
+
+/// One running `claude` process parsed from `ps` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaudeProcess {
+    pid: u32,
+    /// Conservative start-epoch lower bound (`now - elapsed - 1`) when `ps`
+    /// printed a POSIX `etime` column, else `None`.
+    started_epoch: Option<u64>,
+}
+
+/// Whether `(comm, args)` from a `ps` line names a `claude` CLI process.
 ///
 /// A line counts when the executable (`comm`) or the first argument is named
 /// `claude`, or when an interpreter (`node`, `bun`, `deno`) was handed a
@@ -3794,40 +3852,65 @@ fn path_base(s: &str) -> &str {
 /// argument. Deliberately narrow: `vim claude` and `grep claude` do not count.
 /// A miss under-counts, which the registry gate still backstops; a false hit
 /// only blocks, and `CADENCE_DOCTOR_PRUNE_FORCE=1` is the way out.
-fn count_claude_processes(ps_output: &str) -> usize {
-    ps_output
-        .lines()
-        .filter(|line| {
-            let mut fields = line.split_whitespace();
-            let (Some(_pid), Some(comm)) = (fields.next(), fields.next()) else {
-                return false;
-            };
-            let args: Vec<&str> = fields.collect();
-            let comm = path_base(comm);
-            let argv0 = args.first().map(|a| path_base(a)).unwrap_or("");
-            if comm == "claude" || argv0 == "claude" {
-                return true;
-            }
-            matches!(comm, "node" | "bun" | "deno")
-                && args
-                    .get(1)
-                    .is_some_and(|a| path_base(a) == "claude" || a.contains("claude-code/"))
-        })
-        .count()
+fn is_claude_command(comm: &str, args: &[&str]) -> bool {
+    let comm = path_base(comm);
+    let argv0 = args.first().map(|a| path_base(a)).unwrap_or("");
+    if comm == "claude" || argv0 == "claude" {
+        return true;
+    }
+    matches!(comm, "node" | "bun" | "deno")
+        && args
+            .get(1)
+            .is_some_and(|a| path_base(a) == "claude" || a.contains("claude-code/"))
 }
 
-/// Count local `claude` processes via `ps`, or say why that was impossible.
+/// Parse `claude` processes from `ps -axo pid=,etime=,comm=,args=` output.
+///
+/// Backward-compatible with `pid=,comm=,args=` test fixtures: when token 1
+/// parses as POSIX `etime`, `started_epoch` is `now - elapsed - 1` and token 2
+/// is `comm`; otherwise token 1 is treated as `comm` with `started_epoch: None`.
+fn parse_claude_processes(ps_output: &str, now: u64) -> Vec<ClaudeProcess> {
+    ps_output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok().filter(|&p| p > 0)?;
+            let token1 = fields.next()?;
+            let (started_epoch, comm) = match parse_etime(token1) {
+                Some(elapsed) => {
+                    let started = now
+                        .checked_sub(elapsed)
+                        .and_then(|t| t.checked_sub(1))
+                        .filter(|&t| t > 0);
+                    (started, fields.next()?)
+                }
+                None => (None, token1),
+            };
+            let args: Vec<&str> = fields.collect();
+            is_claude_command(comm, &args).then_some(ClaudeProcess { pid, started_epoch })
+        })
+        .collect()
+}
+
+/// Count the `claude` processes in `ps` output (with or without `etime`).
+#[cfg(test)]
+fn count_claude_processes(ps_output: &str) -> usize {
+    parse_claude_processes(ps_output, session_identity::now_epoch()).len()
+}
+
+/// Enumerate local `claude` processes via `ps`, returning `(processes, now)`
+/// or why enumeration failed.
 ///
 /// `CADENCE_DOCTOR_PS` names the executable, a seam so tests never depend on
 /// the machine's real process table. Fails CLOSED: a missing `ps`, a spawn
-/// error, or a non-zero exit is an `Err`, never a zero count. No network.
-fn enumerate_claude_processes() -> Result<usize, String> {
+/// error, or a non-zero exit is an `Err`, never an empty list. No network.
+fn enumerate_claude_processes_with_starts() -> Result<(Vec<ClaudeProcess>, u64), String> {
     let ps = std::env::var("CADENCE_DOCTOR_PS")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "ps".to_string());
     let output = std::process::Command::new(&ps)
-        .args(["-axo", "pid=,comm=,args="])
+        .args(["-axo", "pid=,etime=,comm=,args="])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -3835,9 +3918,36 @@ fn enumerate_claude_processes() -> Result<usize, String> {
     if !output.status.success() {
         return Err(format!("`ps` exited with {}", output.status));
     }
-    Ok(count_claude_processes(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    let now = session_identity::now_epoch();
+    let procs = parse_claude_processes(&String::from_utf8_lossy(&output.stdout), now);
+    Ok((procs, now))
+}
+
+/// Count local `claude` processes via `ps`, or say why that was impossible.
+fn enumerate_claude_processes() -> Result<usize, String> {
+    enumerate_claude_processes_with_starts().map(|(procs, _)| procs.len())
+}
+
+/// Whether the kernel still has a process with `pid` (Unix `kill(pid, 0)` does
+/// not fail with `ESRCH`). `EPERM` still means the PID exists.
+#[cfg(unix)]
+fn os_pid_is_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill` with `sig == 0` performs existence/permission checks only
+    // and delivers no signal; `pid > 0` addresses a single process, never a
+    // process group (`0` or `-pgid`) or system broadcast (`-1`).
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn os_pid_is_alive(_pid: u32) -> bool {
+    false
 }
 
 /// Distinct session ids the registries call live, over both registries like
@@ -3922,6 +4032,16 @@ pub fn parse_age(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Normalize an epoch timestamp written in seconds or milliseconds.
+/// Epoch seconds pass `1e11` in the year 5138; anything above is milliseconds.
+fn normalize_epoch_secs(raw: u64) -> u64 {
+    if raw > 100_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    }
+}
+
 /// When a version dir was orphaned, from the `.orphaned_at` marker Claude
 /// Code's loader writes: the LATER of the marker's own mtime and a timestamp
 /// in its contents (epoch seconds or milliseconds), since later is the
@@ -3944,8 +4064,7 @@ fn orphaned_at(dir: &Path) -> Option<u64> {
     let stamped = std::fs::read_to_string(&marker)
         .ok()
         .and_then(|t| t.trim().parse::<u64>().ok())
-        // Epoch seconds pass 1e11 in the year 5138; anything above is millis.
-        .map(|n| if n > 100_000_000_000 { n / 1000 } else { n });
+        .map(normalize_epoch_secs);
     Some(stamped.map_or(mtime, |s| s.max(mtime)))
 }
 
@@ -3962,62 +4081,309 @@ enum LiveStart {
     Unknown(Vec<String>),
 }
 
-/// The live-session start bound for [`select_prunable`], over both registries
-/// like [`prune_liveness_gate`].
+/// Combine two optional start bounds, preferring the earlier (more protective)
+/// timestamp when both are present.
+fn earlier_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Live `<claude_config_dir>/sessions/<pid>.json` records indexed by PID and
+/// by `sessionId`.
+#[derive(Debug, Default)]
+struct LivePidSessions {
+    by_pid: std::collections::BTreeMap<u32, u64>,
+    pid_session_id: std::collections::BTreeMap<u32, String>,
+    by_session_id: std::collections::BTreeMap<String, u64>,
+    unknown: Vec<String>,
+}
+
+fn push_unique(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+/// Read `<claude_config_dir>/sessions/<pid>.json` (numeric stem only, capped
+/// no-follow read). Only PIDs that are live `claude` processes per `ps` or
+/// still exist according to `pid_alive` are counted; dead PIDs are ignored so
+/// leftover crash files never block pruning.
+fn read_live_pid_sessions(
+    pid_sessions_dir: Option<&Path>,
+    ps_claude_pids: &std::collections::BTreeSet<u32>,
+    now: u64,
+    pid_alive: &dyn Fn(u32) -> bool,
+) -> LivePidSessions {
+    let mut out = LivePidSessions::default();
+    let Some(dir) = pid_sessions_dir else {
+        return out;
+    };
+    match probe_registry(dir) {
+        RegistryProbe::Listable => {}
+        RegistryProbe::Absent => return out,
+        RegistryProbe::Unlistable(name) => {
+            push_unique(&mut out.unknown, name);
+            return out;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = stem.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || (!ps_claude_pids.contains(&pid) && !pid_alive(pid)) {
+            continue;
+        }
+        let file_label = session_identity::sanitize_field(
+            &path.file_name().unwrap_or_default().to_string_lossy(),
+            session_identity::MAX_FIELD_DISPLAY,
+        );
+        let Some(raw) = cadence_hooks_core::paths::read_capped_nofollow(
+            &path,
+            cadence_hooks_core::paths::MAX_UNTRUSTED_CONFIG_BYTES,
+        ) else {
+            if matches!(
+                std::fs::symlink_metadata(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ) {
+                continue;
+            }
+            push_unique(&mut out.unknown, format!("unreadable record {file_label}"));
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            push_unique(&mut out.unknown, format!("unreadable record {file_label}"));
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            push_unique(&mut out.unknown, format!("unreadable record {file_label}"));
+            continue;
+        };
+        let session_id = obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref sid) = session_id {
+            out.pid_session_id.insert(pid, sid.clone());
+        }
+        if let Some(v) = obj.get("startedAt")
+            && !v.is_null()
+        {
+            let Some(raw_started) = v.as_u64() else {
+                push_unique(&mut out.unknown, format!("unreadable record {file_label}"));
+                continue;
+            };
+            if raw_started > 0 {
+                let secs = normalize_epoch_secs(raw_started);
+                if secs > now {
+                    push_unique(&mut out.unknown, format!("pid {pid}"));
+                    continue;
+                }
+                out.by_pid
+                    .entry(pid)
+                    .and_modify(|e| *e = (*e).min(secs))
+                    .or_insert(secs);
+                if let Some(sid) = session_id {
+                    out.by_session_id
+                        .entry(sid)
+                        .and_modify(|e| *e = (*e).min(secs))
+                        .or_insert(secs);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the live-session start bound for bounded `doctor --prune`, combining
+/// cadence's two session registries, Claude Code's `<config_dir>/sessions/<pid>.json`
+/// records, and running `claude` processes from `ps`.
 ///
-/// Fails closed on everything it cannot vouch for: an unreadable record, a
-/// record without `start_verified` (a `/clear`, `/compact`, resume or fork
-/// registration, a heartbeat-recreated record, or one from an older binary), and
-/// a zero or future `started_epoch`, and a registry directory that exists but
-/// cannot be listed all make the answer [`LiveStart::Unknown`]. A session
-/// in both registries is read in both, so a disagreement between its copies
-/// resolves to the more cautious one.
-fn live_start_bound(
+/// Each running `claude` process gets `min(ps_start, pid_json_start)` when
+/// either is known. When every running `claude` process has a known start, the
+/// earliest is folded into [`LiveStart::Earliest`] and any unverified
+/// `SessionRecord` (`!start_verified`) is bounded by its `<pid>.json`
+/// `startedAt` or by the earliest process start. When any running `claude`
+/// process has no known start, unvouched processes exceeding the remaining
+/// vouched registry records keep the answer [`LiveStart::Unknown`]. Always
+/// fails closed on unlistable registries, unreadable live records, or future
+/// timestamps.
+fn resolve_live_start(
     sessions_dir: Option<&Path>,
     global_dir: Option<&Path>,
+    pid_sessions_dir: Option<&Path>,
     stale_secs: u64,
+    processes: Option<&[ClaudeProcess]>,
+    now: u64,
+    pid_alive: impl Fn(u32) -> bool,
 ) -> LiveStart {
-    let mut unknown: Vec<String> = Vec::new();
+    let ps_claude_pids: std::collections::BTreeSet<u32> =
+        processes.into_iter().flatten().map(|p| p.pid).collect();
+    let pid_sessions = read_live_pid_sessions(pid_sessions_dir, &ps_claude_pids, now, &pid_alive);
+    let mut unknown = pid_sessions.unknown;
     let mut earliest: Option<u64> = None;
-    let now = session_identity::now_epoch();
+    let mut fold_earliest = |t: u64| {
+        earliest = Some(earliest.map_or(t, |e| e.min(t)));
+    };
+
+    let mut all_processes_known = false;
+    let mut earliest_process_start: Option<u64> = None;
+    let mut unvouched_processes = 0usize;
+    let mut known_process_pids: Vec<u32> = Vec::new();
+
+    if let Some(procs) = processes {
+        for proc in procs {
+            let combined = earlier_opt(
+                proc.started_epoch,
+                pid_sessions.by_pid.get(&proc.pid).copied(),
+            );
+            match combined {
+                Some(start) => {
+                    fold_earliest(start);
+                    earliest_process_start =
+                        Some(earliest_process_start.map_or(start, |e| e.min(start)));
+                    known_process_pids.push(proc.pid);
+                }
+                None => {
+                    unvouched_processes += 1;
+                }
+            }
+        }
+        all_processes_known = !procs.is_empty() && unvouched_processes == 0;
+    }
+
+    let mut vouched_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut disqualified_vouched_ids: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
     for dir in sessions_dir.into_iter().chain(global_dir) {
         match probe_registry(dir) {
             RegistryProbe::Listable => {}
             RegistryProbe::Absent => continue,
             RegistryProbe::Unlistable(name) => {
-                if !unknown.contains(&name) {
-                    unknown.push(name);
-                }
+                push_unique(&mut unknown, name);
                 continue;
             }
         }
         for name in session_registry::unreadable_records(dir) {
-            let name = format!("unreadable record {name}");
-            if !unknown.contains(&name) {
-                unknown.push(name);
-            }
+            push_unique(&mut unknown, format!("unreadable record {name}"));
         }
         for peer in session_registry::live_peers(dir, "", stale_secs) {
             let rec = &peer.record;
+            let short_label = || {
+                if rec.session_id.is_empty() {
+                    "unnamed session".to_string()
+                } else {
+                    session_identity::sanitize_field(session_identity::short_id(&rec.session_id), 8)
+                }
+            };
             // A start in the future is clock skew or a forged record; it
             // bounds nothing.
-            if !rec.start_verified || rec.started_epoch == 0 || rec.started_epoch > now {
-                let name = session_identity::sanitize_field(
-                    session_identity::short_id(&rec.session_id),
-                    8,
-                );
-                if !unknown.contains(&name) {
-                    unknown.push(name);
-                }
+            if rec.started_epoch > now {
+                disqualified_vouched_ids.insert(rec.session_id.clone());
+                push_unique(&mut unknown, short_label());
                 continue;
             }
-            earliest = Some(earliest.map_or(rec.started_epoch, |e| e.min(rec.started_epoch)));
+            if rec.start_verified {
+                if rec.started_epoch == 0 {
+                    disqualified_vouched_ids.insert(rec.session_id.clone());
+                    push_unique(&mut unknown, short_label());
+                    continue;
+                }
+                vouched_ids.insert(rec.session_id.clone());
+                let bound = pid_sessions
+                    .by_session_id
+                    .get(&rec.session_id)
+                    .map_or(rec.started_epoch, |&p| rec.started_epoch.min(p));
+                fold_earliest(bound);
+            } else {
+                disqualified_vouched_ids.insert(rec.session_id.clone());
+                let pid_bound = (!rec.session_id.is_empty())
+                    .then(|| pid_sessions.by_session_id.get(&rec.session_id).copied())
+                    .flatten();
+                let proc_bound = all_processes_known
+                    .then_some(earliest_process_start)
+                    .flatten();
+                match earlier_opt(pid_bound, proc_bound) {
+                    Some(bound) => fold_earliest(bound),
+                    None => push_unique(&mut unknown, short_label()),
+                }
+            }
         }
     }
+
+    for id in &disqualified_vouched_ids {
+        vouched_ids.remove(id);
+    }
+    if let Some(procs) = processes
+        && unvouched_processes > 0
+    {
+        let consumable_known = known_process_pids
+            .iter()
+            .filter(|pid| match pid_sessions.pid_session_id.get(pid) {
+                None => true,
+                Some(sid) => vouched_ids.contains(sid),
+            })
+            .count();
+        let remaining_vouched = vouched_ids.len().saturating_sub(consumable_known);
+        if unvouched_processes > remaining_vouched {
+            let note = if procs.len() > vouched_ids.len() {
+                format!(
+                    "{} running claude process(es) but {} live session record(s)",
+                    procs.len(),
+                    vouched_ids.len()
+                )
+            } else {
+                format!(
+                    "{} running claude process(es) but {} live session record(s)",
+                    unvouched_processes, remaining_vouched
+                )
+            };
+            push_unique(&mut unknown, note);
+        }
+    }
+
     if !unknown.is_empty() {
         return LiveStart::Unknown(unknown);
     }
     earliest.map_or(LiveStart::None, LiveStart::Earliest)
+}
+
+/// The live-session start bound over both registries alone (when no `ps`
+/// process list or `<config_dir>/sessions` directory is supplied).
+#[cfg(test)]
+fn live_start_bound(
+    sessions_dir: Option<&Path>,
+    global_dir: Option<&Path>,
+    stale_secs: u64,
+) -> LiveStart {
+    resolve_live_start(
+        sessions_dir,
+        global_dir,
+        None,
+        stale_secs,
+        None,
+        session_identity::now_epoch(),
+        os_pid_is_alive,
+    )
 }
 
 /// Why [`select_prunable`] kept a dir.
@@ -4257,44 +4623,28 @@ fn run_prune(root_override: Option<&Path>, quiet: bool, apply: bool, limits: Pru
     let (to_remove, kept) = if limits.is_active() {
         // Per-dir decision (cameronsjo/cadence-hooks#904). Read in dry-run too,
         // so the preview shows what `--apply` would keep.
-        let mut live = if gate_on && !force {
-            live_start_bound(
-                sessions_dir().as_deref(),
-                Some(global_dir.as_path()),
-                stale_secs,
-            )
-        } else {
-            LiveStart::None
-        };
-        // A running `claude` no registry record vouches for (idle past the
-        // window, or outside any repo) cannot say when it loaded its plugins,
-        // so every dir it could be reading stays (cameronsjo/cadence-hooks#902).
-        // An unreadable process list refuses `--apply` outright.
-        if gate_on && !force {
-            let registered = live_session_count(
-                sessions_dir().as_deref(),
-                Some(global_dir.as_path()),
-                stale_secs,
-            );
-            match prune_process_gate(enumerate_claude_processes(), registered) {
-                ProcessGate::Proceed => {}
-                ProcessGate::Unaccounted {
-                    processes,
-                    registered,
-                } => {
-                    let note = format!(
-                        "{} running claude process(es) but {} live session record(s)",
-                        processes, registered
+        //
+        // Combine `ps` elapsed times, live `<config_dir>/sessions/<pid>.json`
+        // records, and both session registries. An unreadable process list
+        // refuses `--apply` outright.
+        let (live, now) = if gate_on && !force {
+            match enumerate_claude_processes_with_starts() {
+                Ok((procs, ps_now)) => {
+                    let now = session_identity::now_epoch().max(ps_now);
+                    let pid_sessions_dir =
+                        cadence_hooks_core::paths::claude_config_dir().join("sessions");
+                    let live = resolve_live_start(
+                        sessions_dir().as_deref(),
+                        Some(global_dir.as_path()),
+                        Some(pid_sessions_dir.as_path()),
+                        stale_secs,
+                        Some(&procs),
+                        now,
+                        os_pid_is_alive,
                     );
-                    live = match live {
-                        LiveStart::Unknown(mut names) => {
-                            names.push(note);
-                            LiveStart::Unknown(names)
-                        }
-                        _ => LiveStart::Unknown(vec![note]),
-                    };
+                    (live, now)
                 }
-                ProcessGate::Unknown(reason) => {
+                Err(reason) => {
                     if apply {
                         eprintln!(
                             "cadence-hooks doctor --prune --apply: refusing to prune — cannot tell whether other claude sessions are running: {reason}. \
@@ -4302,10 +4652,15 @@ fn run_prune(root_override: Option<&Path>, quiet: bool, apply: bool, limits: Pru
                         );
                         return 0;
                     }
-                    live = LiveStart::Unknown(vec![format!("running sessions unknown: {reason}")]);
+                    (
+                        LiveStart::Unknown(vec![format!("running sessions unknown: {reason}")]),
+                        session_identity::now_epoch(),
+                    )
                 }
             }
-        }
+        } else {
+            (LiveStart::None, session_identity::now_epoch())
+        };
         if let LiveStart::Unknown(names) = &live {
             let shown: Vec<String> = names.iter().take(MAX_NAMED_PEERS).cloned().collect();
             let more = names.len().saturating_sub(shown.len());
@@ -4325,7 +4680,7 @@ fn run_prune(root_override: Option<&Path>, quiet: bool, apply: bool, limits: Pru
         }
         let stamped: Vec<(PathBuf, Option<u64>)> =
             dirs.iter().map(|d| (d.clone(), orphaned_at(d))).collect();
-        let decisions = select_prunable(&stamped, limits, session_identity::now_epoch(), &live);
+        let decisions = select_prunable(&stamped, limits, now, &live);
         let mut to_remove = Vec::new();
         let mut kept = 0usize;
         for (dir, reason) in decisions {
@@ -10659,6 +11014,298 @@ mod tests {
         assert!(!PruneLimits::default().is_active());
         assert!(keep_newest(0).is_active());
         assert!(older_than(1).is_active());
+    }
+
+    #[test]
+    fn parse_etime_table() {
+        let valid: &[(&str, u64)] = &[
+            ("00:00", 0),
+            ("05:03", 5 * 60 + 3),
+            ("5:03", 5 * 60 + 3),
+            ("59:59", 59 * 60 + 59),
+            ("1:02:03", 3_600 + 2 * 60 + 3),
+            ("01:02:03", 3_600 + 2 * 60 + 3),
+            ("23:59:59", 23 * 3_600 + 59 * 60 + 59),
+            ("2-03:04:05", 2 * 86_400 + 3 * 3_600 + 4 * 60 + 5),
+            ("21-19:53:19", 21 * 86_400 + 19 * 3_600 + 53 * 60 + 19),
+            ("120-00:00:01", 120 * 86_400 + 1),
+        ];
+        for (input, want) in valid {
+            assert_eq!(parse_etime(input), Some(*want), "valid etime {input:?}");
+        }
+
+        let garbage = [
+            "",
+            "claude",
+            "/usr/local/bin/claude",
+            "-",
+            "--",
+            "42",
+            "5:3",
+            "60:00",
+            "05:60",
+            "24:00:00",
+            "2-03:04",
+            "-1-03:04:05",
+            "1:2:03",
+            "1:02:03:04",
+            "+05:03",
+            "05:+3",
+        ];
+        for bad in garbage {
+            assert_eq!(parse_etime(bad), None, "garbage {bad:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn parse_claude_processes_handles_etime_and_legacy_ps_lines() {
+        let now = 2_000_000_000;
+        let ps = "\
+  101 05:03 /usr/local/bin/claude claude --resume
+  102 2-03:04:05 node node /opt/claude-code/cli.js
+  103 claude claude --resume
+  104 01:00 vim vim claude
+";
+        let got = parse_claude_processes(ps, now);
+        assert_eq!(
+            got,
+            vec![
+                ClaudeProcess {
+                    pid: 101,
+                    started_epoch: Some(now - (5 * 60 + 3) - 1),
+                },
+                ClaudeProcess {
+                    pid: 102,
+                    started_epoch: Some(now - (2 * 86_400 + 3 * 3_600 + 4 * 60 + 5) - 1),
+                },
+                ClaudeProcess {
+                    pid: 103,
+                    started_epoch: None,
+                },
+            ]
+        );
+    }
+
+    fn write_pid_json(dir: &Path, stem: &str, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("{stem}.json")), body).unwrap();
+    }
+
+    #[test]
+    fn resolve_live_start_ignores_dead_pid_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_dir = tmp.path().join("sessions");
+        let global = tmp.path().join("live-sessions");
+        let now = session_identity::now_epoch();
+
+        // Dead PID records — ancient timestamp, future timestamp, and corrupt
+        // JSON — plus a non-numeric file in `<config_dir>/sessions/`.
+        write_pid_json(
+            &pid_dir,
+            "90001",
+            &format!(
+                r#"{{"sessionId":"dead-ancient","startedAt":{}}}"#,
+                (now - 10 * DAY) * 1000
+            ),
+        );
+        write_pid_json(
+            &pid_dir,
+            "90002",
+            &format!(
+                r#"{{"sessionId":"dead-future","startedAt":{}}}"#,
+                (now + 3_600) * 1000
+            ),
+        );
+        write_pid_json(&pid_dir, "90003", "not json {{");
+        write_pid_json(&pid_dir, "not-a-pid", "not json {{");
+
+        assert_eq!(
+            resolve_live_start(
+                None,
+                Some(&global),
+                Some(&pid_dir),
+                600,
+                Some(&[]),
+                now,
+                |_| false
+            ),
+            LiveStart::None,
+            "dead PIDs and non-numeric stems must never block pruning"
+        );
+
+        #[cfg(unix)]
+        {
+            // End-to-end check against real `os_pid_is_alive` using a child
+            // process that has already exited and been reaped.
+            let real_dir = tmp.path().join("real-sessions");
+            let mut child = std::process::Command::new("true").spawn().unwrap();
+            let dead_pid = child.id();
+            let _ = child.wait();
+            if !os_pid_is_alive(dead_pid) {
+                write_pid_json(&real_dir, &dead_pid.to_string(), "not json {{");
+                assert_eq!(
+                    resolve_live_start(
+                        None,
+                        None,
+                        Some(&real_dir),
+                        600,
+                        Some(&[]),
+                        now,
+                        os_pid_is_alive,
+                    ),
+                    LiveStart::None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_live_start_bounds_unverified_record_from_pid_json_or_process_starts() {
+        let now = session_identity::now_epoch();
+
+        // 1. Bounded by its own live `<pid>.json` millisecond `startedAt` even
+        // when `ps` reported no processes.
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("live-sessions");
+        let pid_dir = tmp.path().join("sessions");
+        seed_record(&global, "resumed-session", now - 60, false);
+        let pid_started = now - 2 * DAY;
+        write_pid_json(
+            &pid_dir,
+            "4242",
+            &format!(
+                r#"{{"sessionId":"resumed-session","startedAt":{}}}"#,
+                pid_started * 1000 + 789
+            ),
+        );
+        assert_eq!(
+            resolve_live_start(
+                None,
+                Some(&global),
+                Some(&pid_dir),
+                600,
+                Some(&[]),
+                now,
+                |pid| pid == 4242,
+            ),
+            LiveStart::Earliest(pid_started)
+        );
+
+        // 2. Bounded by the earliest running `claude` process start when `/clear`
+        // minted a new `session_id` not present in `<pid>.json` and every
+        // running `claude` process has a known start.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let global2 = tmp2.path().join("live-sessions");
+        seed_record(&global2, "cleared-session", now - 30, false);
+        let procs = [
+            ClaudeProcess {
+                pid: 5001,
+                started_epoch: Some(now - 3 * DAY),
+            },
+            ClaudeProcess {
+                pid: 5002,
+                started_epoch: Some(now - DAY),
+            },
+        ];
+        assert_eq!(
+            resolve_live_start(None, Some(&global2), None, 600, Some(&procs), now, |_| {
+                false
+            }),
+            LiveStart::Earliest(now - 3 * DAY)
+        );
+
+        // 3. A live `<pid>.json` with a future `startedAt` still fails closed.
+        let tmp3 = tempfile::tempdir().unwrap();
+        let pid_dir3 = tmp3.path().join("sessions");
+        write_pid_json(
+            &pid_dir3,
+            "7777",
+            &format!(
+                r#"{{"sessionId":"skewed","startedAt":{}}}"#,
+                (now + 3_600) * 1000
+            ),
+        );
+        assert!(matches!(
+            resolve_live_start(None, None, Some(&pid_dir3), 600, Some(&procs), now, |p| p
+                == 7777),
+            LiveStart::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn resolve_live_start_unlocks_when_all_running_processes_have_known_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_dir = tmp.path().join("sessions");
+        let now = session_identity::now_epoch();
+
+        // Process 101 has both `ps` etime and `<pid>.json` (takes `min`);
+        // process 102 has only `ps` etime; process 103 has only `<pid>.json`.
+        // Zero `live-sessions` registry records (all idle >30m or outside git).
+        write_pid_json(
+            &pid_dir,
+            "101",
+            &format!(
+                r#"{{"sessionId":"s1","startedAt":{}}}"#,
+                (now - 4 * DAY) * 1000
+            ),
+        );
+        write_pid_json(
+            &pid_dir,
+            "103",
+            &format!(
+                r#"{{"sessionId":"s3","startedAt":{}}}"#,
+                (now - 2 * DAY) * 1000
+            ),
+        );
+        let procs = [
+            ClaudeProcess {
+                pid: 101,
+                started_epoch: Some(now - 3 * DAY),
+            },
+            ClaudeProcess {
+                pid: 102,
+                started_epoch: Some(now - DAY),
+            },
+            ClaudeProcess {
+                pid: 103,
+                started_epoch: None,
+            },
+        ];
+        assert_eq!(
+            resolve_live_start(None, None, Some(&pid_dir), 600, Some(&procs), now, |_| {
+                false
+            }),
+            LiveStart::Earliest(now - 4 * DAY)
+        );
+    }
+
+    #[test]
+    fn resolve_live_start_keeps_unknown_when_one_process_has_no_known_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("live-sessions");
+        let now = session_identity::now_epoch();
+
+        // Two running processes: PID 101 has a known `ps` start, PID 102 has
+        // neither `etime` nor `<pid>.json`. Even with one vouched registry
+        // record (which may belong to PID 101), PID 102 remains unaccounted for.
+        seed_record(&global, "vouched-101", now - DAY, true);
+        let procs = [
+            ClaudeProcess {
+                pid: 101,
+                started_epoch: Some(now - DAY),
+            },
+            ClaudeProcess {
+                pid: 102,
+                started_epoch: None,
+            },
+        ];
+        match resolve_live_start(None, Some(&global), None, 600, Some(&procs), now, |_| false) {
+            LiveStart::Unknown(names) => assert!(
+                names.iter().any(|n| n.contains("running claude process")),
+                "{names:?}"
+            ),
+            other => panic!("one unknown process must keep LiveStart::Unknown, got {other:?}"),
+        }
     }
 
     #[cfg(unix)]

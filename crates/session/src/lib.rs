@@ -35,7 +35,6 @@
 //! | `nudge-context`     | UserPromptSubmit          | [`context_nudge`] |
 //! | `nudge-desk-watch`  | UserPromptSubmit          | [`desk_watch`] |
 //! | `stop-check`        | Stop         | [`stop_check`]  |
-//! | `timer`             | CLI action   | [`timer`]       |
 
 /// Opt-in UserPromptSubmit marker for a long idle gap ("6 hours later…", #480).
 pub mod afk_gap;
@@ -81,8 +80,6 @@ pub mod start;
 /// Stop: run the repo's `scripts/check.sh` when an unattended worker tries to
 /// stop, and send it back while the check fails.
 pub mod stop_check;
-/// CLI action: `session timer start|lap|stop` wall-clock stopwatch (#480).
-pub mod timer;
 /// Per-worktree unpushed-commit counts, feeding the outro backstop.
 pub mod unpushed_worktrees;
 /// PreToolUse commit-time provenance nudge: warn when a Claude-composed

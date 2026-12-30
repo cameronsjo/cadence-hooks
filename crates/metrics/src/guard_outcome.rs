@@ -124,32 +124,60 @@ fn observe_at(
     fire: Option<&Fire>,
     now: u64,
 ) {
+    let state = metrics.join("state");
+    if event == HookEvent::PreToolUse {
+        settle_for_input(metrics, &state, input, now);
+    }
+    if let Some(fire) = fire {
+        record_fire(&state, hook, event, input, fire, now);
+    }
+}
+
+/// Settle any pending fires answered by `input` on `PreToolUse`. Called once
+/// per `group` invocation by [`crate::BatchTelemetry`] instead of once per
+/// member check.
+pub(crate) fn settle_for_input(metrics: &Path, state: &Path, input: &HookInput, now: u64) {
     let (Some(session), Some(call), Some(tool)) =
         (input.session_id(), input.tool_use_id(), input.tool_name())
     else {
         return;
     };
-    let Some(dir) = session_dir(&metrics.join("state"), session) else {
+    let Some(dir) = session_dir(state, session) else {
         return;
     };
-    if event == HookEvent::PreToolUse {
-        settle(metrics, &dir, session, input, call, tool, now);
-    }
-    if let Some(fire) = fire {
-        let pending = Pending {
-            hook: hook.to_string(),
-            event: event.name().to_string(),
-            decision: fire.decision.to_string(),
-            rule: fire.rule.map(str::to_string),
-            denial_ts: fire.ts.clone(),
-            tool: tool.to_string(),
-            call: call.to_string(),
-            agent: input.agent_id().map(str::to_string),
-            digest: call_digest(input),
-            at_ms: now,
-        };
-        write_marker(&dir, &pending);
-    }
+    settle(metrics, &dir, session, input, call, tool, now);
+}
+
+/// Record a new pending fire marker when a hook denied, asked, or nudged.
+pub(crate) fn record_fire(
+    state: &Path,
+    hook: &str,
+    event: HookEvent,
+    input: &HookInput,
+    fire: &Fire,
+    now: u64,
+) {
+    let (Some(session), Some(call), Some(tool)) =
+        (input.session_id(), input.tool_use_id(), input.tool_name())
+    else {
+        return;
+    };
+    let Some(dir) = session_dir(state, session) else {
+        return;
+    };
+    let pending = Pending {
+        hook: hook.to_string(),
+        event: event.name().to_string(),
+        decision: fire.decision.to_string(),
+        rule: fire.rule.map(str::to_string),
+        denial_ts: fire.ts.clone(),
+        tool: tool.to_string(),
+        call: call.to_string(),
+        agent: input.agent_id().map(str::to_string),
+        digest: call_digest(input),
+        at_ms: now,
+    };
+    write_marker(&dir, &pending);
 }
 
 /// Close every fire a session still has pending as `none`. Called at

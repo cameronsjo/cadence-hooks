@@ -64,6 +64,9 @@ pub fn sessions_dir(cwd: &str) -> Option<PathBuf> {
 pub fn repo_root(cwd: &str) -> Option<PathBuf> {
     let git_root = || git_command(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
     let Some(state) = GitState::resolve(Path::new(cwd)) else {
+        if proven_outside_git_repo(Path::new(cwd)) {
+            return None;
+        }
         return git_root();
     };
     if !cfg!(windows) {
@@ -97,8 +100,30 @@ fn root_as_git_prints(path: &str) -> Option<String> {
 pub fn current_branch(cwd: &str) -> Option<String> {
     match GitState::resolve(Path::new(cwd)) {
         Some(state) => state.branch,
+        None if proven_outside_git_repo(Path::new(cwd)) => None,
         None => git_command(cwd, &["branch", "--show-current"]),
     }
+}
+
+/// True when git itself could not place `path` in a repository either, so
+/// asking it would only spend a process: no `GIT_DIR` or `GIT_WORK_TREE`
+/// redirects discovery, `path` is an existing directory, and neither it nor
+/// any ancestor holds a `.git` entry. Most tool calls outside a checkout
+/// (a home directory, a scratch dir) land here, and before this each one
+/// paid a `git rev-parse` that could only fail.
+///
+/// Anything less certain returns `false` and the caller asks git as before:
+/// a redirect variable, a path that does not resolve, or a `.git` entry that
+/// [`GitState`] could not read.
+fn proven_outside_git_repo(path: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() || std::env::var_os("GIT_WORK_TREE").is_some() {
+        return false;
+    }
+    let Ok(canonical) = fs::canonicalize(path) else {
+        return false;
+    };
+    canonical.is_dir()
+        && cadence_hooks_core::paths::find_git_root(&canonical.to_string_lossy()).is_none()
 }
 
 /// The repo root a per-checkout registry directory belongs to — the inverse of
@@ -1880,5 +1905,47 @@ mod tests {
         let cwd = tmp.path().to_string_lossy().into_owned();
         let git_says = git_command(&cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
         assert_eq!(repo_root(&cwd), git_says);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_repo_directory_skips_git_subprocess_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        if cadence_hooks_core::paths::find_git_root(&tmp.path().to_string_lossy()).is_some() {
+            // CI layout where %TEMP% lives inside an enclosing checkout; skip.
+            return;
+        }
+        let bin_dir = tmp.path().join("bin");
+        let work_dir = tmp.path().join("plain");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        let marker = tmp.path().join("git-spawned");
+        let fake_git = bin_dir.join("git");
+        fs::write(
+            &fake_git,
+            format!("#!/bin/sh\n: > '{}'\nexit 128\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let new_path = format!("{}:{orig_path}", bin_dir.display());
+        let cwd = work_dir.to_string_lossy().into_owned();
+        test_metrics_env::with_env_vars(
+            &[
+                ("PATH", Some(&new_path)),
+                ("GIT_DIR", None),
+                ("GIT_WORK_TREE", None),
+            ],
+            || {
+                assert_eq!(repo_root(&cwd), None);
+                assert_eq!(current_branch(&cwd), None);
+            },
+        );
+        assert!(
+            !marker.exists(),
+            "repo_root / current_branch must not spawn git in a proven non-repo directory"
+        );
     }
 }

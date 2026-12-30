@@ -110,25 +110,14 @@ const MAX_STAMP_BYTES: u64 = 64;
 /// Read a stamp: Unix seconds as ASCII. Anything else reads as absent.
 ///
 /// This runs on every PostToolUse while the hook is enabled, so it must never
-/// block: the open is `O_NONBLOCK | O_NOFOLLOW` on Unix (a FIFO or symlink
-/// planted at the path cannot stall or redirect it), the handle must be a
-/// regular file, and the read is capped at [`MAX_STAMP_BYTES`].
+/// block: the open goes through [`cadence_hooks_core::paths::read_capped_nofollow`]
+/// (`O_NONBLOCK | O_NOFOLLOW` on Unix, regular-file verification, and capped at
+/// [`MAX_STAMP_BYTES`]).
 fn read_stamp(path: &Path) -> Option<u64> {
-    use std::io::Read;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut raw = String::new();
-    file.take(MAX_STAMP_BYTES).read_to_string(&mut raw).ok()?;
-    raw.trim().parse::<u64>().ok()
+    cadence_hooks_core::paths::read_capped_nofollow(path, MAX_STAMP_BYTES)?
+        .trim()
+        .parse::<u64>()
+        .ok()
 }
 
 /// The tool-activity stamp path for `session_id` under `state_dir`.
@@ -139,14 +128,7 @@ fn activity_path(state_dir: &Path, session_id: &str) -> std::path::PathBuf {
 /// Create `dir` (and parents) owner-only on Unix. Existing directories keep
 /// their mode.
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
+    cadence_hooks_core::paths::create_private_dir(dir)
 }
 
 /// Replace `path` with `contents`, owner-only (`0600`) on Unix: a fresh
@@ -162,21 +144,11 @@ pub(crate) fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()>
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "state".to_string());
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let open = || {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        options.open(&tmp)
-    };
-    let mut file = match open() {
+    let mut file = match cadence_hooks_core::paths::open_write_private_nofollow(&tmp, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             std::fs::remove_file(&tmp)?;
-            open()?
+            cadence_hooks_core::paths::open_write_private_nofollow(&tmp, true)?
         }
         Err(e) => return Err(e),
     };

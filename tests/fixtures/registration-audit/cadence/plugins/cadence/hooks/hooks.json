@@ -21,7 +21,7 @@
           },
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/platform-drift=\"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" session/start session/backstop-warn || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/platform-drift=\"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" session/start session/backstop-warn",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/platform-drift=\"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" session/start session/backstop-warn metrics/warn-stale metrics/log-session-start obsidian/trash-guard-liveness || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/platform-drift=\"${CLAUDE_PLUGIN_ROOT}/config/platform-baseline.json\" session/start session/backstop-warn metrics/warn-stale metrics/log-session-start obsidian/trash-guard-liveness",
             "timeout": 10
           }
         ]
@@ -41,11 +41,11 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Write|Edit",
+        "matcher": "Edit|Write|MultiEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/memory-guard cadence/terminology cadence/prevent-secret-writes cadence/warn-overshare cadence/redact-external-content session/guard session/warn-branch-intent || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/memory-guard cadence/terminology cadence/prevent-secret-writes cadence/warn-overshare cadence/redact-external-content session/guard session/warn-branch-intent",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/memory-guard cadence/terminology cadence/prevent-secret-writes cadence/warn-overshare cadence/redact-external-content session/guard session/warn-branch-intent guardrails/warn-main-branch guardrails/guard-dotfiles guardrails/enforce-worktree guardrails/guard-runbook-scrub guardrails/warn-entry-posture rules/validate-frontmatter obsidian/trash-guard || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/memory-guard cadence/terminology cadence/prevent-secret-writes cadence/warn-overshare cadence/redact-external-content session/guard session/warn-branch-intent guardrails/warn-main-branch guardrails/guard-dotfiles guardrails/enforce-worktree guardrails/guard-runbook-scrub guardrails/warn-entry-posture rules/validate-frontmatter obsidian/trash-guard",
             "timeout": 10
           }
         ]
@@ -85,140 +85,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/git-safety cadence/prevent-secret-writes cadence/prevent-secret-push cadence/prevent-secret-leaks || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/git-safety cadence/prevent-secret-writes cadence/prevent-secret-push cadence/prevent-secret-leaks",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/git-safety cadence/prevent-secret-writes cadence/prevent-secret-push cadence/prevent-secret-leaks cadence/warn-docs-update cadence/warn-changelog-entry cadence/nudge-polish-before-pr session/warn-plan-ready-flip cadence/warn-overshare cadence/redact-external-content session/warn-branch-drift session/warn-commit-provenance session/guard cadence/guard-held-close=\"${CLAUDE_PLUGIN_ROOT}/config/held-issues.txt\" cadence/guard-secret-dump guardrails/guard-push-remote guardrails/guard-gh-dangerous guardrails/guard-gh-write guardrails/guard-critical-grade guardrails/inject-gh-write-context guardrails/guard-forge-write guardrails/warn-untracked guardrails/enforce-worktree guardrails/warn-branch-base guardrails/warn-worktree-location guardrails/warn-issue-tracker guardrails/guard-op-vault-scan guardrails/guard-sops-decrypt guardrails/guard-container-rm guardrails/guard-oauth-token guardrails/warn-plugin-cache-delete guardrails/warn-hc-send guardrails/guard-gh-merge guardrails/warn-gh-merge-preflight guardrails/warn-pr-issue-link guardrails/warn-unreviewed-ready-flip guardrails/warn-stale-pr-body guardrails/warn-chezmoi-apply obsidian/trash-guard || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/git-safety cadence/prevent-secret-writes cadence/prevent-secret-push cadence/prevent-secret-leaks cadence/warn-docs-update cadence/warn-changelog-entry cadence/nudge-polish-before-pr session/warn-plan-ready-flip cadence/warn-overshare cadence/redact-external-content session/warn-branch-drift session/warn-commit-provenance session/guard cadence/guard-held-close=\"${CLAUDE_PLUGIN_ROOT}/config/held-issues.txt\" cadence/guard-secret-dump guardrails/guard-push-remote guardrails/guard-gh-dangerous guardrails/guard-gh-write guardrails/guard-critical-grade guardrails/inject-gh-write-context guardrails/guard-forge-write guardrails/warn-untracked guardrails/enforce-worktree guardrails/warn-branch-base guardrails/warn-worktree-location guardrails/warn-issue-tracker guardrails/guard-op-vault-scan guardrails/guard-sops-decrypt guardrails/guard-container-rm guardrails/guard-oauth-token guardrails/warn-plugin-cache-delete guardrails/warn-hc-send guardrails/guard-gh-merge guardrails/warn-gh-merge-preflight guardrails/warn-pr-issue-link guardrails/warn-unreviewed-ready-flip guardrails/warn-stale-pr-body guardrails/warn-chezmoi-apply obsidian/trash-guard",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/warn-docs-update cadence/warn-changelog-entry cadence/nudge-polish-before-pr session/warn-plan-ready-flip || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/warn-docs-update cadence/warn-changelog-entry cadence/nudge-polish-before-pr session/warn-plan-ready-flip",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence warn-overshare || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence warn-overshare",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/redact-external-content session/guard session/warn-branch-drift session/warn-commit-provenance || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/redact-external-content session/guard session/warn-branch-drift session/warn-commit-provenance",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/warn-overshare cadence/redact-external-content || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/warn-overshare cadence/redact-external-content",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/warn-overshare cadence/redact-external-content || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/warn-overshare cadence/redact-external-content",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session guard || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session guard",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session guard || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session guard",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session guard || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session guard",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-held-close --ledger \"${CLAUDE_PLUGIN_ROOT}/config/held-issues.txt\" || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-held-close --ledger \"${CLAUDE_PLUGIN_ROOT}/config/held-issues.txt\"",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence guard-secret-dump || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence guard-secret-dump",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 5
           }
         ]
       },
@@ -243,7 +111,7 @@
           },
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session nudge-afk-gap || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session nudge-afk-gap",
+            "command": "[ \"${CADENCE_AFK_GAP:-}\" != 1 ] && exit 0; [ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session nudge-afk-gap || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session nudge-afk-gap",
             "timeout": 5
           }
         ]
@@ -265,25 +133,14 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session nudge-plan-tick || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session nudge-plan-tick",
-            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
-            "timeout": 10
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group cadence/redact-secret-output session/nudge-plan-tick guardrails/guard-git-init guardrails/verify-pr-autoclose guardrails/watch-created-pr || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group cadence/redact-secret-output session/nudge-plan-tick guardrails/guard-git-init guardrails/verify-pr-autoclose guardrails/watch-created-pr",
+            "timeout": 30
           },
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.cmd\" journal-tick",
             "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
             "timeout": 10
-          }
-        ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks cadence redact-secret-output || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" cadence redact-secret-output",
-            "timeout": 5
           }
         ]
       }

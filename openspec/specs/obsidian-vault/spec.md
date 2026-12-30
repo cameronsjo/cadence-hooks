@@ -226,8 +226,16 @@ A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined s
 - **WHEN** the cwd is the vault and a Bash call runs `git ls-files -z | xargs -0 git rm --cached`
 - **THEN** the hook exits 0
 
+### Requirement: Single-writer git guard vault root and malformed-input posture
+`obsidian vault-git-guard` SHALL resolve its vault root from `--vault <PATH>` (or `obsidian/vault-git-guard=<PATH>`), else `OBSIDIAN_VAULT`, else `env.OBSIDIAN_VAULT` in `<config_dir>/settings.{local.,}json` when `OBSIDIAN_VAULT` is unset. When a non-empty root resolves, malformed hook JSON SHALL block (exit 2); when no root resolves or `OBSIDIAN_VAULT` is empty, the guard SHALL allow and fail open (exit 0) on malformed JSON.
+
+#### Scenario: Malformed JSON fails closed when configured and open when unconfigured
+- **WHEN** `obsidian vault-git-guard --vault /vault` receives malformed JSON
+- **THEN** the hook exits 2
+- **AND** an unconfigured `obsidian vault-git-guard` exits 0
+
 ### Requirement: Single-writer git guard for vault working tree
-`obsidian vault-git-guard` SHALL, when `OBSIDIAN_VAULT` is non-empty, block (exit 2) Bash `git` writes or unrecognised verbs targeting the vault unless every target path resolves under `<vault>/.claude/`. Read-only verbs, `git pull --ff-only`, non-destructive `git push`, and leading `CLAUDE_VAULT_GIT_OVERRIDE=1` MUST be allowed; `CADENCE_DISABLE` MUST NOT turn it off.
+When armed with a vault root, `obsidian vault-git-guard` SHALL block (exit 2) Bash `git` writes or unrecognised verbs targeting the vault unless every target path resolves under `<vault>/.claude/`. Read-only verbs, `git pull --ff-only`, non-destructive `git push`, and leading `CLAUDE_VAULT_GIT_OVERRIDE=1` MUST be allowed; `CADENCE_DISABLE` MUST NOT disable the guard.
 
 #### Scenario: In-vault git write blocked, .claude-scoped write allowed
 - **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git add .`
@@ -242,15 +250,15 @@ A `git rm` with `--cached` or a dry-run flag (`-n`, `--dry-run`, or a combined s
 - **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git status` or `ls -la`
 - **THEN** the hook exits 0 with no output
 
-### Requirement: Read-only config and archive
-`obsidian vault-git-guard` SHALL read `git config get …` and `git config list …` (after any options) as reads, and `git archive` as a read-only verb. Other `git config` writes, behind any options, MUST still block, and so MUST `git difftool`, whose `--dir-diff` can copy edits back into the work tree.
+### Requirement: Read-only config and archive writes
+`obsidian vault-git-guard` SHALL read `git config get …` and `git config list …` (after any options) as reads. Other `git config` writes, behind any options, MUST block, and so MUST `git archive` (whose `-o`/`--output` writes files to disk) and `git difftool` (whose `--dir-diff` can copy edits back into the work tree).
 
 #### Scenario: Read-only git in the vault
-- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git config get user.name` or `git archive HEAD -o /tmp/x.tar`
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git config get user.name` or `git config list`
 - **THEN** the hook exits 0
 
-#### Scenario: Config write in the vault
-- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git config set user.name x`, `git config --global unset user.name`, `git config -- set user.name x` or `git difftool HEAD~1`
+#### Scenario: Config write or archive in the vault
+- **WHEN** `OBSIDIAN_VAULT=/vault`, cwd is `/vault`, and a Bash call runs `git archive HEAD -o /tmp/x.tar`, `git config set user.name x`, `git config --global unset user.name`, `git config -- set user.name x` or `git difftool HEAD~1`
 - **THEN** the hook exits 2
 
 ### Requirement: Git counts only where it runs

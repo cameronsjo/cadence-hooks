@@ -1,7 +1,7 @@
 # session-coordination Specification
 
 ## Purpose
-Session coordination gives concurrent Claude Code sessions in one checkout an identity, a liveness signal, and advisory warnings when they step on each other or leave work behind. It covers `cadence-hooks session start`, `session guard`, `session end`, `session warn-branch-drift`, `session warn-branch-intent`, `session warn-commit-provenance`, `session backstop-record`, `session backstop-warn`, `session nudge-afk-gap`, `session nudge-context`, and the CLI actions `session declare`, `session status`, and `session timer start|lap|stop`.
+Session coordination gives concurrent Claude Code sessions in one checkout an identity, a liveness signal, and advisory warnings when they step on each other or leave work behind. It covers `cadence-hooks session start`, `session guard`, `session end`, `session warn-branch-drift`, `session warn-branch-intent`, `session warn-commit-provenance`, `session backstop-record`, `session backstop-warn`, `session nudge-afk-gap`, `session nudge-context`, and the CLI actions `session declare` and `session status`.
 
 ## Requirements
 
@@ -163,21 +163,6 @@ On SessionEnd, `session backstop-record` SHALL write uncommitted, unpushed, stas
 #### Scenario: Status outside a repository
 - **WHEN** `cadence-hooks session status` runs in a directory that is not a git repository
 - **THEN** it exits 1 with `session status: not inside a git repository.` on stderr
-
-### Requirement: Wall-clock timer CLI action
-`session timer start|lap|stop [LABEL] [--session-id ID]` SHALL keep named timers (default `default`) scoped to the resolved session, else a shared scope. `start` records now; `lap` prints elapsed time; `stop` prints it, removes the timer, and appends `{ts, sessionId, label, elapsedMs}` to `<metrics_dir>/timers.jsonl`. An invalid label, a timer never started, or an unwritable state MUST exit 1 with the reason on stderr.
-
-#### Scenario: Stop a running timer
-- **WHEN** `session timer start build` then `session timer stop build` run
-- **THEN** stop prints the elapsed time, exits 0, and `timers.jsonl` gains one row with label `build`
-
-#### Scenario: Stop without start
-- **WHEN** `session timer stop never-started` runs
-- **THEN** it exits 1 with the reason on stderr
-
-#### Scenario: Label with a slash
-- **WHEN** `session timer start a/b` runs
-- **THEN** it exits 1 because only letters, digits, `-`, `_`, and `.` are allowed
 
 ### Requirement: Advisory and fail-open behavior
 Every session-coordination hook except `stop-check` MUST exit 0: an unreadable registry, a failed git call, or a missing payload field SHALL degrade to a silent allow. Text from registry files, markers, or git refs MUST have control characters flattened and length capped before it reaches additionalContext. The nudges of `warn-branch-drift`, `warn-branch-intent`, `warn-commit-provenance`, and `backstop-warn` MAY be silenced by the repo's `.claude/cadence.json` `nudges` map.

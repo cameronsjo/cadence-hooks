@@ -94,7 +94,7 @@ static READ_ONLY_VERBS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         "interpret-trailers",
         "request-pull",
         "column",
-        "archive",
+        // Not `archive`: `git archive -o` writes archive files to disk.
         // Not `difftool`: `--dir-diff` can copy edited files back into the
         // work tree, and `--extcmd` runs any tool.
     ]
@@ -1488,7 +1488,35 @@ pub fn judge(input: &HookInput, vault_path: &str) -> CheckResult {
 }
 
 /// Blocks git write operations inside an Obsidian vault unless scoped to `.claude/`.
-pub struct ObsidianVaultGitGuard;
+#[derive(Debug, Default, Clone)]
+pub struct ObsidianVaultGitGuard {
+    /// Explicit vault root from `--vault <PATH>` or `obsidian/vault-git-guard=<PATH>`.
+    /// Overrides `OBSIDIAN_VAULT` when non-empty.
+    pub vault_path: Option<String>,
+}
+
+impl ObsidianVaultGitGuard {
+    pub fn new(vault_path: Option<String>) -> Self {
+        Self { vault_path }
+    }
+
+    /// Resolve the active vault root:
+    /// 1. Explicit `--vault` / `group` `=<PATH>` option when non-empty.
+    /// 2. `OBSIDIAN_VAULT` in process env (an explicit empty `OBSIDIAN_VAULT=""`
+    ///    disables the guard cleanly without falling back to user settings).
+    /// 3. `env.OBSIDIAN_VAULT` in `<claude_config_dir>/settings.{local.,}json`.
+    pub fn resolved_vault(&self) -> Option<String> {
+        if let Some(vault) = self.vault_path.as_deref().filter(|v| !v.is_empty()) {
+            return Some(vault.to_string());
+        }
+        match std::env::var("OBSIDIAN_VAULT") {
+            Ok(vault) if !vault.is_empty() => Some(vault),
+            Ok(_) => None,
+            Err(_) => cadence_hooks_core::config::user_env_flag("OBSIDIAN_VAULT")
+                .filter(|v| !v.is_empty()),
+        }
+    }
+}
 
 impl Check for ObsidianVaultGitGuard {
     fn name(&self) -> &str {
@@ -1496,10 +1524,14 @@ impl Check for ObsidianVaultGitGuard {
     }
 
     fn run(&self, input: &HookInput) -> CheckResult {
-        match std::env::var("OBSIDIAN_VAULT") {
-            Ok(vault) if !vault.is_empty() => judge(input, &vault),
-            _ => CheckResult::allow(),
+        match self.resolved_vault() {
+            Some(vault) => judge(input, &vault),
+            None => CheckResult::allow(),
         }
+    }
+
+    fn fails_closed_on_parse_error(&self) -> bool {
+        self.resolved_vault().is_some()
     }
 }
 
@@ -1647,8 +1679,9 @@ mod tests {
     }
 
     #[test]
-    fn read_only_config_and_archive_are_allowed() {
-        // #1921: these read the repository and change nothing in it.
+    fn read_only_config_is_allowed_and_archive_blocks() {
+        // #1921 + CAM-3726: read-only `git config` queries change nothing,
+        // whereas `git archive` (`-o <file>`) writes files and must block.
         let dir = std::env::temp_dir().join("vault-git-guard-unit-1921");
         let _ = std::fs::create_dir_all(&dir);
         let v = dir.to_string_lossy().into_owned();
@@ -1659,12 +1692,13 @@ mod tests {
             "git config list",
             "git config list --show-origin",
             "git config --get user.name",
-            "git archive HEAD -o /tmp/x.tar",
-            "git archive --list",
         ] {
             assert!(!is_block(&judge(&make_bash_cwd(cmd, &v), &v)), "{cmd}");
         }
         for cmd in [
+            "git archive HEAD -o /tmp/x.tar",
+            "git archive --output=vault.zip HEAD",
+            "git archive --list",
             "git config set user.name x",
             "git config user.name x",
             "git config unset user.name",
@@ -1814,6 +1848,18 @@ mod tests {
             let good = cmd("git add .claude/x.md");
             assert!(!is_block(&judge(&make_bash_cwd(&good, &v), &v)), "{good}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_vault_path_arms_guard_without_env() {
+        let dir = std::env::temp_dir().join("vault-git-guard-explicit");
+        let _ = std::fs::create_dir_all(&dir);
+        let v = dir.to_string_lossy().into_owned();
+        let guard = ObsidianVaultGitGuard::new(Some(v.clone()));
+        assert!(guard.fails_closed_on_parse_error());
+        assert!(is_block(&guard.run(&make_bash_cwd("git add .", &v))));
+        assert!(!is_block(&guard.run(&make_bash_cwd("git status", &v))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -28,27 +28,19 @@ use cadence_hooks_core::time::rfc3339_unix_seconds;
 use cadence_hooks_core::{Check, CheckResult, HookInput};
 use std::path::PathBuf;
 
-use crate::bounded_tool::BoundedGhRunner;
 use crate::warn_unreviewed_ready_flip::{
-    FlipContext, FlipTarget, GhRunner, hosts_are_trusted, resolve_pr,
+    BodyFields, BodyState, CachedPrState, FlipContext, FlipTarget, GhRunner, QueryRepo,
+    ScopedGhRunner, fetch_cached_pr_state, hosts_are_trusted, resolve_pr,
 };
 
 /// The PR's creation time, body edit time, and newest commits in one request.
 /// Owner, name, and number go in as GraphQL variables, so nothing from the
-/// command is spliced into the query text.
+/// command is spliced into the query text. Retained as a fallback when a test
+/// fixture for `PR_STATE_QUERY` omits the body-age fields.
 const BODY_STATE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
     repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
     createdAt lastEditedAt \
     commits(last: 100) { nodes { commit { committedDate } } } } } }";
-
-/// What the query says about the body's age against the branch.
-#[derive(Debug, PartialEq, Eq)]
-struct BodyState {
-    /// The body has been edited at least once since creation.
-    edited: bool,
-    /// Commits whose committer date is after the PR's creation.
-    commits_since_creation: usize,
-}
 
 /// Parse the GraphQL response. `None` on any shape or timestamp surprise.
 fn parse_body_state(json: &str) -> Option<BodyState> {
@@ -74,6 +66,20 @@ fn parse_body_state(json: &str) -> Option<BodyState> {
     })
 }
 
+fn fetch_body_state_fallback(
+    gh: &dyn GhRunner,
+    query_repo: &QueryRepo,
+    pr_num: u64,
+) -> Option<BodyState> {
+    let (repo_flag, owner, name) = query_repo.graphql_fields();
+    let query = format!("query={BODY_STATE_QUERY}");
+    let number = format!("number={pr_num}");
+    let json = gh.run(&[
+        "api", "graphql", "-f", &query, repo_flag, &owner, repo_flag, &name, "-F", &number,
+    ])?;
+    parse_body_state(&json)
+}
+
 /// Core decision, injected with a `GhRunner`. `Some(message)` to nudge.
 pub fn evaluate(
     target: &FlipTarget,
@@ -86,13 +92,14 @@ pub fn evaluate(
         return None;
     }
     let (query_repo, pr_num) = resolve_pr(target, gh)?;
-    let (repo_flag, owner, name) = query_repo.graphql_fields();
-    let query = format!("query={BODY_STATE_QUERY}");
-    let number = format!("number={pr_num}");
-    let json = gh.run(&[
-        "api", "graphql", "-f", &query, repo_flag, &owner, repo_flag, &name, "-F", &number,
-    ])?;
-    let state = parse_body_state(&json)?;
+    let state = match fetch_cached_pr_state(gh, &query_repo, pr_num)? {
+        CachedPrState::Parsed(pr) => match pr.body {
+            BodyFields::Valid(body) => body,
+            BodyFields::Invalid => return None,
+            BodyFields::Absent => fetch_body_state_fallback(gh, &query_repo, pr_num)?,
+        },
+        CachedPrState::MissingReviewFields => fetch_body_state_fallback(gh, &query_repo, pr_num)?,
+    };
     if state.edited || state.commits_since_creation == 0 {
         return None;
     }
@@ -129,10 +136,7 @@ impl Check for WarnStalePrBody {
             return CheckResult::allow();
         };
         let ctx = FlipContext::for_target(&target, input);
-        let gh = BoundedGhRunner {
-            cwd: PathBuf::from(&ctx.cwd),
-            env: ctx.env,
-        };
+        let gh = ScopedGhRunner::bounded(PathBuf::from(&ctx.cwd), ctx.env);
         match evaluate(&target, ctx.origin_host.as_deref(), &gh) {
             Some(msg) => CheckResult::nudge(msg),
             None => CheckResult::allow(),
@@ -276,6 +280,80 @@ mod tests {
         assert!(args.contains(&"owner=acme".to_string()), "{args:?}");
         assert!(args.contains(&"number=5".to_string()), "{args:?}");
         assert!(args.iter().any(|a| a == "-f"), "{args:?}");
+    }
+
+    #[test]
+    fn shared_pr_state_response_avoids_second_graphql_call() {
+        let full = |last_edited: serde_json::Value, dates: &[&str]| {
+            let commits: Vec<serde_json::Value> = dates
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "commit": {
+                            "oid": "abc1234abcabc1234abcabc1234abcabc1234abc",
+                            "committedDate": d,
+                        }
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "data": {"repository": {"pullRequest": {
+                    "headRefOid": "abc1234abcabc1234abcabc1234abcabc1234abc",
+                    "createdAt": "2026-09-01T10:00:00Z",
+                    "lastEditedAt": last_edited,
+                    "author": {"login": "cameronsjo"},
+                    "commits": {"nodes": commits},
+                    "reviews": {"nodes": []},
+                }}}
+            })
+            .to_string()
+        };
+
+        let gh = FakeGh::new(Some(&full(
+            serde_json::Value::Null,
+            &["2026-09-02T10:00:00Z"],
+        )));
+        let msg = evaluate(&target("gh pr ready 12"), None, &gh).expect("should nudge");
+        assert!(msg.contains("1 commit"), "{msg}");
+        assert_eq!(gh.calls.borrow().len(), 1);
+
+        let gh = FakeGh::new(Some(&full(
+            serde_json::json!("2026-09-02T12:00:00Z"),
+            &["2026-09-03T10:00:00Z"],
+        )));
+        assert_eq!(evaluate(&target("gh pr ready 12"), None, &gh), None);
+        assert_eq!(gh.calls.borrow().len(), 1);
+
+        let gh = FakeGh::new(Some(&full(serde_json::Value::Null, &["not-a-date"])));
+        assert_eq!(evaluate(&target("gh pr ready 12"), None, &gh), None);
+        assert_eq!(gh.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn legacy_pr_state_without_timestamps_falls_back_to_body_state_query() {
+        struct SplitFakeGh {
+            calls: RefCell<Vec<String>>,
+        }
+        impl GhRunner for SplitFakeGh {
+            fn run(&self, args: &[&str]) -> Option<String> {
+                let query = args.iter().find(|a| a.starts_with("query="))?;
+                self.calls.borrow_mut().push((*query).to_string());
+                if query.contains("headRefOid") {
+                    Some(
+                        r#"{"data":{"repository":{"pullRequest":{"headRefOid":"abc1234abcabc1234abcabc1234abcabc1234abc","author":{"login":"cameronsjo"},"commits":{"nodes":[{"commit":{"oid":"abc1234abcabc1234abcabc1234abcabc1234abc"}}]},"reviews":{"nodes":[]}}}}}"#
+                            .to_string(),
+                    )
+                } else {
+                    Some(state("null", &["2026-09-03T10:00:00Z"]))
+                }
+            }
+        }
+        let gh = SplitFakeGh {
+            calls: RefCell::new(Vec::new()),
+        };
+        let msg = evaluate(&target("gh pr ready 12"), None, &gh).expect("fallback should nudge");
+        assert!(msg.contains("1 commit"), "{msg}");
+        assert_eq!(gh.calls.borrow().len(), 2);
     }
 
     #[test]

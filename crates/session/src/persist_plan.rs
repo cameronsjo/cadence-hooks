@@ -726,9 +726,9 @@ const POINTER_PATH_LEAD: &str = "transcript at:";
 ///
 /// - the path is absolute and lies under `transcripts_root`
 ///   (`<config_dir>/projects`), reached with no symlink at any level below
-///   that root ([`open_contained_plan`]'s walk: `O_NOFOLLOW | O_NONBLOCK` on
-///   Unix), so a relative path, a repo-committed `.jsonl`, or a link out of
-///   the store never counts;
+///   that root ([`cadence_hooks_core::paths::open_contained_regular`]'s walk:
+///   `O_NOFOLLOW | O_NONBLOCK` on Unix), so a relative path, a repo-committed
+///   `.jsonl`, or a link out of the store never counts;
 /// - its stem is UUID-shaped ([`is_uuid_shaped`]), as every Claude Code
 ///   session id is, and is not `own_session_id`: a session cannot approve
 ///   its own injected prompt;
@@ -783,7 +783,7 @@ fn parent_session_id_from_pointer_lines(
     if !is_uuid_shaped(stem) || stem.eq_ignore_ascii_case(own_session_id) {
         return None;
     }
-    let file = open_contained_plan(path, transcripts_root)?;
+    let file = cadence_hooks_core::paths::open_contained_regular(path, transcripts_root)?;
     transcript_holds_plan(file, body, plan_store_root).then(|| stem.to_string())
 }
 
@@ -817,7 +817,7 @@ fn transcript_holds_plan(file: fs::File, body: &str, plan_store_root: &Path) -> 
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    if !meta.is_file() || !single_link(&meta) {
+    if !meta.is_file() {
         return false;
     }
     let mut file = file;
@@ -1729,24 +1729,15 @@ pub(crate) fn read_plan_store_file(path: &str) -> Option<String> {
 /// and nesting-checked the path, then opened it; any re-resolution of a path
 /// after (or before) the open leaves a window in which a directory inside the
 /// store can be swapped for a symlink leading out of it. See
-/// [`open_contained_plan`] for what each platform guarantees.
-///
-/// On top of containment, the opened handle must be a regular file with a
-/// single link: a hardlink placed in the store to a file outside it (a
-/// credential, a key) is the same inode under an in-store `.md` name, so no
-/// name-based check can see it; `nlink == 1` does (Unix only — std has no
-/// stable link count elsewhere).
+/// [`cadence_hooks_core::paths::open_contained_regular`] for what each
+/// platform guarantees (including single-link regular-file verification).
 fn read_plan_store_file_within(path: &str, plan_store_root: &Path) -> Option<String> {
     use std::io::Read as _;
     let path = Path::new(path);
     if path.extension().is_none_or(|ext| ext != "md") {
         return None;
     }
-    let file = open_contained_plan(path, plan_store_root)?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || !single_link(&meta) {
-        return None;
-    }
+    let file = cadence_hooks_core::paths::open_contained_regular(path, plan_store_root)?;
     let mut content = String::new();
     file.take(IDEMPOTENCY_MAX_FILE_BYTES + 1)
         .read_to_string(&mut content)
@@ -1755,239 +1746,6 @@ fn read_plan_store_file_within(path: &str, plan_store_root: &Path) -> Option<Str
         return None;
     }
     Some(content)
-}
-
-/// The candidate's path components below the store root, or `None` when it
-/// is not lexically under the root as given or under its canonical form, or
-/// when any component is not a plain name (`..`, a root, a prefix).
-fn plan_store_relative_names<'p>(
-    path: &'p Path,
-    root: &Path,
-    canonical_root: &Path,
-) -> Option<Vec<&'p std::ffi::OsStr>> {
-    let relative = path
-        .strip_prefix(root)
-        .or_else(|_| path.strip_prefix(canonical_root))
-        .ok()?;
-    let mut names = Vec::new();
-    for component in relative.components() {
-        match component {
-            std::path::Component::Normal(name) => names.push(name),
-            _ => return None,
-        }
-    }
-    (!names.is_empty()).then_some(names)
-}
-
-/// Open `path` only if it names a file inside `plan_store_root`.
-/// The approve-and-clear pointer check reuses it with the transcript store
-/// (`<config_dir>/projects`) as the root (cadence-hooks#1255).
-///
-/// **Unix (the guarantee).** Only the store ROOT is canonicalized (it may
-/// itself be a symlink, e.g. `~/.claude` pointing elsewhere) and opened as a
-/// directory. The candidate's components below it
-/// ([`plan_store_relative_names`]) are then walked with `openat`: every
-/// intermediate name `O_DIRECTORY | O_NOFOLLOW`, the final name
-/// `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY` (a FIFO cannot stall the open; the
-/// caller's fstat rejects it). A symlink at ANY level below the root fails
-/// the walk, and no path is resolved again after the root, so a concurrent
-/// swap cannot redirect the open out of the store: the handle returned is
-/// always a file reached through real directories under the root as it was
-/// when the root was opened. Consequence, deliberate: a directory symlink
-/// INSIDE the store is unsupported even when it stays inside — Claude Code
-/// writes plans flat into the store, so nothing legitimate needs one.
-///
-/// The root itself is found by path, on purpose, so a symlinked root keeps
-/// working. Re-pointing it needs write access to the root's parent
-/// (`~/.claude`), which already lets an attacker rewrite the hooks in
-/// `settings.json`, so that is outside this check's threat model.
-///
-/// **Windows (cadence-hooks#1147).** No `openat` in std, so the path is
-/// canonicalized and nesting-checked, opened, and the handle verified with
-/// `GetFileInformationByHandle` (volume serial + file index equal to a second
-/// handle on the canonical path, link count 1, not a directory) and
-/// `GetFinalPathNameByHandleW` (final path under the canonical root) — see
-/// [`windows_identity_ok`]. Forged timestamps no longer matter. **Other
-/// platforms** keep the old length/modified/created comparison, best-effort.
-#[cfg(unix)]
-fn open_contained_plan(path: &Path, plan_store_root: &Path) -> Option<fs::File> {
-    let canonical_root = plan_store_root.canonicalize().ok()?;
-    let names = plan_store_relative_names(path, plan_store_root, &canonical_root)?;
-    let (last, dirs) = names.split_last()?;
-    let mut dir = {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(&canonical_root)
-            .ok()?
-    };
-    for name in dirs {
-        dir = openat(
-            &dir,
-            name,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )?;
-    }
-    openat(
-        &dir,
-        last,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
-    )
-}
-
-/// `openat(dir, name, flags)` as an owned [`fs::File`]; `None` on any error,
-/// including a name that cannot be a C string.
-#[cfg(unix)]
-fn openat(dir: &fs::File, name: &std::ffi::OsStr, flags: libc::c_int) -> Option<fs::File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(name.as_bytes()).ok()?;
-    // SAFETY: `dir` is an open descriptor for the duration of the call and
-    // `name` is a NUL-terminated string; a non-negative return is a fresh
-    // descriptor this function takes sole ownership of.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
-    (fd >= 0).then(|| unsafe { fs::File::from_raw_fd(fd) })
-}
-
-/// What Windows reports for an open handle: the volume serial number and
-/// 64-bit file index (together the file's identity, immune to path games),
-/// the hard-link count, and whether it is a directory.
-#[cfg_attr(unix, allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HandleIdentity {
-    volume_serial: u32,
-    file_index: u64,
-    links: u32,
-    is_dir: bool,
-}
-
-/// Whether a handle opened from the requested path is the plan-store file it
-/// claims to be (cadence-hooks#1147). All must hold: a regular file with a
-/// single link (an NTFS hardlink to an outside file shares its index but has
-/// a link count above one), the same volume serial and file index as a second
-/// handle opened on the canonical path (a swap between the two opens changes
-/// the index), and a final path that lies under the canonical store root.
-/// Pure so it is testable off Windows; any doubt is a refusal.
-#[cfg_attr(unix, allow(dead_code))]
-fn windows_identity_ok(
-    opened: HandleIdentity,
-    at_canonical: HandleIdentity,
-    final_path: &Path,
-    canonical_root: &Path,
-) -> bool {
-    !opened.is_dir
-        && opened.links == 1
-        && opened.volume_serial == at_canonical.volume_serial
-        && opened.file_index == at_canonical.file_index
-        && final_path.starts_with(canonical_root)
-}
-
-#[cfg(windows)]
-fn handle_identity(file: &fs::File) -> Option<HandleIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, GetFileInformationByHandle,
-    };
-    // SAFETY: an all-zero struct is a valid out-parameter, and the handle is
-    // open for the duration of the call.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-    (ok != 0).then(|| HandleIdentity {
-        volume_serial: info.dwVolumeSerialNumber,
-        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        links: info.nNumberOfLinks,
-        is_dir: info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0,
-    })
-}
-
-/// The handle's final path (`VOLUME_NAME_DOS`, `\\?\`-verbatim like
-/// `canonicalize`); `None` on any failure.
-#[cfg(windows)]
-fn handle_final_path(file: &fs::File) -> Option<std::path::PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
-    let mut buf = vec![0u16; 1024];
-    loop {
-        // SAFETY: `buf` is valid for `buf.len()` u16 writes; the handle is open.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                VOLUME_NAME_DOS,
-            )
-        } as usize;
-        if n == 0 {
-            return None;
-        }
-        if n < buf.len() {
-            return Some(std::ffi::OsString::from_wide(&buf[..n]).into());
-        }
-        // Too small: `n` is the required size including the NUL.
-        if n > 32 * 1024 {
-            return None;
-        }
-        buf.resize(n, 0);
-    }
-}
-
-#[cfg(windows)]
-fn open_contained_plan(path: &Path, plan_store_root: &Path) -> Option<fs::File> {
-    let canonical_root = plan_store_root.canonicalize().ok()?;
-    plan_store_relative_names(path, plan_store_root, &canonical_root)?;
-    if !fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let canonical = path.canonicalize().ok()?;
-    if !canonical.starts_with(&canonical_root) {
-        return None;
-    }
-    let again = fs::File::open(&canonical).ok()?;
-    windows_identity_ok(
-        handle_identity(&file)?,
-        handle_identity(&again)?,
-        &handle_final_path(&file)?,
-        &canonical_root,
-    )
-    .then_some(file)
-}
-
-/// Neither Unix nor Windows: no handle identity API is wired, so the
-/// best-effort length/time comparison remains. See cadence-hooks#1147.
-#[cfg(not(any(unix, windows)))]
-fn open_contained_plan(path: &Path, plan_store_root: &Path) -> Option<fs::File> {
-    let canonical_root = plan_store_root.canonicalize().ok()?;
-    plan_store_relative_names(path, plan_store_root, &canonical_root)?;
-    if !fs::symlink_metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let opened = file.metadata().ok()?;
-    let canonical = path.canonicalize().ok()?;
-    if !canonical.starts_with(&canonical_root) {
-        return None;
-    }
-    let at_path = fs::metadata(&canonical).ok()?;
-    let same = opened.len() == at_path.len()
-        && opened.modified().ok() == at_path.modified().ok()
-        && opened.created().ok() == at_path.created().ok();
-    same.then_some(file)
-}
-
-#[cfg(unix)]
-fn single_link(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    meta.nlink() == 1
-}
-
-/// Non-Unix: the link count needs a handle, so Windows checks it in
-/// [`windows_identity_ok`] inside `open_contained_plan` instead.
-#[cfg(not(unix))]
-fn single_link(_meta: &fs::Metadata) -> bool {
-    true
 }
 
 /// SHA-256 of `bytes`, lowercase hex.
@@ -6891,53 +6649,6 @@ mod tests {
             "",
         ] {
             assert_eq!(strip_windows_drive(other), None, "{other}");
-        }
-    }
-
-    #[test]
-    fn windows_identity_ok_is_table_driven() {
-        let id = |serial, index, links, is_dir| HandleIdentity {
-            volume_serial: serial,
-            file_index: index,
-            links,
-            is_dir,
-        };
-        let root = Path::new("C:/store");
-        let inside = Path::new("C:/store/plan.md");
-        let good = id(7, 42, 1, false);
-        for (name, opened, other, fin, want) in [
-            ("same file, inside", good, good, inside, true),
-            (
-                "hardlink (links 2)",
-                id(7, 42, 2, false),
-                good,
-                inside,
-                false,
-            ),
-            ("zero links", id(7, 42, 0, false), good, inside, false),
-            ("directory", id(7, 42, 1, true), good, inside, false),
-            ("swapped index", good, id(7, 43, 1, false), inside, false),
-            ("other volume", good, id(8, 42, 1, false), inside, false),
-            (
-                "outside root",
-                good,
-                good,
-                Path::new("C:/elsewhere/plan.md"),
-                false,
-            ),
-            (
-                "sibling prefix",
-                good,
-                good,
-                Path::new("C:/store2/plan.md"),
-                false,
-            ),
-        ] {
-            assert_eq!(
-                windows_identity_ok(opened, other, fin, root),
-                want,
-                "{name}"
-            );
         }
     }
 

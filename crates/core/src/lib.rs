@@ -1273,6 +1273,16 @@ impl HookInput {
         Self::from_json_detailed(&buf)
     }
 
+    /// Parse a hook payload from raw bytes without reading process stdin.
+    pub fn from_slice_detailed(raw: &[u8]) -> Result<Self, ParseFailure> {
+        let buf = std::str::from_utf8(raw).map_err(|e| ParseFailure {
+            message: format!("Failed to read stdin: {e}"),
+            patch_targets_unenumerable: false,
+            nesting_depth_exceeded: false,
+        })?;
+        Self::from_json_detailed(buf)
+    }
+
     /// Parse a hook payload and normalize harness aliases.
     ///
     /// Raw inputs are never retained beyond this value. In particular, a patch
@@ -2051,6 +2061,12 @@ impl MetricsInput {
         Self::from_json(&buf)
     }
 
+    /// Parse metrics input from raw bytes without reading process stdin.
+    pub fn from_slice(raw: &[u8]) -> Result<Self, String> {
+        let buf = std::str::from_utf8(raw).map_err(|e| format!("Failed to read stdin: {e}"))?;
+        Self::from_json(buf)
+    }
+
     /// Parse metrics input from a JSON string, capturing the raw top-level keys.
     pub fn from_json(s: &str) -> Result<Self, String> {
         let mut value: serde_json::Value =
@@ -2411,6 +2427,16 @@ pub trait Check {
     fn spawns_subprocesses(&self) -> bool {
         false
     }
+
+    /// Whether an unparseable JSON payload must block (exit 2) rather than
+    /// fail open (exit 0) while this check is armed.
+    ///
+    /// False by default (ADR-0001). Armed `obsidian-vault-git-guard` returns
+    /// `true` so malformed JSON cannot bypass single-writer vault protection,
+    /// while unconfigured machines without a vault continue to fail open.
+    fn fails_closed_on_parse_error(&self) -> bool {
+        false
+    }
 }
 
 /// Pure: should `run_check` short-circuit for the given effort level?
@@ -2742,9 +2768,18 @@ pub fn emit_and_exit(result: &CheckResult, event: HookEvent) -> ! {
 /// and has to merge their outputs into the single response one hook process
 /// may give. Same renderer, same clamp, same footer as [`emit_and_exit`].
 pub fn render_result(result: &CheckResult, event: HookEvent) -> (Option<String>, Option<String>) {
+    let (stdout, stderr, _) = render_result_with_code(result, event);
+    (stdout, stderr)
+}
+
+/// [`render_result`] alongside the exit code [`emit_and_exit`] would return.
+pub fn render_result_with_code(
+    result: &CheckResult,
+    event: HookEvent,
+) -> (Option<String>, Option<String>, i32) {
     let footer = footer_for(result, event);
-    let (rendered, _) = render_check_result(result, event, footer.as_deref());
-    (rendered.stdout, rendered.stderr)
+    let (rendered, code) = render_check_result(result, event, footer.as_deref());
+    (rendered.stdout, rendered.stderr, code)
 }
 
 /// [`updated_tool_output_envelope`] with an optional `additionalContext`.

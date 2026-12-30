@@ -1453,16 +1453,33 @@ const DEDUPE_TTL: Duration = Duration::from_secs(30);
 /// PostToolUse hook would collapse two events that shared a payload but
 /// returned different results — response-blind by construction.
 pub const DEDUPE_ELIGIBLE_HOOKS: &[&str] = &[
-    // nudge-polish-before-pr left this list when cadence#912 consolidated its
-    // overlapping registrations to one coarse if-filter — no fan-out remains
-    // to dedupe (cameronsjo/cadence-hooks#673 hygiene).
-    "redact-external-content",
-    "warn-overshare",
+    // All claude-configurations#472 fan-outs were consolidated into single
+    // `cadence-hooks group` registrations in cameronsjo/cadence#3099.
 ];
+
+thread_local! {
+    static TEST_DEDUPE_HOOK: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Temporarily admit `hook` to [`is_dedupe_eligible`] on the current thread so
+/// unit tests can exercise the dedupe gate while [`DEDUPE_ELIGIBLE_HOOKS`] is
+/// empty in production.
+#[doc(hidden)]
+pub fn with_test_dedupe_hook<R>(hook: &'static str, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<&'static str>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_DEDUPE_HOOK.with(|h| h.set(self.0));
+        }
+    }
+    let prev = TEST_DEDUPE_HOOK.with(|h| h.replace(Some(hook)));
+    let _reset = Reset(prev);
+    f()
+}
 
 /// Is `hook` one of the known fan-out registrations the dedupe gate covers?
 pub fn is_dedupe_eligible(hook: &str) -> bool {
-    DEDUPE_ELIGIBLE_HOOKS.contains(&hook)
+    DEDUPE_ELIGIBLE_HOOKS.contains(&hook) || TEST_DEDUPE_HOOK.with(|h| h.get() == Some(hook))
 }
 
 /// True on the FIRST claim of `(session, event, tool payload, hook, message)` —
@@ -3263,7 +3280,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let not_a_dir = tmp.path().join("occupied");
         std::fs::write(&not_a_dir, "").unwrap();
-        with_marker_dir(&not_a_dir, || {
+        with_dedupe_dir(&not_a_dir, || {
             assert!(
                 !marker_dir_is_private(),
                 "precondition: this must be the fail-open path, or the test proves nothing"
@@ -3307,10 +3324,14 @@ mod tests {
         }
     }
 
+    fn with_dedupe_dir(dir: &Path, f: impl FnOnce()) {
+        with_marker_dir(dir, || with_test_dedupe_hook("warn-overshare", f));
+    }
+
     #[test]
     fn claim_tool_event_nudge_fires_once_per_event() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let input = bash_event("sid", "git push");
             assert!(
                 claim_tool_event_nudge(&input, PRE, "warn-overshare", "advisory"),
@@ -3328,7 +3349,7 @@ mod tests {
     #[test]
     fn claim_tool_event_nudge_refires_for_a_distinct_tool_input() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             assert!(claim_tool_event_nudge(
                 &bash_event("sid", "git push"),
                 PRE,
@@ -3359,7 +3380,7 @@ mod tests {
     #[test]
     fn claim_tool_event_nudge_refires_for_a_distinct_message() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let input = bash_event("sid", "git push");
             assert!(claim_tool_event_nudge(
                 &input,
@@ -3381,7 +3402,7 @@ mod tests {
     #[test]
     fn claim_tool_event_nudge_fails_open_without_a_session_key() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             // Neither session_id nor transcript_path: the key would be
             // session-global, so the gate declines to suppress anything.
             let input = HookInput {
@@ -3425,7 +3446,7 @@ mod tests {
     #[test]
     fn claim_tool_event_nudge_fails_open_with_a_blank_session_key() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             // A blank session_id and transcript_path are no key at all (#1933).
             let input = HookInput {
                 session_id: Some(String::new()),
@@ -3457,7 +3478,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let not_a_dir = tmp.path().join("occupied");
         std::fs::write(&not_a_dir, "").unwrap();
-        with_marker_dir(&not_a_dir, || {
+        with_dedupe_dir(&not_a_dir, || {
             assert!(
                 !marker_dir_is_private(),
                 "precondition: this must be the fail-open path, or the test proves nothing"
@@ -3479,7 +3500,7 @@ mod tests {
     #[test]
     fn claim_tool_event_nudge_refires_after_ttl() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let input = bash_event("sid", "git push");
             assert!(claim_tool_event_nudge_within(
                 &input,
@@ -3531,7 +3552,7 @@ mod tests {
     #[test]
     fn claim_tool_event_nudge_emits_when_an_expired_marker_cannot_be_reaped() {
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let input = bash_event("sid", "git push");
             assert!(claim_tool_event_nudge_within(
                 &input,
@@ -3571,7 +3592,7 @@ mod tests {
         // also be on the allowlist to reach the marker at all, so a real
         // allowlisted name is what exercises this path.
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let input = bash_event("../../evil-session", "../../evil-command");
             assert!(claim_tool_event_nudge(
                 &input,
@@ -3627,7 +3648,7 @@ mod tests {
         // spawning cwd, so two subagents can hit one advisory on a byte-identical
         // payload inside one TTL. `agent_id` is what keeps them distinct.
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let agent = |id: &str| HookInput {
                 agent_id: Some(id.into()),
                 ..bash_event("parent-sid", "git push")
@@ -3657,7 +3678,7 @@ mod tests {
         // — so both must speak. Proves `source` and the event name are in the
         // key even for an allowlisted hook.
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let session_start = |source: &str| HookInput {
                 session_id: Some("sid".into()),
                 source: Some(source.into()),
@@ -3702,7 +3723,7 @@ mod tests {
         // as hostile — unlinked (never its target) and re-claimed.
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let input = bash_event("sid", "git push");
             assert!(claim_tool_event_nudge(
                 &input,
@@ -3744,7 +3765,7 @@ mod tests {
         // The key is the whole re-serialized payload, so `extra` carries the
         // difference and the two events stay distinct.
         let tmp = tempfile::tempdir().unwrap();
-        with_marker_dir(tmp.path(), || {
+        with_dedupe_dir(tmp.path(), || {
             let event = |limit: u32| {
                 HookInput::from_json(&format!(
                     r#"{{"session_id":"sid","tool_name":"Read",

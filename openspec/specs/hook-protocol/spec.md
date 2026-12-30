@@ -40,7 +40,7 @@ A hook subcommand whose stdin is a terminal SHALL print a `cadence-hooks try <ns
 - **THEN** the exit status is 1, stderr says `unrecognized subcommand or arguments`, and the tool call proceeds
 
 ### Requirement: Fail open on the binary's own failure
-Per ADR-0001 a hook's own failure MUST NOT block. A payload that is not valid JSON SHALL exit 0 with a `Failed to parse hook JSON` line on stderr and a `parse` row in `failopen.jsonl`. A panic in a check SHALL print `This hook will not block your operation.` to stderr, write a `panic` row, and exit 1. The row MUST withhold a formatted panic message, keeping only its length and the source location. A logger subcommand MUST always exit 0.
+Per ADR-0001 a hook's own failure MUST NOT block. Invalid JSON input SHALL exit 0 with `Failed to parse hook JSON` on stderr and a `parse` row in `failopen.jsonl`, except an armed `obsidian vault-git-guard` (exit 2). A check panic SHALL print `This hook will not block your operation.` to stderr, log a `panic` row withholding the message (keeping length and source location), and exit 1. A logger MUST exit 0.
 
 #### Scenario: Malformed payload
 - **WHEN** `not json` is piped to `cadence-hooks cadence git-safety`
@@ -129,7 +129,7 @@ When `CADENCE_BYPASS` is exactly `1`, every hook subcommand SHALL exit 0 before 
 - **THEN** it blocks
 
 #### Scenario: Exempt commands
-- **WHEN** `CADENCE_BYPASS=1` and `list`, `manifest`, `configure`, `doctor`, `try`, `migrate-config`, `session declare|status|plans|timer`, `metrics grade|price|rotate|cat` or `antigravity` runs
+- **WHEN** `CADENCE_BYPASS=1` and `list`, `manifest`, `configure`, `doctor`, `try`, `migrate-config`, `session declare|status|plans`, `metrics grade|price|rotate|cat` or `antigravity` runs
 - **THEN** it runs normally, though each hook `antigravity` runs is still bypassed
 
 #### Scenario: Argument that names a CLI command
@@ -257,7 +257,7 @@ A hook listed in `registry::ASYNC_REWAKE_HOOKS` (today `verify-pr-autoclose-wait
 - **THEN** only `verify-pr-autoclose` runs, and the notice for `verify-pr-autoclose-wait` says to wire it on its own with `asyncRewake: true`
 
 ### Requirement: Group member option
-A group member MAY carry its one path option as `<ns>/<hook>=<value>`: `cadence/platform-drift=<path>` is `--baseline <path>` and `cadence/guard-held-close=<path>` is `--ledger <path>`. The same `=<value>` on any other member MUST skip that member with a notice.
+A group member MAY carry its one path option as `<ns>/<hook>=<value>`: `cadence/platform-drift=<path>` is `--baseline <path>`, `cadence/guard-held-close=<path>` is `--ledger <path>`, and `obsidian/vault-git-guard=<path>` is `--vault <path>`. The same `=<value>` on any other member MUST skip that member with a notice.
 
 #### Scenario: Baseline through a group
 - **WHEN** a group lists `cadence/platform-drift=<drifted baseline>`
