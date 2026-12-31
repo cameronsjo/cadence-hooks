@@ -15,7 +15,7 @@ pub mod guard_held_close;
 pub mod guard_secret_dump;
 /// Enforce line limits on MEMORY.md and topic files.
 pub mod memory_guard;
-/// Nudge to run `/polish` (cadence-forge:polish) before creating a PR.
+/// Nudge to run `/polish` (cadence:polish) before creating a PR.
 pub mod nudge_polish_before_pr;
 /// Where an overshare-audited command sends its text, when readable exactly.
 mod overshare_destination;

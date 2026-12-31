@@ -60,7 +60,7 @@ pub fn shown_url(url: &str) -> String {
 /// allowlist configured at all. `guard_push_remote` is a nudge and allows
 /// silently then (cadence-ecosystem ADR-0046 phase 2), so this has one
 /// caller now.
-pub const NOT_CONFIGURED_MSG: &str = "🚫 git-guardrails: Not configured — run /guardrails-init to set up\n   \
+pub const NOT_CONFIGURED_MSG: &str = "🚫 git-guardrails: Not configured — run /cadence:setup-cadence set-owners to set up\n   \
      CADENCE_ALLOWED_OWNERS is not set.";
 
 /// The `gh repo delete is blocked` message, parameterized by the matched

@@ -25,6 +25,35 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "compact|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/cos-session-reminder.sh\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails enforcement-status || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails enforcement-status",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/refresh-workbench-rules.sh\"",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreCompact": [
@@ -99,6 +128,106 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "mcp__.*(write|edit|create|update|delete|remove|move|rename).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group guardrails/warn-main-branch guardrails/guard-dotfiles guardrails/enforce-worktree || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group guardrails/warn-main-branch guardrails/guard-dotfiles guardrails/enforce-worktree",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*(write|edit|create|update|move|rename|copy).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails guard-runbook-scrub || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails guard-runbook-scrub",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks group guardrails/warn-subagent-worktree guardrails/warn-agent-dispatch || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" group guardrails/warn-subagent-worktree guardrails/warn-agent-dispatch",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "CronCreate",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails warn-cron-datetime || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails warn-cron-datetime",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__claude-in-chrome__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails guard-browser-device || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails guard-browser-device",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Read|Grep|mcp__.*(read|get_file|fetch_file|load_file|grep|search|find_file).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_READ_MODEL_GUARD_MODELS:-}\" ] && exit 0; [ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails guard-read-model || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails guard-read-model",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics snapshot || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics snapshot",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-ask-user-question || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-ask-user-question",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules warn-recommended-option || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules warn-recommended-option",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "^mcp__.*([dD][eE][lL][eE][tT][eE]|[rR][eE][mM][oO][vV][eE]|[mM][oO][vV][eE]|[rR][eE][nN][aA][mM][eE]).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks obsidian trash-guard || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" obsidian trash-guard"
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -112,6 +241,15 @@
           {
             "type": "command",
             "command": "[ \"${CADENCE_AFK_GAP:-}\" != 1 ] && exit 0; [ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session nudge-afk-gap || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session nudge-afk-gap",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/statusline/usage-block-warning.sh\"",
             "timeout": 5
           }
         ]
@@ -143,6 +281,75 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks guardrails verify-pr-autoclose-wait || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" guardrails verify-pr-autoclose-wait",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "asyncRewake": true,
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-commit || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-commit",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-polish-nudge || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-polish-nudge",
+            "if": "<redacted in the public fixture; the audit reads only whether an `if:` is present>",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Skill",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-skill || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-skill",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-ask-user-question || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-ask-user-question",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules security-patterns || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules security-patterns",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks rules warn-empty-answers || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" rules warn-empty-answers",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "SubagentStart": [
@@ -151,6 +358,15 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/emit-worker-verification.sh\"",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-subagent || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-subagent",
             "timeout": 5
           }
         ]
@@ -185,6 +401,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-session || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-session",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PreModelSwitch": [
@@ -194,6 +419,17 @@
             "type": "command",
             "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks session plan-driver || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" session plan-driver",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -z \"${CADENCE_HOOKS_BIN:-}\" ] && command -v cadence-hooks>/dev/null 2>&1 && exec cadence-hooks metrics log-subagent || exec \"${CLAUDE_PLUGIN_ROOT}/hooks/run-cadence-hooks.sh\" metrics log-subagent",
+            "timeout": 5
           }
         ]
       }

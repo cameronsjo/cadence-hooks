@@ -167,6 +167,9 @@ pub const NAMESPACES: &[&str] = &[
     "cadence-guardrails",
     "cadence-canon",
     "cadence-discovery",
+    "pictures",
+    "studio",
+    "plan-in-chat",
     "mcp",
     "core",
 ];

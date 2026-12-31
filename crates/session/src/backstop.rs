@@ -441,7 +441,7 @@ pub fn render_warning(marker: &LooseEndMarker) -> String {
     };
     format!(
         "⚠ Last session in this repo ended with loose ends: {summary}.{partial} \
-         Claude: tell the user, and offer /outro to account for them (or commit, push, \
+         Claude: tell the user, and offer /cadence:wrap-up to account for them (or commit, push, \
          or file each). If they are intentional, the user can set CADENCE_NO_OUTRO_BACKSTOP."
     )
 }
@@ -789,7 +789,7 @@ mod tests {
         // status. Claude offers the cleanup; the opt-out is the user's.
         let msg = render_warning(&marker(1, 1, 1));
         assert!(
-            msg.contains("Claude: tell the user, and offer /outro"),
+            msg.contains("Claude: tell the user, and offer /cadence:wrap-up"),
             "{msg}"
         );
         assert!(

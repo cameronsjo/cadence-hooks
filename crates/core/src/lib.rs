@@ -2460,9 +2460,9 @@ were not stopped by this block and may already have run; check any that depended
 (a deploy, a commit, a push) before you retry.";
 
 /// The feedback-channel footer appended to hard blocks. Points the user at the
-/// `cadence:feedback` skill so a false-positive block becomes one structured
+/// `cadence:file-issue feedback` skill so a false-positive block becomes one structured
 /// issue on the meta-repo instead of silent friction.
-const FEEDBACK_FOOTER: &str = "\n\nIf this fired in error: /cadence:feedback";
+const FEEDBACK_FOOTER: &str = "\n\nIf this fired in error: /cadence:file-issue feedback";
 
 /// Resolve the feedback footer from the environment and the repo config.
 ///
@@ -3314,7 +3314,7 @@ mod tests {
     fn feedback_footer_appends_to_blocks() {
         let out = apply_feedback_footer(Outcome::Block, "blocked: nope", Some(FEEDBACK_FOOTER));
         assert!(out.starts_with("blocked: nope"));
-        assert!(out.contains("/cadence:feedback"));
+        assert!(out.contains("/cadence:file-issue feedback"));
         assert!(out.ends_with(FEEDBACK_FOOTER));
     }
 
@@ -3352,7 +3352,7 @@ mod tests {
         // SAFETY: serialized against the other env-mutating footer test.
         unsafe { std::env::remove_var("CADENCE_NO_FEEDBACK_FOOTER") };
         let footer = feedback_footer().expect("footer present by default");
-        assert!(footer.contains("/cadence:feedback"));
+        assert!(footer.contains("/cadence:file-issue feedback"));
     }
 
     #[test]
@@ -3511,7 +3511,10 @@ mod tests {
             stderr.contains("Fix: -R owner/repo"),
             "the Fix line survives the clamp"
         );
-        assert!(stderr.contains("/cadence:feedback"), "the footer survives");
+        assert!(
+            stderr.contains("/cadence:file-issue feedback"),
+            "the footer survives"
+        );
         assert!(
             stderr.contains(display::CLAMP_MARKER_PREFIX),
             "marker present"
@@ -3622,7 +3625,7 @@ mod tests {
             "a truncated Fix: line still ships: {stderr}"
         );
         assert!(
-            stderr.contains("/cadence:feedback"),
+            stderr.contains("/cadence:file-issue feedback"),
             "the footer survives: {stderr}"
         );
     }
@@ -3796,7 +3799,7 @@ mod tests {
             rendered
                 .stderr
                 .expect("stderr")
-                .contains("/cadence:feedback")
+                .contains("/cadence:file-issue feedback")
         );
     }
 

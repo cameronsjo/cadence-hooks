@@ -93,7 +93,7 @@ fn worktree_first_message() -> String {
     format!(
         "⚠️  Branching in a primary checkout is the pattern `enforce-worktree` prevents.\n   \
          Create a worktree instead: {WORKTREE_CREATE_RECIPE}, then create the branch there.\n   \
-         See cadence-forge:using-worktrees § Session Entry Posture."
+         See `cadence:git` worktrees § Session Entry Posture."
     )
 }
 

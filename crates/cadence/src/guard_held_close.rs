@@ -280,7 +280,7 @@ fn held_message(hits: &BTreeSet<HeldIssue>) -> String {
     format!(
         "guard-held-close: this command may close {listed}, which is on the HELD ledger. HELD \
          issues (the relicense chain and its dependents) stay open until the operator \
-         releases them; `cadence:tend`'s drain treats them read-only. If it closed one, \
+         releases them; `cadence:clean-up`'s drain treats them read-only. If it closed one, \
          reopen it: {reopen}. If the hold has genuinely ended, remove the entry from the \
          ledger (the file this hook is wired with, or `CADENCE_DRAIN_HELD`)."
     )

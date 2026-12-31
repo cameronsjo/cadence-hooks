@@ -1,4 +1,4 @@
-//! Record that `/polish` (cadence-forge:polish) ran on this branch.
+//! Record that `/polish` (cadence:polish) ran on this branch.
 //!
 //! A **CLI action**, not a hook: the polish skill's Wrap-up shells out to
 //! `cadence-hooks cadence record-polish` after a completed pass, which writes a

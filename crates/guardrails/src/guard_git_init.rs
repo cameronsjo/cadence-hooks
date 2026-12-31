@@ -3,7 +3,7 @@
 //!
 //! When a new repository is created — locally with `git init` or directly on
 //! GitHub with `gh repo create` — this check reminds the user to run
-//! `/a-star-is-born` so the repo starts with standard project files, and to
+//! `/cadence:new-project` so the repo starts with standard project files, and to
 //! confirm the intended license with the author rather than silently assuming
 //! one.
 //!
@@ -280,10 +280,10 @@ impl Check for GuardGitInit {
             }
 
             return CheckResult::nudge(
-                "New repo detected. Run /a-star-is-born to scaffold project standards \
+                "New repo detected. Run /cadence:new-project to scaffold project standards \
                  (.gitignore, README, CONTRIBUTING, CHANGELOG, LICENSE, Makefile, linting, CI/CD). \
                  The license is the author's decision — confirm which license they want before \
-                 assuming one; /cadence-groundwork:choosing-license helps compare options.",
+                 assuming one; /cadence:new-project license helps compare options.",
             );
         }
 

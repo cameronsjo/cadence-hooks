@@ -2559,7 +2559,7 @@ fn render_document(f: &FrontmatterFields, body: &str) -> String {
 /// session at the `## Orchestrator` block to derive them.
 const DRIVER_ANNOUNCE_REMINDER: &str = "Announce the driver in your next message, derived \
      from the plan's `## Orchestrator` block: \"**Plan approved — Sonnet-drivable**\" or \
-     \"**Plan approved — needs an Opus driver: <trigger>**\" (cadence:attune).";
+     \"**Plan approved — needs an Opus driver: <trigger>**\" (cadence:plan).";
 
 /// The model-check directive — the ONLY text [`Tier`] contributes to it is
 /// [`Tier::as_str`]'s canonical name.
@@ -4993,7 +4993,9 @@ mod tests {
         assert!(msg.contains("a ## Tasks section"));
         assert!(msg.contains("checkbox tasks"));
         assert!(
-            msg.contains("the plan template: `cadence:arrange` `references/plan-template.md`."),
+            msg.contains(
+                "the plan template: `cadence:plan` `pages/pick-models/references/plan-template.md`."
+            ),
             "the gate names the template's home: {msg}"
         );
         assert_eq!(
@@ -5057,7 +5059,7 @@ mod tests {
         assert!(
             msg.contains(
                 "format gate: plan lacks a ## Loop section — the plan template: \
-                 `cadence:arrange` `references/plan-template.md`."
+                 `cadence:plan` `pages/pick-models/references/plan-template.md`."
             ),
             "the persist-time sentence names the Loop stanza alone: {msg}"
         );
@@ -5105,7 +5107,7 @@ mod tests {
         assert!(
             msg.contains(
                 "format gate: plan lacks a ## Workarounds section — the plan template: \
-                 `cadence:arrange` `references/plan-template.md`."
+                 `cadence:plan` `pages/pick-models/references/plan-template.md`."
             ),
             "the persist-time sentence names the Workarounds stanza alone: {msg}"
         );

@@ -232,7 +232,7 @@ When `CADENCE_METRICS_DEBUG` is exactly `1`, `log-subagent`, `log-skill`, and `l
 
 #### Scenario: Whole subsystem quiet
 - **WHEN** the newest watched file was written 6 days ago and the threshold is 4
-- **THEN** the hook nudges `cadence-metrics telemetry is stale` and names that file and `6d`
+- **THEN** the hook nudges `cadence metrics telemetry is stale` and names that file and `6d`
 
 #### Scenario: One collector died
 - **WHEN** `sessions.jsonl` was written today and `commits.jsonl` 10 days ago
@@ -662,7 +662,7 @@ The hidden-legacy alarm SHALL fire at most once per UTC day, recorded in `state/
 
 #### Scenario: The health snapshot is not liveness
 - **WHEN** every collector was written 6 days ago and `health.jsonl` was written today
-- **THEN** the hook nudges `cadence-metrics telemetry is stale` and does not name `health.jsonl`
+- **THEN** the hook nudges `cadence metrics telemetry is stale` and does not name `health.jsonl`
 
 ### Requirement: Sessions record what they produced
 A `sessions.jsonl` row SHALL carry `outcomes`, an object of counts read from the transcript `log-session` already scanned: `pushes`, `prsOpened`, `prsMerged`, `issuesFiled` and `filesWritten`. The row MUST NOT name any path, repo or title.

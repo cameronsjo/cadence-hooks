@@ -265,11 +265,11 @@ A `tea` write judged on a login host MUST block when tea's config has a login th
 - **THEN** it exits 0 without reading stdin
 
 ### Requirement: New repository reminder
-`guard-git-init` (PostToolUse, Bash) SHALL nudge after `git init` or `gh repo create` to run `/a-star-is-born` and to confirm the license with the author before assuming one. A `git init` whose every created repository resolves under a temp root (`$TMPDIR`, `/tmp`, a `mktemp -d` path) SHALL be silent; `gh repo create` MUST nudge from any directory. It MUST NOT block and SHALL ignore the commands inside quoted prose.
+`guard-git-init` (PostToolUse, Bash) SHALL nudge after `git init` or `gh repo create` to run `/cadence:new-project` and to confirm the license with the author before assuming one. A `git init` whose every created repository resolves under a temp root (`$TMPDIR`, `/tmp`, a `mktemp -d` path) SHALL be silent; `gh repo create` MUST nudge from any directory. It MUST NOT block and SHALL ignore the commands inside quoted prose.
 
 #### Scenario: Real project
 - **WHEN** `git init ~/Projects/new-tool` completes
-- **THEN** the hook exits 0 with context naming `/a-star-is-born` and the license decision
+- **THEN** the hook exits 0 with context naming `/cadence:new-project` and the license decision
 
 #### Scenario: Test fixture
 - **WHEN** `d=$(mktemp -d) && git init "$d"` completes

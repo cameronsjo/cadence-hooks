@@ -1124,7 +1124,7 @@ fn demote_disabled_plugin_blockers(findings: &mut [Finding], config_dir: &Path) 
     }
 }
 
-/// Where `/cadence-groundwork:initializing-cadence` deploys the cadence rules,
+/// Where `/cadence:setup-cadence` deploys the cadence rules,
 /// relative to the Claude config dir.
 const CADENCE_RULES_DEPLOYED: &str = "rules/cadence/cadence-rules.md";
 
@@ -1212,7 +1212,7 @@ fn rules_drift_finding(config_dir: &Path, installs: &[(String, PathBuf)]) -> Opt
         remediation: format!(
             "compare first with `diff -- {pinned} {deployed}` and move any deliberate local \
              edit upstream, then copy the pinned file over the deployed one or re-run \
-             /cadence-groundwork:initializing-cadence. If a dotfiles manager tracks the \
+             /cadence:setup-cadence. If a dotfiles manager tracks the \
              deployed file, update its source too, or the next back-sync reverts the copy",
             pinned = shell_single_quote(&pinned_path.to_string_lossy()),
             deployed = shell_single_quote(&deployed_path.to_string_lossy()),
@@ -1320,8 +1320,8 @@ fn rule_files(root: &Path) -> Vec<(String, String)> {
 struct RuleSurface {
     /// Directory under `<config>/rules/`.
     deployed: &'static str,
-    /// Plugin whose install dirs ship the upstream copies.
-    plugin: &'static str,
+    /// Plugins whose install dirs ship the upstream copies, current name first.
+    plugins: &'static [&'static str],
     /// Source roots inside an install dir.
     sources: &'static [&'static str],
     /// Deployed-relative file the older single-file check already owns.
@@ -1331,13 +1331,15 @@ struct RuleSurface {
 const RULE_SURFACES: &[RuleSurface] = &[
     RuleSurface {
         deployed: "cadence",
-        plugin: "cadence",
+        plugins: &["cadence"],
         sources: &["rules"],
         skip: Some("cadence-rules.md"),
     },
     RuleSurface {
         deployed: "workbench",
-        plugin: "cadence-rules",
+        // `cadence-rules` held these until it merged into `cadence`; an install
+        // that has not updated yet still has them there.
+        plugins: &["cadence", "cadence-rules"],
         sources: &["rules/user", "rules/project"],
         skip: None,
     },
@@ -1363,7 +1365,11 @@ fn rules_tree_drift_findings(
         if deployed.is_empty() {
             continue;
         }
-        let installs = installs_for(surface.plugin);
+        let installs: Vec<_> = surface
+            .plugins
+            .iter()
+            .flat_map(|plugin| installs_for(plugin))
+            .collect();
         // Upstream twins per deployed-relative path, one entry per install.
         let mut upstream: std::collections::HashMap<String, Vec<String>> =
             std::collections::HashMap::new();
@@ -1398,6 +1404,8 @@ fn rules_tree_drift_findings(
                 by_direction.entry(direction).or_default().push(rel.clone());
             }
         }
+        // The plugin the compared copies came from, so an old install is named as such.
+        let plugin = label.split('@').next().unwrap_or_default();
         for (direction, files) in by_direction {
             let shown: Vec<&str> = files
                 .iter()
@@ -1415,9 +1423,9 @@ fn rules_tree_drift_findings(
                         "{} deployed {} rule file(s) are behind the pinned {} plugin (upstream is newer, deployed adds nothing): {names}",
                         files.len(),
                         surface.deployed,
-                        surface.plugin,
+                        plugin,
                     ),
-                    "resync is safe: re-run /cadence-rules:init-all (or the plugin's copy step). \
+                    "resync is safe: re-run `/cadence:setup-cadence install-rules` (or the plugin's copy step). \
                      If a dotfiles manager tracks these files, update its source too"
                         .to_string(),
                 ),
@@ -1426,7 +1434,7 @@ fn rules_tree_drift_findings(
                         "{} deployed {} rule file(s) carry content the pinned {} plugin lacks (deployed was edited): {names}",
                         files.len(),
                         surface.deployed,
-                        surface.plugin,
+                        plugin,
                     ),
                     "do NOT resync yet, it would destroy the local edit: re-add the change \
                      upstream first, wait for the re-pin, then resync"
@@ -1437,7 +1445,7 @@ fn rules_tree_drift_findings(
                         "{} deployed {} rule file(s) diverged from the pinned {} plugin (each side has lines the other lacks): {names}",
                         files.len(),
                         surface.deployed,
-                        surface.plugin,
+                        plugin,
                     ),
                     "diff each file, move the deliberate local lines upstream, then resync"
                         .to_string(),
@@ -1751,7 +1759,7 @@ fn telemetry_finding(
     Some(Finding {
         severity: Severity::Warning,
         blocker: Blocker::No,
-        plugin: "cadence-metrics".to_string(),
+        plugin: "cadence".to_string(),
         file: dir.to_path_buf(),
         line: None,
         snippet,
@@ -1844,7 +1852,7 @@ fn ledger_size_findings(
                 return Finding {
                     severity: Severity::Warning,
                     blocker: Blocker::No,
-                    plugin: "cadence-metrics".to_string(),
+                    plugin: "cadence".to_string(),
                     file: path,
                     line: None,
                     snippet: name,
@@ -1866,7 +1874,7 @@ fn ledger_size_findings(
             Finding {
                 severity: Severity::Warning,
                 blocker: Blocker::No,
-                plugin: "cadence-metrics".to_string(),
+                plugin: "cadence".to_string(),
                 file: path,
                 line: None,
                 snippet: name,
@@ -1897,7 +1905,7 @@ fn rotate_findings(dir: &Path, now: i64, size_threshold: u64) -> Vec<Finding> {
     let finding = |file: PathBuf, snippet: &str, diagnosis: String, remediation: &str| Finding {
         severity: Severity::Warning,
         blocker: Blocker::No,
-        plugin: "cadence-metrics".to_string(),
+        plugin: "cadence".to_string(),
         file,
         line: None,
         snippet: snippet.to_string(),
@@ -2332,7 +2340,7 @@ fn adhoc_invocation_finding(dir: &Path, adhoc: &[String]) -> Finding {
     Finding {
         severity: Severity::Note,
         blocker: Blocker::No,
-        plugin: "cadence-metrics".to_string(),
+        plugin: "cadence".to_string(),
         file: dir.to_path_buf(),
         line: None,
         snippet: format!("version_mismatch (ad hoc): {}", adhoc.len()),
@@ -2445,7 +2453,7 @@ fn version_mismatch_finding(
         } else {
             Blocker::YesUpgrade
         },
-        plugin: "cadence-metrics".to_string(),
+        plugin: "cadence".to_string(),
         file: dir.to_path_buf(),
         line: None,
         snippet: if missing.is_empty() {
@@ -2619,7 +2627,7 @@ fn failopen_findings_with_wiring(
         findings.push(Finding {
             severity,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: dir.to_path_buf(),
             line: None,
             snippet: format!("panic: {}", counts.panic),
@@ -2655,7 +2663,7 @@ fn failopen_findings_with_wiring(
         findings.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: dir.to_path_buf(),
             line: None,
             snippet: format!("parse: {}", counts.parse),
@@ -2710,7 +2718,7 @@ fn failopen_findings_with_wiring(
         findings.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: dir.to_path_buf(),
             line: None,
             snippet: format!("deadline: {}", counts.deadline),
@@ -2732,7 +2740,7 @@ fn failopen_findings_with_wiring(
         findings.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: dir.to_path_buf(),
             line: None,
             snippet: format!(
@@ -2766,7 +2774,7 @@ fn failopen_findings_with_wiring(
         findings.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: dir.to_path_buf(),
             line: None,
             snippet: format!("ledger_write_failed: {}", counts.ledger_write_failed),
@@ -2798,7 +2806,7 @@ fn metrics_write_findings(dir: &Path) -> Vec<Finding> {
     vec![Finding {
         severity: Severity::Warning,
         blocker: Blocker::No,
-        plugin: "cadence-metrics".to_string(),
+        plugin: "cadence".to_string(),
         file: dir.to_path_buf(),
         line: None,
         snippet: "metrics cannot be written".to_string(),
@@ -2833,7 +2841,7 @@ fn ledger_canary_findings(
         findings.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: metrics_dir.to_path_buf(),
             line: None,
             snippet: format!("zero-row ledgers: {names}"),
@@ -2842,7 +2850,7 @@ fn ledger_canary_findings(
                  ledgers received writes: {names}"
             ),
             remediation: "check that the corresponding hooks are wired and enabled in \
-                          `cadence-metrics`, and inspect `failopen.jsonl` for errors"
+                          `cadence`, and inspect `failopen.jsonl` for errors"
                 .to_string(),
         });
     }
@@ -2853,7 +2861,7 @@ fn ledger_canary_findings(
         findings.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: legacy_path.to_path_buf(),
             line: None,
             snippet: format!("legacy metrics writes: {names}"),
@@ -2938,7 +2946,7 @@ fn hook_time_budget_findings(
     vec![Finding {
         severity: Severity::Warning,
         blocker: Blocker::No,
-        plugin: "cadence-metrics".to_string(),
+        plugin: "cadence".to_string(),
         file: metrics_dir.join("sessions.jsonl"),
         line: None,
         snippet: format!("{} hook(s) over p95 budget", breaches.len()),
@@ -5164,7 +5172,7 @@ fn guardrails_identity_finding(settings_path: &Path, process_owners_set: bool) -
     Some(Finding {
         severity: Severity::Warning,
         blocker: Blocker::No,
-        plugin: "cadence-guardrails".to_string(),
+        plugin: "cadence".to_string(),
         file: settings_path.to_path_buf(),
         line: None,
         snippet: crate::configure_guardrails::OWNERS_KEY.to_string(),
@@ -5185,7 +5193,7 @@ fn acknowledged_switch_report(file: &Path) -> (Vec<String>, Vec<Finding>) {
     let warning = |snippet: String, diagnosis: String, remediation: &str| Finding {
         severity: Severity::Warning,
         blocker: Blocker::No,
-        plugin: "cadence-guardrails".to_string(),
+        plugin: "cadence".to_string(),
         file: file.to_path_buf(),
         line: None,
         snippet,
@@ -5289,7 +5297,7 @@ fn health_skew_findings(
         out.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: metrics_dir.to_path_buf(),
             line: None,
             snippet: "schema-skew".to_string(),
@@ -5312,7 +5320,7 @@ fn health_skew_findings(
         out.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: metrics_dir.join("failopen.jsonl"),
             line: None,
             snippet: "schema_drift".to_string(),
@@ -5336,7 +5344,7 @@ fn health_skew_findings(
         out.push(Finding {
             severity: Severity::Warning,
             blocker: Blocker::No,
-            plugin: "cadence-metrics".to_string(),
+            plugin: "cadence".to_string(),
             file: metrics_dir.to_path_buf(),
             line: None,
             snippet: "unpriced-models".to_string(),
@@ -6191,7 +6199,7 @@ mod tests {
         let f = telemetry_finding(tmp.path(), NO_EXTRA, Duration::ZERO, SystemTime::now())
             .expect("a stale dir must yield a finding");
         assert_eq!(f.severity, Severity::Warning);
-        assert_eq!(f.plugin, "cadence-metrics");
+        assert_eq!(f.plugin, "cadence");
         assert_eq!(f.snippet, "subagents.jsonl");
         assert!(
             f.diagnosis.contains("stale"),
@@ -8197,6 +8205,21 @@ mod tests {
     }
 
     #[test]
+    fn workbench_rules_are_compared_with_the_merged_cadence_plugin() {
+        // No `cadence-rules` install is left once it merged into `cadence`.
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, cad, _) = rule_tree_fixture(
+            tmp.path(),
+            &[("workbench/git-workflow.md", "old\n")],
+            &[("user/git-workflow.md", "old\nnew\n")],
+            &[],
+        );
+        let findings = tree_findings(&config, &cad, &[]);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].remediation.contains("install-rules"));
+    }
+
+    #[test]
     fn classify_rule_drift_table() {
         let cases: &[(&str, &str, &str, Option<RuleDrift>)] = &[
             ("identical", "a\nb\n", "a\nb\n", None),
@@ -8256,7 +8279,7 @@ mod tests {
         };
         assert!(has(&[
             "cadence-rules@workbench",
-            "behind",
+            "behind the pinned cadence-rules plugin",
             "git-workflow.md"
         ]));
         assert!(has(&["edited", "languages/rust.md"]));
@@ -8354,7 +8377,7 @@ mod tests {
         for needle in [
             pinned.to_string_lossy().as_ref(),
             deployed.to_string_lossy().as_ref(),
-            "initializing-cadence",
+            "/cadence:setup-cadence",
             "back-sync",
             // `--` ends diff's options, so a path starting with `-` stays a path.
             "`diff -- '",

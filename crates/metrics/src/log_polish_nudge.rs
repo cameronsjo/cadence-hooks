@@ -14,7 +14,7 @@
 //! and again at `merge` (#325) and the two rows would otherwise read as two
 //! separate ships; dedup on `(repo, branch)` or split by `anchor` before
 //! computing a rate. `polished` is a best-effort transcript scan for a
-//! `cadence-forge:polish` Skill invocation earlier in the session — a row with
+//! `cadence:polish` Skill invocation earlier in the session — a row with
 //! `polished: false` is a deterministic *skip candidate*. Distinguishing a
 //! rationalized skip from a legitimate one stays a transcript/prose judgment;
 //! this logger only makes the rate queryable without re-mining every transcript.

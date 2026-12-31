@@ -10,7 +10,7 @@
 //! reviewer's marker still reports open findings ([`open_findings`]), or
 //! a non-author human review is APPROVED on it — and no reviewer's latest
 //! decisive review is `CHANGES_REQUESTED`
-//! (`cadence-forge:review-loop` § What "reviewed" means). Only markers posted
+//! (`cadence:watch-prs` § What "reviewed" means). Only markers posted
 //! by the account gh is signed in as count, for or against. Which reviewers a
 //! PR *needs* is not decided here: no code in this repo says when a PR needs a
 //! security review, so a clean `pr-reviewer` marker alone still clears a head.
@@ -78,7 +78,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 /// (cameronsjo/cadence-hooks#879):
 ///
 /// - `head=` took any hex length; the bash side and
-///   `cadence-forge:review-loop` § What "reviewed" means both say 40 ("the
+///   `cadence:watch-prs` § What "reviewed" means both say 40 ("the
 ///   full 40-char SHA. Anything shorter never matches").
 /// - Every separator was `\s+` or `\s*`, so a tab, a double space, a newline
 ///   mid-marker, or a missing space before `-->` parsed here and did not
@@ -741,7 +741,7 @@ fn parse_pr_state_value(value: &serde_json::Value) -> Option<PrState> {
     })
 }
 
-/// Is the PR reviewed at its head, per `cadence-forge:review-loop` § What
+/// Is the PR reviewed at its head, per `cadence:watch-prs` § What
 /// "reviewed" means? Both halves of that contract must hold
 /// (cadence-hooks#978): an approval signal on the head
 /// ([`has_approval_signal`]), and no outstanding `CHANGES_REQUESTED`
@@ -1383,7 +1383,7 @@ pub fn evaluate(
             pr_num,
         ));
     }
-    msg.push_str(" See `cadence-forge:review-loop` § What \"reviewed\" means. Advisory only.");
+    msg.push_str(" See `cadence:watch-prs` § What \"reviewed\" means. Advisory only.");
     Some(msg)
 }
 
@@ -1802,7 +1802,7 @@ mod tests {
     }
 
     /// The marker's `head=` field is exactly 40 hex characters — the length
-    /// `cadence-forge:review-loop` § What "reviewed" means documents and the
+    /// `cadence:watch-prs` § What "reviewed" means documents and the
     /// length `poll-prs.sh`'s `CADENCE_MARKER_RE` pins. This regex accepted
     /// any hex length, so the two consumers accepted different sets of
     /// strings with nothing checking the gap (cadence-hooks#879).
@@ -3003,7 +3003,7 @@ mod tests {
             "pr-reviewer-generic",
             "security-reviewer-generic",
             "cadence:pr-reviewer",
-            "cadence-forge:security-reviewer",
+            "cadence:security-reviewer",
             "cadence-forge-security-reviewer",
             "pr-reviewer+security-reviewer",
             "agent-experience-reviewer+pr-reviewer",
@@ -3225,7 +3225,7 @@ mod tests {
         for later in [
             "security-reviewer",
             "security-reviewer-generic",
-            "cadence-forge:security-reviewer",
+            "cadence:security-reviewer",
             "pr-reviewer+security-reviewer",
         ] {
             let gh = marked(&[
