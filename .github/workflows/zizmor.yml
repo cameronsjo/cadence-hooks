@@ -41,7 +41,7 @@ jobs:
   zizmor:
     name: zizmor
     runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
-    timeout-minutes: 5
+    timeout-minutes: 12
     env:
       ZIZMOR_VERSION: 1.33.1
       # PyPI's sha256 for the Linux wheels: x86_64, then aarch64.
@@ -60,8 +60,18 @@ jobs:
           set -euo pipefail
           echo "zizmor==$ZIZMOR_VERSION $ZIZMOR_HASHES" > "$RUNNER_TEMP/zizmor.txt"
           python3 -m venv "$RUNNER_TEMP/zizmor"
-          "$RUNNER_TEMP/zizmor/bin/pip" install -q --no-deps --only-binary :all: \
-            --require-hashes -r "$RUNNER_TEMP/zizmor.txt"
+          # pip does not retry a download that stalls partway, so retry it here.
+          for try in 1 2 3; do
+            if timeout 150 "$RUNNER_TEMP/zizmor/bin/pip" install -q --no-deps --only-binary :all: \
+              --require-hashes -r "$RUNNER_TEMP/zizmor.txt"; then
+              break
+            fi
+            if [ "$try" = 3 ]; then
+              echo "::error::could not install zizmor from PyPI in 3 tries"
+              exit 1
+            fi
+            sleep $((try * 5))
+          done
           echo "$RUNNER_TEMP/zizmor/bin" >> "$GITHUB_PATH"
           # Every rule but the five is turned off by name, so a rule that a new
           # version adds is on until someone decides about it here.
