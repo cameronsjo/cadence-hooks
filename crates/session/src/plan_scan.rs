@@ -522,7 +522,7 @@ pub(crate) const TASKS_STANZA: &str = "a ## Tasks section";
 /// different pointers (the pre-this-change texts said "see the plan
 /// template" with no location).
 pub(crate) const TEMPLATE_POINTER: &str =
-    "the plan template: `cadence:plan` `references/plan-template.md`";
+    "the plan template: `cadence:plan` `pages/pick-models/references/plan-template.md`";
 
 /// A minimal plan satisfying every [`missing_stanzas`] detector — the shared
 /// template-conforming fixture for this module's and both gates' tests.
