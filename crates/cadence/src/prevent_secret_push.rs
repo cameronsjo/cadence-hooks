@@ -1943,9 +1943,9 @@ fn push_invocations_every_dir(command: &str, cwd: &str) -> Vec<PushInvocation> {
 /// exist when the guard runs.
 fn missing_directory(dir: &str) -> String {
     format!(
-        "the push runs in `{}`, which does not exist yet (an earlier command in the same line, \
-         such as `git worktree add`, creates it), so what it publishes cannot be read. Run the \
-         push as its own command once the directory exists",
+        "the push runs in `{}`, which does not exist as far as this guard can see, so what it \
+         publishes cannot be read. If an earlier command in the same line creates it, such as \
+         `git worktree add`, run the push as its own command once it exists",
         sane(dir)
     )
 }

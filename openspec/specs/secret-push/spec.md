@@ -20,6 +20,10 @@ On PreToolUse for Bash, `prevent-secret-push` SHALL find every `git push` the co
 - **WHEN** a Bash command runs `git -C /repo push origin main` from an unrelated directory and `/repo` has an outbound commit carrying a token
 - **THEN** the hook blocks
 
+#### Scenario: Git Bash drive path on Windows
+- **WHEN** on Windows a Bash command runs `git -C /c/work/repo push origin main` and `C:/work/repo` has an outbound commit carrying a token
+- **THEN** the hook blocks, as it does for `git -C C:/work/repo push origin main`
+
 ### Requirement: The outbound range is what no remote has
 For each named source the guard SHALL scan the commits reachable from it and not reachable from any remote-tracking ref, so a commit already on any remote reads as published and a first push to an empty remote scans the whole history. `tag <name>` SHALL mean `refs/tags/<name>` and `@` SHALL mean `HEAD`.
 
