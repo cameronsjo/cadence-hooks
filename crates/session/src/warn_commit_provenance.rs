@@ -542,8 +542,8 @@ fn resolve_session_id(input: &HookInput) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The current session model, resolved from the transcript tail — same call
-/// pattern as `guardrails::guard_read_model::GuardReadModel::run`. Takes the
+/// The current session model, resolved from the transcript tail — the same
+/// fallback `guardrails::guard_read_model::GuardReadModel::run` uses. Takes the
 /// already-read transcript content rather than re-reading the file, so a
 /// single run resolves both `Model:` and `Harness:` off one read.
 ///

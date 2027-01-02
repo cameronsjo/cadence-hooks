@@ -419,7 +419,7 @@ pub const HOOKS: &[HookEntry] = &[
     },
     HookEntry {
         name: "guard-read-model",
-        description: "Block Read/Grep by resolved session model (opt-in)",
+        description: "Block Read/Grep by the calling model (opt-in)",
         namespace: "guardrails",
         events: &[HookEvent::PreToolUse],
         // Remote: read-only guard.

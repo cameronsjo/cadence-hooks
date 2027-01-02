@@ -460,7 +460,7 @@ enum GuardrailsCommands {
     GuardDotfiles,
     /// SessionStart report of CADENCE_BYPASS=1 or a CADENCE_DISABLE naming a protected guard
     EnforcementStatus,
-    /// Block Read/Grep by resolved session model (opt-in via CADENCE_READ_MODEL_GUARD_MODELS)
+    /// Block Read/Grep by the calling model (opt-in via CADENCE_READ_MODEL_GUARD_MODELS)
     GuardReadModel,
     /// Nudge when `gh pr create` has no closing issue keyword in the body
     WarnPrIssueLink,

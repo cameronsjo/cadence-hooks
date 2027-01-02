@@ -164,7 +164,7 @@ kept unprefixed because it's a cross-tool convention.
 | `CADENCE_AUDIENCE` | `redact-external-content` | `owned-internal`, `private-external`, or `public` (unknown values mean `public`); a lower tier redacts less in the advisory tier |
 | `CADENCE_READ_MODEL_GUARD_MODELS` | `guard-read-model` | Model list that turns the opt-in guard on; empty means off |
 | `CADENCE_READ_MODEL_GUARD_MODE` | `guard-read-model` | `allow` treats the list as an allowlist; anything else denies the listed models |
-| `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN` | `guard-read-model` | `block` refuses reads when the session model is unknown; anything else allows |
+| `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN` | `guard-read-model` | `block` refuses reads when the calling model is unknown; anything else allows |
 | `CADENCE_HOOK_DEADLINE_MS` | every guard that runs git | Time budget for a guard's git probes, clamped to 1000–4500; `0` disables the deadline. A probe that times out fails open |
 | `CADENCE_MARKER_DIR` | marker-keyed checks, `guard-browser-device`, the confirm tier | Where one-time markers live, confirmation markers included. Pointing it at a directory that already holds a marker makes `guard-browser-device` allow without its first-use block. **Weakens a protected guard** |
 | `CADENCE_ALLOW_SUBAGENT_FROM_MAIN` | `warn-subagent-worktree` | Set to `1`/`true`/`yes` to silence the nudge for a repo |

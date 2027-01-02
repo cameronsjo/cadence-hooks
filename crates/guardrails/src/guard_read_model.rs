@@ -1,17 +1,21 @@
 //! Opt-in per-model `Read`/`Grep` guard.
 //!
-//! Blocks a `Read`/`Grep` when the *current session model* — resolved from the
-//! transcript tail — is denied by an env-configured allow/deny policy. Its whole
+//! Blocks a `Read`/`Grep` when the *model making the call* is denied by an
+//! env-configured allow/deny policy. The payload's `model` names it; without
+//! one, the transcript tail does. Inside a subagent `transcript_path` is the
+//! main session's file, so a payload without a model (Claude Code before
+//! 2.1.345) judges the subagent by the main session's model. Its whole
 //! reason to exist is to let a session pin sensitive reads to a capable model
 //! (e.g. keep 🔒 security reads on the Opus family): configure the policy and a
 //! read attempted under the wrong model is blocked before it runs.
 //!
 //! **Fail-open by construction.** The guard blocks ONLY on a *positively
 //! identified* model that policy denies. Every "we don't know the model" path —
-//! guard disabled, no transcript path, an unreadable transcript, or a transcript
-//! with no assistant model — defaults to ALLOW, so a missing or empty transcript
-//! can never brick reads. `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block` flips the
-//! unknown-model paths to BLOCK for callers who want strict fail-closed.
+//! guard disabled, or no payload model and no transcript path, an unreadable
+//! transcript, or a transcript with no assistant model — defaults to ALLOW, so a
+//! missing or empty transcript can never brick reads.
+//! `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block` flips the unknown-model paths to
+//! BLOCK for callers who want strict fail-closed.
 //!
 //! **Opt-in:** disabled unless `CADENCE_READ_MODEL_GUARD_MODELS` is set.
 //!
@@ -55,7 +59,7 @@ impl Mode {
     }
 }
 
-/// What to do when no session model can be positively identified.
+/// What to do when no model can be positively identified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnUnknown {
     /// Allow the read (default) — a missing/empty transcript never bricks reads.
@@ -116,7 +120,7 @@ pub fn judge(
 /// Block message for a deny-list hit (mode=deny, model in list).
 fn deny_hit_message(model: &str) -> String {
     format!(
-        "🔒 guard-read-model: Read/Grep blocked — session model {model:?} is on the deny-list (rule: deny-hit).\n   \
+        "🔒 guard-read-model: Read/Grep blocked — model {model:?} is on the deny-list (rule: deny-hit).\n   \
          Adjust or disable via {MODELS_VAR} / {MODE_VAR}.",
     )
 }
@@ -124,7 +128,7 @@ fn deny_hit_message(model: &str) -> String {
 /// Block message for an allow-list miss (mode=allow, model not in list).
 fn allow_miss_message(model: &str) -> String {
     format!(
-        "🔒 guard-read-model: Read/Grep blocked — session model {model:?} is not on the allow-list (rule: allow-miss).\n   \
+        "🔒 guard-read-model: Read/Grep blocked — model {model:?} is not on the allow-list (rule: allow-miss).\n   \
          Adjust or disable via {MODELS_VAR} / {MODE_VAR}.",
     )
 }
@@ -132,7 +136,7 @@ fn allow_miss_message(model: &str) -> String {
 /// Block message for the strict unknown-model path (on_unknown=block, no model).
 fn unknown_block_message() -> String {
     format!(
-        "🔒 guard-read-model: Read/Grep blocked — session model could not be identified and {ON_UNKNOWN_VAR}=block (rule: unknown-block).\n   \
+        "🔒 guard-read-model: Read/Grep blocked — the model could not be identified and {ON_UNKNOWN_VAR}=block (rule: unknown-block).\n   \
          Disable via {MODELS_VAR}, or set {ON_UNKNOWN_VAR}=allow.",
     )
 }
@@ -181,13 +185,24 @@ impl GuardReadModel {
         let mode = Mode::from_env_value(mode_raw);
         let on_unknown = OnUnknown::from_env_value(on_unknown_raw);
 
-        // Resolve the current model from the transcript tail. Every failure to
-        // read or parse is a fail-open path — routed through `judge(None, …)` →
+        // The payload's model is the caller's own, a subagent's included. The
+        // transcript is the fallback for a payload without one. Every failure to
+        // read or parse it is a fail-open path — routed through `judge(None, …)` →
         // on_unknown (default allow) — so a missing transcript never bricks reads.
         let resolved = input
-            .transcript_path()
-            .and_then(|path| cadence_hooks_core::transcript::read_tail(std::path::Path::new(path)))
-            .and_then(|content| cadence_hooks_core::transcript::last_assistant_model(&content));
+            .model()
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                input
+                    .transcript_path()
+                    .and_then(|path| {
+                        cadence_hooks_core::transcript::read_tail(std::path::Path::new(path))
+                    })
+                    .and_then(|content| {
+                        cadence_hooks_core::transcript::last_assistant_model(&content)
+                    })
+            });
 
         match judge(resolved.as_deref(), mode, &models, on_unknown) {
             Some(msg) => CheckResult::block(msg),
@@ -471,6 +486,49 @@ mod tests {
                     .contains("claude-haiku-4-5")
             );
         }
+    }
+
+    /// A `Read` whose payload names `model`, in a session whose transcript names another.
+    fn read_from(model: &str, transcript: &tempfile::NamedTempFile) -> HookInput {
+        HookInput {
+            model: Some(model.into()),
+            ..make_read("/tmp/secret", transcript.path().to_str())
+        }
+    }
+
+    #[test]
+    fn payload_model_wins_over_the_transcript() {
+        // A subagent's payload carries its own model and the main session's transcript.
+        let haiku_session = transcript_with_model("claude-haiku-4-5");
+        let input = read_from("claude-sonnet-4-5", &haiku_session);
+        assert_eq!(
+            run_guard(&input, "haiku", "deny", "").outcome,
+            Outcome::Allow,
+            "the main session's model must not block the subagent"
+        );
+        let result = run_guard(&input, "sonnet", "deny", "");
+        assert_eq!(
+            result.outcome,
+            Outcome::Block,
+            "the subagent's own model must"
+        );
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("claude-sonnet-4-5")
+        );
+    }
+
+    #[test]
+    fn blank_payload_model_falls_back_to_the_transcript() {
+        let tmp = transcript_with_model("claude-opus-4-8");
+        let input = read_from(" ", &tmp);
+        assert_eq!(
+            run_guard(&input, "opus", "deny", "").outcome,
+            Outcome::Block
+        );
     }
 
     #[test]

@@ -263,7 +263,7 @@ pub fn model_matches<S: AsRef<str>>(resolved: &str, models: &[S]) -> bool {
 /// The JSON structure Claude Code sends to PreToolUse/PostToolUse hooks on stdin.
 ///
 /// `session_id`, `source`, and `model` are top-level fields the `SessionStart`
-/// payload carries (and which some PostToolUse payloads also include). They
+/// payload carries (and which tool events can include too). They
 /// deserialize to `None` when absent, so existing Pre/Post hooks are unaffected.
 /// `Default` is derived so call sites can construct partial inputs via
 /// `..Default::default()`.
@@ -326,9 +326,10 @@ pub struct HookInput {
     /// alongside the event that produced it — and note the two events give
     /// `resume` different meanings.
     pub source: Option<String>,
-    /// Model id for the session (e.g. `claude-opus-4-8`), when supplied. Only
-    /// `SessionStart` receives this field, and not always; the model-switch
-    /// events carry [`Self::from_model`] / [`Self::to_model`] instead.
+    /// Model id (e.g. `claude-opus-4-8`), when supplied. On `SessionStart` it is
+    /// the session's, and not always sent. Tool events carry it since Claude Code
+    /// 2.1.345, and there it is the caller's own: a subagent's call names the
+    /// subagent's model. The model-switch events carry [`Self::from_model`] / [`Self::to_model`] instead.
     pub model: Option<String>,
     /// Model id the session switched **from** — `PreModelSwitch` /
     /// `PostModelSwitch` only. Lenient: an absent or wrong-typed value
@@ -1923,7 +1924,7 @@ impl HookInput {
         self.source.as_deref()
     }
 
-    /// The session model id, if present.
+    /// The model id, if present (the caller's own on a tool event).
     pub fn model(&self) -> Option<&str> {
         self.model.as_deref()
     }

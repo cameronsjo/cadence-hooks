@@ -70,7 +70,7 @@ Tool nudges are the advisory and narrow gating hooks around single tools and ses
 - **THEN** the hook allows silently
 
 ### Requirement: Opt-in Read and Grep gate by session model
-`guard-read-model` SHALL do nothing unless `CADENCE_READ_MODEL_GUARD_MODELS` lists at least one model token (space or comma separated). When enabled, it SHALL gate `Read` and `Grep` calls, including tools that normalize to them, on the transcript's last assistant model, matching tokens as case-insensitive substrings. Mode `deny` (the default for `CADENCE_READ_MODEL_GUARD_MODE`) MUST block a match; mode `allow` MUST block a non-match. Other tools MUST be allowed.
+`guard-read-model` SHALL do nothing unless `CADENCE_READ_MODEL_GUARD_MODELS` lists a model token (space- or comma-separated). When enabled, it SHALL gate `Read` and `Grep` calls, and tools normalized to them, on the payload's `model`, or on the transcript's last assistant model when the payload has none. Tokens match as case-insensitive substrings. Mode `deny` (the default for `CADENCE_READ_MODEL_GUARD_MODE`) MUST block a match; mode `allow` MUST block a non-match. Other tools MUST be allowed.
 
 #### Scenario: Deny-list hit
 - **WHEN** `CADENCE_READ_MODEL_GUARD_MODELS=haiku`, the last assistant model is `claude-haiku-4-5`, and the tool is `Read`
@@ -80,12 +80,16 @@ Tool nudges are the advisory and narrow gating hooks around single tools and ses
 - **WHEN** `CADENCE_READ_MODEL_GUARD_MODELS=opus`, `CADENCE_READ_MODEL_GUARD_MODE=allow`, and the model is `claude-haiku-4-5`
 - **THEN** the `Grep` is blocked and stderr names `allow-miss`
 
+#### Scenario: A subagent is judged by its own model
+- **WHEN** `CADENCE_READ_MODEL_GUARD_MODELS=sonnet`, the payload's `model` is `claude-sonnet-4-5`, and the transcript's last assistant model is `claude-haiku-4-5`
+- **THEN** the `Read` is blocked and stderr names `claude-sonnet-4-5`
+
 #### Scenario: Allowed model reads normally
 - **WHEN** `CADENCE_READ_MODEL_GUARD_MODELS=opus`, `CADENCE_READ_MODEL_GUARD_MODE=allow`, and the model is `claude-opus-4-8`
 - **THEN** the `Read` is allowed silently
 
 ### Requirement: Unknown session model fails open
-When `guard-read-model` is enabled but cannot identify the session model (no transcript path, an unreadable transcript, or no assistant model in its tail), it SHALL allow the read. `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block` MUST turn that case into a block naming rule `unknown-block`.
+When `guard-read-model` is enabled but cannot identify the model (none in the payload, and no transcript path, an unreadable transcript, or no assistant model in its tail), it SHALL allow the read. `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block` MUST turn that case into a block naming rule `unknown-block`.
 
 #### Scenario: No transcript
 - **WHEN** the guard is enabled and the payload carries no transcript path
