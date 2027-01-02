@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.154.1] - 2027-01-02
+
+### Fixed
+
+- **`doctor` no longer blames a plugin for an argument someone typed by hand.** One run of a hook with a wrong argument, such as `cadence-hooks cadence platform-drift --typo`, read as a broken plugin that needed an upgrade, even in the session-start check. It is now a note, unless a `hooks.json` or `settings.json` makes that same direct call, and the message says the argument was refused instead of "does not recognize" (#2063).
+- **`guard-read-model` judges a subagent by its own model.** It looked only at the transcript, which inside a subagent belongs to the main session, so it could block the wrong model or miss the right one. It now reads the model from the hook payload first, which Claude Code sends since 2.1.345. On Antigravity, where it could find no model before, it now judges by `modelName`. The guard is still off unless `CADENCE_READ_MODEL_GUARD_MODELS` is set (#2055).
+- **`prevent-secret-push` scans a push that names its folder the Git Bash way.** On Windows, `git -C /c/work/repo push` and `cd /c/work/repo && git push` went ahead without a secret scan, because the guard looked for a folder called `/c/work/repo`. It now reads that as `C:/work/repo` (#2067).
+
 ## [0.154.0] - 2026-12-31
 
 ### Changed
