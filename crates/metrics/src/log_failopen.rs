@@ -787,7 +787,10 @@ fn recency_from(rows: &[Value], reason: &str, current_version: &str) -> Option<F
             continue;
         }
         let pair = format!("{ns} {sub}");
-        if !row_error(row).is_some_and(|e| is_argument_error(&e)) {
+        // `cadence --typo` names a flag where the hook goes, so it has no hook.
+        let refused =
+            !sub.starts_with('-') && row_error(row).is_some_and(|e| is_argument_error(&e));
+        if !refused {
             unknown.insert(pair.clone());
             if unknown.len() > MAX_SUBCOMMANDS {
                 unknown.pop_last();

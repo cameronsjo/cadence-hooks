@@ -2378,8 +2378,8 @@ fn adhoc_arguments_finding(dir: &Path, pairs: &[String]) -> Finding {
         line: None,
         snippet: format!("version_mismatch (bad arguments, ad hoc): {}", pairs.len()),
         diagnosis: format!(
-            "run by hand with an unknown or invalid argument, by a call no installed \
-             hooks.json or settings.json makes: {}",
+            "called directly with an unknown or invalid argument, most likely by hand: no \
+             installed hooks.json or settings.json makes that call: {}",
             pairs.join(", ")
         ),
         remediation: "nothing to fix in the wiring — this binary has the subcommand. \
@@ -2503,8 +2503,8 @@ fn version_mismatch_finding(
             "grep the installed plugins for the named invocation(s) — \
              `grep -rlF {needles} {cache}` finds every hooks.json carrying \
              a named invocation; either upgrade this binary or drop the \
-             stale wiring. `cadence-hooks list` shows what this build \
-             accepts"
+             stale wiring. `cadence-hooks list` shows the subcommands this \
+             build has, and `--help` after one shows its arguments"
         )
     };
     Finding {
@@ -7723,6 +7723,32 @@ mod tests {
             !f.diagnosis.contains("unknown subcommand"),
             "{}",
             f.diagnosis
+        );
+    }
+
+    // `cadence-hooks cadence --typo` names no hook, so the note must not say
+    // this binary has it.
+    #[test]
+    fn failopen_findings_flag_in_the_hook_position_is_an_unknown_subcommand() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("failopen.jsonl"),
+            mismatch_row("cadence", "--typo", "UnknownArgument"),
+        )
+        .unwrap();
+        let findings = failopen_findings_with_wiring(
+            tmp.path(),
+            WEEK,
+            SystemTime::now(),
+            "1.0.0",
+            Some("nothing wired here"),
+            false,
+        );
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].diagnosis.contains("unknown subcommand"),
+            "{}",
+            findings[0].diagnosis
         );
     }
 
