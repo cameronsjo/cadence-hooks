@@ -238,3 +238,14 @@ In default mode without `--root`, `doctor` SHALL print one line per folder the a
 #### Scenario: Refused file
 - **WHEN** the file is writable by its group
 - **THEN** `doctor` lists no entry and warns that the file acknowledges nothing because its group or others can write to it
+
+### Requirement: A hand-typed argument is not a plugin fault
+When a `version_mismatch` row on this binary's version records that a direct call to a hook this binary has was refused for its arguments, `doctor` SHALL treat the call as wired only when an installed `hooks.json` or a `settings.json` holds the same direct `<namespace> <hook>` call; a `group` member of that name does not count. An unwired one MUST be a note that never blocks. A wired one SHALL stay a blocking warning that says the arguments were not accepted, not that the hook is unrecognized (cameronsjo/cadence-hooks#2063).
+
+#### Scenario: Wrong argument typed by hand
+- **WHEN** someone runs `cadence-hooks cadence platform-drift --typo` and every plugin calls that hook only through a `group` entry
+- **THEN** `doctor` prints a note naming `cadence platform-drift`, and `doctor --quiet` prints nothing for it
+
+#### Scenario: Plugin passes an argument this build lacks
+- **WHEN** a plugin's `hooks.json` runs `cadence-hooks lab gate --new-flag` and this binary has `lab gate` without that flag
+- **THEN** `doctor` warns that this binary does not accept the arguments passed to `lab gate`, with the upgrade fix

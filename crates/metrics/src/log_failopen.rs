@@ -495,11 +495,36 @@ pub struct FailopenRecency {
     /// Empty when no windowed row on the current version records a pair (a
     /// bare `cadence-hooks` invocation logs neither).
     pub subcommands: Vec<String>,
+    /// The [`Self::subcommands`] this binary does have: every current-version
+    /// row for the pair is a direct call whose arguments it refused
+    /// ([`is_argument_error`]). The subcommand is not missing, so a reader
+    /// must not call it unrecognized (cameronsjo/cadence-hooks#2063).
+    pub bad_arguments: Vec<String>,
     /// Some windowed row on the current version carries no usable
     /// `namespace subcommand` pair, so [`Self::subcommands`] does not account
     /// for every row. A reader classifying the named pairs must not treat
     /// them as the whole story when this is set.
     pub unpaired_on_current: bool,
+}
+
+/// True for the `error` of a direct call that named a hook this binary has and
+/// passed arguments it refused: a clap kind raised after the subcommand
+/// resolved. `InvalidSubcommand` and a group's `group member` mean the hook
+/// itself is unknown, and a row with no `error` says neither.
+fn is_argument_error(error: &str) -> bool {
+    matches!(
+        error,
+        "UnknownArgument"
+            | "InvalidValue"
+            | "ValueValidation"
+            | "NoEquals"
+            | "TooManyValues"
+            | "TooFewValues"
+            | "WrongNumberOfValues"
+            | "ArgumentConflict"
+            | "MissingRequiredArgument"
+            | "InvalidUtf8"
+    )
 }
 
 /// The windowed `failopen.jsonl` rows (from [`parse_windowed`]) matching
@@ -732,6 +757,9 @@ fn recency_from(rows: &[Value], reason: &str, current_version: &str) -> Option<F
     // never rotated. Popping the largest once over capacity keeps the same
     // alphabetically-first four at O(MAX_SUBCOMMANDS) resident.
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // Pairs with a row that is not an argument error. Bounded like `seen`: both
+    // keep their alphabetically first, and only a pair in `seen` is looked up.
+    let mut unknown: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut unpaired_on_current = false;
     for row in rows.iter().filter(|v| is_current(v)) {
         // Both halves are validated INDEPENDENTLY. A combined-string emptiness
@@ -758,12 +786,24 @@ fn recency_from(rows: &[Value], reason: &str, current_version: &str) -> Option<F
             unpaired_on_current = true;
             continue;
         }
-        seen.insert(format!("{ns} {sub}"));
+        let pair = format!("{ns} {sub}");
+        if !row_error(row).is_some_and(|e| is_argument_error(&e)) {
+            unknown.insert(pair.clone());
+            if unknown.len() > MAX_SUBCOMMANDS {
+                unknown.pop_last();
+            }
+        }
+        seen.insert(pair);
         if seen.len() > MAX_SUBCOMMANDS {
             seen.pop_last();
         }
     }
     let subcommands: Vec<String> = seen.into_iter().collect();
+    let bad_arguments = subcommands
+        .iter()
+        .filter(|pair| !unknown.contains(*pair))
+        .cloned()
+        .collect();
 
     Some(FailopenRecency {
         last_ts,
@@ -773,6 +813,7 @@ fn recency_from(rows: &[Value], reason: &str, current_version: &str) -> Option<F
         last_error,
         last_current_error,
         subcommands,
+        bad_arguments,
         unpaired_on_current,
     })
 }
