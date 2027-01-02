@@ -92,11 +92,11 @@ Tool nudges are the advisory and narrow gating hooks around single tools and ses
 When `guard-read-model` is enabled but cannot identify the model (none in the payload, and no transcript path, an unreadable transcript, or no assistant model in its tail), it SHALL allow the read. `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block` MUST turn that case into a block naming rule `unknown-block`.
 
 #### Scenario: No transcript
-- **WHEN** the guard is enabled and the payload carries no transcript path
+- **WHEN** the guard is enabled and the payload carries neither a `model` nor a transcript path
 - **THEN** the `Grep` is allowed silently
 
 #### Scenario: Strict unknown-model mode
-- **WHEN** the guard is enabled, `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block`, and the transcript has no assistant model
+- **WHEN** the guard is enabled, `CADENCE_READ_MODEL_GUARD_ON_UNKNOWN=block`, the payload has no `model`, and the transcript has no assistant model
 - **THEN** the hook exits 2 and stderr names `unknown-block`
 
 ### Requirement: First Claude-in-Chrome action per session waits for device confirmation
