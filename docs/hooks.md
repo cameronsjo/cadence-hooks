@@ -203,7 +203,7 @@ filters are widened (cameronsjo/cadence#2211).
 | `warn-subagent-worktree` | PreToolUse (Agent, Task) | Warn when dispatching a subagent from main while a sibling worktree exists | self-disable |
 | `warn-worktree-location` | PreToolUse (Bash) | Advisory only. Warn when `git worktree add` targets a path outside `<primary>/.claude/worktrees/` (primary = parent of the git common dir; target read from the payload `cwd` and `-C` only, canonicalized). Also warns when the target would nest inside an existing worktree in the home. Silent on an add after a `cd`, a `$VAR`, `~`, unknown option, bare repo, or no repo, and when the owning repo sets `CADENCE_ALLOW_WORKTREE_ELSEWHERE` truthy in `.claude/settings.json` or `settings.local.json` env (read by this check only) | run |
 | `enforcement-status` | SessionStart | Report when `CADENCE_BYPASS=1` or `CADENCE_DISABLE` names a protected guard, and name every armed allow-switch. `CADENCE_ALLOW_MAIN` is left out in a folder the operator [acknowledged](configuration.md#acknowledging-cadence_allow_main) | run |
-| `guard-read-model` | PreToolUse (Read, Grep, read-shaped `mcp__*` tools) | Block a read when the resolved session model is denied by policy (opt-in via `CADENCE_READ_MODEL_GUARD_MODELS`) | run |
+| `guard-read-model` | PreToolUse (Read, Grep, read-shaped `mcp__*` tools) | Block a read when the model making the call is denied by policy (opt-in via `CADENCE_READ_MODEL_GUARD_MODELS`) | run |
 
 `guard-browser-device` is a deliberate block (not a nudge): a nudge is exit 0,
 so the browser action would already have hit a device before the context

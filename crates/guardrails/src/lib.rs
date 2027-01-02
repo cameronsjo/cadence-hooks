@@ -214,7 +214,7 @@ pub mod guard_oauth_token;
 pub mod guard_op_vault_scan;
 /// Nudge when git push targets a non-owned remote.
 pub mod guard_push_remote;
-/// Opt-in per-model Read/Grep guard; block reads by the resolved session model.
+/// Opt-in per-model Read/Grep guard; block reads by the calling model.
 pub mod guard_read_model;
 /// Block an unscrubbed write into `$CADENCE_RUNBOOKS_DIR` (content-hash scrub marker).
 pub mod guard_runbook_scrub;

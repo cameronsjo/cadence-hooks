@@ -292,6 +292,33 @@ fn an_event_claude_code_lacks_runs_nothing() {
     assert_eq!(ask_adapter(&["cadence/git-safety"], &payload), json!({}));
 }
 
+/// Antigravity sends no transcript the guard can read, so the payload's
+/// `modelName` is the only model it has.
+#[test]
+fn the_read_guard_judges_by_the_payloads_model() {
+    let dir = tempfile::tempdir().unwrap();
+    for (model, denied) in [("gemini-3-flash", true), ("claude-opus-4-8", false)] {
+        let mut cmd = command(
+            dir.path(),
+            &[
+                "antigravity",
+                "--event",
+                "PreToolUse",
+                "guardrails/guard-read-model",
+            ],
+        );
+        cmd.env("CADENCE_READ_MODEL_GUARD_MODELS", "opus")
+            .env("CADENCE_READ_MODEL_GUARD_MODE", "allow")
+            .env("CADENCE_READ_MODEL_GUARD_ON_UNKNOWN", "block");
+        let payload = json!({
+            "modelName": model,
+            "toolCall": { "name": "view_file", "args": { "AbsolutePath": "/repo/notes.md" } }
+        });
+        let answer = reply(&pipe(cmd, payload.to_string().as_bytes()));
+        assert_eq!(answer["decision"] == "deny", denied, "{model}: {answer}");
+    }
+}
+
 #[test]
 fn ledger_rows_name_the_harness() {
     let dir = tempfile::tempdir().unwrap();
