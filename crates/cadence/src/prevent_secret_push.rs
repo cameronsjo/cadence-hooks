@@ -3445,6 +3445,40 @@ mod tests {
         );
     }
 
+    /// cameronsjo/cadence-hooks#2067: Git Bash spells `C:\dir` as `/c/dir`, which
+    /// a native Windows program reads as a folder that is not there, so the
+    /// push went ahead unscanned.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_bash_drive_path_is_scanned_like_the_windows_one() {
+        let fx = Fx::new("gitbash");
+        fx.commit("s.txt", &format!("{}\n", aws_key()), "s");
+        let native = fx.work.to_str().unwrap().replace('\\', "/");
+        let (drive, rest) = native.split_once(':').unwrap();
+        let bash = format!("/{}{rest}", drive.to_ascii_lowercase());
+        for command in [
+            format!("git -C {bash} push origin main"),
+            format!("git -C {bash} push"),
+            format!("cd {bash} && git push origin main"),
+        ] {
+            let input = make_bash_with_cwd(&command, fx._scratch.path().to_str().unwrap());
+            assert_blocks(
+                &PreventSecretPushGuard.run_with(&input, None, |_| false),
+                &["s.txt"],
+            );
+        }
+        // A bare push reads the repository's own push settings there too.
+        fx.git(&["config", "push.default", "matching"]);
+        let input = make_bash_with_cwd(
+            &format!("git -C {bash} push"),
+            fx._scratch.path().to_str().unwrap(),
+        );
+        assert_warns(
+            &PreventSecretPushGuard.run_with(&input, None, |_| false),
+            &["could not resolve which repository or refs"],
+        );
+    }
+
     /// cameronsjo/cadence-hooks#1393 review round 3: a span bash and zsh read
     /// apart (`(( x <<= 1 ))`, `a=(x)#`) is read twice, rewritten and as
     /// written, and the push walk read both as one script: the second started
