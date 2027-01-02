@@ -2198,6 +2198,34 @@ pub fn looks_absolute(p: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
 }
 
+/// `dir` as a native Windows program must be given it: in a Windows build,
+/// Git Bash's `/c/work` becomes `C:/work`. Read as written, it names a folder
+/// on the current drive that is almost never there (cadence-hooks#2067). On
+/// other platforms `/c/work` is a real path and comes back unchanged.
+pub fn native_dir(dir: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        git_bash_drive_to_windows(dir)
+    } else {
+        Cow::Borrowed(dir)
+    }
+}
+
+/// The Windows half of [`native_dir`]: pure string logic, so it is exercised
+/// on every platform.
+fn git_bash_drive_to_windows(dir: &str) -> Cow<'_, str> {
+    match dir.as_bytes() {
+        [b'/', drive] if drive.is_ascii_alphabetic() => {
+            Cow::Owned(format!("{}:/", drive.to_ascii_uppercase() as char))
+        }
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => Cow::Owned(format!(
+            "{}:{}",
+            drive.to_ascii_uppercase() as char,
+            &dir[2..]
+        )),
+        _ => Cow::Borrowed(dir),
+    }
+}
+
 /// Strip the Windows verbatim prefix `canonicalize` emits, so its output
 /// compares against the plain paths a hook payload carries: `\\?\C:\x`
 /// becomes `C:\x` and `\\?\UNC\srv\share` becomes `\\srv\share`. Pure string
@@ -18293,6 +18321,27 @@ mod tests {
         // A single letter + colon with nothing after it is too short to be a
         // drive-absolute path (matches the `b.len() >= 3` guard).
         assert!(!looks_absolute("C:"));
+    }
+
+    #[test]
+    fn git_bash_drive_paths_become_windows_paths() {
+        for (bash, windows) in [
+            ("/c/work/repo", "C:/work/repo"),
+            ("/D/a b", "D:/a b"),
+            ("/c", "C:/"),
+            ("/c/", "C:/"),
+            // Anything else is already native, or is not a drive.
+            ("C:/work", "C:/work"),
+            (r"C:\work", r"C:\work"),
+            ("/tmp/repo", "/tmp/repo"),
+            ("//c/share", "//c/share"),
+            ("/é/x", "/é/x"),
+            ("c/work", "c/work"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(git_bash_drive_to_windows(bash), windows, "{bash}");
+        }
     }
 
     #[test]

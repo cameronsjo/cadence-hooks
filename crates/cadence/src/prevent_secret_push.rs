@@ -1943,9 +1943,9 @@ fn push_invocations_every_dir(command: &str, cwd: &str) -> Vec<PushInvocation> {
 /// exist when the guard runs.
 fn missing_directory(dir: &str) -> String {
     format!(
-        "the push runs in `{}`, which does not exist yet (an earlier command in the same line, \
-         such as `git worktree add`, creates it), so what it publishes cannot be read. Run the \
-         push as its own command once the directory exists",
+        "the push runs in `{}`, which does not exist as far as this guard can see, so what it \
+         publishes cannot be read. If an earlier command in the same line creates it, such as \
+         `git worktree add`, run the push as its own command once it exists",
         sane(dir)
     )
 }
@@ -3442,6 +3442,40 @@ mod tests {
         assert_blocks(
             &PreventSecretPushGuard.run_with(&input, None, |_| false),
             &["s.txt"],
+        );
+    }
+
+    /// cameronsjo/cadence-hooks#2067: Git Bash spells `C:\dir` as `/c/dir`, which
+    /// a native Windows program reads as a folder that is not there, so the
+    /// push went ahead unscanned.
+    #[cfg(windows)]
+    #[test]
+    fn a_git_bash_drive_path_is_scanned_like_the_windows_one() {
+        let fx = Fx::new("gitbash");
+        fx.commit("s.txt", &format!("{}\n", aws_key()), "s");
+        let native = fx.work.to_str().unwrap().replace('\\', "/");
+        let (drive, rest) = native.split_once(':').unwrap();
+        let bash = format!("/{}{rest}", drive.to_ascii_lowercase());
+        for command in [
+            format!("git -C {bash} push origin main"),
+            format!("git -C {bash} push"),
+            format!("cd {bash} && git push origin main"),
+        ] {
+            let input = make_bash_with_cwd(&command, fx._scratch.path().to_str().unwrap());
+            assert_blocks(
+                &PreventSecretPushGuard.run_with(&input, None, |_| false),
+                &["s.txt"],
+            );
+        }
+        // A bare push reads the repository's own push settings there too.
+        fx.git(&["config", "push.default", "matching"]);
+        let input = make_bash_with_cwd(
+            &format!("git -C {bash} push"),
+            fx._scratch.path().to_str().unwrap(),
+        );
+        assert_warns(
+            &PreventSecretPushGuard.run_with(&input, None, |_| false),
+            &["could not resolve which repository or refs"],
         );
     }
 

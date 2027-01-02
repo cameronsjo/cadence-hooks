@@ -37,9 +37,9 @@ use crate::shell::{
     COMMAND_RUNNERS, GitExec, GitOutput, GitQuery, MAX_WRAPPER_DEPTH, Readings, TRANSPARENT,
     UnreadEval, UnreadEvalReading, apply_cd_target, child_scripts_but_git_exec, command_word,
     executable_tokens_marked, git_command_detailed, git_command_line_aliases, git_exec,
-    git_output_detailed, installs_trap_action, is_assignment_word, peel_command_runners,
-    resolve_cd_target, runs_an_unreadable_command, runs_in_found_directories, strip_group_wrappers,
-    unescape_word,
+    git_output_detailed, installs_trap_action, is_assignment_word, native_dir,
+    peel_command_runners, resolve_cd_target, runs_an_unreadable_command, runs_in_found_directories,
+    strip_group_wrappers, unescape_word,
 };
 
 /// One refspec a `git push` names, with the local side a range resolver needs.
@@ -210,6 +210,11 @@ pub fn push_invocations(command: &str, cwd: &str) -> Vec<PushInvocation> {
         &mut out,
     );
     apply_config_writes_everywhere(command, &writes, &mut out);
+    for push in &mut out {
+        if let Cow::Owned(native) = native_dir(&push.work_dir) {
+            push.work_dir = native;
+        }
+    }
     out
 }
 
@@ -1237,6 +1242,7 @@ fn unresolvable_push(work_dir: &str, directory_unverified: bool) -> PushInvocati
 /// not there yet (`git clone … d && git -C d rebase -x …`) — and the caller
 /// keeps `work_dir` with a directory doubt.
 fn toplevel_of(work_dir: &str, probe: bool) -> Option<String> {
+    let work_dir = &*native_dir(work_dir);
     if probe
         && let GitOutput::Ok(top) = git_output_detailed(work_dir, &["rev-parse", "--show-toplevel"])
         && !top.is_empty()
@@ -1852,6 +1858,7 @@ fn segment_persists_git_redirect(argv: &[String], tokens: &[String]) -> bool {
 /// cannot read config is one where [`outbound_commits`] also fails, and that
 /// fails closed — so the composed posture still refuses.
 fn implicit_push_config_unresolvable(work_dir: &str) -> bool {
+    let work_dir = &*native_dir(work_dir);
     let push_default_matches_every_branch = matches!(
         git_output_detailed(work_dir, &["config", "--get", "push.default"]),
         GitOutput::Ok(value) if value.trim() == "matching"
@@ -5122,13 +5129,13 @@ mod tests {
                 &["/repo"],
             ),
             ("(cd /other); git push origin HEAD", &["/repo"]),
-            ("cd /x; (cd /other); git push origin HEAD", &["/x"]),
+            ("cd /first; (cd /other); git push origin HEAD", &["/first"]),
             (
                 "((cd /other && git status)); git push origin HEAD",
                 &["/repo"],
             ),
             (
-                "(cd /a && (cd /b && git status); git status); git push origin HEAD",
+                "(cd /first && (cd /second && git status); git status); git push origin HEAD",
                 &["/repo"],
             ),
             ("echo $(true; cd /other); git push origin HEAD", &["/repo"]),
@@ -5136,12 +5143,12 @@ mod tests {
             ("(cd /other && git push origin HEAD)", &["/other"]),
             ("(cd /other; git push origin HEAD)", &["/other"]),
             (
-                "(cd /a && (cd /b && git status); git push origin HEAD)",
-                &["/a"],
+                "(cd /first && (cd /second && git status); git push origin HEAD)",
+                &["/first"],
             ),
             (
-                "(cd /a; git push origin HEAD); git push origin HEAD",
-                &["/a", "/repo"],
+                "(cd /first; git push origin HEAD); git push origin HEAD",
+                &["/first", "/repo"],
             ),
             (
                 "(cd /other && git status); cd /other && git push origin HEAD",
@@ -6751,8 +6758,8 @@ mod tests {
 
     #[test]
     fn pushd_with_a_literal_path_moves_the_work_dir() {
-        let invocation = only("pushd /x && git push origin main", "/repo");
-        assert_eq!(invocation.work_dir, "/x");
+        let invocation = only("pushd /first && git push origin main", "/repo");
+        assert_eq!(invocation.work_dir, "/first");
         assert!(!invocation.unresolved);
     }
 
