@@ -2313,10 +2313,26 @@ fn collect_wiring(
     Some(texts.join("\n"))
 }
 
-/// Split `version_mismatch` pairs into `(wired, ad_hoc)` by whether any
-/// collected wiring names them — `ns sub` as a standalone call, `ns/sub` as a
-/// `group` member. Without wiring every pair stays wired: doctor cannot tell,
-/// so it keeps the skew claim it made before #917.
+/// `version_mismatch` pairs by who made the call ([`split_by_wiring`]).
+struct MismatchSplit {
+    /// A hooks.json or settings.json names the call.
+    wired: Vec<String>,
+    /// Hand-typed, and this binary has no such subcommand.
+    unknown: Vec<String>,
+    /// Hand-typed with arguments this binary refused; the subcommand exists.
+    bad_arguments: Vec<String>,
+}
+
+/// Split `version_mismatch` pairs by whether any collected wiring names them
+/// — `ns sub` as a standalone call, `ns/sub` as a `group` member. Without
+/// wiring every pair stays wired: doctor cannot tell, so it keeps the skew
+/// claim it made before #917.
+///
+/// A pair in `bad_arguments` is a standalone call to a subcommand this binary
+/// has, and a `group` member never runs as one, so only the `ns sub` spelling
+/// makes it wired. Otherwise `cadence platform-drift --typo`, typed once,
+/// read as a broken plugin because every plugin calls it through a group
+/// (cameronsjo/cadence-hooks#2063).
 ///
 /// A substring test on purpose. A false match keeps a pair in the skew
 /// warning, which is the pre-#917 behavior; only a pair no wiring mentions at
@@ -2324,14 +2340,53 @@ fn collect_wiring(
 /// binary lacks is also caught independently by the hooks.json scan's own
 /// cross-reference; one wired only in a settings file [`collect_wiring`] does
 /// not read has no such second check.
-fn split_by_wiring(pairs: &[String], wiring: Option<&str>) -> (Vec<String>, Vec<String>) {
-    let Some(wiring) = wiring else {
-        return (pairs.to_vec(), Vec::new());
+fn split_by_wiring(
+    pairs: &[String],
+    bad_arguments: &[String],
+    wiring: Option<&str>,
+) -> MismatchSplit {
+    let mut split = MismatchSplit {
+        wired: Vec::new(),
+        unknown: Vec::new(),
+        bad_arguments: Vec::new(),
     };
-    pairs.iter().cloned().partition(|pair| {
-        let grouped = pair.replacen(' ', "/", 1);
-        wiring.contains(pair.as_str()) || wiring.contains(grouped.as_str())
-    })
+    for pair in pairs {
+        let refused = bad_arguments.contains(pair);
+        let wired = wiring.is_none_or(|wiring| {
+            wiring.contains(pair.as_str())
+                || (!refused && wiring.contains(pair.replacen(' ', "/", 1).as_str()))
+        });
+        let list = match (wired, refused) {
+            (true, _) => &mut split.wired,
+            (false, true) => &mut split.bad_arguments,
+            (false, false) => &mut split.unknown,
+        };
+        list.push(pair.clone());
+    }
+    split
+}
+
+/// The note for hooks a caller ran by hand with arguments they do not take
+/// (cameronsjo/cadence-hooks#2063). Nothing is stale, so it is not a skew
+/// warning.
+fn adhoc_arguments_finding(dir: &Path, pairs: &[String]) -> Finding {
+    Finding {
+        severity: Severity::Note,
+        blocker: Blocker::No,
+        plugin: "cadence".to_string(),
+        file: dir.to_path_buf(),
+        line: None,
+        snippet: format!("version_mismatch (bad arguments, ad hoc): {}", pairs.len()),
+        diagnosis: format!(
+            "called directly with an unknown or invalid argument, most likely by hand: no \
+             installed hooks.json or settings.json makes that call: {}",
+            pairs.join(", ")
+        ),
+        remediation: "nothing to fix in the wiring — this binary has the subcommand. \
+                      `cadence-hooks <namespace> <subcommand> --help` shows the \
+                      arguments it takes"
+            .to_string(),
+    }
 }
 
 /// The note for unknown subcommands no hooks.json or settings.json wires: a
@@ -2357,27 +2412,38 @@ fn adhoc_invocation_finding(dir: &Path, adhoc: &[String]) -> Finding {
 }
 
 /// The skew warning for `version_mismatch` rows on this binary's own version.
-/// `missing` holds the pairs to name; empty falls back to generic guidance.
+/// `split.wired` holds the pairs to name; empty falls back to generic guidance.
+/// `bad_arguments` are the pairs whose subcommand this binary does have.
 fn version_mismatch_finding(
     dir: &Path,
-    missing: &[String],
+    split: &MismatchSplit,
+    bad_arguments: &[String],
     count: u64,
     current_version: &str,
     days: u64,
-    split_off_adhoc: bool,
     wiring_known: bool,
 ) -> Finding {
+    let missing = &split.wired;
     // Name the invocations, not just the count (#183). The count alone
     // leaves the operator auditing every installed plugin by hand; the
     // pairs turn it into one grep. Absent for rows written before the
     // namespace/subcommand fields existed, so the clause simply drops.
-    let missing_clause = if missing.is_empty() {
-        String::new()
-    } else {
-        format!(" — this binary does not recognize: {}", missing.join(", "))
-    };
+    let (refused, unknown): (Vec<&str>, Vec<&str>) = missing
+        .iter()
+        .map(String::as_str)
+        .partition(|pair| bad_arguments.iter().any(|bad| bad == pair));
+    let mut missing_clause = String::new();
+    if !unknown.is_empty() {
+        missing_clause += &format!(" — this binary does not recognize: {}", unknown.join(", "));
+    }
+    if !refused.is_empty() {
+        missing_clause += &format!(
+            " — this binary does not accept the arguments passed to: {}",
+            refused.join(", ")
+        );
+    }
     // The count covers every row, the hand-typed ones in the note included.
-    let adhoc_clause = if split_off_adhoc {
+    let adhoc_clause = if !split.unknown.is_empty() || !split.bad_arguments.is_empty() {
         ", counting the hand-typed invocations noted separately"
     } else {
         ""
@@ -2437,8 +2503,8 @@ fn version_mismatch_finding(
             "grep the installed plugins for the named invocation(s) — \
              `grep -rlF {needles} {cache}` finds every hooks.json carrying \
              a named invocation; either upgrade this binary or drop the \
-             stale wiring. `cadence-hooks list` shows what this build \
-             accepts"
+             stale wiring. `cadence-hooks list` shows the subcommands this \
+             build has, and `--help` after one shows its arguments"
         )
     };
     Finding {
@@ -2688,9 +2754,15 @@ fn failopen_findings_with_wiring(
             .unwrap_or_default();
         // A row with no pair is unclassified, so it may be the wired one.
         let unpaired = mismatch.is_some_and(|r| r.unpaired_on_current);
-        let (wired, adhoc) = split_by_wiring(named, wiring);
-        if !adhoc.is_empty() {
-            findings.push(adhoc_invocation_finding(dir, &adhoc));
+        let bad_arguments = mismatch
+            .map(|r| r.bad_arguments.as_slice())
+            .unwrap_or_default();
+        let split = split_by_wiring(named, bad_arguments, wiring);
+        if !split.unknown.is_empty() {
+            findings.push(adhoc_invocation_finding(dir, &split.unknown));
+        }
+        if !split.bad_arguments.is_empty() {
+            findings.push(adhoc_arguments_finding(dir, &split.bad_arguments));
         }
         // Every named pair is ad hoc, and the list is not at its cap (so no
         // unnamed pair can hide behind it): nothing is skewed. A capped list
@@ -2699,16 +2771,16 @@ fn failopen_findings_with_wiring(
         // does any current-version row that names no pair at all.
         let all_adhoc = !named.is_empty()
             && !unpaired
-            && wired.is_empty()
+            && split.wired.is_empty()
             && named.len() < cadence_hooks_metrics::log_failopen::MAX_SUBCOMMANDS;
         if !all_adhoc {
             findings.push(version_mismatch_finding(
                 dir,
-                &wired,
+                &split,
+                bad_arguments,
                 counts.version_mismatch,
                 current_version,
                 days,
-                !adhoc.is_empty(),
                 wiring.is_some(),
             ));
         }
@@ -7608,6 +7680,142 @@ mod tests {
             "{}",
             note.diagnosis
         );
+    }
+
+    /// [`mismatch_rows`] for one pair, with the `error` the writer records.
+    fn mismatch_row(ns: &str, sub: &str, error: &str) -> String {
+        mismatch_rows(&[(ns, sub)]).replace(
+            "\"binaryVersion\"",
+            &format!("\"error\":\"{error}\",\"binaryVersion\""),
+        )
+    }
+
+    // cameronsjo/cadence-hooks#2063: a bad argument typed by hand is not a
+    // plugin fault when the plugins reach that hook only through a group.
+    #[test]
+    fn failopen_findings_hand_typed_bad_argument_is_a_note_when_only_a_group_wires_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("failopen.jsonl"),
+            mismatch_row("cadence", "platform-drift", "UnknownArgument"),
+        )
+        .unwrap();
+        let wiring = r#"run-cadence-hooks.sh group cadence/platform-drift="2.1.358""#;
+        let findings = failopen_findings_with_wiring(
+            tmp.path(),
+            WEEK,
+            SystemTime::now(),
+            "1.0.0",
+            Some(wiring),
+            false,
+        );
+        assert_eq!(findings.len(), 1, "one note, no warning");
+        let f = &findings[0];
+        assert_eq!(f.severity, Severity::Note);
+        assert_eq!(f.blocker, Blocker::No);
+        assert!(
+            f.diagnosis.contains("cadence platform-drift"),
+            "{}",
+            f.diagnosis
+        );
+        assert!(f.diagnosis.contains("argument"), "{}", f.diagnosis);
+        assert!(
+            !f.diagnosis.contains("unknown subcommand"),
+            "{}",
+            f.diagnosis
+        );
+    }
+
+    // `cadence-hooks cadence --typo` names no hook, so the note must not say
+    // this binary has it.
+    #[test]
+    fn failopen_findings_flag_in_the_hook_position_is_an_unknown_subcommand() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("failopen.jsonl"),
+            mismatch_row("cadence", "--typo", "UnknownArgument"),
+        )
+        .unwrap();
+        let findings = failopen_findings_with_wiring(
+            tmp.path(),
+            WEEK,
+            SystemTime::now(),
+            "1.0.0",
+            Some("nothing wired here"),
+            false,
+        );
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0].diagnosis.contains("unknown subcommand"),
+            "{}",
+            findings[0].diagnosis
+        );
+    }
+
+    // A plugin that passes an argument this build lacks is a real skew, and so
+    // is a group member the build does not know.
+    #[test]
+    fn failopen_findings_wired_bad_argument_and_unknown_group_member_still_warn() {
+        for (error, wiring, says) in [
+            (
+                "UnknownArgument",
+                "run-cadence-hooks.sh lab gate --new-flag",
+                "does not accept the arguments passed to: lab gate",
+            ),
+            (
+                "group member",
+                "run-cadence-hooks.sh group lab/gate",
+                "does not recognize: lab gate",
+            ),
+            (
+                "InvalidSubcommand",
+                "run-cadence-hooks.sh group lab/gate",
+                "does not recognize: lab gate",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            fs::write(
+                tmp.path().join("failopen.jsonl"),
+                mismatch_row("lab", "gate", error),
+            )
+            .unwrap();
+            let findings = failopen_findings_with_wiring(
+                tmp.path(),
+                WEEK,
+                SystemTime::now(),
+                "1.0.0",
+                Some(wiring),
+                false,
+            );
+            assert_eq!(findings.len(), 1, "{error}");
+            let f = &findings[0];
+            assert_eq!(f.severity, Severity::Warning, "{error}");
+            assert_eq!(f.blocker, Blocker::YesUpgrade, "{error}");
+            assert!(f.diagnosis.contains(says), "{error}: {}", f.diagnosis);
+        }
+    }
+
+    // One row that says the hook is unknown outweighs any that say its
+    // arguments were refused.
+    #[test]
+    fn failopen_findings_mixed_rows_for_one_pair_keep_the_group_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp.path().join("failopen.jsonl"),
+            mismatch_row("lab", "gate", "UnknownArgument")
+                + &mismatch_row("lab", "gate", "group member"),
+        )
+        .unwrap();
+        let findings = failopen_findings_with_wiring(
+            tmp.path(),
+            WEEK,
+            SystemTime::now(),
+            "1.0.0",
+            Some("run-cadence-hooks.sh group lab/gate"),
+            false,
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Warning);
     }
 
     // The pair list stops at four. When it is full, an unnamed fifth pair may
