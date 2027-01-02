@@ -5129,13 +5129,13 @@ mod tests {
                 &["/repo"],
             ),
             ("(cd /other); git push origin HEAD", &["/repo"]),
-            ("cd /x; (cd /other); git push origin HEAD", &["/x"]),
+            ("cd /first; (cd /other); git push origin HEAD", &["/first"]),
             (
                 "((cd /other && git status)); git push origin HEAD",
                 &["/repo"],
             ),
             (
-                "(cd /a && (cd /b && git status); git status); git push origin HEAD",
+                "(cd /first && (cd /second && git status); git status); git push origin HEAD",
                 &["/repo"],
             ),
             ("echo $(true; cd /other); git push origin HEAD", &["/repo"]),
@@ -5143,12 +5143,12 @@ mod tests {
             ("(cd /other && git push origin HEAD)", &["/other"]),
             ("(cd /other; git push origin HEAD)", &["/other"]),
             (
-                "(cd /a && (cd /b && git status); git push origin HEAD)",
-                &["/a"],
+                "(cd /first && (cd /second && git status); git push origin HEAD)",
+                &["/first"],
             ),
             (
-                "(cd /a; git push origin HEAD); git push origin HEAD",
-                &["/a", "/repo"],
+                "(cd /first; git push origin HEAD); git push origin HEAD",
+                &["/first", "/repo"],
             ),
             (
                 "(cd /other && git status); cd /other && git push origin HEAD",
@@ -6758,8 +6758,8 @@ mod tests {
 
     #[test]
     fn pushd_with_a_literal_path_moves_the_work_dir() {
-        let invocation = only("pushd /x && git push origin main", "/repo");
-        assert_eq!(invocation.work_dir, "/x");
+        let invocation = only("pushd /first && git push origin main", "/repo");
+        assert_eq!(invocation.work_dir, "/first");
         assert!(!invocation.unresolved);
     }
 
